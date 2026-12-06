@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use aionui_api_types::{PluginStatusChangedPayload, PluginStatusResponse, WebSocketMessage};
 use aionui_common::{decrypt_string, encrypt_string, now_ms};
@@ -61,6 +62,50 @@ impl ChannelRuntimeKey {
 /// This keeps the manager decoupled from concrete plugin types —
 /// platform implementations are behind feature flags.
 pub type PluginFactory = Box<dyn Fn(PluginType) -> Option<Box<dyn ChannelPlugin>> + Send + Sync>;
+
+/// Retry policy for startup channel plugin restore.
+///
+/// A plugin that fails to initialize/start at boot is often transiently
+/// unavailable (network not up yet, platform briefly rate-limited). Retrying a
+/// bounded number of times with exponential backoff turns those into a
+/// recovered channel instead of a permanent `error` row.
+#[derive(Debug, Clone, Copy)]
+pub struct RestoreRetryPolicy {
+    /// Number of retries *after* the initial attempt.
+    pub max_retries: u32,
+    /// Delay before the first retry; doubles on each subsequent retry.
+    pub base_delay: Duration,
+}
+
+impl RestoreRetryPolicy {
+    /// Retry count used by [`RestoreRetryPolicy::default`].
+    pub const DEFAULT_MAX_RETRIES: u32 = 3;
+
+    pub const fn new(max_retries: u32, base_delay: Duration) -> Self {
+        Self {
+            max_retries,
+            base_delay,
+        }
+    }
+
+    /// No retries — the historical single-attempt behavior.
+    pub const fn none() -> Self {
+        Self::new(0, Duration::ZERO)
+    }
+
+    /// Delay before retry `retry_index` (0 = first retry).
+    fn delay_before(&self, retry_index: u32) -> Duration {
+        // Cap the exponent so a caller-supplied large max_retries cannot overflow.
+        self.base_delay.saturating_mul(1u32 << retry_index.min(5))
+    }
+}
+
+impl Default for RestoreRetryPolicy {
+    /// Three retries after the first attempt, waiting 1s / 2s / 4s.
+    fn default() -> Self {
+        Self::new(Self::DEFAULT_MAX_RETRIES, Duration::from_secs(1))
+    }
+}
 
 impl ChannelManager {
     /// Creates a new `ChannelManager`.
@@ -297,7 +342,25 @@ impl ChannelManager {
     /// Reads all enabled plugins from DB, decrypts their config, and
     /// starts them. Errors on individual plugins are logged but don't
     /// prevent other plugins from starting.
+    ///
+    /// Uses [`RestoreRetryPolicy::default`] so a transient boot-time failure
+    /// (e.g. network not up yet) gets a bounded number of exponential-backoff
+    /// retries before the row is marked `error`.
     pub async fn restore_plugins(&self, owner_user_id: &str, factory: &PluginFactory) -> Result<(), ChannelError> {
+        self.restore_plugins_with_policy(owner_user_id, factory, RestoreRetryPolicy::default())
+            .await
+    }
+
+    /// Same as [`Self::restore_plugins`], with an explicit retry policy.
+    ///
+    /// Exposed so tests can use zero delays and assert the exact attempt count;
+    /// production callers use [`Self::restore_plugins`].
+    pub async fn restore_plugins_with_policy(
+        &self,
+        owner_user_id: &str,
+        factory: &PluginFactory,
+        retry: RestoreRetryPolicy,
+    ) -> Result<(), ChannelError> {
         let rows = self.repo.get_all_plugins(owner_user_id).await?;
         let enabled: Vec<ChannelPluginRow> = rows.into_iter().filter(|r| r.enabled).collect();
 
@@ -306,7 +369,12 @@ impl ChannelManager {
             return Ok(());
         }
 
-        info!(owner_user_id = %owner_user_id, count = enabled.len(), "restoring enabled plugins");
+        info!(
+            owner_user_id = %owner_user_id,
+            count = enabled.len(),
+            max_retries = retry.max_retries,
+            "restoring enabled plugins"
+        );
 
         for row in enabled {
             if PluginType::from_str_opt(&row.r#type).is_none() {
@@ -318,15 +386,44 @@ impl ChannelManager {
                 self.broadcast_status_change(owner_user_id, &row.id).await;
                 continue;
             }
-            if let Err(e) = self.restore_single_plugin(owner_user_id, &row, factory).await {
-                warn!(
-                    owner_user_id = %owner_user_id,
-                    plugin_id = %row.id,
-                    error = %e,
-                    "failed to restore plugin, marking as error"
-                );
-                self.update_plugin_error(owner_user_id, &row.id, &e.to_string()).await;
-                self.broadcast_status_change(owner_user_id, &row.id).await;
+
+            let mut retries_used: u32 = 0;
+            loop {
+                match self.restore_single_plugin(owner_user_id, &row, factory).await {
+                    Ok(()) => break,
+                    Err(e) => {
+                        if retries_used < retry.max_retries {
+                            let delay = retry.delay_before(retries_used);
+                            retries_used += 1;
+                            warn!(
+                                code = "CHANNEL_RESTORE_RETRY",
+                                owner_user_id = %owner_user_id,
+                                plugin_id = %row.id,
+                                attempt = retries_used,
+                                max_attempts = retry.max_retries + 1,
+                                retry_in_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                                error = %e,
+                                "channel plugin restore failed; retrying"
+                            );
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+                            continue;
+                        }
+
+                        warn!(
+                            code = "CHANNEL_RESTORE_EXHAUSTED",
+                            owner_user_id = %owner_user_id,
+                            plugin_id = %row.id,
+                            attempts = retries_used + 1,
+                            error = %e,
+                            "channel plugin restore failed after retries; marking as error"
+                        );
+                        self.update_plugin_error(owner_user_id, &row.id, &e.to_string()).await;
+                        self.broadcast_status_change(owner_user_id, &row.id).await;
+                        break;
+                    }
+                }
             }
         }
 
@@ -528,8 +625,17 @@ impl ChannelManager {
 
         let callbacks = self.callbacks_for_owner(owner_user_id);
 
-        plugin.initialize(config, callbacks).await?;
-        plugin.start().await?;
+        // Stop best-effort on failure: a retry constructs a fresh plugin, and
+        // some platforms spawn their receive loop during `initialize`, so the
+        // failed instance must not leak a half-started connection.
+        if let Err(e) = plugin.initialize(config, callbacks).await {
+            let _ = plugin.stop().await;
+            return Err(e);
+        }
+        if let Err(e) = plugin.start().await {
+            let _ = plugin.stop().await;
+            return Err(e);
+        }
 
         // Update DB with running status
         let params = UpdatePluginStatusParams {
@@ -675,6 +781,8 @@ mod tests {
     use aionui_db::{DbError, IChannelRepository, UpdatePluginStatusParams};
     use std::collections::HashMap;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     // ── Mock EventBroadcaster ──────────────────────────────────────────
 
@@ -1030,6 +1138,52 @@ mod tests {
 
     fn make_failing_start_factory() -> PluginFactory {
         Box::new(|pt| Some(Box::new(MockPlugin::failing_start(pt))))
+    }
+
+    /// Factory whose plugins fail `start()` for the first `failures` calls,
+    /// then succeed. Returns the factory plus a call counter.
+    fn make_flaky_start_factory(failures: usize) -> (PluginFactory, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let factory: PluginFactory = Box::new(move |pt| {
+            let call = counter.fetch_add(1, Ordering::SeqCst);
+            if call < failures {
+                Some(Box::new(MockPlugin::failing_start(pt)))
+            } else {
+                Some(Box::new(MockPlugin::new(pt)))
+            }
+        });
+        (factory, calls)
+    }
+
+    /// Factory that always succeeds and counts how often it was invoked.
+    fn make_counting_factory() -> (PluginFactory, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let factory: PluginFactory = Box::new(move |pt| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Some(Box::new(MockPlugin::new(pt)))
+        });
+        (factory, calls)
+    }
+
+    /// Seeds one enabled, correctly-encrypted plugin row for restore tests.
+    fn seed_enabled_plugin(repo: &MockRepo, id: &str, plugin_type: &str) {
+        let config_json = serde_json::to_string(&make_plugin_config()).unwrap();
+        let encrypted = encrypt_string(&config_json, &test_key()).unwrap();
+        let now = now_ms();
+        repo.plugins.lock().unwrap().push(ChannelPluginRow {
+            id: id.into(),
+            owner_user_id: OWNER_ID.into(),
+            r#type: plugin_type.into(),
+            name: format!("{plugin_type} Bot"),
+            enabled: true,
+            config: encrypted,
+            status: None,
+            last_connected: None,
+            created_at: now,
+            updated_at: now,
+        });
     }
 
     fn make_no_impl_factory() -> PluginFactory {
@@ -1447,7 +1601,11 @@ mod tests {
         }
 
         let factory = make_factory();
-        mgr.restore_plugins(OWNER_ID, &factory).await.unwrap();
+        // Deterministic failure: retries would only add wall-clock time here;
+        // retry behavior has its own tests below.
+        mgr.restore_plugins_with_policy(OWNER_ID, &factory, RestoreRetryPolicy::none())
+            .await
+            .unwrap();
 
         // Telegram should have started, Lark should have failed
         assert_eq!(mgr.active_plugin_count(), 1);
@@ -1466,6 +1624,63 @@ mod tests {
         let factory = make_factory();
         mgr.restore_plugins(OWNER_ID, &factory).await.unwrap();
         assert_eq!(mgr.active_plugin_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn restore_retries_transient_start_failure_until_success() {
+        let (mgr, repo, _bc) = make_manager();
+        seed_enabled_plugin(&repo, "telegram", "telegram");
+        // Fail the first two starts, then succeed on the third attempt.
+        let (factory, calls) = make_flaky_start_factory(2);
+
+        mgr.restore_plugins_with_policy(OWNER_ID, &factory, RestoreRetryPolicy::new(3, Duration::ZERO))
+            .await
+            .unwrap();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "initial attempt + 2 retries");
+        assert_eq!(mgr.active_plugin_count(), 1);
+        assert!(mgr.is_plugin_running(OWNER_ID, "telegram"));
+        let plugins = repo.get_plugins();
+        assert_eq!(plugins[0].status.as_deref(), Some("running"));
+    }
+
+    #[tokio::test]
+    async fn restore_exhausts_retries_and_marks_error() {
+        let (mgr, repo, _bc) = make_manager();
+        seed_enabled_plugin(&repo, "telegram", "telegram");
+        // Always fail: attempt + 2 retries, then give up.
+        let (factory, calls) = make_flaky_start_factory(usize::MAX);
+
+        mgr.restore_plugins_with_policy(OWNER_ID, &factory, RestoreRetryPolicy::new(2, Duration::ZERO))
+            .await
+            .unwrap();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "initial attempt + 2 retries");
+        assert_eq!(mgr.active_plugin_count(), 0);
+        assert!(!mgr.is_plugin_running(OWNER_ID, "telegram"));
+        let plugins = repo.get_plugins();
+        assert_eq!(plugins[0].status.as_deref(), Some("error"));
+    }
+
+    #[tokio::test]
+    async fn restore_success_does_not_retry() {
+        let (mgr, repo, _bc) = make_manager();
+        seed_enabled_plugin(&repo, "telegram", "telegram");
+        let (factory, calls) = make_counting_factory();
+
+        // Default policy: a healthy plugin must be constructed exactly once.
+        mgr.restore_plugins(OWNER_ID, &factory).await.unwrap();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(mgr.is_plugin_running(OWNER_ID, "telegram"));
+    }
+
+    #[test]
+    fn restore_retry_backoff_is_exponential() {
+        let policy = RestoreRetryPolicy::new(3, Duration::from_secs(1));
+        assert_eq!(policy.delay_before(0), Duration::from_secs(1));
+        assert_eq!(policy.delay_before(1), Duration::from_secs(2));
+        assert_eq!(policy.delay_before(2), Duration::from_secs(4));
     }
 
     // ── shutdown ───────────────────────────────────────────────────────
