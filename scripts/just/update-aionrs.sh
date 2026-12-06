@@ -5,8 +5,8 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "$script_dir/../.." && pwd)"
 footer_script="$script_dir/aionrs-changelog-footer.sh"
 
-aionrs_repo="https://github.com/iOfficeAI/aionrs.git"
-aionrs_slug="iOfficeAI/aionrs"
+aionrs_repo="https://github.com/technicas/aionrs.git"
+aionrs_slug="technicas/aionrs"
 aioncore_slug="iOfficeAI/AionCore"
 
 fail() { echo "error: $*" >&2; exit 1; }
@@ -35,7 +35,7 @@ old_tag=$(
 import re, sys
 from pathlib import Path
 text = Path("Cargo.toml").read_text()
-tags = re.findall(r'git = "https://github\.com/iOfficeAI/aionrs\.git", tag = "([^"]*)"', text)
+tags = re.findall(r'git = "https://github\.com/technicas/aionrs\.git", tag = "([^"]*)"', text)
 if not tags:
     sys.exit("no aionrs git dependency tags found in Cargo.toml")
 if len(set(tags)) != 1:
@@ -57,11 +57,11 @@ import re, sys
 tag = sys.argv[1]
 path = Path("Cargo.toml")
 text = path.read_text()
-if not re.search(r'git = "https://github\.com/iOfficeAI/aionrs\.git", tag = "[^"]*"', text):
+if not re.search(r'git = "https://github\.com/technicas/aionrs\.git", tag = "[^"]*"', text):
     raise SystemExit("No aionrs git dependency tags found in Cargo.toml")
 path.write_text(re.sub(
-    r'git = "https://github\.com/iOfficeAI/aionrs\.git", tag = "[^"]*"',
-    f'git = "https://github.com/iOfficeAI/aionrs.git", tag = "{tag}"',
+    r'git = "https://github\.com/technicas/aionrs\.git", tag = "[^"]*"',
+    f'git = "https://github.com/technicas/aionrs.git", tag = "{tag}"',
     text,
 ))
 PY
