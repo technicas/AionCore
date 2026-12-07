@@ -514,6 +514,19 @@ mod tests {
             }
             Ok(count)
         }
+
+        async fn mark_channel_message_processed(
+            &self,
+            _platform: &str,
+            _message_id: &str,
+            _now: TimestampMs,
+        ) -> Result<bool, DbError> {
+            Ok(true)
+        }
+
+        async fn prune_channel_processed_messages(&self, _before_ms: TimestampMs) -> Result<u64, DbError> {
+            Ok(0)
+        }
     }
 
     // ── Helpers ────────────────────────────────────────────────────────

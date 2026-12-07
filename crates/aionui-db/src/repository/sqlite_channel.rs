@@ -547,6 +547,32 @@ impl IChannelRepository for SqliteChannelRepository {
         .await?;
         Ok(result.rows_affected())
     }
+
+    async fn mark_channel_message_processed(
+        &self,
+        platform: &str,
+        message_id: &str,
+        now: aionui_common::TimestampMs,
+    ) -> Result<bool, DbError> {
+        let result = sqlx::query(
+            "INSERT OR IGNORE INTO channel_processed_messages (platform, message_id, received_at_ms) \
+             VALUES (?, ?, ?)",
+        )
+        .bind(platform)
+        .bind(message_id)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    async fn prune_channel_processed_messages(&self, before_ms: aionui_common::TimestampMs) -> Result<u64, DbError> {
+        let result = sqlx::query("DELETE FROM channel_processed_messages WHERE received_at_ms < ?")
+            .bind(before_ms)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected())
+    }
 }
 
 /// Checks whether a sqlx error indicates a UNIQUE constraint violation.
@@ -1414,6 +1440,77 @@ mod tests {
 
         let found_valid = repo.get_pairing_by_code(OWNER_A, "222222").await.unwrap().unwrap();
         assert_eq!(found_valid.status, "pending");
+    }
+
+    #[tokio::test]
+    async fn processed_message_is_idempotent_across_restart() {
+        let (repo, db) = setup().await;
+        let now = aionui_common::now_ms();
+
+        assert!(
+            repo.mark_channel_message_processed("lark", "om_retry_1", now)
+                .await
+                .unwrap(),
+            "first delivery must be accepted"
+        );
+        assert!(
+            !repo
+                .mark_channel_message_processed("lark", "om_retry_1", now + 1)
+                .await
+                .unwrap(),
+            "same message id must be rejected on retry"
+        );
+
+        // Simulate a process restart: a fresh repository over the same database
+        // still remembers the message.
+        let restarted = SqliteChannelRepository::new(db.pool().clone());
+        assert!(
+            !restarted
+                .mark_channel_message_processed("lark", "om_retry_1", now + 3_600_000)
+                .await
+                .unwrap(),
+            "persisted dedup must survive a restart"
+        );
+        assert!(
+            !restarted
+                .mark_channel_message_processed("lark", "om_retry_1", now + 25 * 3_600_000)
+                .await
+                .unwrap(),
+            "a retry beyond the old in-memory TTL must still be rejected"
+        );
+        // A different platform or id is still a first delivery.
+        assert!(
+            restarted
+                .mark_channel_message_processed("lark", "om_other", now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            restarted
+                .mark_channel_message_processed("telegram", "om_retry_1", now)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn prune_channel_processed_messages_drops_only_old_rows() {
+        let (repo, _db) = setup().await;
+        let now = aionui_common::now_ms();
+        repo.mark_channel_message_processed("lark", "old", now - 10_000)
+            .await
+            .unwrap();
+        repo.mark_channel_message_processed("lark", "fresh", now).await.unwrap();
+
+        let pruned = repo.prune_channel_processed_messages(now - 1_000).await.unwrap();
+        assert_eq!(pruned, 1);
+        assert!(
+            !repo
+                .mark_channel_message_processed("lark", "fresh", now + 1)
+                .await
+                .unwrap(),
+            "fresh row must survive pruning"
+        );
     }
 
     #[tokio::test]

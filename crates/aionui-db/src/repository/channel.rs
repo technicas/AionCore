@@ -128,6 +128,25 @@ pub trait IChannelRepository: Send + Sync {
     /// Marks all expired-but-still-pending pairing codes as 'expired'.
     /// `now` is the current timestamp in milliseconds.
     async fn cleanup_expired_pairings(&self, owner_user_id: &str, now: TimestampMs) -> Result<u64, DbError>;
+
+    // ── Inbound idempotency ──────────────────────────────────────────
+
+    /// Records an inbound platform message as processed.
+    ///
+    /// Returns `true` the first time this `(platform, message_id)` pair is
+    /// seen (the caller should dispatch), `false` when a retry is replayed —
+    /// including after a process restart. The platform message id is stable
+    /// across retries of the same message, which is what makes this safe for
+    /// Feishu's long-delayed event redelivery.
+    async fn mark_channel_message_processed(
+        &self,
+        platform: &str,
+        message_id: &str,
+        now: TimestampMs,
+    ) -> Result<bool, DbError>;
+
+    /// Deletes processed-message rows received before `before_ms`.
+    async fn prune_channel_processed_messages(&self, before_ms: TimestampMs) -> Result<u64, DbError>;
 }
 
 /// Parameters for updating plugin runtime status.

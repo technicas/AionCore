@@ -361,6 +361,16 @@ impl ChannelManager {
         factory: &PluginFactory,
         retry: RestoreRetryPolicy,
     ) -> Result<(), ChannelError> {
+        // Keep the persisted inbound-dedup table bounded; best-effort.
+        const PROCESSED_MESSAGE_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+        if let Err(error) = self
+            .repo
+            .prune_channel_processed_messages(now_ms() - PROCESSED_MESSAGE_RETENTION_MS)
+            .await
+        {
+            warn!(error = %error, "failed to prune processed channel messages");
+        }
+
         let rows = self.repo.get_all_plugins(owner_user_id).await?;
         let enabled: Vec<ChannelPluginRow> = rows.into_iter().filter(|r| r.enabled).collect();
 
@@ -569,9 +579,38 @@ impl ChannelManager {
     fn callbacks_for_owner(&self, owner_user_id: &str) -> PluginCallbacks {
         let (plugin_msg_tx, mut plugin_msg_rx) = mpsc::channel::<UnifiedIncomingMessage>(64);
         let message_tx = self.message_tx.clone();
+        let repo = Arc::clone(&self.repo);
         let owner_user_id = owner_user_id.to_owned();
         tokio::spawn(async move {
             while let Some(mut msg) = plugin_msg_rx.recv().await {
+                // Platform redelivery (Feishu retries an un-ACKed event) must
+                // not start a second turn — including after a restart, which is
+                // why the marker is persisted rather than kept in memory.
+                match repo
+                    .mark_channel_message_processed(&msg.platform.to_string(), &msg.id, now_ms())
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        debug!(
+                            platform = %msg.platform,
+                            message_id = %msg.id,
+                            chat_id = %msg.chat_id,
+                            "dropping replayed inbound message (already processed)"
+                        );
+                        continue;
+                    }
+                    Err(error) => {
+                        // Fail open: a dedup write failure must not drop a real
+                        // user message.
+                        warn!(
+                            platform = %msg.platform,
+                            message_id = %msg.id,
+                            error = %error,
+                            "inbound dedup check failed; forwarding message"
+                        );
+                    }
+                }
                 msg.owner_user_id = Some(owner_user_id.clone());
                 if message_tx.send(msg).await.is_err() {
                     break;
@@ -814,12 +853,14 @@ mod tests {
 
     struct MockRepo {
         plugins: Mutex<Vec<ChannelPluginRow>>,
+        processed: Mutex<std::collections::HashSet<(String, String)>>,
     }
 
     impl MockRepo {
         fn new() -> Self {
             Self {
                 plugins: Mutex::new(Vec::new()),
+                processed: Mutex::new(std::collections::HashSet::new()),
             }
         }
 
@@ -976,6 +1017,23 @@ mod tests {
             Ok(())
         }
         async fn cleanup_expired_pairings(&self, _owner_user_id: &str, _now: TimestampMs) -> Result<u64, DbError> {
+            Ok(0)
+        }
+
+        async fn mark_channel_message_processed(
+            &self,
+            platform: &str,
+            message_id: &str,
+            _now: TimestampMs,
+        ) -> Result<bool, DbError> {
+            Ok(self
+                .processed
+                .lock()
+                .unwrap()
+                .insert((platform.to_owned(), message_id.to_owned())))
+        }
+
+        async fn prune_channel_processed_messages(&self, _before_ms: TimestampMs) -> Result<u64, DbError> {
             Ok(0)
         }
     }
@@ -1624,6 +1682,57 @@ mod tests {
         let factory = make_factory();
         mgr.restore_plugins(OWNER_ID, &factory).await.unwrap();
         assert_eq!(mgr.active_plugin_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn replayed_inbound_message_is_forwarded_once() {
+        use crate::types::{MessageContentType, UnifiedMessageContent, UnifiedUser};
+
+        let repo = Arc::new(MockRepo::new());
+        let broadcaster = Arc::new(MockBroadcaster::new());
+        let (msg_tx, mut msg_rx) = mpsc::channel(16);
+        let (confirm_tx, _confirm_rx) = mpsc::channel(16);
+        let mgr = ChannelManager::new(repo, broadcaster, test_key(), msg_tx, confirm_tx);
+        let callbacks = mgr.callbacks_for_owner(OWNER_ID);
+
+        let message = UnifiedIncomingMessage {
+            owner_user_id: None,
+            id: "om_retry_1".into(),
+            platform: PluginType::Lark,
+            chat_id: "oc_1".into(),
+            user: UnifiedUser {
+                id: "ou_1".into(),
+                username: None,
+                display_name: "ou_1".into(),
+                avatar_url: None,
+            },
+            content: UnifiedMessageContent {
+                content_type: MessageContentType::Text,
+                text: "hello".into(),
+                attachments: None,
+            },
+            timestamp: 0,
+            reply_to_message_id: None,
+            action: None,
+            raw: None,
+        };
+
+        callbacks.message_tx.send(message.clone()).await.unwrap();
+        // Platform redelivery of the same message id (e.g. after a restart or a
+        // long Feishu retry) must not reach the orchestrator again.
+        callbacks.message_tx.send(message).await.unwrap();
+
+        let forwarded = tokio::time::timeout(Duration::from_secs(1), msg_rx.recv())
+            .await
+            .expect("first delivery must be forwarded")
+            .expect("channel stays open");
+        assert_eq!(forwarded.id, "om_retry_1");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), msg_rx.recv())
+                .await
+                .is_err(),
+            "replayed message must be dropped"
+        );
     }
 
     #[tokio::test]
