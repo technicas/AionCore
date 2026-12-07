@@ -34,8 +34,8 @@ impl ShellService {
         if cfg!(target_os = "macos") {
             self.opener.run_command("open", &["-R", &path.to_string_lossy()]).await
         } else if cfg!(target_os = "windows") {
-            let parent = path.parent().unwrap_or(&path);
-            self.opener.run_command("explorer", &[&parent.to_string_lossy()]).await
+            let arg = windows_show_item_arg(&path);
+            self.opener.run_command("explorer", &[&arg]).await
         } else {
             // Linux: prefer the freedesktop D-Bus FileManager1.ShowItems method,
             // which opens the file manager *and* highlights the target file. Fall
@@ -171,6 +171,15 @@ fn validate_directory_exists(dir_path: &str) -> Result<std::path::PathBuf, Shell
 
 fn build_windows_terminal_command(path: &str) -> String {
     format!(r#"pushd "{path}""#)
+}
+
+/// Build the single `explorer` argument that opens `path`'s parent folder with
+/// `path` selected. The absolute file path (not its parent) is what makes
+/// Explorer highlight the item. Do not embed quotes here: the process argument
+/// boundary already preserves spaces, and literal quotes would make Explorer
+/// treat them as part of the path.
+fn windows_show_item_arg(path: &Path) -> String {
+    format!("/select,{}", path.to_string_lossy())
 }
 
 /// Build the `(program, args)` used to reveal `path` in the Linux file manager.
@@ -447,5 +456,24 @@ mod tests {
     fn build_windows_terminal_command_supports_unc_paths() {
         let command = build_windows_terminal_command(r#"\\server\share\My Project"#);
         assert_eq!(command, r#"pushd "\\server\share\My Project""#);
+    }
+
+    #[test]
+    fn windows_show_item_arg_selects_the_file_not_its_parent() {
+        let path = Path::new(r"C:\Users\zhoukai\Downloads\AionUi.deb");
+        assert_eq!(
+            windows_show_item_arg(path),
+            r"/select,C:\Users\zhoukai\Downloads\AionUi.deb"
+        );
+    }
+
+    #[test]
+    fn windows_show_item_arg_keeps_spaces_without_manual_quotes() {
+        let path = Path::new(r"C:\Users\zhoukai\My Downloads\AionUi 2.exe");
+        let arg = windows_show_item_arg(path);
+        assert_eq!(arg, r"/select,C:\Users\zhoukai\My Downloads\AionUi 2.exe");
+        // Quotes here would become part of the path; Command handles the
+        // argument boundary for spaces on its own.
+        assert!(!arg.contains('"'));
     }
 }
