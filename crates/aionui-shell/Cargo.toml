@@ -26,6 +26,18 @@ tokio.workspace = true
 tokio-tungstenite.workspace = true
 tracing.workspace = true
 
+# Windows: SHOpenFolderAndSelectItems reuses the existing Explorer window and
+# selects the file (plain `explorer /select` spawns a new window each time).
+# Raw FFI keeps this consistent with the other crates; only the features used
+# here are enabled.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+] }
+
 [dev-dependencies]
 aionui-db.workspace = true
 http-body-util.workspace = true

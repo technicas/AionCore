@@ -34,8 +34,19 @@ impl ShellService {
         if cfg!(target_os = "macos") {
             self.opener.run_command("open", &["-R", &path.to_string_lossy()]).await
         } else if cfg!(target_os = "windows") {
-            let arg = windows_show_item_arg(&path);
-            self.opener.run_command("explorer", &[&arg]).await
+            match try_reveal_in_explorer(&path).await {
+                Ok(()) => Ok(()),
+                Err(reason) => {
+                    // Fall back to spawning explorer: opens a new window but still
+                    // reveals the file, so the user action never fails outright.
+                    tracing::warn!(
+                        error = %reason,
+                        "SHOpenFolderAndSelectItems failed; falling back to explorer /select"
+                    );
+                    let arg = windows_show_item_arg(&path);
+                    self.opener.run_command("explorer", &[&arg]).await
+                }
+            }
         } else {
             // Linux: prefer the freedesktop D-Bus FileManager1.ShowItems method,
             // which opens the file manager *and* highlights the target file. Fall
@@ -180,6 +191,129 @@ fn build_windows_terminal_command(path: &str) -> String {
 /// treat them as part of the path.
 fn windows_show_item_arg(path: &Path) -> String {
     format!("/select,{}", path.to_string_lossy())
+}
+
+/// Reveal `path` through the Win32 shell API, which reuses an existing Explorer
+/// window and selects the item instead of spawning a new explorer process.
+///
+/// The call is a short blocking shell operation, so it runs on the blocking
+/// pool rather than the async worker. The error string is for the fallback log;
+/// callers never surface it to the user.
+async fn try_reveal_in_explorer(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let owned = path.to_path_buf();
+        tokio::task::spawn_blocking(move || windows_reveal::reveal_in_explorer(&owned))
+            .await
+            .map_err(|e| format!("blocking task failed: {e}"))?
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+        Err("not supported on this platform".to_owned())
+    }
+}
+
+/// Windows implementation of "show item in folder" through `SHOpenFolderAndSelectItems`.
+#[cfg(target_os = "windows")]
+mod windows_reveal {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+
+    use windows_sys::Win32::Foundation::RPC_E_CHANGED_MODE;
+    use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize};
+    use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
+    use windows_sys::Win32::UI::Shell::{SHOpenFolderAndSelectItems, SHParseDisplayName};
+
+    /// Opens the file's folder in Explorer and selects the file, reusing an
+    /// existing window where the shell allows it.
+    pub(super) fn reveal_in_explorer(path: &Path) -> Result<(), String> {
+        let path = shell_compatible_path(path);
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        wide.push(0);
+
+        // SAFETY: COM is initialized on this blocking thread for the duration of
+        // the call; the PIDL returned by SHParseDisplayName is freed with
+        // CoTaskMemFree. Every successful CoInitializeEx is balanced by exactly
+        // one CoUninitialize (S_FALSE means "already initialized on this thread"
+        // and still requires the matching uninitialize).
+        unsafe {
+            let hr = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+            let com_initialized = hr >= 0;
+            let result = if hr < 0 && hr != RPC_E_CHANGED_MODE {
+                Err(format!("CoInitializeEx failed: 0x{:08X}", hr as u32))
+            } else {
+                reveal_with_pidl(&wide)
+            };
+            if com_initialized {
+                CoUninitialize();
+            }
+            result
+        }
+    }
+
+    unsafe fn reveal_with_pidl(wide: &[u16]) -> Result<(), String> {
+        let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+        // SAFETY: `wide` is a NUL-terminated UTF-16 path; the returned PIDL is
+        // owned by the caller and released below with CoTaskMemFree.
+        let hr = unsafe { SHParseDisplayName(wide.as_ptr(), std::ptr::null_mut(), &mut pidl, 0, std::ptr::null_mut()) };
+        if hr < 0 || pidl.is_null() {
+            return Err(format!("SHParseDisplayName failed: 0x{:08X}", hr as u32));
+        }
+
+        // SAFETY: `pidl` is a valid absolute PIDL for the file; cidl=0 selects
+        // the item named by pidlFolder. The PIDL stays alive until the call
+        // returns and is freed immediately afterwards.
+        let hr = unsafe { SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0) };
+        unsafe { CoTaskMemFree(pidl as *const core::ffi::c_void) };
+
+        if hr < 0 {
+            return Err(format!("SHOpenFolderAndSelectItems failed: 0x{:08X}", hr as u32));
+        }
+        Ok(())
+    }
+
+    /// Strip the `\\?\` extended-length prefix: the shell namespace parser
+    /// rejects it. UNC paths are converted back to `\\server\share`.
+    fn shell_compatible_path(path: &Path) -> PathBuf {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            PathBuf::from(format!(r"\\{rest}"))
+        } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+            PathBuf::from(rest)
+        } else {
+            path.to_path_buf()
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn strips_extended_length_prefix() {
+            assert_eq!(
+                shell_compatible_path(Path::new(r"\\?\C:\Users\me\a.txt")),
+                PathBuf::from(r"C:\Users\me\a.txt")
+            );
+        }
+
+        #[test]
+        fn restores_unc_prefix() {
+            assert_eq!(
+                shell_compatible_path(Path::new(r"\\?\UNC\server\share\a.txt")),
+                PathBuf::from(r"\\server\share\a.txt")
+            );
+        }
+
+        #[test]
+        fn leaves_plain_path_unchanged() {
+            assert_eq!(
+                shell_compatible_path(Path::new(r"C:\Users\me\a.txt")),
+                PathBuf::from(r"C:\Users\me\a.txt")
+            );
+        }
+    }
 }
 
 /// Build the `(program, args)` used to reveal `path` in the Linux file manager.
