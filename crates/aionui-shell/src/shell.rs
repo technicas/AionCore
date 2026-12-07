@@ -219,7 +219,18 @@ async fn try_reveal_in_explorer(path: &Path) -> Result<(), String> {
 mod windows_reveal {
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::CLSCTX_ALL;
+    use windows::Win32::System::Com::CoCreateInstance;
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::Shell::{IShellWindows, SWC_BROWSER, SWFO_NEEDDISPATCH, ShellWindows};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        ASFW_ANY, AllowSetForegroundWindow, GetWindowThreadProcessId, IsIconic, SW_RESTORE, SetForegroundWindow,
+        ShowWindow,
+    };
+    use windows::core::VARIANT;
     use windows_sys::Win32::Foundation::RPC_E_CHANGED_MODE;
     use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize};
     use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
@@ -243,7 +254,7 @@ mod windows_reveal {
             let result = if hr < 0 && hr != RPC_E_CHANGED_MODE {
                 Err(format!("CoInitializeEx failed: 0x{:08X}", hr as u32))
             } else {
-                reveal_with_pidl(&wide)
+                reveal_with_pidl(&path, &wide)
             };
             if com_initialized {
                 CoUninitialize();
@@ -252,7 +263,7 @@ mod windows_reveal {
         }
     }
 
-    unsafe fn reveal_with_pidl(wide: &[u16]) -> Result<(), String> {
+    unsafe fn reveal_with_pidl(path: &Path, wide: &[u16]) -> Result<(), String> {
         let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
         // SAFETY: `wide` is a NUL-terminated UTF-16 path; the returned PIDL is
         // owned by the caller and released below with CoTaskMemFree.
@@ -270,7 +281,85 @@ mod windows_reveal {
         if hr < 0 {
             return Err(format!("SHOpenFolderAndSelectItems failed: 0x{:08X}", hr as u32));
         }
+
+        // The reveal succeeded; bringing the window to the foreground is
+        // best-effort and must never turn the primary result into an error.
+        // aioncore runs as a background process, so Windows' foreground lock
+        // normally only blinks the taskbar button until we ask explicitly.
+        if let Err(reason) = unsafe { bring_to_foreground(path) } {
+            tracing::warn!(error = %reason, "Explorer window revealed but could not be brought to front");
+        }
         Ok(())
+    }
+
+    /// Finds the Explorer window for the file's folder and activates it.
+    ///
+    /// `SHOpenFolderAndSelectItems` may still be activating the window when it
+    /// returns, so the lookup is retried briefly instead of assuming the first
+    /// miss means "no window".
+    unsafe fn bring_to_foreground(path: &Path) -> Result<(), String> {
+        let folder = path.parent().unwrap_or(path);
+        let location = folder.to_string_lossy().to_string();
+
+        let shell_windows: IShellWindows = unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_ALL) }
+            .map_err(|e| format!("CoCreateInstance(ShellWindows) failed: {e}"))?;
+        let loc = VARIANT::from(location.as_str());
+
+        let mut raw_hwnd: i32 = 0;
+        for attempt in 0..3 {
+            // SAFETY: `loc` is a valid VARIANT; the returned IDispatch is unused
+            // and released on drop. `raw_hwnd` receives the window handle.
+            let _ = unsafe {
+                shell_windows.FindWindowSW(&loc, std::ptr::null(), SWC_BROWSER, &mut raw_hwnd, SWFO_NEEDDISPATCH)
+            };
+            if raw_hwnd != 0 {
+                break;
+            }
+            if attempt < 2 {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        if raw_hwnd == 0 {
+            return Err(format!("no Explorer window found for {}", folder.display()));
+        }
+
+        let hwnd = HWND(raw_hwnd as isize);
+        unsafe { activate_window(hwnd) }
+    }
+
+    /// Restore + activate an existing window. When `SetForegroundWindow` is
+    /// rejected by the foreground lock, attach to the window's input queue and
+    /// retry once, then detach regardless of the outcome.
+    unsafe fn activate_window(hwnd: HWND) -> Result<(), String> {
+        unsafe {
+            // Best effort: grants foreground rights if this process is allowed
+            // to hand them out; failure is harmless.
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            if SetForegroundWindow(hwnd).as_bool() {
+                return Ok(());
+            }
+
+            let target_thread = GetWindowThreadProcessId(hwnd, None);
+            let current_thread = GetCurrentThreadId();
+            if target_thread == 0 || target_thread == current_thread {
+                return Err("SetForegroundWindow failed".to_owned());
+            }
+            if !AttachThreadInput(current_thread, target_thread, true).as_bool() {
+                return Err("SetForegroundWindow failed and AttachThreadInput was rejected".to_owned());
+            }
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let activated = SetForegroundWindow(hwnd).as_bool();
+            let _ = AttachThreadInput(current_thread, target_thread, false);
+            if activated {
+                Ok(())
+            } else {
+                Err("SetForegroundWindow failed after AttachThreadInput".to_owned())
+            }
+        }
     }
 
     /// Strip the `\\?\` extended-length prefix: the shell namespace parser

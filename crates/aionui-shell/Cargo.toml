@@ -37,6 +37,15 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
 ] }
+# COM interfaces (IShellWindows) and window activation for bringing the revealed
+# Explorer window to the foreground; windows-sys only exposes the raw CLSID.
+windows = { version = "0.56", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [dev-dependencies]
 aionui-db.workspace = true

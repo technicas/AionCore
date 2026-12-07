@@ -932,6 +932,7 @@ dependencies = [
  "tower",
  "tracing",
  "which 7.0.3",
+ "windows",
  "windows-sys 0.61.2",
  "wiremock",
 ]
