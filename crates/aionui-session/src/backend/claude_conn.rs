@@ -2562,7 +2562,9 @@ fn sniff_control_initialize(
             caps.models = parsed_models.clone();
             caps.resolved_models = resolved_models;
         }
-        if commands.is_some() {
+        // Empty catalogs do not overwrite a populated one (some agents emit an
+        // empty list before their commands are ready).
+        if commands.is_some() && !parsed_commands.is_empty() {
             caps.slash_commands = parsed_commands.clone();
         }
     }

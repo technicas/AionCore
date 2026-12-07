@@ -1834,7 +1834,12 @@ async fn map_update(
                         })
                     })
                     .collect();
-                discovered.lock().unwrap_or_else(|e| e.into_inner()).slash_commands = parsed;
+                // An empty push is a no-op: keep the last non-empty catalog so a
+                // pre-initialize empty update cannot erase commands the user can
+                // already see.
+                if !parsed.is_empty() {
+                    discovered.lock().unwrap_or_else(|e| e.into_inner()).slash_commands = parsed;
+                }
             }
             vec![SessionEvent::AdapterSpecific {
                 tag: format!("acp_update:{kind}"),
@@ -3887,6 +3892,30 @@ mod tests {
         assert_eq!(cmds[0].description.as_deref(), Some("List available commands"));
         assert_eq!(cmds[2].name, "reset");
         assert_eq!(cmds[2].description, None, "a command without a description → None");
+    }
+
+    /// An empty `available_commands_update` must not clear the catalog a prior
+    /// update already established (agents may emit one before the catalog is ready).
+    #[tokio::test]
+    async fn acp_empty_available_commands_update_keeps_existing_catalog() {
+        let current_model = Arc::new(Mutex::new(None));
+        let discovered = Arc::new(std::sync::Mutex::new(Discovered::default()));
+        discovered.lock().unwrap().slash_commands = vec![crate::capability::SlashCommandInfo {
+            name: "help".into(),
+            description: Some("List available commands".into()),
+        }];
+
+        let params = serde_json::json!({
+            "update": {
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": []
+            }
+        });
+        let _ = map_update(&params, &current_model, &discovered).await;
+
+        let cmds = discovered.lock().unwrap().slash_commands.clone();
+        assert_eq!(cmds.len(), 1, "empty update must not erase the catalog");
+        assert_eq!(cmds[0].name, "help");
     }
 
     /// LC-8a: ACP `session/update{sessionUpdate:"plan"}` → `SessionEvent::Plan`.

@@ -1,7 +1,8 @@
 use agent_client_protocol::schema::v1::{
-    ContentBlock, PermissionOption, PermissionOptionKind as SdkPermissionOptionKind, RequestPermissionRequest,
-    SessionNotification, SessionUpdate, ToolCallContent as SdkToolCallContent, ToolCallLocation as SdkToolCallLocation,
-    ToolCallStatus as SdkToolCallStatus, ToolCallUpdate as SdkToolCallUpdate, ToolKind as SdkToolKind,
+    AvailableCommandsUpdate, ContentBlock, PermissionOption, PermissionOptionKind as SdkPermissionOptionKind,
+    RequestPermissionRequest, SessionNotification, SessionUpdate, ToolCallContent as SdkToolCallContent,
+    ToolCallLocation as SdkToolCallLocation, ToolCallStatus as SdkToolCallStatus, ToolCallUpdate as SdkToolCallUpdate,
+    ToolKind as SdkToolKind,
 };
 use tracing::debug;
 
@@ -16,6 +17,19 @@ use super::tool_call::{
     AcpToolCallUpdateData,
 };
 use super::{AgentStreamEvent, TextEventData};
+
+/// Build the catalog event for an `available_commands_update`.
+///
+/// An empty update is ignored: some agents emit one before their catalog is
+/// ready, and forwarding it would clear a catalog the user already sees.
+fn available_commands_event(update: &AvailableCommandsUpdate) -> Option<AgentStreamEvent> {
+    if update.available_commands.is_empty() {
+        return None;
+    }
+    Some(AgentStreamEvent::AvailableCommands(AvailableCommandsEventData {
+        commands: update.available_commands.clone(),
+    }))
+}
 
 /// Convert an SDK [`SessionNotification`] into zero or more [`AgentStreamEvent`]s.
 pub(crate) fn session_notification_to_events(notif: &SessionNotification) -> Vec<AgentStreamEvent> {
@@ -106,9 +120,9 @@ pub(crate) fn session_notification_to_events(notif: &SessionNotification) -> Vec
         }
 
         SessionUpdate::AvailableCommandsUpdate(update) => {
-            events.push(AgentStreamEvent::AvailableCommands(AvailableCommandsEventData {
-                commands: update.available_commands.clone(),
-            }));
+            if let Some(event) = available_commands_event(update) {
+                events.push(event);
+            }
         }
 
         SessionUpdate::CurrentModeUpdate(update) => {
@@ -379,4 +393,31 @@ fn map_tool_call_locations(locations: &[SdkToolCallLocation]) -> Option<Vec<AcpT
             })
             .collect()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_client_protocol::schema::v1::AvailableCommand;
+
+    #[test]
+    fn empty_available_commands_update_emits_nothing() {
+        let update = AvailableCommandsUpdate::new(Vec::new());
+        assert!(
+            available_commands_event(&update).is_none(),
+            "an empty push must not clear the catalog already shown to the user"
+        );
+    }
+
+    #[test]
+    fn non_empty_available_commands_update_is_forwarded() {
+        let update = AvailableCommandsUpdate::new(vec![AvailableCommand::new("help", "List commands")]);
+        match available_commands_event(&update) {
+            Some(AgentStreamEvent::AvailableCommands(data)) => {
+                assert_eq!(data.commands.len(), 1);
+                assert_eq!(data.commands[0].name, "help");
+            }
+            other => panic!("expected AvailableCommands event, got {other:?}"),
+        }
+    }
 }

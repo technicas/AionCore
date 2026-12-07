@@ -1,5 +1,6 @@
 #![allow(clippy::disallowed_types)]
 
+use crate::ConversationError;
 use crate::state::ConversationRouterState;
 use aionui_api_types::{
     ApiResponse, SetConfigOptionRequest, SetConfigOptionResponse, SideQuestionRequest, SideQuestionResponse,
@@ -75,13 +76,20 @@ async fn get_slash_commands(
     Extension(user): Extension<CurrentUser>,
     Path(id): Path<String>,
 ) -> Result<Json<ApiResponse<Vec<SlashCommandItem>>>, ApiError> {
-    Ok(Json(ApiResponse::ok(
-        state
-            .service
-            .get_slash_commands(&user.id, &id)
-            .await
-            .map_err(ApiError::from)?,
-    )))
+    match state.service.get_slash_commands(&user.id, &id).await {
+        Ok(commands) => Ok(Json(ApiResponse::ok(commands))),
+        // No live task yet (e.g. the session was idle-reaped and is respawning):
+        // say so explicitly with a retryable marker instead of a bare 404, so the
+        // catalog gap is diagnosable. The initialize-time event still refreshes
+        // the UI once the agent is ready.
+        Err(ConversationError::ActiveAgentNotFound { .. }) => Err(ApiError::coded(
+            axum::http::StatusCode::NOT_FOUND,
+            "AGENT_NOT_READY",
+            "No active agent yet; the command catalog is available after the agent initializes",
+            serde_json::json!({ "retryable": true }),
+        )),
+        Err(e) => Err(e.into()),
+    }
 }
 
 async fn browse_workspace(

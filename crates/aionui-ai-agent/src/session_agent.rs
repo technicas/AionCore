@@ -241,6 +241,7 @@ struct CatalogPreload {
     current_model: Option<String>,
     available_modes: Vec<aionui_session::ModeInfo>,
     current_mode: Option<String>,
+    available_commands: Vec<aionui_session::SlashCommandInfo>,
 }
 
 /// Per-model reasoning efforts out of the persisted `available_models` column.
@@ -318,13 +319,44 @@ impl CatalogPreload {
                 (modes, (!current.is_empty()).then_some(current))
             })
             .unwrap_or_default();
+        let available_commands = handshake
+            .available_commands
+            .as_ref()
+            .map(commands_from_value)
+            .unwrap_or_default();
         Self {
             available_models,
             current_model,
             available_modes,
             current_mode,
+            available_commands,
         }
     }
+}
+
+/// Parse the persisted `available_commands` shape
+/// (`{"available_commands":[{"name","description"}]}`) into the live-capability
+/// type so the getter can serve either source unchanged.
+fn commands_from_value(value: &serde_json::Value) -> Vec<aionui_session::SlashCommandInfo> {
+    value
+        .get("available_commands")
+        .and_then(serde_json::Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| {
+                    let name = entry.get("name").and_then(serde_json::Value::as_str)?;
+                    Some(aionui_session::SlashCommandInfo {
+                        name: name.to_owned(),
+                        description: entry
+                            .get("description")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Resolved prompt-dump target for the direct-CLI (claude/codex) path.
@@ -1295,11 +1327,21 @@ impl SessionAgentTask {
             .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok()))
     }
 
-    /// Slash commands from the live capabilities snapshot.
+    /// Slash commands from the live capabilities snapshot, falling back to the
+    /// persisted cold-start catalog while the freshly spawned agent has not sent
+    /// its `available_commands_update` yet.
+    ///
+    /// Without the fallback a reaped-then-respawned session served an empty list
+    /// for the whole initialize round-trip, which read as "the command menu is
+    /// broken" after idle recycling.
     pub async fn get_slash_commands(&self) -> Result<Vec<aionui_api_types::SlashCommandItem>, AgentError> {
         let caps = self.backend.capabilities();
-        Ok(caps
-            .slash_commands
+        let commands = if caps.slash_commands.is_empty() {
+            self.catalog_preload.available_commands.clone()
+        } else {
+            caps.slash_commands.clone()
+        };
+        Ok(commands
             .iter()
             .map(|c| aionui_api_types::SlashCommandItem {
                 command: c.name.clone(),
@@ -9972,6 +10014,12 @@ mod pump_tests {
                 ],
                 "current_mode_id": "plan",
             })),
+            available_commands: Some(serde_json::json!({
+                "available_commands": [
+                    {"name": "help", "description": "List available commands"},
+                    {"name": "review", "description": "Review the current diff"},
+                ],
+            })),
             ..Default::default()
         }
     }
@@ -10025,6 +10073,32 @@ mod pump_tests {
 
         // mode() serves the preloaded current mode.
         assert_eq!(task.mode().await.unwrap().mode, "plan");
+    }
+
+    // Idle recycle respawns the agent with empty live capabilities until
+    // initialize lands. The persisted command catalog must fill that window so
+    // the slash-command menu is not empty.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn preload_serves_slash_commands_when_live_capabilities_empty() {
+        let backend: Arc<dyn SessionBackend> = Arc::new(ScriptBackend(Vec::new()));
+        let task = SessionAgentTask::new_with_preload(
+            AgentType::Acp,
+            "conv-1".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend,
+            None,
+            &handshake_with_catalog(),
+            None,
+            None,
+        );
+
+        let commands = task.get_slash_commands().await.unwrap();
+        assert_eq!(
+            commands.iter().map(|c| c.command.as_str()).collect::<Vec<_>>(),
+            vec!["help", "review"],
+        );
+        assert_eq!(commands[0].description, "List available commands");
     }
 
     // The live catalog OVERWRITES the preload the instant it is present: even though a
