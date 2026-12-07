@@ -9,7 +9,7 @@ use aionui_api_types::{
     TeamInterruptAgentResponse, TeamInterruptOutcome, TeamMessageEnqueueStatus, TeamQueuedPolicy, TeamRunAckResponse,
     TeamRunStatus, TeamRunTargetRole, TeamSlotWorkPayload, TeamToolTransport,
 };
-use aionui_common::{AgentKillReason, generate_id};
+use aionui_common::{AgentKillReason, TimestampMs, generate_id};
 use aionui_db::ITeamRepository;
 use aionui_realtime::EventBroadcaster;
 use tracing::{info, warn};
@@ -850,6 +850,7 @@ impl TeamSession {
         to_slot_id: &str,
         content: &str,
         files: Option<Vec<String>>,
+        task_id: Option<&str>,
     ) -> Result<AgentMessageQueueResult, TeamError> {
         let to_agent = self.scheduler.get_agent(to_slot_id).await?;
         let from_agent = self.scheduler.get_agent(from_slot_id).await?;
@@ -857,14 +858,17 @@ impl TeamSession {
         // notify the leader so it can re-delegate the work.
         self.ensure_member_runtime_lazy(to_slot_id, true).await?;
         self.publish_runtime_constraint(to_slot_id).await?;
-        let lease = self.work_coordinator.acquire_enqueue(EnqueueRequest {
-            slot_id: to_slot_id.to_owned(),
-            role: target_role_for(to_agent.role),
-            source: WorkSource::McpSendMessage,
-            binding: CausalBinding::InheritRunningBatch {
-                caller_slot_id: from_slot_id.to_owned(),
+        let lease = self.work_coordinator.acquire_enqueue_binding_task(
+            EnqueueRequest {
+                slot_id: to_slot_id.to_owned(),
+                role: target_role_for(to_agent.role),
+                source: WorkSource::McpSendMessage,
+                binding: CausalBinding::InheritRunningBatch {
+                    caller_slot_id: from_slot_id.to_owned(),
+                },
             },
-        })?;
+            task_id.map(str::to_owned),
+        )?;
         let mailbox_message = match self
             .mailbox
             .write_with_files(
@@ -2066,6 +2070,53 @@ impl TeamSession {
             .await?;
         self.wake_leader_after_recovery_message(slot_id, WorkSource::DeliveryFailureNotification)
             .await
+    }
+
+    /// Current work-state payload for one slot, shared by the MCP tools that
+    /// report or wait on delivery (same shape as the WS snapshot).
+    pub(crate) fn slot_work_payload(&self, slot_id: &str) -> Option<aionui_api_types::TeamSlotWorkPayload> {
+        self.work_coordinator
+            .slot_snapshot(slot_id)
+            .map(|snapshot| TeamRunManager::slot_payload(&snapshot))
+    }
+
+    /// Promote the tasks bound to a batch that just started.
+    ///
+    /// Unknown, foreign, or non-pending tasks are ignored with a warning: the
+    /// message delivery already succeeded, and a bad `task_id` must never fail
+    /// it or abort the turn.
+    pub(crate) async fn start_bound_tasks(&self, task_ids: &[String], started_at_ms: TimestampMs) {
+        for task_id in task_ids {
+            match self
+                .task_board
+                .start_task_if_pending(&self.team.id, task_id, started_at_ms)
+                .await
+            {
+                Ok(Some(task)) => {
+                    info!(
+                        team_id = %self.team.id,
+                        task_id = %task.id,
+                        status = %task.status,
+                        "team task bound to starting message promoted"
+                    );
+                }
+                Ok(None) => {
+                    warn!(
+                        team_id = %self.team.id,
+                        task_id,
+                        "bound task not found in team; ignoring"
+                    );
+                }
+                Err(error) => {
+                    warn!(
+                        team_id = %self.team.id,
+                        task_id,
+                        error = %error,
+                        "failed to promote bound task; ignoring"
+                    );
+                }
+            }
+        }
     }
 
     pub fn task_board(&self) -> &Arc<TaskBoard> {

@@ -349,7 +349,7 @@ fn tool_specs() -> Vec<TeamToolSpec> {
         TeamToolSpec {
             name: TeamToolName::TeamSendMessage,
             permission: TeamToolPermission::AnyTeamAgent,
-            description: "Send a message to a teammate or broadcast to all (to=\"*\"). When delegating work that depends on user attachments, forward their absolute paths in files.",
+            description: "Send a message to a teammate or broadcast to all (to=\"*\"). When delegating work that depends on user attachments, forward their absolute paths in files. Optionally bind the message to a team task and wait (bounded) until the target starts working on it.",
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -360,13 +360,23 @@ fn tool_specs() -> Vec<TeamToolSpec> {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "Absolute attachment paths to forward to the target agent"
+                    },
+                    "task_id": {
+                        "type": "string",
+                        "description": "Optional team task to mark in_progress when the target starts this message"
+                    },
+                    "await_started_ms": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 5000,
+                        "description": "Optional bounded wait (milliseconds, capped at 5000) for the target to enter Running; timeout returns started=false without failing"
                     }
                 },
                 "required": ["to", "message"]
             }),
             cli_command: &["send-message"],
             when: "Send teammate message",
-            input_summary: "to, message",
+            input_summary: "to, message, optional files/task_id/await_started_ms",
         },
         TeamToolSpec {
             name: TeamToolName::TeamInterruptAgent,

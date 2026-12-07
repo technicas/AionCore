@@ -46,6 +46,13 @@ pub struct SendMessageInput {
     pub message: String,
     #[serde(default)]
     pub files: Vec<String>,
+    /// Optional team task bound to this message; promoted to `in_progress`
+    /// when the target actually starts the turn.
+    #[serde(default)]
+    pub task_id: Option<String>,
+    /// Optional bounded wait for the target to enter `Running` (capped at 5s).
+    #[serde(default)]
+    pub await_started_ms: Option<u64>,
 }
 
 /// Arguments for the `team_read_messages` MCP tool call. `since_message_id` is a

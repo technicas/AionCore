@@ -476,6 +476,14 @@ pub struct TeamInterruptAgentResponse {
 pub struct TeamSendMessageQueuedResponse {
     pub team_run_id: Option<String>,
     pub target: TeamSlotWorkPayload,
+    /// Only present when `await_started_ms` was supplied: whether the target
+    /// entered `Running` within the wait window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<TimestampMs>,
 }
 
 /// Per-slot work-state broadcast, emitted whenever a single slot's work state
@@ -1818,6 +1826,9 @@ mod tests {
     #[test]
     fn team_send_message_queued_response_serializes_authoritative_target() {
         let response = TeamSendMessageQueuedResponse {
+            started: None,
+            active_turn_id: None,
+            started_at_ms: None,
             team_run_id: Some("run-1".into()),
             target: active_slot_work(),
         };

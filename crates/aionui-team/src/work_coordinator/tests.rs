@@ -74,6 +74,32 @@ fn coordinator_with_recorder() -> (SlotWorkCoordinator, Arc<RecordingRunCausalit
 // per-slot `team.slotWorkChanged`. Every batch-lifecycle transition must publish
 // the slot's current snapshot regardless of run association, or the send-box
 // spinner stays stuck until a full reconcile.
+// REQ-016 B: a message bound to a task carries the id through the lease and
+// intent into the claimable batch, so `mark_started` can promote exactly the
+// tasks whose message actually started.
+#[test]
+fn enqueue_binding_task_carries_task_id_into_batch() {
+    let coordinator = coordinator();
+    coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+    let lease = coordinator
+        .acquire_enqueue_binding_task(
+            EnqueueRequest {
+                slot_id: "lead-1".into(),
+                role: TeamRunTargetRole::Lead,
+                source: WorkSource::McpSendMessage,
+                binding: CausalBinding::Background,
+            },
+            Some("task-1".into()),
+        )
+        .unwrap();
+    coordinator.commit_enqueue(&lease, Some("msg-1".into())).unwrap();
+
+    let ReconcileDecision::Claim(batch) = coordinator.next("lead-1") else {
+        panic!("bound batch must be claimable");
+    };
+    assert_eq!(batch.task_ids, vec!["task-1".to_owned()]);
+}
+
 #[test]
 fn run_less_batch_lifecycle_publishes_per_slot_work_snapshots() {
     let (coordinator, recorder) = coordinator_with_recorder();

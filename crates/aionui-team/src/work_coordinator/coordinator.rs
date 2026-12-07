@@ -126,6 +126,25 @@ impl SlotWorkCoordinator {
     }
 
     pub(crate) fn acquire_enqueue(&self, request: EnqueueRequest) -> Result<EnqueueLease, TeamError> {
+        self.acquire_enqueue_with_task(request, None)
+    }
+
+    /// Acquire an enqueue lease that also binds the delivered message to a
+    /// team task. The binding rides the lease/intent so `mark_started` can
+    /// promote the task exactly when the turn really starts.
+    pub(crate) fn acquire_enqueue_binding_task(
+        &self,
+        request: EnqueueRequest,
+        task_id: Option<String>,
+    ) -> Result<EnqueueLease, TeamError> {
+        self.acquire_enqueue_with_task(request, task_id)
+    }
+
+    fn acquire_enqueue_with_task(
+        &self,
+        request: EnqueueRequest,
+        task_id: Option<String>,
+    ) -> Result<EnqueueLease, TeamError> {
         let mut state = self.lock_state();
         let slot = state
             .slots
@@ -189,6 +208,7 @@ impl SlotWorkCoordinator {
             role: request.role,
             source: request.source,
             team_run_id: binding.team_run_id.clone(),
+            task_id,
         };
         state.enqueue_leases.insert(
             lease.lease_id.clone(),
@@ -250,6 +270,7 @@ impl SlotWorkCoordinator {
             priority: lease.source.priority(),
             mailbox_message_id: mailbox_message_id.clone(),
             team_run_id: lease.team_run_id.clone(),
+            task_id: lease.task_id.clone(),
             created_at_ms: now_ms(),
             state: WorkIntentState::Queued,
         };
@@ -403,6 +424,7 @@ impl SlotWorkCoordinator {
                     priority: WorkPriority::Background,
                     mailbox_message_id: Some(message_id.clone()),
                     team_run_id: None,
+                    task_id: None,
                     created_at_ms: now_ms(),
                     state: WorkIntentState::Queued,
                 },
@@ -544,6 +566,7 @@ impl SlotWorkCoordinator {
         let batch_id = generate_id();
         let mut mailbox_message_ids = Vec::new();
         let mut team_run_ids = Vec::new();
+        let mut task_ids = Vec::new();
         for intent_id in &message_intent_ids {
             let intent = state.intents.get_mut(intent_id).expect("queued intent exists");
             intent.state = WorkIntentState::Starting {
@@ -558,6 +581,11 @@ impl SlotWorkCoordinator {
             {
                 team_run_ids.push(team_run_id.clone());
             }
+            if let Some(task_id) = &intent.task_id
+                && !task_ids.contains(task_id)
+            {
+                task_ids.push(task_id.clone());
+            }
         }
         let batch = WorkBatch {
             batch_id,
@@ -568,6 +596,7 @@ impl SlotWorkCoordinator {
             observed_message_ids: Vec::new(),
             highest_priority: priority,
             team_run_ids: team_run_ids.clone(),
+            task_ids,
             operation_id,
             is_command,
         };

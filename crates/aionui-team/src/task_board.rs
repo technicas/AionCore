@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use aionui_api_types::TeamTaskChange;
-use aionui_common::{generate_id, now_ms};
+use aionui_common::{TimestampMs, generate_id, now_ms};
 use aionui_db::ITeamRepository;
 use aionui_db::UpdateTaskParams;
 use aionui_db::models::TeamTaskRow;
@@ -138,6 +138,42 @@ impl TaskBoard {
         Ok(task)
     }
 
+    /// Promote a `pending` task to `in_progress` when its bound message starts.
+    ///
+    /// Idempotent and conservative: a task that is already in progress or
+    /// terminal is left untouched, so a message that joins an existing batch
+    /// cannot regress or re-stamp it. Returns `Ok(None)` when the task is not
+    /// found in this team (callers treat that as a warning, not a failure).
+    pub async fn start_task_if_pending(
+        &self,
+        team_id: &str,
+        task_id: &str,
+        started_at_ms: TimestampMs,
+    ) -> Result<Option<TeamTask>, TeamError> {
+        let Some(existing) = self.repo.find_task_by_id(&self.user_id, team_id, task_id).await? else {
+            return Ok(None);
+        };
+        let task = TeamTask::from_row(&existing).map_err(TeamError::Json)?;
+        if task.status != TaskStatus::Pending {
+            return Ok(Some(task));
+        }
+
+        let mut metadata = task
+            .metadata
+            .clone()
+            .unwrap_or_else(|| serde_json::Value::Object(Default::default()));
+        if let Some(object) = metadata.as_object_mut() {
+            object.insert("started_at_ms".to_owned(), serde_json::json!(started_at_ms));
+        }
+
+        let update = TaskUpdate {
+            status: Some(TaskStatus::InProgress),
+            metadata: Some(metadata),
+            ..TaskUpdate::default()
+        };
+        self.update_task(team_id, task_id, &update).await.map(Some)
+    }
+
     pub async fn list_tasks(&self, team_id: &str) -> Result<Vec<TeamTask>, TeamError> {
         let rows = self.repo.list_tasks(&self.user_id, team_id).await?;
         let tasks = rows.iter().filter_map(|r| TeamTask::from_row(r).ok()).collect();
@@ -261,6 +297,69 @@ mod tests {
         assert_eq!(updated.len(), 1);
         assert_eq!(updated[0].task.id, task.id);
         assert_eq!(updated[0].task.status, "deleted");
+    }
+
+    #[tokio::test]
+    async fn start_task_if_pending_promotes_and_stamps_started_at() {
+        let repo = Arc::new(MockTeamRepo::new());
+        let (board, bc) = board_with_events(repo);
+        let task = board.create_task("t1", "Build", None, None, &[]).await.unwrap();
+
+        let promoted = board
+            .start_task_if_pending("t1", &task.id, 1_234)
+            .await
+            .unwrap()
+            .expect("pending task must be promoted");
+        assert_eq!(promoted.status, TaskStatus::InProgress);
+        assert_eq!(
+            promoted.metadata.as_ref().and_then(|m| m.get("started_at_ms")),
+            Some(&serde_json::json!(1_234))
+        );
+        let updates: Vec<_> = task_changes(&bc)
+            .into_iter()
+            .filter(|c| c.change == TeamTaskChange::Updated && c.task.id == task.id)
+            .collect();
+        assert_eq!(updates.len(), 1, "promotion reuses team.taskChanged");
+    }
+
+    #[tokio::test]
+    async fn start_task_if_pending_leaves_non_pending_untouched() {
+        let repo = Arc::new(MockTeamRepo::new());
+        let (board, _bc) = board_with_events(repo);
+        let task = board.create_task("t1", "Build", None, None, &[]).await.unwrap();
+        board
+            .update_task(
+                "t1",
+                &task.id,
+                &TaskUpdate {
+                    status: Some(TaskStatus::InProgress),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let unchanged = board.start_task_if_pending("t1", &task.id, 999).await.unwrap().unwrap();
+        assert_eq!(unchanged.status, TaskStatus::InProgress);
+        assert!(
+            unchanged.metadata.is_none(),
+            "an already-started task must not be re-stamped"
+        );
+    }
+
+    #[tokio::test]
+    async fn start_task_if_pending_ignores_unknown_and_foreign_tasks() {
+        let repo = Arc::new(MockTeamRepo::new());
+        let board = TaskBoard::new(repo);
+        assert!(board.start_task_if_pending("t1", "missing", 1).await.unwrap().is_none());
+        let foreign = board.create_task("t2", "Other team", None, None, &[]).await.unwrap();
+        assert!(
+            board
+                .start_task_if_pending("t1", &foreign.id, 1)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]

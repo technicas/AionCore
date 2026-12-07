@@ -117,6 +117,9 @@ pub(crate) struct WorkIntent {
     pub(crate) priority: WorkPriority,
     pub(crate) mailbox_message_id: Option<String>,
     pub(crate) team_run_id: Option<String>,
+    /// Task bound to the delivered message, if any. Promoted to `in_progress`
+    /// when this intent's turn actually starts.
+    pub(crate) task_id: Option<String>,
     pub(crate) created_at_ms: TimestampMs,
     pub(crate) state: WorkIntentState,
 }
@@ -161,6 +164,8 @@ pub(crate) struct EnqueueLease {
     pub(crate) role: TeamRunTargetRole,
     pub(crate) source: WorkSource,
     pub(crate) team_run_id: Option<String>,
+    /// Optional task bound to the message being enqueued (BUG/REQ-016).
+    pub(crate) task_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,6 +182,9 @@ pub(crate) struct WorkBatch {
     pub(crate) observed_message_ids: Vec<String>,
     pub(crate) highest_priority: WorkPriority,
     pub(crate) team_run_ids: Vec<String>,
+    /// Tasks bound to messages in this batch, promoted to `in_progress` when
+    /// the turn starts.
+    pub(crate) task_ids: Vec<String>,
     pub(crate) operation_id: u64,
     /// True when this batch is a single recognized user slash command
     /// (`WorkSource::UserCommand`). The wake path sends the bare command as the

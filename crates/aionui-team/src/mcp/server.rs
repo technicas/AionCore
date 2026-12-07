@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::sync::{Arc, Weak};
 
-use aionui_api_types::TeamSendMessageQueuedResponse;
+use aionui_api_types::{TeamSendMessageQueuedResponse, TeamSlotWorkPayload, TeamSlotWorkState};
 use aionui_realtime::EventBroadcaster;
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
@@ -864,13 +864,30 @@ async fn exec_send_message(
                 target,
                 &input.message,
                 Some(input.files.clone()),
+                input.task_id.as_deref(),
             )
             .await
             .map_err(|e| ToolCallError::from_message(e.to_string()))?;
         target_results.push(result);
     }
 
-    let response = build_send_message_queued_response(target_results).map_err(ToolCallError::from_message)?;
+    let mut response = build_send_message_queued_response(target_results).map_err(ToolCallError::from_message)?;
+
+    // Bounded wait for the target to actually enter Running. Broadcast keeps the
+    // delivery snapshot (the response reports one target only); a timeout is a
+    // normal outcome, never an error.
+    let wait_ms = input.await_started_ms.unwrap_or(0).min(5000);
+    if wait_ms > 0 && targets.len() == 1 {
+        let slot_id = response.target.slot_id.clone();
+        let (target, started) = wait_for_slot_running(response.target, wait_ms, || {
+            service.slot_work_payload(team_id, &slot_id)
+        })
+        .await;
+        response.active_turn_id = target.active_turn_id.clone();
+        response.started_at_ms = target.active_turn_started_at_ms;
+        response.target = target;
+        response.started = Some(started);
+    }
 
     serde_json::to_string(&response).map_err(|e| ToolCallError::from_message(format!("Serialization error: {e}")))
 }
@@ -926,7 +943,35 @@ fn build_send_message_queued_response(
     Ok(TeamSendMessageQueuedResponse {
         team_run_id: first.team_run_id.clone(),
         target: first.target.clone(),
+        started: None,
+        active_turn_id: None,
+        started_at_ms: None,
     })
+}
+
+/// Poll a slot's work state until it reaches `Running` or `wait_ms` elapses.
+///
+/// A timeout is a normal outcome (`started = false`), never an error: delivery
+/// already succeeded, the target simply had not claimed the message yet.
+async fn wait_for_slot_running<F, Fut>(
+    mut target: TeamSlotWorkPayload,
+    wait_ms: u64,
+    mut fetch: F,
+) -> (TeamSlotWorkPayload, bool)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<TeamSlotWorkPayload>>,
+{
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+    let mut started = matches!(target.state, TeamSlotWorkState::Running);
+    while !started && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        if let Some(current) = fetch().await {
+            target = current;
+            started = matches!(target.state, TeamSlotWorkState::Running);
+        }
+    }
+    (target, started)
 }
 
 fn agent_json(agent: &TeamAgent) -> Value {
@@ -1140,7 +1185,7 @@ async fn maybe_notify_task_owner(
 
     let notice = format_task_assignment_notice(task);
     match service
-        .send_agent_message_from_agent(team_id, from_slot_id, owner, &notice, None)
+        .send_agent_message_from_agent(team_id, from_slot_id, owner, &notice, None, None)
         .await
     {
         Ok(_) => info!(
@@ -1843,6 +1888,70 @@ mod tests {
         assert_eq!(payload["target"]["slot_id"], "worker-1");
         assert_eq!(payload["target"]["state"], "queued");
         assert_eq!(payload["target"]["queued_background_count"], 1);
+        // No await requested: the new fields stay absent so the legacy shape is
+        // byte-identical.
+        assert!(payload.get("started").is_none());
+        assert!(payload.get("active_turn_id").is_none());
+    }
+
+    fn slot_payload(state: TeamSlotWorkState, turn_id: Option<&str>, started_at: Option<i64>) -> TeamSlotWorkPayload {
+        TeamSlotWorkPayload {
+            slot_id: "worker-1".into(),
+            role: TeamRunTargetRole::Teammate,
+            state,
+            queued_foreground_count: 0,
+            queued_background_count: 0,
+            active_turn_id: turn_id.map(str::to_owned),
+            active_turn_started_at_ms: started_at,
+            active_turn_elapsed_ms: None,
+            active_turn_slow: None,
+            active_turn_slow_threshold_ms: None,
+            blocked_reason: None,
+            team_run_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_for_slot_running_returns_started_when_target_claims() {
+        let initial = slot_payload(TeamSlotWorkState::Queued, None, None);
+        let claimed = slot_payload(TeamSlotWorkState::Running, Some("turn-1"), Some(123));
+        let mut polls = 0;
+        let (target, started) = wait_for_slot_running(initial, 1_000, || {
+            polls += 1;
+            let snapshot = claimed.clone();
+            async move { Some(snapshot) }
+        })
+        .await;
+
+        assert!(started);
+        assert_eq!(polls, 1);
+        assert_eq!(target.state, TeamSlotWorkState::Running);
+        assert_eq!(target.active_turn_id.as_deref(), Some("turn-1"));
+        assert_eq!(target.active_turn_started_at_ms, Some(123));
+    }
+
+    #[tokio::test]
+    async fn wait_for_slot_running_times_out_without_error() {
+        let initial = slot_payload(TeamSlotWorkState::Queued, None, None);
+        let started_at = std::time::Instant::now();
+        let (target, started) = wait_for_slot_running(initial, 120, || async { None }).await;
+
+        assert!(!started, "a timeout must report started=false, not fail");
+        assert_eq!(target.state, TeamSlotWorkState::Queued);
+        assert!(
+            started_at.elapsed() >= std::time::Duration::from_millis(100),
+            "the wait must be bounded but actually wait"
+        );
+    }
+
+    #[test]
+    fn send_message_input_accepts_task_and_await_fields() {
+        let parsed: SendMessageInput = serde_json::from_value(
+            json!({"to": "worker-1", "message": "go", "task_id": "tk1", "await_started_ms": 5000}),
+        )
+        .unwrap();
+        assert_eq!(parsed.task_id.as_deref(), Some("tk1"));
+        assert_eq!(parsed.await_started_ms, Some(5000));
     }
 
     /// Non-Lead callers are rejected at the dispatch layer with the

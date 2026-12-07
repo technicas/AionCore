@@ -3162,6 +3162,7 @@ impl TeamSessionService {
         to_slot_id: &str,
         content: &str,
         files: Option<Vec<String>>,
+        task_id: Option<&str>,
     ) -> Result<AgentMessageQueueResult, TeamError> {
         let session = {
             let entry = self
@@ -3171,8 +3172,18 @@ impl TeamSessionService {
             Arc::clone(&entry.session)
         };
         session
-            .send_agent_message_from_agent(from_slot_id, to_slot_id, content, files)
+            .send_agent_message_from_agent(from_slot_id, to_slot_id, content, files, task_id)
             .await
+    }
+
+    /// Current slot work payload for the bounded-start wait in `team_send_message`.
+    pub async fn slot_work_payload(
+        &self,
+        team_id: &str,
+        slot_id: &str,
+    ) -> Option<aionui_api_types::TeamSlotWorkPayload> {
+        let session = self.sessions.get(team_id).map(|entry| Arc::clone(&entry.session))?;
+        session.slot_work_payload(slot_id)
     }
 
     pub async fn interrupt_agent_from_agent(

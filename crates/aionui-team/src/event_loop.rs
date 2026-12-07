@@ -214,6 +214,7 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
     let callback_batch = batch.clone();
     let callback_started = started_seen.clone();
     let callback_emitter = ctx.session.team_event_emitter();
+    let callback_session = Arc::clone(&ctx.session);
     let on_started: AgentTurnStartedCallback = Arc::new(move |started: AgentTurnStarted| {
         let coordinator = coordinator.clone();
         let cancellation_port = cancellation_port.clone();
@@ -222,10 +223,17 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
         let batch = callback_batch.clone();
         let callback_started = callback_started.clone();
         let emitter = callback_emitter.clone();
+        let session = Arc::clone(&callback_session);
         Box::pin(async move {
             callback_started.store(true, Ordering::SeqCst);
             match coordinator.mark_started(&batch, &started.turn_id) {
                 StartCommitResult::Accepted => {
+                    // Promote tasks bound to this batch only once the turn
+                    // really started; a failed/foreign id is warned inside and
+                    // never affects delivery.
+                    session
+                        .start_bound_tasks(&batch.task_ids, aionui_common::now_ms())
+                        .await;
                     if let Some(team_run_id) = started.team_run_id {
                         emitter.broadcast_child_turn(
                             TEAM_CHILD_TURN_STARTED_EVENT,

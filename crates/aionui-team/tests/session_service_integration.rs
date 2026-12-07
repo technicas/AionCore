@@ -6576,7 +6576,7 @@ async fn lead_send_agent_message_without_active_run_opens_system_lifecycle_run()
     // Pre-fix: this returned Err("no active team run for run-scoped wake").
     // Post-fix: the wake is a legitimate work initiation and succeeds.
     let result = svc
-        .send_agent_message_from_agent(&created.id, &lead_slot_id, &worker_slot_id, "Do this", None)
+        .send_agent_message_from_agent(&created.id, &lead_slot_id, &worker_slot_id, "Do this", None, None)
         .await
         .expect("run-less run-scoped wake must now succeed");
     assert!(result.team_run_id.is_some(), "the wake must land inside a team run");
