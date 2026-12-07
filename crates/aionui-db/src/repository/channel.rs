@@ -147,21 +147,6 @@ pub trait IChannelRepository: Send + Sync {
 
     /// Deletes processed-message rows received before `before_ms`.
     async fn prune_channel_processed_messages(&self, before_ms: TimestampMs) -> Result<u64, DbError>;
-
-    /// Content-level inbound idempotency for platforms that mint a new message
-    /// id on redelivery.
-    ///
-    /// Returns `true` when the message should be processed (first occurrence or
-    /// the previous occurrence is outside `window_ms`), `false` when the same
-    /// `(platform, sender_id, content_hash)` repeats inside the window.
-    async fn mark_channel_content_processed(
-        &self,
-        platform: &str,
-        sender_id: &str,
-        content_hash: &str,
-        now: TimestampMs,
-        window_ms: TimestampMs,
-    ) -> Result<bool, DbError>;
 }
 
 /// Parameters for updating plugin runtime status.

@@ -399,17 +399,6 @@ mod tests {
         async fn prune_channel_processed_messages(&self, _before_ms: TimestampMs) -> Result<u64, DbError> {
             Ok(0)
         }
-
-        async fn mark_channel_content_processed(
-            &self,
-            _platform: &str,
-            _sender_id: &str,
-            _content_hash: &str,
-            _now: TimestampMs,
-            _window_ms: TimestampMs,
-        ) -> Result<bool, DbError> {
-            Ok(true)
-        }
     }
 
     fn make_manager() -> (SessionManager, Arc<MockRepo>) {

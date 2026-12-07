@@ -66,17 +66,6 @@ pub const TELEGRAM_MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
 /// same answer.
 pub const LARK_EVENT_DEDUP_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Window in which an identical `(platform, sender, normalized text)` is
-/// treated as a redelivery even when the platform minted a NEW message id.
-///
-/// Five minutes is deliberately short: a user can legitimately send the same
-/// sentence twice, but not usually within this window. Raise it only with
-/// production evidence of longer retry bursts.
-pub const CHANNEL_CONTENT_DEDUP_WINDOW_MS: i64 = 5 * 60 * 1000;
-
-/// Retention for both inbound-dedup tables (id and content).
-pub const CHANNEL_DEDUP_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
-
 // ---------------------------------------------------------------------------
 // Slack
 // ---------------------------------------------------------------------------
