@@ -47,6 +47,11 @@ pub struct LarkPlugin {
     shutdown_tx: Option<watch::Sender<bool>>,
     /// Shared event deduplication cache: event_id → received_at.
     dedup_cache: Arc<Mutex<HashMap<String, Instant>>>,
+    /// Set by `ws_loop` when it gives up permanently (reconnect budget spent or
+    /// the peer closed the stream). `status()` reports `Error` while set, so the
+    /// manager/UI stop claiming "connected" and the periodic reconcile restarts
+    /// the plugin. Cleared on `start()`.
+    terminal_error: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl Default for LarkPlugin {
@@ -61,6 +66,7 @@ impl Default for LarkPlugin {
             cleanup_handle: None,
             shutdown_tx: None,
             dedup_cache: Arc::new(Mutex::new(HashMap::new())),
+            terminal_error: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 }
@@ -136,6 +142,11 @@ impl ChannelPlugin for LarkPlugin {
 
     async fn start(&mut self) -> Result<(), ChannelError> {
         self.status = PluginStatus::Starting;
+        // A fresh start clears the previous terminal failure; a dead instance is
+        // replaced rather than revived.
+        if let Ok(mut slot) = self.terminal_error.lock() {
+            *slot = None;
+        }
 
         let callbacks = self.callbacks.take().ok_or_else(|| {
             self.status = PluginStatus::Error;
@@ -149,11 +160,13 @@ impl ChannelPlugin for LarkPlugin {
         // Spawn the WebSocket connection loop
         let api_clone = Arc::clone(self.api.as_ref().expect("api set in initialize"));
         let dedup_cache = Arc::clone(&self.dedup_cache);
+        let terminal_error = Arc::clone(&self.terminal_error);
         self.ws_handle = Some(tokio::spawn(ws_loop(
             api_clone,
             callbacks.message_tx,
             callbacks.confirm_tx,
             dedup_cache.clone(),
+            terminal_error,
             shutdown_rx,
         )));
 
@@ -242,7 +255,11 @@ impl ChannelPlugin for LarkPlugin {
     }
 
     fn status(&self) -> PluginStatus {
-        self.status
+        if self.terminal_error.lock().map(|slot| slot.is_some()).unwrap_or(false) {
+            PluginStatus::Error
+        } else {
+            self.status
+        }
     }
 
     fn last_error(&self) -> Option<&str> {
@@ -254,6 +271,13 @@ impl ChannelPlugin for LarkPlugin {
 // WebSocket connection loop
 // ---------------------------------------------------------------------------
 
+/// Records why the WS loop stopped for good, so `status()` can report Error.
+fn mark_terminal_error(state: &std::sync::Mutex<Option<String>>, message: &str) {
+    if let Ok(mut slot) = state.lock() {
+        *slot = Some(message.to_owned());
+    }
+}
+
 /// Background task that maintains a WebSocket connection to Lark.
 ///
 /// On disconnect, implements exponential backoff reconnection up to
@@ -263,6 +287,7 @@ async fn ws_loop(
     message_tx: mpsc::Sender<UnifiedIncomingMessage>,
     confirm_tx: mpsc::Sender<(String, String)>,
     dedup_cache: Arc<Mutex<HashMap<String, Instant>>>,
+    terminal_error: Arc<std::sync::Mutex<Option<String>>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut consecutive_errors: u32 = 0;
@@ -280,6 +305,7 @@ async fn ws_loop(
                 warn!(error = %e, consecutive_errors, "Lark WS endpoint fetch failed");
                 if consecutive_errors >= MAX_RECONNECT_ATTEMPTS {
                     error!("Lark max reconnect attempts reached");
+                    mark_terminal_error(&terminal_error, "Lark WS endpoint fetch failed repeatedly");
                     break;
                 }
                 let delay = backoff_delay(consecutive_errors);
@@ -313,6 +339,12 @@ async fn ws_loop(
         {
             Ok(()) => {
                 debug!("Lark WS connection closed cleanly");
+                // A clean close that was NOT requested by shutdown means the
+                // peer ended the stream; report it as terminal so the manager
+                // reconnects instead of advertising a dead channel.
+                if !*shutdown_rx.borrow() {
+                    mark_terminal_error(&terminal_error, "Lark WS closed by the peer");
+                }
                 break;
             }
             Err(e) => {
@@ -320,6 +352,7 @@ async fn ws_loop(
                 warn!(error = %e, consecutive_errors, "Lark WS connection error");
                 if consecutive_errors >= MAX_RECONNECT_ATTEMPTS {
                     error!("Lark max reconnect attempts reached");
+                    mark_terminal_error(&terminal_error, "Lark WS reconnect budget exhausted");
                     break;
                 }
                 let delay = backoff_delay(consecutive_errors);
@@ -1269,5 +1302,19 @@ mod tests {
         assert!(plugin.last_error().is_none());
         assert_eq!(plugin.plugin_type(), PluginType::Lark);
         assert_eq!(plugin.active_user_count(), 0);
+    }
+
+    #[test]
+    fn terminal_ws_error_is_reported_as_error_status() {
+        let plugin = LarkPlugin::new();
+        assert_eq!(plugin.status(), PluginStatus::Created);
+
+        mark_terminal_error(&plugin.terminal_error, "Lark WS reconnect budget exhausted");
+
+        assert_eq!(
+            plugin.status(),
+            PluginStatus::Error,
+            "a permanently dead WS loop must not keep advertising a live status"
+        );
     }
 }

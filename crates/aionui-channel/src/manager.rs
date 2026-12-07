@@ -36,6 +36,10 @@ pub struct ChannelManager {
     message_tx: mpsc::Sender<UnifiedIncomingMessage>,
     /// Sender for tool confirmation callbacks from all plugins.
     confirm_tx: mpsc::Sender<(String, String)>,
+    /// Serializes lifecycle transitions (enable/disable/restore/reconcile) so
+    /// the periodic reconcile cannot start a second instance while the user is
+    /// enabling or disabling the same plugin.
+    lifecycle: tokio::sync::Mutex<()>,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -131,6 +135,7 @@ impl ChannelManager {
             plugins: DashMap::new(),
             message_tx,
             confirm_tx,
+            lifecycle: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -170,6 +175,7 @@ impl ChannelManager {
         config_value: &serde_json::Value,
         factory: &PluginFactory,
     ) -> Result<(), ChannelError> {
+        let _lifecycle = self.lifecycle.lock().await;
         let plugin_type =
             PluginType::from_str_opt(plugin_id).ok_or_else(|| ChannelError::InvalidPluginType(plugin_id.to_owned()))?;
 
@@ -285,6 +291,7 @@ impl ChannelManager {
     ///
     /// Idempotent — disabling an already-disabled plugin is a no-op.
     pub async fn disable_plugin(&self, owner_user_id: &str, plugin_id: &str) -> Result<(), ChannelError> {
+        let _lifecycle = self.lifecycle.lock().await;
         // Stop running instance if any
         self.stop_plugin(owner_user_id, plugin_id).await;
 
@@ -361,6 +368,7 @@ impl ChannelManager {
         factory: &PluginFactory,
         retry: RestoreRetryPolicy,
     ) -> Result<(), ChannelError> {
+        let _lifecycle = self.lifecycle.lock().await;
         // Keep the persisted inbound-dedup table bounded; best-effort.
         const PROCESSED_MESSAGE_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
         if let Err(error) = self
@@ -437,6 +445,57 @@ impl ChannelManager {
             }
         }
 
+        Ok(())
+    }
+
+    /// Periodic self-healing pass: restart enabled plugins that have no live
+    /// instance or whose instance reported a terminal error.
+    ///
+    /// Disabled rows are never touched, so a user's explicit "off" survives.
+    /// The lifecycle lock serializes this against enable/disable/restore, which
+    /// makes a second concurrent start of the same plugin impossible.
+    pub async fn reconcile_plugins(&self, owner_user_id: &str, factory: &PluginFactory) -> Result<(), ChannelError> {
+        let _lifecycle = self.lifecycle.lock().await;
+        let rows = self.repo.get_all_plugins(owner_user_id).await?;
+        for row in rows {
+            if !row.enabled {
+                continue;
+            }
+            if PluginType::from_str_opt(&row.r#type).is_none() {
+                continue;
+            }
+            let key = Self::runtime_key(owner_user_id, &row.id);
+            let needs_restart = match self.plugins.get(&key) {
+                None => true,
+                Some(plugin) => plugin.status() == PluginStatus::Error,
+            };
+            if !needs_restart {
+                continue;
+            }
+            if let Some((_, mut dead)) = self.plugins.remove(&key) {
+                let _ = dead.stop().await;
+            }
+            match self.restore_single_plugin(owner_user_id, &row, factory).await {
+                Ok(()) => {
+                    info!(
+                        owner_user_id = %owner_user_id,
+                        plugin_id = %row.id,
+                        "periodic reconcile restored a channel plugin"
+                    );
+                }
+                Err(error) => {
+                    warn!(
+                        owner_user_id = %owner_user_id,
+                        plugin_id = %row.id,
+                        error = %error,
+                        "periodic reconcile failed to restore plugin; retrying next cycle"
+                    );
+                    self.update_plugin_error(owner_user_id, &row.id, &error.to_string())
+                        .await;
+                    self.broadcast_status_change(owner_user_id, &row.id).await;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -754,9 +813,14 @@ impl ChannelManager {
 
     /// Converts a DB row + optional live status to a `PluginStatusResponse`.
     fn row_to_status_response(&self, row: &ChannelPluginRow, live_status: Option<String>) -> PluginStatusResponse {
-        let is_running = self
+        // `connected` must reflect health, not mere map presence: a plugin that
+        // exhausted its reconnect budget stays in the map with `Error` until the
+        // periodic reconcile replaces it.
+        let connected = self
             .plugins
-            .contains_key(&Self::runtime_key(&row.owner_user_id, &row.id));
+            .get(&Self::runtime_key(&row.owner_user_id, &row.id))
+            .map(|plugin| plugin.status() != PluginStatus::Error)
+            .unwrap_or(false);
         let has_token = !row.config.is_empty();
         PluginStatusResponse {
             plugin_id: row.id.clone(),
@@ -767,7 +831,7 @@ impl ChannelManager {
             last_connected: row.last_connected,
             created_at: row.created_at,
             updated_at: row.updated_at,
-            connected: is_running,
+            connected,
             has_token,
             bot_username: None,
             active_users: 0,
@@ -1074,6 +1138,13 @@ mod tests {
         fn failing_start(plugin_type: PluginType) -> Self {
             Self {
                 should_fail_start: true,
+                ..Self::new(plugin_type)
+            }
+        }
+
+        fn with_status(plugin_type: PluginType, status: PluginStatus) -> Self {
+            Self {
+                status,
                 ..Self::new(plugin_type)
             }
         }
@@ -1736,6 +1807,86 @@ mod tests {
                 .is_err(),
             "replayed message must be dropped"
         );
+    }
+
+    #[tokio::test]
+    async fn reconcile_skips_a_healthy_running_plugin() {
+        let (mgr, repo, _bc) = make_manager();
+        seed_enabled_plugin(&repo, "telegram", "telegram");
+        let (factory, calls) = make_counting_factory();
+        mgr.restore_plugins_with_policy(OWNER_ID, &factory, RestoreRetryPolicy::none())
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        mgr.reconcile_plugins(OWNER_ID, &factory).await.unwrap();
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "reconcile must not start a second instance for a healthy plugin"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_starts_an_enabled_plugin_with_no_instance() {
+        let (mgr, repo, _bc) = make_manager();
+        seed_enabled_plugin(&repo, "telegram", "telegram");
+        let (factory, calls) = make_counting_factory();
+
+        mgr.reconcile_plugins(OWNER_ID, &factory).await.unwrap();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(mgr.is_plugin_running(OWNER_ID, "telegram"));
+    }
+
+    #[tokio::test]
+    async fn reconcile_never_restarts_a_user_disabled_plugin() {
+        let (mgr, repo, _bc) = make_manager();
+        seed_enabled_plugin(&repo, "telegram", "telegram");
+        repo.plugins.lock().unwrap()[0].enabled = false;
+        let (factory, calls) = make_counting_factory();
+
+        mgr.reconcile_plugins(OWNER_ID, &factory).await.unwrap();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(mgr.active_plugin_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn reconcile_replaces_a_terminally_errored_plugin() {
+        let (mgr, repo, _bc) = make_manager();
+        seed_enabled_plugin(&repo, "telegram", "telegram");
+        let (factory, calls) = make_counting_factory();
+        mgr.restore_plugins_with_policy(OWNER_ID, &factory, RestoreRetryPolicy::none())
+            .await
+            .unwrap();
+        // Simulate the WS loop reporting a terminal failure.
+        mgr.plugins.insert(
+            ChannelManager::runtime_key(OWNER_ID, "telegram"),
+            Box::new(MockPlugin::with_status(PluginType::Telegram, PluginStatus::Error)),
+        );
+        assert!(!mgr.is_plugin_running(OWNER_ID, "telegram"));
+
+        mgr.reconcile_plugins(OWNER_ID, &factory).await.unwrap();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "errored instance is replaced");
+        assert!(mgr.is_plugin_running(OWNER_ID, "telegram"));
+    }
+
+    #[tokio::test]
+    async fn errored_plugin_reports_not_connected() {
+        let (mgr, repo, _bc) = make_manager();
+        seed_enabled_plugin(&repo, "telegram", "telegram");
+        mgr.plugins.insert(
+            ChannelManager::runtime_key(OWNER_ID, "telegram"),
+            Box::new(MockPlugin::with_status(PluginType::Telegram, PluginStatus::Error)),
+        );
+
+        let statuses = mgr.get_plugin_status(OWNER_ID).await.unwrap();
+        assert_eq!(statuses.len(), 1);
+        assert!(!statuses[0].connected, "a dead instance must not read as connected");
+        assert_eq!(statuses[0].status.as_deref(), Some("error"));
     }
 
     #[tokio::test]

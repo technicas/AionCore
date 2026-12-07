@@ -148,6 +148,23 @@ pub async fn create_router_with_runtime(services: &AppServices) -> Result<(Route
                     "failed to restore channel plugins"
                 );
             }
+
+            // Periodic self-healing: a slow network at boot (retry budget is
+            // seconds) or a WS loop that gives up later would otherwise leave
+            // an enabled plugin dead until the user toggles it. User-disabled
+            // plugins are skipped by the manager, so this never fights an
+            // explicit "off".
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                if let Err(e) = chan_mgr.reconcile_plugins(&chan_owner_user_id, &chan_factory).await {
+                    tracing::warn!(
+                        stage = "channel.reconcile",
+                        owner_user_id = %chan_owner_user_id,
+                        error = %e,
+                        "periodic channel reconcile failed"
+                    );
+                }
+            }
         } else {
             tracing::info!(
                 stage = "channel.restore",
