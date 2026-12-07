@@ -106,24 +106,23 @@ impl ChannelMessageService {
             .await
             .map_err(|e| ChannelError::MessageSendFailed(e.to_string()))?;
 
-        // A message merged into the already-running turn is covered by the
-        // relay subscribed when that turn started. Returning a second receiver
-        // here would make two relays consume the same terminal and deliver the
-        // answer twice (live 2026-12-07, BUG-023).
+        // The subscription is always returned: whether it may spawn a relay is
+        // decided by the orchestrator's per-chat registry, which knows whether
+        // the active turn's relay is still alive. Dropping it here would lose
+        // the reply when the previous relay had already exited.
         let delivered_midturn = response.delivered_midturn;
-        let stream_rx = relay_subscription(delivered_midturn, stream_rx);
 
         info!(
             conversation_id = %conversation_id,
             session_id = %session.id,
-            has_stream = stream_rx.is_some(),
+            has_stream = true,
             delivered_midturn,
             "message sent to agent"
         );
 
         Ok(SendResult {
             conversation_id,
-            stream_rx,
+            stream_rx: Some(stream_rx),
             delivered_midturn,
         })
     }
@@ -369,21 +368,9 @@ pub struct SendResult {
     /// into an already-running turn whose relay already owns the stream.
     pub stream_rx: Option<broadcast::Receiver<AgentStreamEvent>>,
     /// True when the message was merged into the active turn instead of
-    /// opening a new one. The active turn already has a relay.
+    /// opening a new one. Used for diagnostics; relay reuse is decided by the
+    /// orchestrator's liveness registry, not by this flag.
     pub delivered_midturn: bool,
-}
-
-/// Drop the relay subscription for a mid-turn delivery.
-///
-/// One turn must produce one terminal delivery. The relay subscribed when the
-/// turn started is the only one that may relay that terminal; a subscription
-/// created for a message merged into the same turn would receive the same
-/// `Finish` and send the same answer a second time.
-fn relay_subscription(
-    delivered_midturn: bool,
-    rx: broadcast::Receiver<AgentStreamEvent>,
-) -> Option<broadcast::Receiver<AgentStreamEvent>> {
-    if delivered_midturn { None } else { Some(rx) }
 }
 
 /// Actions derived from agent stream events.
@@ -537,28 +524,6 @@ mod tests {
     fn parse_unknown_agent_type_defaults_to_acp() {
         assert_eq!(parse_agent_type("unknown").unwrap(), AgentType::Acp);
         assert_eq!(parse_agent_type("").unwrap(), AgentType::Acp);
-    }
-
-    // ── relay subscription (BUG-023) ───────────────────────────────────
-
-    #[test]
-    fn ordinary_send_keeps_its_relay_subscription() {
-        let (tx, rx) = broadcast::channel(4);
-        drop(tx);
-        assert!(
-            relay_subscription(false, rx).is_some(),
-            "a new turn needs its own relay"
-        );
-    }
-
-    #[test]
-    fn midturn_delivery_does_not_open_a_second_relay() {
-        let (tx, rx) = broadcast::channel(4);
-        drop(tx);
-        assert!(
-            relay_subscription(true, rx).is_none(),
-            "the active turn's relay already consumes this stream"
-        );
     }
 
     // ── process_stream_event ───────────────────────────────────────────
