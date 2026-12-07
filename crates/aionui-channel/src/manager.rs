@@ -592,7 +592,10 @@ impl ChannelManager {
                 {
                     Ok(true) => {}
                     Ok(false) => {
-                        debug!(
+                        // info, not debug: this line is the production evidence
+                        // that a platform retry was absorbed instead of starting
+                        // another turn. It carries ids only, no content.
+                        info!(
                             platform = %msg.platform,
                             message_id = %msg.id,
                             chat_id = %msg.chat_id,

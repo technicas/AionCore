@@ -118,6 +118,7 @@ impl ActionExecutor {
             session_id = %session.id,
             user_id = %user_id,
             chat_id = %chat_id,
+            message_id = %msg.id,
             text_len = msg.content.text.len(),
             "message dispatched to agent"
         );
