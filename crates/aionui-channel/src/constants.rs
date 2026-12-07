@@ -58,7 +58,13 @@ pub const TELEGRAM_MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
 // ---------------------------------------------------------------------------
 
 /// TTL for Lark event deduplication cache.
-pub const LARK_EVENT_DEDUP_TTL: Duration = Duration::from_secs(5 * 60);
+///
+/// Lark/Feishu re-delivers an event when it does not accept our ACK (issue
+/// #796); the retry cadence is far longer than a few minutes (observed hourly
+/// re-dispatch of the same user message in BUG-023). Keep the id long enough
+/// to cover those retries so they cannot start another turn and replay the
+/// same answer.
+pub const LARK_EVENT_DEDUP_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 // ---------------------------------------------------------------------------
 // Slack
@@ -179,8 +185,10 @@ mod tests {
     }
 
     #[test]
-    fn lark_event_dedup_ttl_is_five_minutes() {
-        assert_eq!(LARK_EVENT_DEDUP_TTL, Duration::from_secs(300));
+    fn lark_event_dedup_ttl_covers_platform_retries() {
+        // Feishu retries a not-ACKed event for much longer than 5 minutes
+        // (BUG-023 observed hourly re-dispatch); the cache must outlive that.
+        assert_eq!(LARK_EVENT_DEDUP_TTL, Duration::from_secs(24 * 60 * 60));
     }
 
     #[test]

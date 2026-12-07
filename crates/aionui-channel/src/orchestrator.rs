@@ -220,6 +220,14 @@ async fn handle_dispatched(
         };
         let relay = ChannelStreamRelay::new(relay_config, Arc::clone(sender));
         tokio::spawn(relay.run(rx));
+    } else if send_result.delivered_midturn {
+        // The active turn's relay already owns this stream; spawning another
+        // would deliver the same terminal twice.
+        info!(
+            conversation_id = %send_result.conversation_id,
+            chat_id = %chat_id,
+            "mid-turn message delivered; existing relay covers this turn"
+        );
     } else {
         warn!(
             conversation_id = %send_result.conversation_id,
