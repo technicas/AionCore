@@ -615,6 +615,13 @@ mod tests {
         assert_eq!(args.last().unwrap(), "");
     }
 
+    // Unix-only: the assertions below pin a POSIX absolute path. On Windows
+    // `reqwest::Url::from_file_path` rejects a drive-less path like
+    // `/home/user/...` as relative and takes the raw-URI fallback, so the
+    // percent-encoding branch is never reached. The behavior under test is
+    // Linux-specific, so exercising it on Windows would only assert the
+    // fallback, not the encoding.
+    #[cfg(unix)]
     #[test]
     fn linux_show_item_percent_encodes_spaces_in_uri() {
         let path = Path::new("/home/user/My Downloads/AionUi.deb");
