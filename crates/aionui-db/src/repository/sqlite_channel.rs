@@ -567,11 +567,42 @@ impl IChannelRepository for SqliteChannelRepository {
     }
 
     async fn prune_channel_processed_messages(&self, before_ms: aionui_common::TimestampMs) -> Result<u64, DbError> {
-        let result = sqlx::query("DELETE FROM channel_processed_messages WHERE received_at_ms < ?")
+        let ids = sqlx::query("DELETE FROM channel_processed_messages WHERE received_at_ms < ?")
             .bind(before_ms)
             .execute(&self.pool)
             .await?;
-        Ok(result.rows_affected())
+        let content = sqlx::query("DELETE FROM channel_processed_content WHERE received_at_ms < ?")
+            .bind(before_ms)
+            .execute(&self.pool)
+            .await?;
+        Ok(ids.rows_affected() + content.rows_affected())
+    }
+
+    async fn mark_channel_content_processed(
+        &self,
+        platform: &str,
+        sender_id: &str,
+        content_hash: &str,
+        now: aionui_common::TimestampMs,
+        window_ms: aionui_common::TimestampMs,
+    ) -> Result<bool, DbError> {
+        // Upsert only when the previous occurrence is outside the window;
+        // inside the window the conditional update affects zero rows, which is
+        // the duplicate signal (atomic — no read-then-write race).
+        let result = sqlx::query(
+            "INSERT INTO channel_processed_content (platform, sender_id, content_hash, received_at_ms) \
+             VALUES (?, ?, ?, ?) \
+             ON CONFLICT(platform, sender_id, content_hash) DO UPDATE SET received_at_ms = excluded.received_at_ms \
+             WHERE excluded.received_at_ms - channel_processed_content.received_at_ms >= ?",
+        )
+        .bind(platform)
+        .bind(sender_id)
+        .bind(content_hash)
+        .bind(now)
+        .bind(window_ms)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
     }
 }
 
@@ -1494,6 +1525,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn content_dedup_respects_window_and_sender() {
+        let (repo, _db) = setup().await;
+        let now = aionui_common::now_ms();
+        let window = 5 * 60 * 1000;
+
+        assert!(
+            repo.mark_channel_content_processed("lark", "ou_1", "hash_a", now, window)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !repo
+                .mark_channel_content_processed("lark", "ou_1", "hash_a", now + window - 1, window)
+                .await
+                .unwrap(),
+            "same sender + text inside the window is a duplicate"
+        );
+        assert!(
+            repo.mark_channel_content_processed("lark", "ou_1", "hash_a", now + window, window)
+                .await
+                .unwrap(),
+            "an occurrence outside the window may be processed again"
+        );
+        assert!(
+            repo.mark_channel_content_processed("lark", "ou_2", "hash_a", now + window + 1, window)
+                .await
+                .unwrap(),
+            "a different sender is never a duplicate"
+        );
+    }
+
+    #[tokio::test]
     async fn prune_channel_processed_messages_drops_only_old_rows() {
         let (repo, _db) = setup().await;
         let now = aionui_common::now_ms();
@@ -1501,15 +1564,28 @@ mod tests {
             .await
             .unwrap();
         repo.mark_channel_message_processed("lark", "fresh", now).await.unwrap();
+        repo.mark_channel_content_processed("lark", "ou_1", "old_hash", now - 10_000, 300_000)
+            .await
+            .unwrap();
+        repo.mark_channel_content_processed("lark", "ou_1", "fresh_hash", now, 300_000)
+            .await
+            .unwrap();
 
         let pruned = repo.prune_channel_processed_messages(now - 1_000).await.unwrap();
-        assert_eq!(pruned, 1);
+        assert_eq!(pruned, 2, "one id row and one content row are old");
         assert!(
             !repo
                 .mark_channel_message_processed("lark", "fresh", now + 1)
                 .await
                 .unwrap(),
-            "fresh row must survive pruning"
+            "fresh id row must survive pruning"
+        );
+        assert!(
+            !repo
+                .mark_channel_content_processed("lark", "ou_1", "fresh_hash", now + 1, 300_000)
+                .await
+                .unwrap(),
+            "fresh content row must survive pruning"
         );
     }
 

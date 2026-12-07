@@ -7,12 +7,14 @@ use aionui_db::models::ChannelPluginRow;
 use aionui_db::{IChannelRepository, UpdatePluginStatusParams};
 use aionui_realtime::EventBroadcaster;
 use dashmap::DashMap;
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
+use crate::constants::{CHANNEL_CONTENT_DEDUP_WINDOW_MS, CHANNEL_DEDUP_RETENTION_MS};
 use crate::error::ChannelError;
 use crate::plugin::{ChannelPlugin, PluginCallbacks};
-use crate::types::{PluginConfig, PluginStatus, PluginType, UnifiedIncomingMessage};
+use crate::types::{MessageContentType, PluginConfig, PluginStatus, PluginType, UnifiedIncomingMessage};
 
 /// Manages the lifecycle of channel plugins.
 ///
@@ -62,6 +64,29 @@ impl ChannelRuntimeKey {
 /// This keeps the manager decoupled from concrete plugin types —
 /// platform implementations are behind feature flags.
 pub type PluginFactory = Box<dyn Fn(PluginType) -> Option<Box<dyn ChannelPlugin>> + Send + Sync>;
+
+/// Content-level dedup applies only to plain text with no attachments, so rich
+/// messages (files, cards) are never swallowed by a text comparison.
+fn is_content_dedupable(msg: &UnifiedIncomingMessage) -> bool {
+    msg.content.content_type == MessageContentType::Text
+        && !msg.content.text.trim().is_empty()
+        && msg.content.attachments.as_ref().is_none_or(|files| files.is_empty())
+}
+
+/// Normalize and hash plain text for content dedup (SHA-256, first 16 bytes).
+///
+/// Whitespace is collapsed so a retry that differs only in spacing still
+/// matches; case is preserved because it can be semantically meaningful.
+fn content_dedup_hash(text: &str) -> String {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let digest = Sha256::digest(normalized.as_bytes());
+    let mut out = String::with_capacity(32);
+    for byte in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
 
 /// Retry policy for startup channel plugin restore.
 ///
@@ -362,7 +387,7 @@ impl ChannelManager {
         retry: RestoreRetryPolicy,
     ) -> Result<(), ChannelError> {
         // Keep the persisted inbound-dedup table bounded; best-effort.
-        const PROCESSED_MESSAGE_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+        const PROCESSED_MESSAGE_RETENTION_MS: i64 = CHANNEL_DEDUP_RETENTION_MS;
         if let Err(error) = self
             .repo
             .prune_channel_processed_messages(now_ms() - PROCESSED_MESSAGE_RETENTION_MS)
@@ -614,6 +639,46 @@ impl ChannelManager {
                         );
                     }
                 }
+
+                // Feishu may mint a NEW message id when a client retries, so
+                // the id check cannot catch those. For pure text only, also
+                // reject the same sender + normalized text inside a short
+                // window. Attachments/rich content are never content-deduped.
+                if is_content_dedupable(&msg) {
+                    let content_hash = content_dedup_hash(&msg.content.text);
+                    match repo
+                        .mark_channel_content_processed(
+                            &msg.platform.to_string(),
+                            &msg.user.id,
+                            &content_hash,
+                            now_ms(),
+                            CHANNEL_CONTENT_DEDUP_WINDOW_MS,
+                        )
+                        .await
+                    {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            info!(
+                                platform = %msg.platform,
+                                sender_id = %msg.user.id,
+                                chat_id = %msg.chat_id,
+                                message_id = %msg.id,
+                                content_hash_prefix = %&content_hash[..16],
+                                "dropping duplicate inbound content (same sender/text within window)"
+                            );
+                            continue;
+                        }
+                        Err(error) => {
+                            warn!(
+                                platform = %msg.platform,
+                                sender_id = %msg.user.id,
+                                error = %error,
+                                "content dedup check failed; forwarding message"
+                            );
+                        }
+                    }
+                }
+
                 msg.owner_user_id = Some(owner_user_id.clone());
                 if message_tx.send(msg).await.is_err() {
                     break;
@@ -857,6 +922,7 @@ mod tests {
     struct MockRepo {
         plugins: Mutex<Vec<ChannelPluginRow>>,
         processed: Mutex<std::collections::HashSet<(String, String)>>,
+        processed_content: Mutex<std::collections::HashMap<(String, String, String), i64>>,
     }
 
     impl MockRepo {
@@ -864,6 +930,7 @@ mod tests {
             Self {
                 plugins: Mutex::new(Vec::new()),
                 processed: Mutex::new(std::collections::HashSet::new()),
+                processed_content: Mutex::new(std::collections::HashMap::new()),
             }
         }
 
@@ -1038,6 +1105,25 @@ mod tests {
 
         async fn prune_channel_processed_messages(&self, _before_ms: TimestampMs) -> Result<u64, DbError> {
             Ok(0)
+        }
+
+        async fn mark_channel_content_processed(
+            &self,
+            platform: &str,
+            sender_id: &str,
+            content_hash: &str,
+            now: TimestampMs,
+            window_ms: TimestampMs,
+        ) -> Result<bool, DbError> {
+            let key = (platform.to_owned(), sender_id.to_owned(), content_hash.to_owned());
+            let mut seen = self.processed_content.lock().unwrap();
+            match seen.get(&key) {
+                Some(previous) if now - *previous < window_ms => Ok(false),
+                _ => {
+                    seen.insert(key, now);
+                    Ok(true)
+                }
+            }
         }
     }
 
@@ -1736,6 +1822,130 @@ mod tests {
                 .is_err(),
             "replayed message must be dropped"
         );
+    }
+
+    fn text_message(id: &str, sender: &str, text: &str) -> UnifiedIncomingMessage {
+        use crate::types::{MessageContentType, UnifiedMessageContent, UnifiedUser};
+        UnifiedIncomingMessage {
+            owner_user_id: None,
+            id: id.into(),
+            platform: PluginType::Lark,
+            chat_id: "oc_1".into(),
+            user: UnifiedUser {
+                id: sender.into(),
+                username: None,
+                display_name: sender.into(),
+                avatar_url: None,
+            },
+            content: UnifiedMessageContent {
+                content_type: MessageContentType::Text,
+                text: text.into(),
+                attachments: None,
+            },
+            timestamp: 0,
+            reply_to_message_id: None,
+            action: None,
+            raw: None,
+        }
+    }
+
+    fn manager_with_inbound_receiver() -> (
+        ChannelManager,
+        mpsc::Receiver<UnifiedIncomingMessage>,
+        crate::plugin::PluginCallbacks,
+    ) {
+        let repo = Arc::new(MockRepo::new());
+        let broadcaster = Arc::new(MockBroadcaster::new());
+        let (msg_tx, msg_rx) = mpsc::channel(16);
+        let (confirm_tx, _confirm_rx) = mpsc::channel(16);
+        let mgr = ChannelManager::new(repo, broadcaster, test_key(), msg_tx, confirm_tx);
+        let callbacks = mgr.callbacks_for_owner(OWNER_ID);
+        (mgr, msg_rx, callbacks)
+    }
+
+    #[tokio::test]
+    async fn same_sender_and_text_with_new_message_id_is_forwarded_once() {
+        let (_mgr, mut msg_rx, callbacks) = manager_with_inbound_receiver();
+        callbacks
+            .message_tx
+            .send(text_message("om_new_1", "ou_1", "我没跟你说话，你自己在这干啥呢？"))
+            .await
+            .unwrap();
+        // Feishu re-sent the same text under a brand-new message id.
+        callbacks
+            .message_tx
+            .send(text_message("om_new_2", "ou_1", "我没跟你说话，你自己在这干啥呢？"))
+            .await
+            .unwrap();
+
+        let first = tokio::time::timeout(Duration::from_secs(1), msg_rx.recv())
+            .await
+            .expect("first delivery must be forwarded")
+            .expect("channel open");
+        assert_eq!(first.id, "om_new_1");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), msg_rx.recv())
+                .await
+                .is_err(),
+            "same sender + text inside the window must be dropped even with a new id"
+        );
+    }
+
+    #[tokio::test]
+    async fn same_text_from_a_different_sender_is_forwarded() {
+        let (_mgr, mut msg_rx, callbacks) = manager_with_inbound_receiver();
+        callbacks
+            .message_tx
+            .send(text_message("om_a", "ou_1", "hello"))
+            .await
+            .unwrap();
+        callbacks
+            .message_tx
+            .send(text_message("om_b", "ou_2", "hello"))
+            .await
+            .unwrap();
+
+        assert!(msg_rx.recv().await.is_some());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), msg_rx.recv())
+                .await
+                .is_ok(),
+            "a different sender must not be content-deduped"
+        );
+    }
+
+    #[tokio::test]
+    async fn attachment_messages_are_not_content_deduped() {
+        use crate::types::UnifiedAttachment;
+
+        let (_mgr, mut msg_rx, callbacks) = manager_with_inbound_receiver();
+        let mut first = text_message("om_file_1", "ou_1", "see attached");
+        first.content.attachments = Some(vec![UnifiedAttachment {
+            file_id: Some("f1".into()),
+            file_name: Some("a.png".into()),
+            mime_type: None,
+            file_size: None,
+            url: None,
+        }]);
+        let mut second = text_message("om_file_2", "ou_1", "see attached");
+        second.content.attachments = first.content.attachments.clone();
+
+        callbacks.message_tx.send(first).await.unwrap();
+        callbacks.message_tx.send(second).await.unwrap();
+
+        assert!(msg_rx.recv().await.is_some());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), msg_rx.recv())
+                .await
+                .is_ok(),
+            "attachment messages must never be content-deduped"
+        );
+    }
+
+    #[test]
+    fn content_dedup_hash_ignores_whitespace_but_not_case() {
+        assert_eq!(content_dedup_hash("a  b\n c"), content_dedup_hash("a b c"));
+        assert_ne!(content_dedup_hash("Hello"), content_dedup_hash("hello"));
     }
 
     #[tokio::test]
