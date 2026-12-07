@@ -2586,6 +2586,20 @@ impl ConversationService {
             .source
             .as_deref()
             .and_then(|s| string_to_enum::<ConversationSource>(s).ok());
+
+        // Audit counts before the row (and its FK cascades) disappear. Failure
+        // to count must not block the delete.
+        let child_counts = match self.conversation_repo.child_record_counts(user_id, id).await {
+            Ok(counts) => counts,
+            Err(err) => {
+                warn!(
+                    conversation_id = %id,
+                    error = %ErrorChain(&err),
+                    "Failed to count child records before conversation delete"
+                );
+                aionui_db::ConversationChildCounts::default()
+            }
+        };
         let mut auto_workspace_to_delete = auto_provisioned_workspace_to_delete(&self.workspace_root, &existing, id);
         // Shared-workspace guard: a forked conversation inherits the parent's
         // auto workspace verbatim (claude keys on-disk sessions by cwd), so
@@ -2672,7 +2686,15 @@ impl ConversationService {
             }
         }
 
-        info!("Conversation deleted");
+        info!(
+            conversation_id = %id,
+            messages_deleted = child_counts.messages,
+            artifacts_deleted = child_counts.artifacts,
+            snapshots_deleted = child_counts.snapshots,
+            channel_bindings_unbound = child_counts.channel_bindings,
+            had_active_turn,
+            "Conversation deleted"
+        );
         self.broadcast_list_changed(user_id, id, "deleted", source.as_ref());
 
         Ok(())

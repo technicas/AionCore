@@ -412,6 +412,48 @@ impl IConversationRepository for SqliteConversationRepository {
         Ok(())
     }
 
+    async fn child_record_counts(
+        &self,
+        user_id: &str,
+        id: &str,
+    ) -> Result<super::conversation::ConversationChildCounts, DbError> {
+        let messages: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM messages m JOIN conversations c ON c.id = m.conversation_id \
+             WHERE c.id = ? AND c.user_id = ?",
+        )
+        .bind(id)
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await?;
+        let artifacts: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM conversation_artifacts a JOIN conversations c ON c.id = a.conversation_id \
+             WHERE c.id = ? AND c.user_id = ?",
+        )
+        .bind(id)
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await?;
+        let snapshots: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM conversation_assistant_snapshots s JOIN conversations c ON c.id = s.conversation_id \
+             WHERE c.id = ? AND c.user_id = ?",
+        )
+        .bind(id)
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await?;
+        let channel_bindings: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM assistant_sessions WHERE conversation_id = ?")
+                .bind(id)
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(super::conversation::ConversationChildCounts {
+            messages: messages.max(0) as u64,
+            artifacts: artifacts.max(0) as u64,
+            snapshots: snapshots.max(0) as u64,
+            channel_bindings: channel_bindings.max(0) as u64,
+        })
+    }
+
     async fn delete(&self, user_id: &str, id: &str) -> Result<(), DbError> {
         let result = sqlx::query("DELETE FROM conversations WHERE user_id = ? AND id = ?")
             .bind(user_id)
@@ -1859,6 +1901,13 @@ mod tests {
 
         let msg = sample_message(&conv.id);
         repo.insert_message(&conv.user_id, &msg).await.unwrap();
+        assert_eq!(
+            repo.child_record_counts(&conv.user_id, &conv.id)
+                .await
+                .unwrap()
+                .messages,
+            1
+        );
 
         repo.delete(&conv.user_id, &conv.id).await.unwrap();
 
@@ -1868,6 +1917,67 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(remaining, 0);
+    }
+
+    #[tokio::test]
+    async fn delete_cascades_artifacts_and_unbinds_channel_sessions() {
+        let (repo, db) = setup().await;
+        let conv = sample_conversation(SYSTEM_USER_ID);
+        repo.create(&conv).await.unwrap();
+        let now = aionui_common::now_ms();
+
+        sqlx::query(
+            "INSERT INTO conversation_artifacts (id, conversation_id, kind, status, payload, created_at, updated_at) \
+             VALUES ('art-1', ?, 'cron_trigger', 'active', '{}', ?, ?)",
+        )
+        .bind(&conv.id)
+        .bind(now)
+        .bind(now)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO assistant_users (id, owner_user_id, platform_user_id, platform_type, authorized_at) \
+             VALUES ('au-1', ?, 'ou_1', 'lark', ?)",
+        )
+        .bind(SYSTEM_USER_ID)
+        .bind(now)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO assistant_sessions (id, user_id, agent_type, conversation_id, chat_id, created_at, last_activity) \
+             VALUES ('as-1', 'au-1', 'acp', ?, 'oc_1', ?, ?)",
+        )
+        .bind(&conv.id)
+        .bind(now)
+        .bind(now)
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+        let counts = repo.child_record_counts(&conv.user_id, &conv.id).await.unwrap();
+        assert_eq!(counts.artifacts, 1);
+        assert_eq!(counts.channel_bindings, 1);
+
+        repo.delete(&conv.user_id, &conv.id).await.unwrap();
+
+        let artifacts: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM conversation_artifacts WHERE conversation_id = ?")
+                .bind(&conv.id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(artifacts, 0, "artifacts cascade");
+
+        // The channel session survives, unbound from the deleted conversation.
+        let session: (i64, Option<String>) =
+            sqlx::query_as("SELECT COUNT(*) OVER (), conversation_id FROM assistant_sessions WHERE id = 'as-1'")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(session.0, 1, "channel session row must survive");
+        assert!(session.1.is_none(), "channel binding must be cleared");
     }
 
     #[tokio::test]

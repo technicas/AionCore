@@ -14,6 +14,16 @@ use crate::models::{
 /// delete, search).
 ///
 /// Object-safe via `async_trait` to support `Arc<dyn IConversationRepository>`.
+/// Child-row counts captured before a hard conversation delete.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConversationChildCounts {
+    pub messages: u64,
+    pub artifacts: u64,
+    pub snapshots: u64,
+    /// `assistant_sessions` rows that will be unbound (`conversation_id = NULL`).
+    pub channel_bindings: u64,
+}
+
 #[async_trait::async_trait]
 pub trait IConversationRepository: Send + Sync {
     // ── Conversation CRUD ───────────────────────────────────────────
@@ -33,6 +43,14 @@ pub trait IConversationRepository: Send + Sync {
     /// Deletes a conversation (messages cascade via FK).
     /// Returns `DbError::NotFound` if ID is missing for the user.
     async fn delete(&self, user_id: &str, id: &str) -> Result<(), DbError>;
+
+    /// Child rows that will be removed/unbound by deleting this conversation.
+    ///
+    /// Used for the deletion audit log only. The default is all-zero so
+    /// lightweight test repositories do not need to implement it.
+    async fn child_record_counts(&self, _user_id: &str, _id: &str) -> Result<ConversationChildCounts, DbError> {
+        Ok(ConversationChildCounts::default())
+    }
 
     /// Lists conversations with cursor-based pagination and optional filters.
     async fn list_paginated(
