@@ -64,14 +64,13 @@ pub fn build_ping_frame(service_id: i32) -> PbFrame {
     }
 }
 
-/// Build the ACK for a DATA frame, matching the official SDK wire shape
-/// (`larksuite/oapi-sdk-go` `ws/client_message.go` `writeEventResponse`):
-/// `{"code":200,"headers":{"biz_rt":"<elapsed ms>"},"data":"<base64 response>"}`.
+/// Build the ACK for a DATA frame, matching the official Go SDK.
 ///
-/// `response` is the handler's JSON body (e.g. a card toast); it is base64
-/// encoded into `data`, and an absent body serialises as an empty string —
-/// exactly what the Go SDK emits for a nil handler return. `biz_rt` is a
-/// string because the SDK's response headers map is `map[string]string`.
+/// The SDK's `Response` (`larksuite/oapi-sdk-go` `ws/model.go`) has no
+/// `omitempty`: `{"code":<int>,"headers":<map or null>,"data":<bytes or null>}`.
+/// `writeEventResponse` puts `biz_rt` on the FRAME headers, never in the
+/// payload, so payload `headers` is always JSON `null`. A missing handler body
+/// serialises as JSON `null` (nil `[]byte`); a present one as a base64 string.
 pub fn build_ack_frame(original: &PbFrame, biz_rt_ms: u64, response: Option<&str>) -> PbFrame {
     let mut ack_headers = Vec::new();
     for h in &original.headers {
@@ -79,18 +78,15 @@ pub fn build_ack_frame(original: &PbFrame, biz_rt_ms: u64, response: Option<&str
             ack_headers.push(h.clone());
         }
     }
-    let biz_rt = biz_rt_ms.to_string();
     ack_headers.push(PbHeader {
         key: "biz_rt".into(),
-        value: biz_rt.clone(),
+        value: biz_rt_ms.to_string(),
     });
 
-    let data = response
-        .map(|body| BASE64_STANDARD.encode(body.as_bytes()))
-        .unwrap_or_default();
+    let data = response.map(|body| BASE64_STANDARD.encode(body.as_bytes()));
     let payload = serde_json::json!({
         "code": 200,
-        "headers": { "biz_rt": biz_rt },
+        "headers": serde_json::Value::Null,
         "data": data,
     });
 
@@ -213,11 +209,17 @@ mod tests {
         let ack = build_ack_frame(&original, 37, None);
         assert_eq!(ack.method, METHOD_DATA);
         let payload: serde_json::Value = serde_json::from_slice(&ack.payload).unwrap();
-        assert_eq!(payload["code"], 200);
-        assert_eq!(payload["headers"]["biz_rt"], "37");
-        assert_eq!(payload["data"], "", "no handler body serialises as empty data");
+        assert_eq!(
+            payload,
+            serde_json::json!({"code": 200, "headers": null, "data": null}),
+            "payload must match the Go SDK Response with a nil body"
+        );
         let biz_rt = ack.headers.iter().find(|h| h.key == "biz_rt").unwrap();
-        assert_eq!(biz_rt.value, "37", "biz_rt must be the measured elapsed time");
+        assert_eq!(biz_rt.value, "37", "biz_rt belongs on the frame headers");
+        assert!(
+            ack.headers.iter().all(|h| h.key != "headers"),
+            "biz_rt must not be mirrored into the payload"
+        );
     }
 
     #[test]
@@ -236,8 +238,14 @@ mod tests {
         let body = r#"{"toast":{"type":"info","content":"ok"}}"#;
         let ack = build_ack_frame(&original, 5, Some(body));
         let payload: serde_json::Value = serde_json::from_slice(&ack.payload).unwrap();
-        let decoded = BASE64_STANDARD.decode(payload["data"].as_str().unwrap()).unwrap();
-        assert_eq!(String::from_utf8(decoded).unwrap(), body);
+        assert_eq!(
+            payload,
+            serde_json::json!({
+                "code": 200,
+                "headers": null,
+                "data": BASE64_STANDARD.encode(body.as_bytes()),
+            })
+        );
     }
 
     #[test]
