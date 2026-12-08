@@ -33,7 +33,7 @@ members = [
 [workspace.package]
 version = "0.2.2"
 edition = "2024"
-license = "MIT"
+license = "Apache-2.0"
 description = "Unofficial community fork of AionCore: Rust backend for AionUi"
 
 [workspace.dependencies]
