@@ -122,6 +122,12 @@ fn cleanup_stale_snapshots_in(root: &Path, stale_after: Duration, active: &[Path
                 stats.freed_bytes += freed;
                 tracing::debug!(path = %path.display(), freed_bytes = freed, "Removed stale snapshot directory");
             }
+            // `dispose` (or another instance) may have won the race; the
+            // directory is gone either way.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                stats.removed += 1;
+                stats.freed_bytes += freed;
+            }
             Err(e) => {
                 tracing::warn!(path = %path.display(), error = %e, "Failed to clean up stale snapshot directory");
             }
@@ -361,9 +367,18 @@ impl crate::traits::ISnapshotService for SnapshotService {
             drop(lock);
             tokio::task::spawn_blocking(move || {
                 if repo_path.exists() {
-                    std::fs::remove_dir_all(&repo_path).map_err(|e| {
-                        FileError::Internal(format!("Failed to remove snapshot dir {}: {}", repo_path.display(), e))
-                    })?;
+                    match std::fs::remove_dir_all(&repo_path) {
+                        Ok(()) => {}
+                        // A concurrent cleanup may have removed it already.
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return Err(FileError::Internal(format!(
+                                "Failed to remove snapshot dir {}: {}",
+                                repo_path.display(),
+                                e
+                            )));
+                        }
+                    }
                 }
                 Ok(())
             })
