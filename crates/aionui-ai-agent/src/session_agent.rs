@@ -827,6 +827,9 @@ impl SessionAgentTask {
     /// boundary mid-stream).
     pub async fn deliver_midturn(&self, data: SendMessageData) -> Result<(), AgentSendError> {
         self.runtime.touch();
+        // A restart can make mid-turn delivery the FIRST post-boot turn; without
+        // the persisted snapshot it would carry no compaction hint (REQ-021).
+        self.seed_usage_from_persisted().await;
         let content = self.build_prompt_blocks(&data).await;
         self.dump_session_cli_final_input(&content, Some(data.msg_id.as_str()));
         let cmd = Command::Steer {
@@ -7414,6 +7417,80 @@ mod pump_tests {
         assert!(
             texts.iter().any(|t| t.contains("[AionCore]") && t.contains("80%")),
             "the persisted 80% snapshot must drive the first turn's hint: {texts:?}"
+        );
+    }
+
+    // Symmetric to `first_turn_after_restart_seeds_usage_from_persisted_snapshot`:
+    // if the first post-restart action is a mid-turn delivery, the Steer must
+    // carry the hint from the persisted snapshot too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn midturn_delivery_after_restart_seeds_usage_from_persisted_snapshot() {
+        let db = aionui_db::init_database_memory().await.unwrap();
+        let pool = db.pool();
+        let now = aionui_common::now_ms();
+        sqlx::query(
+            "INSERT INTO conversations (id, user_id, name, type, extra, status, created_at, updated_at) \
+             VALUES ('conv-mid-seed', 'system_default_user', 'seeded', 'acp', '{}', 'pending', ?, ?)",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO acp_session (conversation_id, agent_source, agent_id, session_config) \
+             VALUES ('conv-mid-seed', 'builtin', 'claude', ?)",
+        )
+        .bind(r#"{"runtime":{"context_usage":{"used":80000,"size":100000}}}"#)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        let repo: Arc<dyn aionui_db::IAcpSessionRepository> =
+            Arc::new(aionui_db::SqliteAcpSessionRepository::new(pool.clone()));
+        let backend = Arc::new(RecordingBackend {
+            commands: std::sync::Mutex::new(Vec::new()),
+            blocks: aionui_session::BlockSet {
+                text: true,
+                image: false,
+                audio: false,
+                resource: false,
+                ..Default::default()
+            },
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-mid-seed".into(),
+            "system_default_user".into(),
+            "/w".into(),
+            backend.clone() as Arc<dyn SessionBackend>,
+            Some(repo),
+        );
+
+        task.deliver_midturn(SendMessageData {
+            content: "steer after restart".into(),
+            msg_id: "m-mid-seed".into(),
+            turn_id: None,
+            files: Vec::new(),
+            inject_skills: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+        let commands = backend.commands.lock().unwrap();
+        let Some(Command::Steer { content, .. }) = commands.first() else {
+            panic!("expected a Steer");
+        };
+        let texts: Vec<&str> = content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|t| t.contains("[AionCore]") && t.contains("80%")),
+            "the persisted 80% snapshot must drive the first mid-turn delivery: {texts:?}"
         );
     }
 
