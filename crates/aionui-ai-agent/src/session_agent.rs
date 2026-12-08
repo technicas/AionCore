@@ -131,6 +131,19 @@ struct SessionRuntime {
     /// fallback order.
     /// Order is `override → this`, identical to REST.
     caps_fallback: std::sync::Mutex<CapsFallback>,
+    /// Last context occupancy `(total_tokens, context_window)` reported for this
+    /// session (REQ-021). Written by the pump on every informative `UsageDelta`,
+    /// read by `send_message` to decide whether the compaction hint rides the
+    /// next turn. Kept here rather than re-reading the repo per send.
+    last_usage: std::sync::Mutex<Option<(u64, u64)>>,
+    /// A `/compact` dispatch is outstanding: the next terminal clears it. Stops
+    /// a second compaction from stacking onto the first.
+    compact_in_flight: std::sync::atomic::AtomicBool,
+    /// A compaction already ran for this task — the 85% force path fires once
+    /// (the system prompt alone keeps occupancy high right after compaction).
+    has_compacted: std::sync::atomic::AtomicBool,
+    /// Pump → worker signal: "the turn ended and asked to compact".
+    compact_tx: tokio::sync::mpsc::UnboundedSender<()>,
 }
 
 /// Backend-reported current values, mirrored out of `capabilities()` so the
@@ -145,6 +158,52 @@ struct CapsFallback {
 impl SessionRuntime {
     fn touch(&self) {
         self.last_activity_ms.store(now_ms(), Ordering::Relaxed);
+    }
+
+    /// Latch the latest `(total_tokens, context_window)` report (REQ-021).
+    fn record_usage(&self, total_tokens: u64, context_window: u64) {
+        if total_tokens == 0 || context_window == 0 {
+            return;
+        }
+        if let Ok(mut slot) = self.last_usage.lock() {
+            *slot = Some((total_tokens, context_window));
+        }
+    }
+
+    /// Current occupancy percentage, or `None` before the first real report.
+    fn last_usage_percent(&self) -> Option<u8> {
+        let (used, window) = (*self.last_usage.lock().ok()?)?;
+        crate::compact_policy::usage_percent(used, window)
+    }
+
+    /// After a turn's terminal: dispatch `/compact` when the model asked
+    /// (`[COMPACT_NOW]`) or the hard threshold forces it. Never while a
+    /// compaction is already outstanding.
+    fn compact_on_terminal(&self, model_requested: bool, conversation_id: &str) {
+        let percent = self.last_usage_percent();
+        // A terminal that lands while a compaction is outstanding IS that
+        // compaction turn's terminal; clear the latch and schedule nothing.
+        if self.compact_in_flight.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        let forced = crate::compact_policy::should_force(percent, self.has_compacted.load(Ordering::SeqCst));
+        if !model_requested && !forced {
+            return;
+        }
+        let reason = if model_requested {
+            "model_marker"
+        } else {
+            "force_threshold"
+        };
+        tracing::info!(
+            conversation_id,
+            reason,
+            percent = ?percent,
+            "compact: scheduling context compaction after terminal"
+        );
+        if self.compact_tx.send(()).is_ok() {
+            self.has_compacted.store(true, Ordering::SeqCst);
+        }
     }
     fn set_live_background_tasks(&self, count: usize) {
         self.live_background_tasks.store(count, Ordering::Relaxed);
@@ -516,6 +575,7 @@ impl SessionAgentTask {
         broadcaster: Option<Arc<dyn EventBroadcaster>>,
     ) -> Arc<Self> {
         let (tx, _rx) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let (compact_tx, compact_rx) = tokio::sync::mpsc::unbounded_channel();
         let runtime = Arc::new(SessionRuntime {
             tx,
             last_activity_ms: AtomicI64::new(now_ms()),
@@ -527,6 +587,10 @@ impl SessionAgentTask {
             effort_override: std::sync::Mutex::new(None),
             last_catalog: std::sync::Mutex::new(None),
             caps_fallback: std::sync::Mutex::new(CapsFallback::default()),
+            last_usage: std::sync::Mutex::new(None),
+            compact_in_flight: std::sync::atomic::AtomicBool::new(false),
+            has_compacted: std::sync::atomic::AtomicBool::new(false),
+            compact_tx,
         });
         // Subscribe to the backend's event stream HERE (sync), then hand ONLY the
         // stream to the pump — never a backend Arc (see `spawn_event_pump` for why
@@ -561,6 +625,44 @@ impl SessionAgentTask {
             task.session_repo.clone(),
             broadcaster,
         );
+        // REQ-021 compaction worker: the pump cannot dispatch (it holds no
+        // backend Arc — see `spawn_event_pump`), so it signals here and this
+        // short-lived worker sends `/compact` through the task's normal send path
+        // AFTER the triggering turn's terminal. It upgrades a Weak, so the task
+        // (and therefore the backend/process) is not pinned alive by this task.
+        {
+            let weak_task = Arc::downgrade(&task);
+            let mut compact_rx = compact_rx;
+            tokio::spawn(async move {
+                while compact_rx.recv().await.is_some() {
+                    let Some(task) = weak_task.upgrade() else { break };
+                    if task.runtime.compact_in_flight.swap(true, Ordering::SeqCst) {
+                        continue;
+                    }
+                    let data = SendMessageData {
+                        content: "/compact".to_owned(),
+                        msg_id: format!("compact-{}", aionui_common::now_ms()),
+                        turn_id: None,
+                        files: Vec::new(),
+                        inject_skills: Vec::new(),
+                    };
+                    if let Err(error) = IAgentTask::send_message(&*task, data).await {
+                        task.runtime.compact_in_flight.store(false, Ordering::SeqCst);
+                        tracing::warn!(
+                            conversation_id = %task.conversation_id,
+                            error = %error,
+                            "compact: /compact dispatch failed"
+                        );
+                    } else {
+                        tracing::info!(
+                            conversation_id = %task.conversation_id,
+                            "compact: /compact dispatched after terminal"
+                        );
+                    }
+                    drop(task);
+                }
+            });
+        }
         task
     }
 
@@ -649,6 +751,21 @@ impl SessionAgentTask {
                 media_links,
                 "session prompt carries native media content blocks"
             );
+        }
+        // REQ-021 (degraded injection): the CLI exposes no per-turn system
+        // channel — `--append-system-prompt` is spawn-time only and respawning
+        // per turn would kill the session — so the hint rides as a TRAILING text
+        // block of this turn. It is not part of the persisted user message (the
+        // conversation layer saved the original request) and is never attached to
+        // a slash command (`/compact` itself included).
+        if !data.content.trim_start().starts_with('/')
+            && let Some(percent) = self.runtime.last_usage_percent()
+            && crate::compact_policy::should_hint(Some(percent))
+        {
+            content.push(ContentBlock::Text(format!(
+                "[AionCore] {}",
+                crate::compact_policy::compact_hint_text(percent)
+            )));
         }
         content
     }
@@ -2825,6 +2942,9 @@ fn spawn_event_pump(
         // Reset when `turn_gen` advances: the trailing-result window is bounded by
         // the turn itself, and the next turn's real Finish must NOT be eaten.
         let mut synthetic_finish_emitted = false;
+        // REQ-021: strips the model's private `[COMPACT_NOW]` token from the text
+        // the user sees and records that the turn asked to compact.
+        let mut compact_filter = crate::compact_policy::CompactMarkerFilter::new();
         // Remembered `tool_use_id` → tool name, learned from each `ToolCall` frame.
         // A tool's lifecycle emits SEVERAL frames sharing one call_id — the initial
         // ToolCall (name known), any codex `ToolOutputDelta` (name absent on the wire),
@@ -2995,6 +3115,17 @@ fn spawn_event_pump(
             // the relay breaks the turn on Finish. Per-iteration, so it never leaks
             // across turns.
             let mut pending_empty_turn_tip: Option<TipsEventData> = None;
+
+            // REQ-021: latch context occupancy from the latest real report so the
+            // next outbound turn can carry the compaction hint.
+            if let SessionEvent::UsageDelta {
+                total_tokens,
+                context_window: Some(window),
+                ..
+            } = &env.event
+            {
+                runtime.record_usage(*total_tokens, *window);
+            }
 
             // ToolOutputDelta needs pump-local accumulation (see above), so it is
             // handled here rather than in the stateless translate_event.
@@ -3497,6 +3628,29 @@ fn spawn_event_pump(
                     && data.session_id.is_none()
                 {
                     data.session_id = runtime.session_id();
+                }
+                // REQ-021: the marker is a private contract with the hint, never
+                // user-facing. Strip it (including a marker split across chunks)
+                // before anything downstream — WS, persistence, relay — sees it.
+                if let AgentStreamEvent::Text(data) = &mut ev {
+                    let cleaned = compact_filter.filter(&data.content);
+                    if cleaned.is_empty() {
+                        continue;
+                    }
+                    data.content = cleaned;
+                }
+                // A terminal ends the turn: release any held tail (it was not the
+                // marker), reset the tracker, and act on a compaction request once
+                // the terminal has been delivered.
+                let terminal = matches!(ev, AgentStreamEvent::Finish(_) | AgentStreamEvent::Error(_));
+                if terminal {
+                    let requested = compact_filter.requested;
+                    let tail = compact_filter.finish();
+                    if !tail.is_empty() {
+                        let _ = runtime.tx.send(AgentStreamEvent::Text(TextEventData { content: tail }));
+                    }
+                    compact_filter = crate::compact_policy::CompactMarkerFilter::new();
+                    runtime.compact_on_terminal(requested, &conversation_id);
                 }
                 // A send error only means no live subscribers — harmless.
                 let _ = runtime.tx.send(ev);
@@ -6978,6 +7132,122 @@ mod pump_tests {
         }
     }
 
+    // REQ-021: the compaction hint rides only when occupancy is at/above the
+    // soft threshold, and never on a slash command (notably `/compact` itself).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn compact_hint_rides_the_turn_at_the_soft_threshold_only() {
+        let backend = Arc::new(RecordingBackend {
+            commands: std::sync::Mutex::new(Vec::new()),
+            blocks: aionui_session::BlockSet {
+                text: true,
+                image: false,
+                audio: false,
+                resource: false,
+                ..Default::default()
+            },
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-compact".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend.clone() as Arc<dyn SessionBackend>,
+            None,
+        );
+        let send = |content: &'static str| {
+            let task = task.clone();
+            async move {
+                crate::agent_task::IAgentTask::send_message(
+                    task.as_ref(),
+                    SendMessageData {
+                        content: content.into(),
+                        msg_id: format!("m-{content}"),
+                        turn_id: None,
+                        files: Vec::new(),
+                        inject_skills: Vec::new(),
+                    },
+                )
+                .await
+                .unwrap();
+            }
+        };
+        let hint_in_last_command = || {
+            let commands = backend.commands.lock().unwrap();
+            let Some(Command::Send { content, .. }) = commands.last() else {
+                panic!("expected a Send");
+            };
+            content
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::Text(t) => Some(t.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        *task.runtime.last_usage.lock().unwrap() = Some((30, 100));
+        send("hi").await;
+        assert!(
+            !hint_in_last_command().iter().any(|t| t.contains("[AionCore]")),
+            "below 60% there must be no hint"
+        );
+
+        *task.runtime.last_usage.lock().unwrap() = Some((60, 100));
+        send("again").await;
+        let texts = hint_in_last_command();
+        assert!(
+            texts.iter().any(|t| t.contains("[AionCore]") && t.contains("60%")),
+            "at 60% the hint must ride the turn: {texts:?}"
+        );
+
+        send("/compact").await;
+        assert!(
+            !hint_in_last_command().iter().any(|t| t.contains("[AionCore]")),
+            "a slash command must never carry the hint"
+        );
+    }
+
+    // REQ-021: terminal-time decision — no usage/marker schedules nothing, 85%
+    // forces once, and a terminal arriving while a compaction is outstanding
+    // settles it instead of scheduling a second one.
+    #[tokio::test]
+    async fn compact_on_terminal_is_threshold_and_idempotent() {
+        let backend = Arc::new(RecordingBackend {
+            commands: std::sync::Mutex::new(Vec::new()),
+            blocks: aionui_session::BlockSet::default(),
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-compact-2".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend as Arc<dyn SessionBackend>,
+            None,
+        );
+
+        task.runtime.compact_on_terminal(false, "c");
+        assert!(
+            !task.runtime.has_compacted.load(Ordering::SeqCst),
+            "no usage + no marker must schedule nothing"
+        );
+
+        *task.runtime.last_usage.lock().unwrap() = Some((85, 100));
+        task.runtime.compact_on_terminal(false, "c");
+        assert!(
+            task.runtime.has_compacted.load(Ordering::SeqCst),
+            "85% must force a compaction"
+        );
+
+        // An outstanding compaction absorbs the next terminal and clears the
+        // latch; the marker on THAT turn must not stack a second compaction.
+        task.runtime.compact_in_flight.store(true, Ordering::SeqCst);
+        task.runtime.compact_on_terminal(true, "c");
+        assert!(
+            !task.runtime.compact_in_flight.load(Ordering::SeqCst),
+            "the compaction turn's own terminal must clear the latch"
+        );
+    }
+
     // Image-capable backend: an image attachment leaves the [[AION_FILES]]
     // text and rides as a native Image block PAIRED with a link to the same
     // file; non-media files keep the path-text + resource-link form.
@@ -7924,6 +8194,43 @@ mod pump_tests {
             1,
             "a suggestion after the terminal must not produce a second terminal"
         );
+    }
+
+    // REQ-021: the model's private `[COMPACT_NOW]` must never reach the user —
+    // even when the CLI splits it across two streamed chunks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn compact_marker_is_stripped_from_streamed_text() {
+        let script = vec![
+            env(SessionEvent::TurnStarted { epoch: 1 }),
+            env(SessionEvent::MessageDelta {
+                item_id: "m1".into(),
+                text: "done [COMP".into(),
+            }),
+            env(SessionEvent::MessageDelta {
+                item_id: "m1".into(),
+                text: "ACT_NOW] ok".into(),
+            }),
+            env(SessionEvent::TurnResult {
+                is_error: false,
+                api_error_status: None,
+                result_text: String::new(),
+                epoch: 1,
+                outcome: aionui_session::TurnOutcome::default(),
+            }),
+        ];
+        let frames = drain_script(script).await;
+
+        let text: String = frames
+            .iter()
+            .filter_map(|f| match f {
+                AgentStreamEvent::Text(data) => Some(data.content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(!text.contains("[COMPACT_NOW]"), "marker leaked to the user: {text:?}");
+        assert!(!text.contains("[COMP"), "split marker prefix leaked: {text:?}");
+        assert!(text.contains("done "), "ordinary text must survive: {text:?}");
+        assert!(text.contains(" ok"), "ordinary text must survive: {text:?}");
     }
 
     // send_message emits Start (before dispatch) stamped with the learned session id,

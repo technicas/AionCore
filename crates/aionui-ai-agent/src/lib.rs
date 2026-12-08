@@ -9,6 +9,8 @@ pub mod capability;
 pub mod cc_switch;
 mod claude_flags;
 pub(crate) mod cli_probe;
+/// REQ-021 context-compaction policy: thresholds, hint text, marker filter.
+pub mod compact_policy;
 pub(crate) mod dev_prompt_dump;
 pub mod error;
 pub mod factory;
