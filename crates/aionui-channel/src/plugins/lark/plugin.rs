@@ -587,12 +587,14 @@ async fn handle_ws_text(
                 }
                 // Card actions arrive as an EVENT on the current long-connection
                 // protocol (1.0 delivers them as `type=card` DATA frames, still
-                // handled below). The handler's body rides back in the ACK data.
+                // handled below). A card callback must return a valid body within
+                // 3s or Feishu reports a timeout; `{}` is the documented minimal
+                // toast-only response (no card update).
                 "card.action.trigger" => {
                     if let Some(event_data) = envelope.get("event").cloned() {
-                        return handle_card_action(event_data, message_tx, confirm_tx).await;
+                        let _ = handle_card_action(event_data, message_tx, confirm_tx).await;
                     }
-                    None
+                    Some(serde_json::json!({}))
                 }
                 _ => {
                     debug!(event_type, "Lark unhandled event type");
@@ -674,9 +676,9 @@ async fn handle_message_event(event_data: serde_json::Value, message_tx: &mpsc::
 
 /// Handle a `card.action.trigger` payload.
 ///
-/// Returns the response body for the ACK's `data` field. The current handler
-/// only enqueues the action, so it returns `None` — the official SDK then sends
-/// an empty `data`, which is a valid (non-timeout) response.
+/// Returns the response body for the ACK's `data` field. This handler only
+/// enqueues the action, so it returns `None`; the event branch then answers
+/// with the minimal `{}` toast-only body the card-callback contract requires.
 async fn handle_card_action(
     data: serde_json::Value,
     message_tx: &mpsc::Sender<UnifiedIncomingMessage>,
@@ -1392,11 +1394,102 @@ mod tests {
 
         let response = handle_ws_text(payload, "event", &message_tx, &confirm_tx, &dedup_cache).await;
 
-        assert!(response.is_none(), "the current handler produces no card body");
+        assert_eq!(
+            response,
+            Some(serde_json::json!({})),
+            "a card callback must answer {{}} so Feishu does not time out"
+        );
         let msg = message_rx.try_recv().unwrap();
         assert_eq!(msg.chat_id, "oc_ctx", "ids must fall back to event.context");
         assert!(msg.action.is_some(), "the card action must reach the handler");
         assert_eq!(msg.action.unwrap().action, "help.show");
+    }
+
+    #[tokio::test]
+    async fn card_action_trigger_ack_data_is_base64_empty_object() {
+        use super::super::frame::PbFrame;
+        let (message_tx, _message_rx) = mpsc::channel(16);
+        let (confirm_tx, _confirm_rx) = mpsc::channel(16);
+        let dedup_cache = Arc::new(Mutex::new(HashMap::new()));
+
+        let payload = r#"{
+            "header": { "event_id": "ev_card_2", "event_type": "card.action.trigger" },
+            "event": {
+                "operator": { "open_id": "ou_actor" },
+                "action": { "tag": "button", "value": {"action": "chat:help.show"} }
+            }
+        }"#;
+        let response = handle_ws_text(payload, "event", &message_tx, &confirm_tx, &dedup_cache).await;
+
+        let frame = PbFrame {
+            seq_id: 1,
+            log_id: 2,
+            service: 1,
+            method: METHOD_DATA,
+            headers: vec![super::super::frame::PbHeader {
+                key: "type".into(),
+                value: "event".into(),
+            }],
+            payload_encoding: String::new(),
+            payload_type: String::new(),
+            payload: Vec::new(),
+            log_id_new: String::new(),
+        };
+        let body = response.as_ref().map(|value| value.to_string());
+        let ack = build_ack_frame(&frame, 0, body.as_deref());
+        let payload: serde_json::Value = serde_json::from_slice(&ack.payload).unwrap();
+        use base64::Engine as _;
+        assert_eq!(
+            payload["data"],
+            base64::engine::general_purpose::STANDARD.encode("{}"),
+            "card ACK data must be base64(\"{{}}\")"
+        );
+    }
+
+    #[tokio::test]
+    async fn ordinary_event_ack_data_stays_null() {
+        use super::super::frame::PbFrame;
+        let (message_tx, _message_rx) = mpsc::channel(16);
+        let (confirm_tx, _confirm_rx) = mpsc::channel(16);
+        let dedup_cache = Arc::new(Mutex::new(HashMap::new()));
+
+        let payload = r#"{
+            "header": { "event_id": "ev_msg_9", "event_type": "im.message.receive_v1" },
+            "event": {
+                "sender": {
+                    "sender_id": { "open_id": "ou_user1", "user_id": "", "union_id": "" },
+                    "sender_type": "user",
+                    "tenant_key": "t1"
+                },
+                "message": {
+                    "message_id": "msg_9",
+                    "chat_id": "oc_1",
+                    "chat_type": "p2p",
+                    "message_type": "text",
+                    "content": "{\"text\":\"hi\"}"
+                }
+            }
+        }"#;
+        let response = handle_ws_text(payload, "event", &message_tx, &confirm_tx, &dedup_cache).await;
+        assert!(response.is_none(), "ordinary events carry no body");
+
+        let frame = PbFrame {
+            seq_id: 1,
+            log_id: 2,
+            service: 1,
+            method: METHOD_DATA,
+            headers: vec![super::super::frame::PbHeader {
+                key: "type".into(),
+                value: "event".into(),
+            }],
+            payload_encoding: String::new(),
+            payload_type: String::new(),
+            payload: Vec::new(),
+            log_id_new: String::new(),
+        };
+        let ack = build_ack_frame(&frame, 0, None);
+        let payload: serde_json::Value = serde_json::from_slice(&ack.payload).unwrap();
+        assert_eq!(payload["data"], serde_json::Value::Null);
     }
 
     // -- LarkPlugin constructor ---------------------------------------------
