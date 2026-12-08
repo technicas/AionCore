@@ -116,8 +116,8 @@ dependencies = [
 
 [[package]]
 name = "aion-agent"
-version = "0.2.15"
-source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.15#aebb5b9ba3e9cccfd20515b2f6ea730cfb16f547"
+version = "0.2.16"
+source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.16#7d1aabc8257e54648e253bcf64c1b92281d9659e"
 dependencies = [
  "aion-compact",
  "aion-config",
@@ -147,8 +147,8 @@ dependencies = [
 
 [[package]]
 name = "aion-compact"
-version = "0.2.15"
-source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.15#aebb5b9ba3e9cccfd20515b2f6ea730cfb16f547"
+version = "0.2.16"
+source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.16#7d1aabc8257e54648e253bcf64c1b92281d9659e"
 dependencies = [
  "regex",
  "serde",
@@ -159,8 +159,8 @@ dependencies = [
 
 [[package]]
 name = "aion-config"
-version = "0.2.15"
-source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.15#aebb5b9ba3e9cccfd20515b2f6ea730cfb16f547"
+version = "0.2.16"
+source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.16#7d1aabc8257e54648e253bcf64c1b92281d9659e"
 dependencies = [
  "aion-compact",
  "aion-process",
@@ -184,8 +184,8 @@ dependencies = [
 
 [[package]]
 name = "aion-mcp"
-version = "0.2.15"
-source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.15#aebb5b9ba3e9cccfd20515b2f6ea730cfb16f547"
+version = "0.2.16"
+source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.16#7d1aabc8257e54648e253bcf64c1b92281d9659e"
 dependencies = [
  "aion-config",
  "aion-protocol",
@@ -205,8 +205,8 @@ dependencies = [
 
 [[package]]
 name = "aion-memory"
-version = "0.2.15"
-source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.15#aebb5b9ba3e9cccfd20515b2f6ea730cfb16f547"
+version = "0.2.16"
+source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.16#7d1aabc8257e54648e253bcf64c1b92281d9659e"
 dependencies = [
  "aion-config",
  "chrono",
@@ -219,8 +219,8 @@ dependencies = [
 
 [[package]]
 name = "aion-process"
-version = "0.2.15"
-source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.15#aebb5b9ba3e9cccfd20515b2f6ea730cfb16f547"
+version = "0.2.16"
+source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.16#7d1aabc8257e54648e253bcf64c1b92281d9659e"
 dependencies = [
  "libc",
  "tokio",
@@ -230,8 +230,8 @@ dependencies = [
 
 [[package]]
 name = "aion-protocol"
-version = "0.2.15"
-source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.15#aebb5b9ba3e9cccfd20515b2f6ea730cfb16f547"
+version = "0.2.16"
+source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.16#7d1aabc8257e54648e253bcf64c1b92281d9659e"
 dependencies = [
  "aion-types",
  "serde",
@@ -243,8 +243,8 @@ dependencies = [
 
 [[package]]
 name = "aion-providers"
-version = "0.2.15"
-source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.15#aebb5b9ba3e9cccfd20515b2f6ea730cfb16f547"
+version = "0.2.16"
+source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.16#7d1aabc8257e54648e253bcf64c1b92281d9659e"
 dependencies = [
  "aion-config",
  "aion-types",
@@ -272,8 +272,8 @@ dependencies = [
 
 [[package]]
 name = "aion-skills"
-version = "0.2.15"
-source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.15#aebb5b9ba3e9cccfd20515b2f6ea730cfb16f547"
+version = "0.2.16"
+source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.16#7d1aabc8257e54648e253bcf64c1b92281d9659e"
 dependencies = [
  "aion-config",
  "aion-mcp",
@@ -299,8 +299,8 @@ dependencies = [
 
 [[package]]
 name = "aion-tools"
-version = "0.2.15"
-source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.15#aebb5b9ba3e9cccfd20515b2f6ea730cfb16f547"
+version = "0.2.16"
+source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.16#7d1aabc8257e54648e253bcf64c1b92281d9659e"
 dependencies = [
  "aion-config",
  "aion-process",
@@ -321,8 +321,8 @@ dependencies = [
 
 [[package]]
 name = "aion-types"
-version = "0.2.15"
-source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.15#aebb5b9ba3e9cccfd20515b2f6ea730cfb16f547"
+version = "0.2.16"
+source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.16#7d1aabc8257e54648e253bcf64c1b92281d9659e"
 dependencies = [
  "async-trait",
  "base64",
@@ -7119,7 +7119,7 @@ dependencies = [
 [[package]]
 name = "workspace-hack"
 version = "0.1.0"
-source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.15#aebb5b9ba3e9cccfd20515b2f6ea730cfb16f547"
+source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.16#7d1aabc8257e54648e253bcf64c1b92281d9659e"
 dependencies = [
  "bitflags",
  "cc",
