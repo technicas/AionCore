@@ -193,6 +193,21 @@ pub async fn create_router_with_runtime(services: &AppServices) -> Result<(Route
         None => fs_router,
     };
     let ws_state = build_ws_state(services, inbound_router);
+
+    // Snapshot housekeeping: sweep leftover `aionui-snapshot-*` repos at boot,
+    // then hourly. Blocking fs work goes to the blocking pool and a failure is
+    // only logged — it must never block or fail startup.
+    let snapshot_service = states.file.snapshot_service.clone();
+    tokio::spawn(async move {
+        loop {
+            let service = snapshot_service.clone();
+            if let Err(e) = tokio::task::spawn_blocking(move || service.cleanup_stale_snapshots()).await {
+                tracing::warn!(error = %e, "snapshot cleanup task failed");
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        }
+    });
+
     let router = create_router_with_all_state(services, states, ws_state);
     tracing::info!(
         elapsed_ms = boot.elapsed().as_millis(),

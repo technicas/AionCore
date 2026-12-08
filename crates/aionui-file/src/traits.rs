@@ -175,6 +175,13 @@ pub trait ISnapshotService: Send + Sync {
     /// Clean up snapshot resources.
     /// For snapshot mode, deletes the temporary git repository.
     async fn dispose(&self, workspace: &str) -> Result<(), FileError>;
+
+    /// Sweep stale `aionui-snapshot-*` temp directories.
+    ///
+    /// Synchronous and filesystem-heavy: callers must run it on a blocking
+    /// thread (e.g. `spawn_blocking`). Only directories that are old AND whose
+    /// lock is not held by a live process are removed.
+    fn cleanup_stale_snapshots(&self) -> crate::snapshot_service::SnapshotCleanupStats;
 }
 
 /// Convenience alias for an Arc-wrapped file service.

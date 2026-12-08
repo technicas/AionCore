@@ -61,6 +61,11 @@ pub(super) struct WorkspaceState {
     pub repo_path: PathBuf,
     /// Canonical path to the actual workspace directory.
     pub workspace_path: PathBuf,
+    /// Exclusive lock held for the lifetime of a snapshot-mode workspace.
+    /// `cleanup_stale_snapshots` only removes directories whose lock it can
+    /// acquire, so a live session (in this process or another) is never swept.
+    /// `None` in git-repo mode: that directory belongs to the user, not us.
+    pub lock: Option<std::sync::Arc<std::fs::File>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -86,13 +91,72 @@ pub(super) fn open_repo(state: &WorkspaceState) -> Result<Repository, FileError>
     })
 }
 
+/// Lock file name inside a snapshot directory. Its presence is not what makes
+/// the directory live — holding the exclusive lock on it does.
+pub(super) const SNAPSHOT_LOCK_FILE: &str = ".aionui-lock";
+
+/// Take the exclusive lock that marks a snapshot directory as in use.
+///
+/// Cross-process by construction (`File::try_lock` maps to `LockFileEx` on
+/// Windows and `flock` on Unix). The returned handle must stay open for the
+/// whole workspace lifetime; dropping it releases the lock.
+pub(super) fn acquire_snapshot_lock(dir: &Path) -> Result<std::fs::File, FileError> {
+    let path = dir.join(SNAPSHOT_LOCK_FILE);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| FileError::Internal(format!("Failed to open snapshot lock {}: {e}", path.display())))?;
+    file.try_lock()
+        .map_err(|e| FileError::Internal(format!("Failed to lock snapshot dir {}: {e}", path.display())))?;
+    Ok(file)
+}
+
+/// Whether some live process holds the snapshot directory's lock.
+///
+/// A directory without a lock file (created before this protocol existed) is
+/// lockable and therefore considered free. Any uncertainty (the lock file
+/// cannot be opened) is reported as live so cleanup never guesses.
+pub(super) fn snapshot_dir_is_live(dir: &Path) -> Result<bool, FileError> {
+    let path = dir.join(SNAPSHOT_LOCK_FILE);
+    let file = match std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(e) => {
+            return Err(FileError::Internal(format!(
+                "Failed to open snapshot lock {}: {e}",
+                path.display()
+            )));
+        }
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            // Release the probe lock; the file is dropped at scope end.
+            let _ = file.unlock();
+            Ok(false)
+        }
+        Err(_) => Ok(true),
+    }
+}
+
 /// Initialize a snapshot-mode temp repository for a non-git workspace.
 ///
 /// 1. Creates the temp directory with a standard `.git` layout.
-/// 2. Sets `core.worktree` to point at the real workspace.
-/// 3. Writes exclude rules to `.git/info/exclude`.
-/// 4. Adds all workspace files and creates an initial commit as the baseline.
-pub(super) fn init_snapshot_repo(workspace: &Path, temp_dir: &Path) -> Result<(), FileError> {
+/// 2. Takes the workspace lock (so a concurrent cleanup cannot sweep it).
+/// 3. Sets `core.worktree` to point at the real workspace.
+/// 4. Writes exclude rules to `.git/info/exclude`.
+/// 5. Adds all workspace files and creates an initial commit as the baseline.
+///
+/// Returns the lock handle; the caller must keep it alive for the workspace's
+/// lifetime.
+pub(super) fn init_snapshot_repo(workspace: &Path, temp_dir: &Path) -> Result<std::fs::File, FileError> {
     // Clean up any leftover directory from a previous run with the same hash
     if temp_dir.exists() {
         std::fs::remove_dir_all(temp_dir).map_err(|e| {
@@ -105,6 +169,7 @@ pub(super) fn init_snapshot_repo(workspace: &Path, temp_dir: &Path) -> Result<()
     }
     std::fs::create_dir_all(temp_dir)
         .map_err(|e| FileError::Internal(format!("Failed to create snapshot dir {}: {}", temp_dir.display(), e)))?;
+    let lock = acquire_snapshot_lock(temp_dir)?;
 
     // Init a standard repo (creates .git/ inside temp_dir)
     let repo = Repository::init(temp_dir)
@@ -154,7 +219,7 @@ pub(super) fn init_snapshot_repo(workspace: &Path, temp_dir: &Path) -> Result<()
     repo.commit(Some("HEAD"), &sig, &sig, SNAPSHOT_INITIAL_MSG, &tree, &[])
         .map_err(|e| FileError::Internal(format!("Failed to create initial commit: {}", e)))?;
 
-    Ok(())
+    Ok(lock)
 }
 
 /// Get the current branch name from a repository.
