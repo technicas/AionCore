@@ -34,6 +34,7 @@ members = [
 version = "0.2.2"
 edition = "2024"
 license = "MIT"
+description = "Unofficial community fork of AionCore: Rust backend for AionUi"
 
 [workspace.dependencies]
 # Internal crates

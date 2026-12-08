@@ -1,0 +1,23 @@
+AionCore
+Copyright 2024 AionCore (iOfficeAI)
+
+This product includes software developed at iOfficeAI
+(https://github.com/iOfficeAI/AionCore).
+
+Modifications
+-------------
+This repository (technicas/AionCore) is an unofficial community fork of the
+upstream project. It is not affiliated with, sponsored by, or endorsed by the
+original authors.
+
+All modifications made in this fork are documented in the companion UI fork:
+    https://github.com/technicas/AionUi/blob/maintain/v2.2.x/docs/fork/CHANGELOG.md
+    https://github.com/technicas/AionUi/blob/maintain/v2.2.x/docs/fork/ISSUES.md
+
+Licensing
+---------
+The original work and this fork are distributed under the Apache License,
+Version 2.0. See the LICENSE file.
+
+Nothing in this fork grants any right to the trade names, trademarks, or
+product names of the original project.
