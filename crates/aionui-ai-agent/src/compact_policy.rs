@@ -25,12 +25,14 @@ pub const COMPACT_MARKER: &str = "[COMPACT_NOW]";
 /// Compile-time sanity: the soft threshold must stay below the hard one.
 const _: () = assert!(COMPACT_PROMPT_PERCENT < COMPACT_FORCE_PERCENT);
 
-/// Model-facing hint for a turn sent at `percent` occupancy.
-pub fn compact_hint_text(percent: u8) -> String {
+/// Model-facing hint for a turn sent at `percent` occupancy of a `window`-token
+/// context, with `used` tokens currently occupied.
+pub fn compact_hint_text(percent: u8, used: u64, window: u64) -> String {
     format!(
-        "The conversation context is at {percent}% of the window. If you have reached a \
-         natural stopping point in the current task, reply with {COMPACT_MARKER} on its own \
-         line to compact the conversation. Do not emit it mid-task."
+        "The conversation context is at {percent}% of a {window}-token window \
+         ({used} tokens used). If you have reached a natural stopping point in the current \
+         task, reply with {COMPACT_MARKER} on its own line to compact the conversation. \
+         Do not emit it mid-task."
     )
 }
 
@@ -239,9 +241,11 @@ mod tests {
     }
 
     #[test]
-    fn hint_names_the_marker_and_the_percent() {
-        let text = compact_hint_text(63);
+    fn hint_names_the_marker_and_the_usage() {
+        let text = compact_hint_text(63, 63_000, 100_000);
         assert!(text.contains("63%"));
+        assert!(text.contains("100000-token window"));
+        assert!(text.contains("63000 tokens used"));
         assert!(text.contains(COMPACT_MARKER));
         assert!(text.contains("own line"));
         assert!(text.contains("mid-task"));

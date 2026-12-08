@@ -187,6 +187,14 @@ impl SessionRuntime {
         crate::compact_policy::usage_percent(used, window)
     }
 
+    /// Current `(used, window, percent)` reading, or `None` before the first
+    /// real report (or when the window is unknown).
+    fn last_usage_reading(&self) -> Option<(u64, u64, u8)> {
+        let (used, window) = (*self.last_usage.lock().ok()?)?;
+        let percent = crate::compact_policy::usage_percent(used, window)?;
+        Some((used, window, percent))
+    }
+
     /// After a turn's terminal: dispatch `/compact` when the model asked
     /// (`[COMPACT_NOW]`) or the hard threshold forces it. Never while a
     /// compaction is already outstanding.
@@ -804,12 +812,12 @@ impl SessionAgentTask {
         // conversation layer saved the original request) and is never attached to
         // a slash command (`/compact` itself included).
         if !data.content.trim_start().starts_with('/')
-            && let Some(percent) = self.runtime.last_usage_percent()
+            && let Some((used, window, percent)) = self.runtime.last_usage_reading()
             && crate::compact_policy::should_hint(Some(percent))
         {
             content.push(ContentBlock::Text(format!(
                 "[AionCore] {}",
-                crate::compact_policy::compact_hint_text(percent)
+                crate::compact_policy::compact_hint_text(percent, used, window)
             )));
         }
         content
@@ -7257,11 +7265,62 @@ mod pump_tests {
             texts.iter().any(|t| t.contains("[AionCore]") && t.contains("60%")),
             "at 60% the hint must ride the turn: {texts:?}"
         );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("100-token window") && t.contains("60 tokens used")),
+            "the hint must name the window and used tokens: {texts:?}"
+        );
 
         send("/compact").await;
         assert!(
             !hint_in_last_command().iter().any(|t| t.contains("[AionCore]")),
             "a slash command must never carry the hint"
+        );
+    }
+
+    // A zero/unknown window must never read as "0% — safe" or produce a hint.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn compact_hint_is_absent_without_a_known_window() {
+        let backend = Arc::new(RecordingBackend {
+            commands: std::sync::Mutex::new(Vec::new()),
+            blocks: aionui_session::BlockSet {
+                text: true,
+                ..Default::default()
+            },
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-compact-window".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend.clone() as Arc<dyn SessionBackend>,
+            None,
+        );
+        *task.runtime.last_usage.lock().unwrap() = Some((80_000, 0));
+
+        crate::agent_task::IAgentTask::send_message(
+            task.as_ref(),
+            SendMessageData {
+                content: "hi".into(),
+                msg_id: "m-window".into(),
+                turn_id: None,
+                files: Vec::new(),
+                inject_skills: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let commands = backend.commands.lock().unwrap();
+        let Some(Command::Send { content, .. }) = commands.last() else {
+            panic!("expected a Send");
+        };
+        assert!(
+            !content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::Text(t) if t.contains("[AionCore]"))),
+            "an unknown window must not produce a hint"
         );
     }
 
