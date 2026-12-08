@@ -102,6 +102,15 @@ pub trait TeamConversationProvisioningPort: Send + Sync {
 
     async fn conversation_assistant_id(&self, conversation_id: &str) -> Result<Option<String>, TeamError>;
 
+    /// The specific agent bound to this conversation (`extra.agent_id`), if any.
+    ///
+    /// Used to resolve Team tool transport against the member's OWN agent
+    /// capabilities rather than a generic backend row (#1042). The default is
+    /// `None`, so existing implementations keep the backend-only behavior.
+    async fn conversation_agent_id(&self, _conversation_id: &str) -> Result<Option<String>, TeamError> {
+        Ok(None)
+    }
+
     async fn create_team_temp_workspace(&self, user_id: &str, team_id: &str) -> Result<String, TeamError>;
 
     async fn patch_runtime_config(&self, conversation_id: &str, patch: serde_json::Value) -> Result<(), TeamError>;
@@ -606,7 +615,28 @@ impl TeamAgentProvisioner {
         user_id: &str,
         agent: &TeamAgent,
     ) -> Result<(TeamToolTransport, aionui_common::ResolvedBackendCapabilities), TeamError> {
-        let capabilities = self.capability_port.resolve(user_id, &agent.backend, None).await?;
+        // Resolve capabilities against the member's own bound agent when the
+        // conversation carries one; a backend-only lookup can land on a
+        // builtin ACP row and miss the custom agent's MCP support (#1042).
+        let agent_id = match self
+            .conversation_port
+            .conversation_agent_id(&agent.conversation_id)
+            .await
+        {
+            Ok(agent_id) => agent_id,
+            Err(error) => {
+                tracing::warn!(
+                    conversation_id = %agent.conversation_id,
+                    error = %error,
+                    "failed to read the conversation agent id; resolving by backend"
+                );
+                None
+            }
+        };
+        let capabilities = self
+            .capability_port
+            .resolve(user_id, &agent.backend, agent_id.as_deref())
+            .await?;
         if capabilities.mcp.stdio {
             return Ok((TeamToolTransport::Mcp, capabilities));
         }
@@ -996,6 +1026,9 @@ mod tests {
         mcp_snapshot: Option<McpRuntimeSnapshot>,
         mcp_error: Option<&'static str>,
         persisted_extra: Arc<Mutex<serde_json::Value>>,
+        /// Agent bound to the fake conversation; `None` keeps backend-only
+        /// capability resolution.
+        conversation_agent_id: Option<String>,
     }
 
     #[async_trait]
@@ -1006,6 +1039,10 @@ mod tests {
         ) -> Result<TeamConversationCreateResult, TeamError> {
             self.events.lock().unwrap().push("create");
             Err(TeamError::InvalidRequest("unused".into()))
+        }
+
+        async fn conversation_agent_id(&self, _conversation_id: &str) -> Result<Option<String>, TeamError> {
+            Ok(self.conversation_agent_id.clone())
         }
 
         async fn resolve_assistant_mcp_selection(
@@ -1421,6 +1458,7 @@ mod tests {
                 mcp_snapshot,
                 mcp_error,
                 persisted_extra,
+                conversation_agent_id: None,
             }),
             Arc::new(TestCapabilityPort),
         )
@@ -1439,6 +1477,74 @@ mod tests {
             conversation_type: None,
             cli_path: None,
         }
+    }
+
+    /// Capability port that only advertises MCP when a specific agent id was
+    /// passed — models a custom ACP row whose handshake supports MCP while the
+    /// generic `acp` row does not.
+    struct AgentAwareCapabilityPort {
+        seen: Arc<Mutex<Vec<Option<String>>>>,
+    }
+
+    #[async_trait]
+    impl TeamToolCapabilityPort for AgentAwareCapabilityPort {
+        async fn resolve(
+            &self,
+            _user_id: &str,
+            _backend: &str,
+            agent_id: Option<&str>,
+        ) -> Result<aionui_common::ResolvedBackendCapabilities, TeamError> {
+            self.seen.lock().unwrap().push(agent_id.map(str::to_owned));
+            let stdio = agent_id.is_some();
+            Ok(aionui_common::ResolvedBackendCapabilities {
+                mcp: aionui_common::McpTransportCapabilities {
+                    stdio,
+                    ..Default::default()
+                },
+                cli_fallback: !stdio,
+                origin: aionui_common::CapabilityOrigin::Unknown,
+            })
+        }
+    }
+
+    fn test_provisioner_with_agent_id(
+        agent_id: Option<&str>,
+    ) -> (TeamAgentProvisioner, Arc<Mutex<Vec<Option<String>>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let provisioner = TeamAgentProvisioner::new(
+            Arc::new(crate::test_utils::MockTeamRepo::new()),
+            Arc::new(UnusedAgentMetadataRepo),
+            Arc::new(EmptyTeamAssistantCatalog),
+            Arc::new(EmptyProviderRepo),
+            Arc::new(RecordingProvisioningPort {
+                events: Arc::new(Mutex::new(Vec::new())),
+                patches: Arc::new(Mutex::new(Vec::new())),
+                mcp_snapshot: None,
+                mcp_error: None,
+                persisted_extra: Arc::new(Mutex::new(serde_json::json!({}))),
+                conversation_agent_id: agent_id.map(str::to_owned),
+            }),
+            Arc::new(AgentAwareCapabilityPort { seen: seen.clone() }),
+        );
+        (provisioner, seen)
+    }
+
+    // #1042: a custom ACP member must be resolved by its own agent id, or the
+    // generic `acp` row hides its MCP support and Team tools fall back to CLI.
+    #[tokio::test]
+    async fn team_tool_transport_passes_the_conversation_agent_id() {
+        let (provisioner, seen) = test_provisioner_with_agent_id(Some("custom-acp-agent"));
+        let transport = provisioner.team_tool_transport("user-1", &test_agent()).await.unwrap();
+        assert!(matches!(transport, TeamToolTransport::Mcp));
+        assert_eq!(seen.lock().unwrap().as_slice(), &[Some("custom-acp-agent".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn team_tool_transport_without_agent_id_keeps_backend_resolution() {
+        let (provisioner, seen) = test_provisioner_with_agent_id(None);
+        let transport = provisioner.team_tool_transport("user-1", &test_agent()).await.unwrap();
+        assert!(matches!(transport, TeamToolTransport::CliAssumed));
+        assert_eq!(seen.lock().unwrap().as_slice(), &[None]);
     }
 
     fn test_mcp_snapshot() -> McpRuntimeSnapshot {
