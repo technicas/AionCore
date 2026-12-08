@@ -1,3 +1,5 @@
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use prost::Message;
 
 pub const METHOD_CONTROL: i32 = 0;
@@ -62,16 +64,34 @@ pub fn build_ping_frame(service_id: i32) -> PbFrame {
     }
 }
 
-pub fn build_ack_frame(original: &PbFrame) -> PbFrame {
+/// Build the ACK for a DATA frame, matching the official SDK wire shape
+/// (`larksuite/oapi-sdk-go` `ws/client_message.go` `writeEventResponse`):
+/// `{"code":200,"headers":{"biz_rt":"<elapsed ms>"},"data":"<base64 response>"}`.
+///
+/// `response` is the handler's JSON body (e.g. a card toast); it is base64
+/// encoded into `data`, and an absent body serialises as an empty string —
+/// exactly what the Go SDK emits for a nil handler return. `biz_rt` is a
+/// string because the SDK's response headers map is `map[string]string`.
+pub fn build_ack_frame(original: &PbFrame, biz_rt_ms: u64, response: Option<&str>) -> PbFrame {
     let mut ack_headers = Vec::new();
     for h in &original.headers {
         if h.key == "type" || h.key == "message_id" || h.key == "trace_id" {
             ack_headers.push(h.clone());
         }
     }
+    let biz_rt = biz_rt_ms.to_string();
     ack_headers.push(PbHeader {
         key: "biz_rt".into(),
-        value: "0".into(),
+        value: biz_rt.clone(),
+    });
+
+    let data = response
+        .map(|body| BASE64_STANDARD.encode(body.as_bytes()))
+        .unwrap_or_default();
+    let payload = serde_json::json!({
+        "code": 200,
+        "headers": { "biz_rt": biz_rt },
+        "data": data,
     });
 
     PbFrame {
@@ -82,7 +102,7 @@ pub fn build_ack_frame(original: &PbFrame) -> PbFrame {
         headers: ack_headers,
         payload_encoding: String::new(),
         payload_type: String::new(),
-        payload: br#"{"code":200}"#.to_vec(),
+        payload: payload.to_string().into_bytes(),
         log_id_new: original.log_id_new.clone(),
     }
 }
@@ -169,7 +189,7 @@ mod tests {
     }
 
     #[test]
-    fn build_ack_frame_has_code_200_payload() {
+    fn build_ack_frame_has_official_payload_shape() {
         let original = PbFrame {
             seq_id: 10,
             log_id: 20,
@@ -190,10 +210,34 @@ mod tests {
             payload: Vec::new(),
             log_id_new: String::new(),
         };
-        let ack = build_ack_frame(&original);
+        let ack = build_ack_frame(&original, 37, None);
         assert_eq!(ack.method, METHOD_DATA);
-        let payload_str = String::from_utf8(ack.payload.clone()).unwrap();
-        assert!(payload_str.contains("200"));
+        let payload: serde_json::Value = serde_json::from_slice(&ack.payload).unwrap();
+        assert_eq!(payload["code"], 200);
+        assert_eq!(payload["headers"]["biz_rt"], "37");
+        assert_eq!(payload["data"], "", "no handler body serialises as empty data");
+        let biz_rt = ack.headers.iter().find(|h| h.key == "biz_rt").unwrap();
+        assert_eq!(biz_rt.value, "37", "biz_rt must be the measured elapsed time");
+    }
+
+    #[test]
+    fn build_ack_frame_base64_encodes_the_handler_body() {
+        let original = PbFrame {
+            seq_id: 1,
+            log_id: 2,
+            service: 1,
+            method: METHOD_DATA,
+            headers: vec![],
+            payload_encoding: String::new(),
+            payload_type: String::new(),
+            payload: Vec::new(),
+            log_id_new: String::new(),
+        };
+        let body = r#"{"toast":{"type":"info","content":"ok"}}"#;
+        let ack = build_ack_frame(&original, 5, Some(body));
+        let payload: serde_json::Value = serde_json::from_slice(&ack.payload).unwrap();
+        let decoded = BASE64_STANDARD.decode(payload["data"].as_str().unwrap()).unwrap();
+        assert_eq!(String::from_utf8(decoded).unwrap(), body);
     }
 
     #[test]
@@ -247,7 +291,7 @@ mod tests {
             payload: Vec::new(),
             log_id_new: String::new(),
         };
-        let ack = build_ack_frame(&original);
+        let ack = build_ack_frame(&original, 12, None);
         let keys: Vec<&str> = ack.headers.iter().map(|h| h.key.as_str()).collect();
         assert!(keys.contains(&"type"));
         assert!(keys.contains(&"message_id"));
@@ -270,7 +314,7 @@ mod tests {
             payload: Vec::new(),
             log_id_new: "new_log_xyz".into(),
         };
-        let ack = build_ack_frame(&original);
+        let ack = build_ack_frame(&original, 0, None);
         assert_eq!(ack.seq_id, 77);
         assert_eq!(ack.log_id, 88);
         assert_eq!(ack.service, 3);

@@ -216,6 +216,19 @@ pub(crate) struct CardActionEvent {
     pub token: Option<String>,
     pub open_message_id: Option<String>,
     pub open_chat_id: Option<String>,
+    /// 2.0 events nest the message/chat ids here instead of at the top level.
+    #[serde(default)]
+    pub context: Option<CardActionContext>,
+}
+
+/// Context of a 2.0 `card.action.trigger` event.
+#[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
+pub(crate) struct CardActionContext {
+    #[serde(default)]
+    pub open_message_id: Option<String>,
+    #[serde(default)]
+    pub open_chat_id: Option<String>,
 }
 
 /// Operator (user) who triggered the card action.

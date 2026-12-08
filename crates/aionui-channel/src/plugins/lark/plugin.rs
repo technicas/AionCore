@@ -414,11 +414,8 @@ async fn connect_and_listen(
                                 }
                             }
                             METHOD_DATA => {
-                                let ack = build_ack_frame(&frame);
-                                let ack_bytes = encode_frame(&ack);
-                                if let Err(e) = write.send(WsMessage::Binary(ack_bytes.into())).await {
-                                    warn!(error = %e, "Failed to send Lark ack frame");
-                                }
+                                let started = Instant::now();
+                                let frame_type = get_header(&frame.headers, "type").unwrap_or("").to_owned();
 
                                 let message_id = get_header(&frame.headers, "message_id")
                                     .unwrap_or("")
@@ -430,15 +427,35 @@ async fn connect_and_listen(
                                     .and_then(|s| s.parse().ok())
                                     .unwrap_or(0);
 
-                                if let Some(merged) = fragment_cache.push(&message_id, sum, seq, &frame.payload) {
-                                    let msg_type = get_header(&frame.headers, "type").unwrap_or("");
-                                    if msg_type == "event" || msg_type == "card" {
-                                        if let Ok(text) = String::from_utf8(merged) {
-                                            handle_ws_text(&text, msg_type, message_tx, confirm_tx, dedup_cache).await;
-                                        } else {
-                                            warn!("Lark frame payload is not valid UTF-8");
+                                // Dispatch first so the ACK's biz_rt is the real
+                                // handling time and can carry the handler's body.
+                                let mut response = None;
+                                if let Some(merged) = fragment_cache.push(&message_id, sum, seq, &frame.payload)
+                                    && (frame_type == "event" || frame_type == "card")
+                                {
+                                    match String::from_utf8(merged) {
+                                        Ok(text) => {
+                                            response =
+                                                handle_ws_text(&text, &frame_type, message_tx, confirm_tx, dedup_cache)
+                                                    .await;
                                         }
+                                        Err(_) => warn!("Lark frame payload is not valid UTF-8"),
                                     }
+                                }
+
+                                let biz_rt_ms = started.elapsed().as_millis() as u64;
+                                if should_ack_data_frame(&frame_type) {
+                                    let body = response.as_ref().map(|v| v.to_string());
+                                    let ack = build_ack_frame(&frame, biz_rt_ms, body.as_deref());
+                                    let ack_bytes = encode_frame(&ack);
+                                    if let Err(e) = write.send(WsMessage::Binary(ack_bytes.into())).await {
+                                        warn!(error = %e, "Failed to send Lark ack frame");
+                                    }
+                                    info!(frame_type = %frame_type, biz_rt_ms, acked = true, "Lark DATA frame acked");
+                                } else {
+                                    // Official SDKs answer a CARD message with nothing
+                                    // (larksuite/oapi-sdk-python ws/client.py).
+                                    info!(frame_type = %frame_type, biz_rt_ms, acked = false, "Lark DATA frame not acked");
                                 }
                             }
                             _ => {
@@ -506,21 +523,35 @@ fn handle_control_frame(frame: &super::frame::PbFrame) -> Option<Duration> {
     }
 }
 
+/// Whether a DATA frame must be acknowledged.
+///
+/// Official SDK semantics (source verified by the task lead):
+/// `larksuite/oapi-sdk-go` `ws/client_message.go` dispatches only `type=event`
+/// frames; `larksuite/oapi-sdk-python` `ws/client.py` returns for
+/// `MessageType.CARD` without replying. Other frame types keep the pre-existing
+/// ACK behaviour.
+fn should_ack_data_frame(frame_type: &str) -> bool {
+    !frame_type.eq_ignore_ascii_case("card")
+}
+
 /// Handle a decoded and reassembled Lark event payload.
+///
+/// Returns the handler's JSON response body for the ACK's `data` field
+/// (`None` when the handler produces no body).
 async fn handle_ws_text(
     text: &str,
     frame_type: &str,
     message_tx: &mpsc::Sender<UnifiedIncomingMessage>,
     confirm_tx: &mpsc::Sender<(String, String)>,
     dedup_cache: &Arc<Mutex<HashMap<String, Instant>>>,
-) {
+) -> Option<serde_json::Value> {
     match frame_type {
         "event" => {
             let envelope: serde_json::Value = match serde_json::from_str(text) {
                 Ok(v) => v,
                 Err(e) => {
                     warn!(error = %e, "Failed to parse Lark event JSON");
-                    return;
+                    return None;
                 }
             };
 
@@ -532,7 +563,7 @@ async fn handle_ws_text(
                 && is_duplicate(dedup_cache, eid).await
             {
                 debug!(event_id = eid, "Lark duplicate event, skipping");
-                return;
+                return None;
             }
 
             let event_type = envelope
@@ -546,14 +577,26 @@ async fn handle_ws_text(
                     if let Some(event_data) = envelope.get("event").cloned() {
                         handle_message_event(event_data, message_tx).await;
                     }
+                    None
                 }
                 "application.bot.menu_v6" => {
                     if let Some(event_data) = envelope.get("event").cloned() {
                         handle_bot_menu_event(event_data, message_tx).await;
                     }
+                    None
+                }
+                // Card actions arrive as an EVENT on the current long-connection
+                // protocol (1.0 delivers them as `type=card` DATA frames, still
+                // handled below). The handler's body rides back in the ACK data.
+                "card.action.trigger" => {
+                    if let Some(event_data) = envelope.get("event").cloned() {
+                        return handle_card_action(event_data, message_tx, confirm_tx).await;
+                    }
+                    None
                 }
                 _ => {
                     debug!(event_type, "Lark unhandled event type");
+                    None
                 }
             }
         }
@@ -562,13 +605,14 @@ async fn handle_ws_text(
                 Ok(v) => v,
                 Err(e) => {
                     warn!(error = %e, "Failed to parse Lark card action JSON");
-                    return;
+                    return None;
                 }
             };
-            handle_card_action(data, message_tx, confirm_tx).await;
+            handle_card_action(data, message_tx, confirm_tx).await
         }
         _ => {
             debug!(frame_type, "Lark unhandled payload type");
+            None
         }
     }
 }
@@ -628,17 +672,21 @@ async fn handle_message_event(event_data: serde_json::Value, message_tx: &mpsc::
     let _ = message_tx.send(unified).await;
 }
 
-/// Handle a `card.action.trigger` event.
+/// Handle a `card.action.trigger` payload.
+///
+/// Returns the response body for the ACK's `data` field. The current handler
+/// only enqueues the action, so it returns `None` — the official SDK then sends
+/// an empty `data`, which is a valid (non-timeout) response.
 async fn handle_card_action(
     data: serde_json::Value,
     message_tx: &mpsc::Sender<UnifiedIncomingMessage>,
     confirm_tx: &mpsc::Sender<(String, String)>,
-) {
+) -> Option<serde_json::Value> {
     let evt: CardActionEvent = match serde_json::from_value(data) {
         Ok(e) => e,
         Err(e) => {
             warn!(error = %e, "Failed to parse Lark card action");
-            return;
+            return None;
         }
     };
 
@@ -665,9 +713,19 @@ async fn handle_card_action(
         }
     }
 
-    let chat_id = evt.open_chat_id.as_deref().unwrap_or("").to_string();
+    // 2.0 events carry the ids under `context`; 1.0 payloads put them at the
+    // top level. Accept both so the same handler serves either delivery.
+    let context = evt.context.as_ref();
+    let chat_id = evt
+        .open_chat_id
+        .clone()
+        .or_else(|| context.and_then(|c| c.open_chat_id.clone()))
+        .unwrap_or_default();
 
-    let message_id = evt.open_message_id.clone();
+    let message_id = evt
+        .open_message_id
+        .clone()
+        .or_else(|| context.and_then(|c| c.open_message_id.clone()));
 
     let user = UnifiedUser {
         id: evt.operator.open_id.clone(),
@@ -714,6 +772,7 @@ async fn handle_card_action(
     };
 
     let _ = message_tx.send(msg).await;
+    None
 }
 
 /// Handle an `application.bot.menu_v6` event.
@@ -1290,6 +1349,54 @@ mod tests {
         handle_ws_text("{}", "unknown_type", &message_tx, &confirm_tx, &dedup_cache).await;
 
         assert!(message_rx.try_recv().is_err());
+    }
+
+    // -- ACK policy (official SDK semantics) ----------------------------------
+
+    #[test]
+    fn ack_policy_events_yes_cards_no() {
+        assert!(should_ack_data_frame("event"));
+        assert!(
+            !should_ack_data_frame("card"),
+            "official SDKs send no response for CARD frames"
+        );
+        assert!(
+            should_ack_data_frame("other"),
+            "unknown types keep the pre-existing ACK"
+        );
+        assert!(
+            !should_ack_data_frame("CARD"),
+            "the header value must be compared case-insensitively"
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_text_event_card_action_trigger_routes_to_handler() {
+        let (message_tx, mut message_rx) = mpsc::channel(16);
+        let (confirm_tx, _confirm_rx) = mpsc::channel(16);
+        let dedup_cache = Arc::new(Mutex::new(HashMap::new()));
+
+        // 2.0 delivery: the ids live under `event.context`, not at the top level.
+        let payload = r#"{
+            "schema": "2.0",
+            "header": {
+                "event_id": "ev_card_1",
+                "event_type": "card.action.trigger"
+            },
+            "event": {
+                "operator": { "open_id": "ou_actor" },
+                "action": { "tag": "button", "value": {"action": "chat:help.show"} },
+                "context": { "open_message_id": "om_ctx", "open_chat_id": "oc_ctx" }
+            }
+        }"#;
+
+        let response = handle_ws_text(payload, "event", &message_tx, &confirm_tx, &dedup_cache).await;
+
+        assert!(response.is_none(), "the current handler produces no card body");
+        let msg = message_rx.try_recv().unwrap();
+        assert_eq!(msg.chat_id, "oc_ctx", "ids must fall back to event.context");
+        assert!(msg.action.is_some(), "the card action must reach the handler");
+        assert_eq!(msg.action.unwrap().action, "help.show");
     }
 
     // -- LarkPlugin constructor ---------------------------------------------
