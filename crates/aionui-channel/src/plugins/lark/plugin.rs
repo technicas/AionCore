@@ -447,6 +447,11 @@ async fn connect_and_listen(
                                 if should_ack_data_frame(&frame_type) {
                                     let body = response.as_ref().map(|v| v.to_string());
                                     let ack = build_ack_frame(&frame, biz_rt_ms, body.as_deref());
+                                    info!(
+                                        frame_type = %frame_type,
+                                        header_keys = ?ack.headers.iter().map(|h| h.key.as_str()).collect::<Vec<_>>(),
+                                        "Lark ACK frame headers"
+                                    );
                                     let ack_bytes = encode_frame(&ack);
                                     if let Err(e) = write.send(WsMessage::Binary(ack_bytes.into())).await {
                                         warn!(error = %e, "Failed to send Lark ack frame");

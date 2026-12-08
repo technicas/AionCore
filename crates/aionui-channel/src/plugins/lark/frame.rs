@@ -72,16 +72,19 @@ pub fn build_ping_frame(service_id: i32) -> PbFrame {
 /// payload, so payload `headers` is always JSON `null`. A missing handler body
 /// serialises as JSON `null` (nil `[]byte`); a present one as a base64 string.
 pub fn build_ack_frame(original: &PbFrame, biz_rt_ms: u64, response: Option<&str>) -> PbFrame {
-    let mut ack_headers = Vec::new();
-    for h in &original.headers {
-        if h.key == "type" || h.key == "message_id" || h.key == "trace_id" {
-            ack_headers.push(h.clone());
-        }
+    // verified: the Go SDK's `writeEventResponse` assigns the ACK
+    // `event.headers` from the original frame's headers and then adds
+    // `biz_rt`; it filters nothing. Feishu may match the ACK by
+    // message_id + sum/seq, so dropping any of them risks a timeout.
+    let mut ack_headers = original.headers.clone();
+    let biz_rt = biz_rt_ms.to_string();
+    match ack_headers.iter_mut().find(|h| h.key == "biz_rt") {
+        Some(existing) => existing.value = biz_rt,
+        None => ack_headers.push(PbHeader {
+            key: "biz_rt".into(),
+            value: biz_rt,
+        }),
     }
-    ack_headers.push(PbHeader {
-        key: "biz_rt".into(),
-        value: biz_rt_ms.to_string(),
-    });
 
     let data = response.map(|body| BASE64_STANDARD.encode(body.as_bytes()));
     let payload = serde_json::json!({
@@ -266,7 +269,7 @@ mod tests {
     }
 
     #[test]
-    fn build_ack_frame_retains_only_allowed_headers() {
+    fn build_ack_frame_retains_all_original_headers() {
         let original = PbFrame {
             seq_id: 5,
             log_id: 10,
@@ -301,12 +304,43 @@ mod tests {
         };
         let ack = build_ack_frame(&original, 12, None);
         let keys: Vec<&str> = ack.headers.iter().map(|h| h.key.as_str()).collect();
-        assert!(keys.contains(&"type"));
-        assert!(keys.contains(&"message_id"));
-        assert!(keys.contains(&"trace_id"));
-        assert!(keys.contains(&"biz_rt"));
-        assert!(!keys.contains(&"sum"));
-        assert!(!keys.contains(&"seq"));
+        // The Go SDK copies the original headers verbatim; Feishu may match the
+        // ACK by message_id + sum/seq, so nothing may be dropped.
+        for key in ["type", "message_id", "trace_id", "sum", "seq", "biz_rt"] {
+            assert!(keys.contains(&key), "ACK header {key} missing: {keys:?}");
+        }
+        assert_eq!(ack.headers.len(), 6);
+        assert_eq!(ack.headers[3].value, "3", "original values are preserved");
+    }
+
+    #[test]
+    fn build_ack_frame_replaces_an_existing_biz_rt() {
+        let original = PbFrame {
+            seq_id: 1,
+            log_id: 2,
+            service: 1,
+            method: METHOD_DATA,
+            headers: vec![PbHeader {
+                key: "biz_rt".into(),
+                value: "stale".into(),
+            }],
+            payload_encoding: String::new(),
+            payload_type: String::new(),
+            payload: Vec::new(),
+            log_id_new: String::new(),
+        };
+        let ack = build_ack_frame(&original, 42, None);
+        let biz_rt: Vec<&str> = ack
+            .headers
+            .iter()
+            .filter(|h| h.key == "biz_rt")
+            .map(|h| h.value.as_str())
+            .collect();
+        assert_eq!(
+            biz_rt,
+            vec!["42"],
+            "an existing biz_rt must be replaced, not duplicated"
+        );
     }
 
     #[test]
