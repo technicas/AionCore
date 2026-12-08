@@ -974,26 +974,47 @@ where
     (target, started)
 }
 
-fn agent_json(agent: &TeamAgent) -> Value {
-    let status = agent.status.unwrap_or(TeammateStatus::Idle);
-    json!({
-        "slot_id": agent.slot_id,
-        "name": agent.name,
-        "role": agent.role,
-        "status": status,
-        "assistant_id": agent.assistant_id,
-        "model": agent.model,
-    })
+/// Serialise a `TeamAgent` for MCP tool results.
+///
+/// Goes through serde so `skip_serializing_if` applies: an agent without an
+/// `assistant_id` omits the key instead of rendering `null` (#390). The old
+/// hand-built shape defaulted a missing status to `Idle`; that is preserved.
+fn agent_json(agent: &TeamAgent) -> Result<Value, ToolCallError> {
+    let mut value =
+        serde_json::to_value(agent).map_err(|e| ToolCallError::from_message(format!("Serialization error: {e}")))?;
+    if let Some(object) = value.as_object_mut() {
+        for key in ["conversation_id", "backend", "conversation_type", "cli_path"] {
+            object.remove(key);
+        }
+        object.entry("status").or_insert_with(|| json!(TeammateStatus::Idle));
+    }
+    Ok(value)
 }
 
-fn task_json(task: &TeamTask) -> Value {
-    json!({
-        "task_id": task.id,
-        "subject": task.subject,
-        "status": task.status,
-        "owner": task.owner,
-        "blocked_by": task.blocked_by,
-    })
+/// Serialise a `TeamTask` for MCP tool results.
+///
+/// Same reason as `agent_json`: serde drops `None` fields (`owner`,
+/// `description`) instead of emitting `null`. Keys the old shape never
+/// exposed are removed; `id` is presented as `task_id`.
+fn task_json(task: &TeamTask) -> Result<Value, ToolCallError> {
+    let mut value =
+        serde_json::to_value(task).map_err(|e| ToolCallError::from_message(format!("Serialization error: {e}")))?;
+    if let Some(object) = value.as_object_mut() {
+        if let Some(id) = object.remove("id") {
+            object.insert("task_id".into(), id);
+        }
+        for key in [
+            "team_id",
+            "description",
+            "blocks",
+            "metadata",
+            "created_at",
+            "updated_at",
+        ] {
+            object.remove(key);
+        }
+    }
+    Ok(value)
 }
 
 /// One `team_task_list` item.
@@ -1119,18 +1140,15 @@ async fn exec_spawn_agent(
         .upgrade()
         .ok_or_else(|| ToolCallError::from_message("Team service not available; cannot spawn agent"))?;
 
-    service
+    let agent = service
         .spawn_agent_in_session(team_id, caller_slot_id, req)
         .await
-        .and_then(|agent| {
-            serde_json::to_string_pretty(&json!({
-                "status": "ok",
-                "action": "agent_spawned",
-                "agent": agent_json(&agent),
-            }))
-            .map_err(TeamError::Json)
-        })
-        .map_err(|e| ToolCallError::from_message(e.to_string()))
+        .map_err(|e| ToolCallError::from_message(e.to_string()))?;
+    json_text(&json!({
+        "status": "ok",
+        "action": "agent_spawned",
+        "agent": agent_json(&agent)?,
+    }))
 }
 
 /// Renders the mailbox notice a task owner receives when a task becomes theirs
@@ -1247,7 +1265,7 @@ async fn exec_task_create(
     // tasks, which wake later via the upstream-completion unblock path).
     maybe_notify_task_owner(scheduler, service, team_id, caller_slot_id, &task, "create").await;
 
-    json_text(&json!({ "status": "ok", "task": task_json(&task) }))
+    json_text(&json!({ "status": "ok", "task": task_json(&task)? }))
 }
 
 async fn exec_task_update(
@@ -1290,7 +1308,7 @@ async fn exec_task_update(
         }
     }
 
-    json_text(&json!({ "status": "ok", "task": task_json(&task) }))
+    json_text(&json!({ "status": "ok", "task": task_json(&task)? }))
 }
 
 async fn exec_task_list(args: &Value, scheduler: &TeammateManager) -> Result<String, ToolCallError> {
@@ -1326,7 +1344,10 @@ async fn exec_members(scheduler: &TeammateManager) -> Result<String, ToolCallErr
         TeammateRole::Lead => 0,
         TeammateRole::Teammate => 1,
     });
-    let output: Vec<Value> = agents.iter().map(agent_json).collect();
+    let output: Vec<Value> = agents
+        .iter()
+        .map(agent_json)
+        .collect::<Result<Vec<_>, ToolCallError>>()?;
     serde_json::to_string_pretty(&output).map_err(|e| ToolCallError::from_message(format!("Serialization error: {e}")))
 }
 
@@ -1365,7 +1386,7 @@ async fn exec_rename_agent(
     json_text(&json!({
         "status": "ok",
         "action": "agent_renamed",
-        "agent": agent_json(&agent),
+        "agent": agent_json(&agent)?,
     }))
 }
 
@@ -1991,6 +2012,55 @@ mod tests {
         assert_eq!(item["owner"], "worker-1");
         assert_eq!(item["description"], "desc");
         assert_eq!(item["id"], "tk1");
+    }
+
+    fn sample_agent(assistant_id: Option<&str>) -> TeamAgent {
+        TeamAgent {
+            slot_id: "slot-1".into(),
+            name: "Worker".into(),
+            role: TeammateRole::Teammate,
+            conversation_id: "conv-1".into(),
+            backend: "claude".into(),
+            model: "claude-x".into(),
+            assistant_id: assistant_id.map(str::to_owned),
+            status: None,
+            conversation_type: None,
+            cli_path: None,
+        }
+    }
+
+    // Same class as #390: these two also travel to agents through MCP.
+    #[test]
+    fn agent_json_omits_missing_assistant_id() {
+        let value = agent_json(&sample_agent(None)).unwrap();
+        assert!(
+            value.get("assistant_id").is_none(),
+            "must be omitted, not null: {value}"
+        );
+        assert_eq!(value["status"], "idle", "missing status keeps the old Idle default");
+        assert_eq!(value["name"], "Worker");
+        assert_eq!(value["model"], "claude-x");
+        assert!(value.get("conversation_id").is_none());
+        assert!(!serde_json::to_string(&value).unwrap().contains("null"));
+    }
+
+    #[test]
+    fn agent_json_keeps_populated_assistant_id() {
+        let value = agent_json(&sample_agent(Some("claude"))).unwrap();
+        assert_eq!(value["assistant_id"], "claude");
+    }
+
+    #[test]
+    fn task_json_omits_missing_owner_and_presents_task_id() {
+        let value = task_json(&sample_task(None, Some("desc"))).unwrap();
+        assert!(value.get("owner").is_none(), "must be omitted, not null: {value}");
+        assert_eq!(value["task_id"], "tk1");
+        assert!(value.get("id").is_none(), "the old shape exposes task_id only");
+        assert!(
+            value.get("description").is_none(),
+            "the old shape never exposed description"
+        );
+        assert!(!serde_json::to_string(&value).unwrap().contains("null"));
     }
 
     #[test]
