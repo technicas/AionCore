@@ -12,8 +12,8 @@ pub use permission::{
     AcpPermissionToolCall,
 };
 pub use session_updates::{
-    AgentStatusEventData, AvailableCommandsEventData, CronTriggerEventData, PlanEventData, SkillSuggestEventData,
-    ThinkingEventData,
+    AgentStatusEventData, AvailableCommandsEventData, CronTriggerEventData, PlanEventData, ReplySuggestionEventData,
+    SkillSuggestEventData, ThinkingEventData,
 };
 pub use tool_call::{
     AcpToolCallContentItem, AcpToolCallEventData, AcpToolCallKind, AcpToolCallLocationItem,
@@ -62,6 +62,9 @@ pub enum AgentStreamEvent {
     AcpPromptHookWarning(serde_json::Value),
     SlashCommandsUpdated(serde_json::Value),
     AvailableCommands(AvailableCommandsEventData),
+    /// REQ-009: claude's predicted next user prompt. Arrives after the turn's
+    /// terminal; presentation only, never a turn signal.
+    ReplySuggestion(ReplySuggestionEventData),
     Finish(FinishEventData),
     Error(ErrorEventData),
     System(serde_json::Value),

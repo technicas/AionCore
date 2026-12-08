@@ -57,3 +57,17 @@ pub struct CronTriggerEventData {
     pub cron_job_name: String,
     pub triggered_at: i64,
 }
+
+/// Data for the `ReplySuggestion` event (REQ-009).
+///
+/// The CLI's prediction of what the user might type next, rendered as a grey
+/// placeholder in the composer. Emitted AFTER the turn's terminal, so it is
+/// delivered out-of-turn by the background stream watcher.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplySuggestionEventData {
+    pub suggestion: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub written_at: Option<String>,
+}

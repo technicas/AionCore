@@ -204,6 +204,15 @@ pub enum SessionEvent {
     /// only, MUST NOT match on tag/payload content (I8/I13).
     AdapterSpecific { tag: String, payload: serde_json::Value },
 
+    /// claude `--prompt-suggestions`: the CLI's prediction of the user's next
+    /// message, emitted AFTER the turn's terminal (`result`) and after the
+    /// normal per-turn relay has closed. Pure presentation; FSM-orthogonal.
+    ReplySuggestion {
+        suggestion: String,
+        session_id: Option<String>,
+        written_at: Option<String>,
+    },
+
     /// LC-8a: a to-do / task PLAN snapshot (codex `turn/plan/updated`, ACP
     /// `session/update{sessionUpdate:"plan"}`). FULL-REPLACE snapshot semantics — each
     /// emission carries the entire current plan, the consumer replaces (never merges).
@@ -984,7 +993,8 @@ pub fn classify(event: &SessionEvent) -> EventClass {
         | SessionInfo { .. }
         | SessionTitle { .. }
         | CheckpointList { .. }
-        | MessageLifecycle { .. } => EventClass::BackendProduced,
+        | MessageLifecycle { .. }
+        | ReplySuggestion { .. } => EventClass::BackendProduced,
     }
 }
 
@@ -1024,6 +1034,9 @@ pub fn persist_tier(event: &SessionEvent) -> PersistTier {
             // Task 2: a pure liveness/correlation signal (queued→started→completed/
             // cancelled), re-derivable from the next turn's own frames — not history.
             MessageLifecycle { .. } => PersistTier::Ephemeral,
+            // a next-message hint is live UI only; it is re-derived by the next
+            // turn's own frames and must not enter history or a rewind replay.
+            ReplySuggestion { .. } => PersistTier::Ephemeral,
             ToolCall { .. }
             | ToolResult { .. }
             | UsageDelta { .. }

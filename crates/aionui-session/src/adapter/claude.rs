@@ -323,12 +323,37 @@ impl ClaudeAdapter {
             // uuid WE minted on the user frame, reporting where it landed in the
             // turn lifecycle (verified 2.1.226, design spec §6.1).
             "command_lifecycle" => self.parse_command_lifecycle(v),
+            // REQ-009: `--prompt-suggestions` emits one frame AFTER the turn's
+            // `result`. Content-only, no FSM signal.
+            "prompt_suggestion" => Self::parse_prompt_suggestion(v),
             // unknown top-level type → opaque catch-all (I8/I13, never panic).
             other => vec![SessionEvent::AdapterSpecific {
                 tag: other.to_string(),
                 payload: v.clone(),
             }],
         }
+    }
+
+    /// claude `prompt_suggestion` frame (REQ-009, verified 2.1.337):
+    /// `{type, suggestion, uuid, session_id, written_at}`.
+    ///
+    /// The CLI already filters its own output (≤12 words, <100 chars) and
+    /// silently emits nothing when the fork returns nothing usable; this is a
+    /// bottom-line guard so a malformed/oversized frame can never reach the UI.
+    /// No suggestion is a normal outcome — it must not become an error.
+    fn parse_prompt_suggestion(v: &Value) -> Vec<SessionEvent> {
+        let Some(suggestion) = v.get("suggestion").and_then(Value::as_str) else {
+            return Vec::new();
+        };
+        let suggestion = suggestion.trim();
+        if suggestion.is_empty() || suggestion.chars().count() > 100 || suggestion.split_whitespace().count() > 12 {
+            return Vec::new();
+        }
+        vec![SessionEvent::ReplySuggestion {
+            suggestion: suggestion.to_owned(),
+            session_id: v.get("session_id").and_then(Value::as_str).map(str::to_owned),
+            written_at: v.get("written_at").and_then(Value::as_str).map(str::to_owned),
+        }]
     }
 
     /// system frames: `init` carries no state signal; `api_retry` and the
@@ -1684,6 +1709,69 @@ mod tests {
             a.parse_command_lifecycle(&v).is_empty(),
             "an unknown phase must degrade to no event"
         );
+    }
+
+    /// REQ-009: a `prompt_suggestion` frame normalizes to exactly one
+    /// `SessionEvent::ReplySuggestion` with the CLI-provided metadata.
+    #[test]
+    fn parses_prompt_suggestion_frame() {
+        let frame = r#"{"type":"prompt_suggestion","suggestion":"Reply with exactly: beta","uuid":"u-1","session_id":"s-1","written_at":"2026-12-07T19:15:06.468Z"}"#;
+        let v: serde_json::Value = serde_json::from_str(frame).unwrap();
+        match ClaudeAdapter::parse_prompt_suggestion(&v).as_slice() {
+            [
+                SessionEvent::ReplySuggestion {
+                    suggestion,
+                    session_id,
+                    written_at,
+                },
+            ] => {
+                assert_eq!(suggestion, "Reply with exactly: beta");
+                assert_eq!(session_id.as_deref(), Some("s-1"));
+                assert_eq!(written_at.as_deref(), Some("2026-12-07T19:15:06.468Z"));
+            }
+            other => panic!("expected one ReplySuggestion, got {other:?}"),
+        }
+    }
+
+    /// A frame without a usable suggestion is a NORMAL outcome (the CLI silently
+    /// emits nothing when its fork returns nothing), never an error or a guess.
+    #[test]
+    fn prompt_suggestion_without_text_is_ignored() {
+        for frame in [
+            r#"{"type":"prompt_suggestion"}"#,
+            r#"{"type":"prompt_suggestion","suggestion":""}"#,
+            r#"{"type":"prompt_suggestion","suggestion":"   "}"#,
+            r#"{"type":"prompt_suggestion","suggestion":42}"#,
+        ] {
+            let v: serde_json::Value = serde_json::from_str(frame).unwrap();
+            assert!(
+                ClaudeAdapter::parse_prompt_suggestion(&v).is_empty(),
+                "no usable suggestion must produce no event: {frame}"
+            );
+        }
+    }
+
+    /// Bottom-line guard: the CLI already filters, but an oversized frame must
+    /// not reach the UI even if a future build forgets to.
+    #[test]
+    fn oversized_prompt_suggestion_is_dropped() {
+        let long = "word ".repeat(13);
+        let v = serde_json::json!({"type": "prompt_suggestion", "suggestion": long.trim()});
+        assert!(
+            ClaudeAdapter::parse_prompt_suggestion(&v).is_empty(),
+            ">12 words is dropped"
+        );
+
+        let long_chars = "x".repeat(101);
+        let v = serde_json::json!({"type": "prompt_suggestion", "suggestion": long_chars});
+        assert!(
+            ClaudeAdapter::parse_prompt_suggestion(&v).is_empty(),
+            ">=100 chars is dropped"
+        );
+
+        let ok = "one two three";
+        let v = serde_json::json!({"type": "prompt_suggestion", "suggestion": ok});
+        assert_eq!(ClaudeAdapter::parse_prompt_suggestion(&v).len(), 1);
     }
 
     #[test]

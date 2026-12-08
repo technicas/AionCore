@@ -2062,6 +2062,33 @@ pub async fn build_session_instance(
         tracing::info!(conv_id = %conversation_id, "claude: requesting summarized thinking display");
     }
 
+    // REQ-009: ask the CLI for a predicted next user prompt after each turn.
+    // Gated on the binary's OWN --help (older builds reject the unknown option at
+    // argument-parse time, which would make every session unspawnable). The flag
+    // requires --print + stream-json, which is exactly how this backend spawns.
+    if backend_label == "claude"
+        && let Some(program) = session_config.cli_program.clone()
+        && crate::claude_flags::supports_prompt_suggestions(&program).await
+    {
+        session_config
+            .extra_args
+            .extend(["--prompt-suggestions".to_string(), "true".to_string()]);
+        tracing::info!(conv_id = %conversation_id, "claude: prompt suggestions enabled");
+    }
+
+    // REQ-009: ask claude for its native prompt suggestion (`prompt_suggestion`
+    // frame after each turn). Gated on `--help` advertising the flag: an older
+    // build rejects it at argument-parse time, which would kill the spawn. When
+    // unsupported the session simply has no suggestions — no other behaviour
+    // changes.
+    if backend_label == "claude"
+        && let Some(program) = session_config.cli_program.clone()
+        && crate::claude_flags::supports_prompt_suggestions(&program).await
+    {
+        session_config.extra_args.push("--prompt-suggestions".to_string());
+        tracing::info!(conv_id = %conversation_id, "claude: enabling prompt suggestions");
+    }
+
     // Spawn env (legacy spawn-surface parity, claude AND codex).
     session_config.spawn_env = assemble_spawn_env(&metadata.env, runtime_env);
     if !session_config.spawn_env.is_empty() {
@@ -2653,6 +2680,7 @@ fn session_event_name(e: &SessionEvent) -> &'static str {
                 SessionEvent::ToolOutputDelta { .. } => "ToolOutputDelta",
                 SessionEvent::TurnDiffUpdated { .. } => "TurnDiffUpdated",
                 SessionEvent::Provisioning { .. } => "Provisioning",
+                SessionEvent::ReplySuggestion { .. } => "ReplySuggestion",
                 _ => "Other",
             };
             s
@@ -4631,6 +4659,21 @@ fn translate_event(event: SessionEvent, conversation_id: &str, terminal_result_s
                 crate::protocol::events::MessageLifecycleData { client_msg_id, phase },
             )]
         }
+        // REQ-009: the CLI's predicted next user prompt, emitted AFTER the turn's
+        // terminal. It is presentation only — the pump's post-terminal block does
+        // not re-arm on it (an unknown variant falls into `_`), so a suggestion
+        // can never fabricate or reopen a turn.
+        SessionEvent::ReplySuggestion {
+            suggestion,
+            session_id,
+            written_at,
+        } => vec![AgentStreamEvent::ReplySuggestion(
+            crate::protocol::events::ReplySuggestionEventData {
+                suggestion,
+                session_id,
+                written_at,
+            },
+        )],
         // Events with no origin-side counterpart (or purely internal) are dropped.
         // Cancel folds into the Finish emitted by the resulting terminal; Heartbeat,
         // PromptAccepted, Snapshot, Lagged, item lifecycle, subagent/rewound/etc. are
@@ -7846,6 +7889,53 @@ mod pump_tests {
                 .iter()
                 .any(|f| matches!(f, AgentStreamEvent::AvailableCommands(_))),
             "empty slash_commands must not emit an AvailableCommands frame"
+        );
+    }
+
+    // REQ-009: the CLI emits `prompt_suggestion` AFTER the turn's terminal. It
+    // must reach the stream (so the composer can show it) without opening a new
+    // turn — a second Finish here would be the "suggestion fabricated a turn"
+    // bug, and the frontend would re-run the idle timer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reply_suggestion_after_terminal_forwards_without_opening_a_turn() {
+        let script = vec![
+            env(SessionEvent::TurnStarted { epoch: 1 }),
+            env(SessionEvent::MessageDelta {
+                item_id: "m1".into(),
+                text: "hello".into(),
+            }),
+            env(SessionEvent::TurnResult {
+                is_error: false,
+                api_error_status: None,
+                result_text: "hello".into(),
+                epoch: 1,
+                outcome: aionui_session::TurnOutcome::default(),
+            }),
+            env(SessionEvent::ReplySuggestion {
+                suggestion: "what next?".into(),
+                session_id: Some("s-1".into()),
+                written_at: Some("2026-12-07T19:15:06.468Z".into()),
+            }),
+        ];
+        let frames = drain_script(script).await;
+
+        let suggestions: Vec<_> = frames
+            .iter()
+            .filter_map(|f| match f {
+                AgentStreamEvent::ReplySuggestion(data) => Some(data),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(suggestions.len(), 1, "the suggestion frame must be forwarded");
+        assert_eq!(suggestions[0].suggestion, "what next?");
+
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| matches!(f, AgentStreamEvent::Finish(_)))
+                .count(),
+            1,
+            "a suggestion after the terminal must not produce a second terminal"
         );
     }
 

@@ -40,6 +40,56 @@ fn cache() -> &'static Mutex<HashMap<PathBuf, bool>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Probe results for `--prompt-suggestions`, keyed by binary path.
+fn prompt_suggestion_cache() -> &'static Mutex<HashMap<PathBuf, bool>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Whether `program` advertises `--prompt-suggestions` in its own `--help`.
+///
+/// A real probe rather than a version floor: the flag is hidden from older
+/// builds, and the CLI rejects an unknown option at argument-parse time (the
+/// same failure mode that makes an ungated flag unspawnable). Cached per binary;
+/// any probe failure resolves to `false` so the session still starts without the
+/// feature.
+pub(crate) async fn supports_prompt_suggestions(program: &Path) -> bool {
+    if let Some(hit) = prompt_suggestion_cache()
+        .lock()
+        .expect("claude flag cache poisoned")
+        .get(program)
+    {
+        return *hit;
+    }
+
+    let mut command = Builder::clean_cli(program);
+    command.arg("--help");
+    let supported = match tokio::time::timeout(HELP_PROBE_TIMEOUT, command.output()).await {
+        Ok(Ok(output)) if output.status.success() => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            help_mentions_prompt_suggestions(&stdout)
+        }
+        other => {
+            tracing::warn!(
+                program = %program.display(),
+                failed = matches!(other, Ok(Err(_)) | Ok(Ok(_))),
+                "claude --help probe did not succeed; omitting --prompt-suggestions"
+            );
+            false
+        }
+    };
+
+    prompt_suggestion_cache()
+        .lock()
+        .expect("claude flag cache poisoned")
+        .insert(program.to_path_buf(), supported);
+    supported
+}
+
+/// Budget for the one-shot `--help` probe. `--help` prints a long page and can
+/// take a second on a cold shell; a timeout is "unsupported" (fail safe).
+const HELP_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Parse the leading `X.Y.Z` out of `claude --version` output
 /// (e.g. `"2.1.220 (Claude Code)"`). Returns `None` on any shape we do not
 /// recognise, which the caller treats as unsupported.
@@ -95,6 +145,15 @@ pub(crate) async fn supports_thinking_display(program: &Path) -> bool {
     supported
 }
 
+/// Does `claude --help` advertise the `--prompt-suggestions` flag?
+///
+/// Require the flag token itself (not the words "prompt suggestions"): the help
+/// text of an unrelated flag must not satisfy the gate. Pure so the probe's
+/// verdict is testable without spawning a binary.
+fn help_mentions_prompt_suggestions(help: &str) -> bool {
+    help.contains("--prompt-suggestions")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -116,6 +175,20 @@ mod tests {
         assert_eq!(parse_version(""), None);
         assert_eq!(parse_version("Claude Code"), None);
         assert_eq!(parse_version("2.1"), None);
+    }
+
+    #[test]
+    fn prompt_suggestions_gate_requires_the_flag_token() {
+        // Verbatim tail of `claude --help` (2.1.337): the flag and its description.
+        let help = "  --prompt-suggestions [value]\n      Turn on prompt suggestions. \
+                    In print/SDK mode, sends a prompt_suggestion message after each turn.";
+        assert!(help_mentions_prompt_suggestions(help));
+
+        // The words alone must NOT satisfy the gate: only the flag token counts.
+        assert!(!help_mentions_prompt_suggestions(
+            "Turn on prompt suggestions for your session."
+        ));
+        assert!(!help_mentions_prompt_suggestions(""));
     }
 
     /// The gate must answer the versions we actually live-probed: 2.1.0 rejects

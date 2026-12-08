@@ -246,6 +246,10 @@ impl BackgroundStreamWatcher {
                 AgentStreamEvent::AcpConfigOption(_) | AgentStreamEvent::AcpModeInfo(_) => {
                     self.forward_out_of_turn_frame(&ev)
                 }
+                // REQ-009: the CLI emits this 0.6–1.6 s AFTER the turn's terminal,
+                // i.e. no relay exists any more. Forward it like a config frame so
+                // the composer can show the grey hint; never persist it.
+                AgentStreamEvent::ReplySuggestion(_) => self.forward_out_of_turn_frame(&ev),
                 ev_ref if Self::is_orphan_turn_content(ev_ref) => {
                     // A serving turn's first frame follows its Started within
                     // seconds (spec §6.1); anything armed longer than the TTL

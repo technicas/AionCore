@@ -450,7 +450,11 @@ pub fn step(state: &SessionState, event: SessionEvent) -> (SessionState, Vec<Tra
         | SessionEvent::BackendSuspended
         // Task 2: a pure observability signal (queued/started/completed/cancelled
         // echo of a user message) — no consumer yet (Task 3). Never a turn signal.
-        | SessionEvent::MessageLifecycle { .. } => (state.clone(), Vec::new()),
+        | SessionEvent::MessageLifecycle { .. }
+        // REQ-009: a next-message hint from claude's `--prompt-suggestions`.
+        // Presentation-only, dispatched outside the turn (after the terminal), so
+        // it must be a pure no-op here — matching on it would invent a turn signal.
+        | SessionEvent::ReplySuggestion { .. } => (state.clone(), Vec::new()),
 
         // ⭐ SubagentUpdate: the ONE §6b b1 reducer READ. Upsert into
         // Running.subagents by `ref` (last-write-wins). This is the SOLE

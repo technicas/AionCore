@@ -822,6 +822,7 @@ impl StreamRelay {
             AgentStreamEvent::WorkflowProgress(_) => "WorkflowProgress",
             AgentStreamEvent::AcpDialectSignal(_) => "AcpDialectSignal",
             AgentStreamEvent::MessageLifecycle(_) => "MessageLifecycle",
+            AgentStreamEvent::ReplySuggestion(_) => "ReplySuggestion",
         }
     }
 
