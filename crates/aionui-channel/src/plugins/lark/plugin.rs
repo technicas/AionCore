@@ -841,6 +841,9 @@ fn extract_message_content(
             // Strip mention placeholders like @_user_1
             if let Some(ms) = mentions {
                 for m in ms {
+                    if m.key.is_empty() {
+                        continue;
+                    }
                     text = text.replace(&m.key, "").trim().to_string();
                 }
             }
@@ -1061,11 +1064,11 @@ mod tests {
         use super::super::types::{Mention, MentionId};
         let mentions = vec![Mention {
             key: "@_user_1".into(),
-            id: MentionId {
+            id: Some(MentionId {
                 open_id: "ou_bot".into(),
                 user_id: String::new(),
                 union_id: String::new(),
-            },
+            }),
             name: "Bot".into(),
         }];
         let (ct, text, _) = extract_message_content("text", r#"{"text":"@_user_1 Hello bot"}"#, Some(&mentions));

@@ -155,8 +155,14 @@ pub(crate) struct MessageBody {
 #[derive(Debug, Clone, Deserialize)]
 #[allow(dead_code)]
 pub(crate) struct Mention {
+    /// Nullable: a malformed/partial mention must not sink the whole message.
+    #[serde(default, deserialize_with = "deserialize_nullable_string")]
     pub key: String,
-    pub id: MentionId,
+    /// Feishu sometimes sends `"id": null` (#907); an absent id must not make
+    /// the entire `MessageEvent` unparseable and drop the message.
+    #[serde(default)]
+    pub id: Option<MentionId>,
+    #[serde(default, deserialize_with = "deserialize_nullable_string")]
     pub name: String,
 }
 
@@ -569,6 +575,36 @@ mod tests {
         assert_eq!(mentions.len(), 1);
         assert_eq!(mentions[0].key, "@_user_1");
         assert_eq!(mentions[0].name, "MyBot");
+        assert_eq!(mentions[0].id.as_ref().unwrap().open_id, "ou_bot");
+    }
+
+    // #907: one partial mention with `"id": null` used to fail the whole
+    // MessageEvent deserialisation, silently dropping the user's message.
+    #[test]
+    fn message_event_with_null_mention_fields_parses() {
+        let raw = json!({
+            "sender": {
+                "sender_id": { "open_id": "ou_user3", "user_id": "", "union_id": "" },
+                "sender_type": "user",
+                "tenant_key": "tk_1"
+            },
+            "message": {
+                "message_id": "om_msg3",
+                "chat_id": "oc_chat3",
+                "chat_type": "group",
+                "message_type": "text",
+                "content": "{\"text\":\"Hello\"}",
+                "mentions": [
+                    { "key": null, "id": null, "name": null }
+                ]
+            }
+        });
+        let evt: MessageEvent = serde_json::from_value(raw).expect("a null mention must not sink the message");
+        let mentions = evt.message.mentions.unwrap();
+        assert_eq!(mentions.len(), 1);
+        assert_eq!(mentions[0].key, "");
+        assert_eq!(mentions[0].name, "");
+        assert!(mentions[0].id.is_none());
     }
 
     // -- TextContent / ImageContent / FileContent ---------------------------
