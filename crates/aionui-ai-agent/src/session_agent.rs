@@ -139,7 +139,7 @@ struct SessionRuntime {
     /// A `/compact` dispatch is outstanding: the next terminal clears it. Stops
     /// a second compaction from stacking onto the first.
     compact_in_flight: std::sync::atomic::AtomicBool,
-    /// A compaction already ran for this task — the 85% force path fires once
+    /// A compaction already ran for this task — the force path fires once
     /// (the system prompt alone keeps occupancy high right after compaction).
     has_compacted: std::sync::atomic::AtomicBool,
     /// Pump → worker signal: "the turn ended and asked to compact".
@@ -3512,6 +3512,11 @@ fn spawn_event_pump(
                         ..
                     } = &env.event
                         && !saw_visible_output
+                        // REQ-021: a `/compact` turn legitimately produces no
+                        // assistant text (it settles via `compact_boundary`). Its
+                        // empty-turn Tip would surface as a spurious "the model had
+                        // nothing to say" bubble in the user's conversation.
+                        && !runtime.compact_in_flight.load(Ordering::SeqCst)
                     {
                         pending_empty_turn_tip = empty_turn_tip(outcome);
                     }
@@ -7207,7 +7212,7 @@ mod pump_tests {
         );
     }
 
-    // REQ-021: terminal-time decision — no usage/marker schedules nothing, 85%
+    // REQ-021: terminal-time decision — no usage/marker schedules nothing, 75%
     // forces once, and a terminal arriving while a compaction is outstanding
     // settles it instead of scheduling a second one.
     #[tokio::test]
@@ -7231,11 +7236,11 @@ mod pump_tests {
             "no usage + no marker must schedule nothing"
         );
 
-        *task.runtime.last_usage.lock().unwrap() = Some((85, 100));
+        *task.runtime.last_usage.lock().unwrap() = Some((75, 100));
         task.runtime.compact_on_terminal(false, "c");
         assert!(
             task.runtime.has_compacted.load(Ordering::SeqCst),
-            "85% must force a compaction"
+            "75% must force a compaction"
         );
 
         // An outstanding compaction absorbs the next terminal and clears the

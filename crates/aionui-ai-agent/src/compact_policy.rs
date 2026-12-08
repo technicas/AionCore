@@ -10,18 +10,20 @@
 //! post-terminal dispatch), which keeps every rule here unit-testable.
 
 /// Usage (%) at or above which every outbound turn carries the compaction hint.
-pub const COMPACT_HINT_THRESHOLD_PCT: u8 = 60;
+pub const COMPACT_PROMPT_PERCENT: u8 = 60;
 
 /// Usage (%) at or above which compaction is forced without waiting for the
 /// model's marker. Backstop only: it costs a possibly-premature compaction.
-pub const COMPACT_FORCE_THRESHOLD_PCT: u8 = 85;
+/// Usage (%) at or above which compaction is forced without waiting for the
+/// model's marker. Backstop only: it costs a possibly-premature compaction.
+pub const COMPACT_FORCE_PERCENT: u8 = 75;
 
 /// The exact token the model is asked to emit. Stripped before it can reach the
 /// user, so it is a private contract between the hint and this filter.
 pub const COMPACT_MARKER: &str = "[COMPACT_NOW]";
 
 /// Compile-time sanity: the soft threshold must stay below the hard one.
-const _: () = assert!(COMPACT_HINT_THRESHOLD_PCT < COMPACT_FORCE_THRESHOLD_PCT);
+const _: () = assert!(COMPACT_PROMPT_PERCENT < COMPACT_FORCE_PERCENT);
 
 /// Model-facing hint for a turn sent at `percent` occupancy.
 pub fn compact_hint_text(percent: u8) -> String {
@@ -44,7 +46,7 @@ pub fn usage_percent(used: u64, window: u64) -> Option<u8> {
 
 /// Whether the soft hint belongs on the next outbound turn.
 pub fn should_hint(percent: Option<u8>) -> bool {
-    percent.is_some_and(|p| p >= COMPACT_HINT_THRESHOLD_PCT)
+    percent.is_some_and(|p| p >= COMPACT_PROMPT_PERCENT)
 }
 
 /// Whether compaction must be forced regardless of the model's cooperation.
@@ -54,7 +56,7 @@ pub fn should_hint(percent: Option<u8>) -> bool {
 /// threshold (the system prompt alone is ~25k), and re-forcing every turn would
 /// loop.
 pub fn should_force(percent: Option<u8>, already_compacted: bool) -> bool {
-    !already_compacted && percent.is_some_and(|p| p >= COMPACT_FORCE_THRESHOLD_PCT)
+    !already_compacted && percent.is_some_and(|p| p >= COMPACT_FORCE_PERCENT)
 }
 
 /// Streaming filter that removes [`COMPACT_MARKER`] from model output and
@@ -127,13 +129,13 @@ mod tests {
         assert!(!should_hint(None));
         assert!(!should_hint(Some(59)));
         assert!(should_hint(Some(60)));
-        assert!(should_hint(Some(84)));
+        assert!(should_hint(Some(74)));
     }
 
     #[test]
     fn force_is_the_backstop_and_runs_once() {
-        assert!(!should_force(Some(84), false));
-        assert!(should_force(Some(85), false));
+        assert!(!should_force(Some(74), false));
+        assert!(should_force(Some(75), false));
         assert!(
             !should_force(Some(95), true),
             "a second compaction must not be forced by the same threshold"
