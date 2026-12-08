@@ -2076,19 +2076,6 @@ pub async fn build_session_instance(
         tracing::info!(conv_id = %conversation_id, "claude: prompt suggestions enabled");
     }
 
-    // REQ-009: ask claude for its native prompt suggestion (`prompt_suggestion`
-    // frame after each turn). Gated on `--help` advertising the flag: an older
-    // build rejects it at argument-parse time, which would kill the spawn. When
-    // unsupported the session simply has no suggestions — no other behaviour
-    // changes.
-    if backend_label == "claude"
-        && let Some(program) = session_config.cli_program.clone()
-        && crate::claude_flags::supports_prompt_suggestions(&program).await
-    {
-        session_config.extra_args.push("--prompt-suggestions".to_string());
-        tracing::info!(conv_id = %conversation_id, "claude: enabling prompt suggestions");
-    }
-
     // Spawn env (legacy spawn-surface parity, claude AND codex).
     session_config.spawn_env = assemble_spawn_env(&metadata.env, runtime_env);
     if !session_config.spawn_env.is_empty() {
