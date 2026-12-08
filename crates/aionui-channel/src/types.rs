@@ -176,6 +176,10 @@ pub struct PluginCredentials {
     pub encrypt_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verification_token: Option<String>,
+    /// Lark Open Platform domain: `"feishu"` (default) or `"lark"`
+    /// (international). Absent means Feishu.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
 
     // DingTalk
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -211,6 +215,7 @@ impl PluginCredentials {
             && self.app_secret.is_none()
             && self.encrypt_key.is_none()
             && self.verification_token.is_none()
+            && self.domain.is_none()
             && self.client_id.is_none()
             && self.client_secret.is_none()
             && self.account_id.is_none()
@@ -607,6 +612,7 @@ mod tests {
             app_secret: None,
             encrypt_key: None,
             verification_token: None,
+            domain: None,
             client_id: None,
             client_secret: None,
             account_id: None,
@@ -628,6 +634,7 @@ mod tests {
             app_secret: Some("secret".into()),
             encrypt_key: Some("ek".into()),
             verification_token: Some("vt".into()),
+            domain: None,
             client_id: None,
             client_secret: None,
             account_id: None,
@@ -1034,6 +1041,7 @@ mod tests {
                 app_secret: None,
                 encrypt_key: None,
                 verification_token: None,
+                domain: None,
                 client_id: None,
                 client_secret: None,
                 account_id: None,
