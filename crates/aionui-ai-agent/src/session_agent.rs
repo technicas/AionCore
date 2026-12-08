@@ -161,12 +161,23 @@ impl SessionRuntime {
     }
 
     /// Latch the latest `(total_tokens, context_window)` report (REQ-021).
+    ///
+    /// A reading BELOW the force threshold proves the context actually shrank
+    /// (a compaction took effect — measured 84% → 8.8%), so the force latch is
+    /// re-armed for the next time usage climbs. A reading still at/above the
+    /// threshold keeps the latch, preserving the "don't compact every turn"
+    /// intent when compaction failed to help.
     fn record_usage(&self, total_tokens: u64, context_window: u64) {
         if total_tokens == 0 || context_window == 0 {
             return;
         }
         if let Ok(mut slot) = self.last_usage.lock() {
             *slot = Some((total_tokens, context_window));
+        }
+        if crate::compact_policy::usage_percent(total_tokens, context_window)
+            .is_some_and(|pct| pct < crate::compact_policy::COMPACT_FORCE_PERCENT)
+        {
+            self.has_compacted.store(false, Ordering::SeqCst);
         }
     }
 
@@ -692,6 +703,40 @@ impl SessionAgentTask {
     /// the path also remains in the original text because partition already ran,
     /// which the adapters tolerate (they resolve links independently of the
     /// text). Shared by `send_message` and `deliver_midturn`.
+    /// Seed `last_usage` from the persisted `context_usage` snapshot when this
+    /// task has no live reading yet (REQ-021 defect 3).
+    ///
+    /// The row carries `{used, size}` exactly as `persist_context_usage` wrote it
+    /// (`session_config.runtime.context_usage`). Best-effort: no repo, no row,
+    /// or a malformed snapshot simply leaves the reading absent, exactly as
+    /// before — the first live `UsageDelta` still latches it later.
+    async fn seed_usage_from_persisted(&self) {
+        if self
+            .runtime
+            .last_usage
+            .lock()
+            .map(|slot| slot.is_some())
+            .unwrap_or(true)
+        {
+            return;
+        }
+        let Ok(Some(usage)) = self.get_usage().await else {
+            return;
+        };
+        let (Some(used), Some(size)) = (
+            usage.get("used").and_then(serde_json::Value::as_u64),
+            usage.get("size").and_then(serde_json::Value::as_u64),
+        ) else {
+            return;
+        };
+        self.runtime.record_usage(used, size);
+        tracing::info!(
+            conversation_id = %self.conversation_id,
+            percent = ?self.runtime.last_usage_percent(),
+            "compact: seeded context usage from persisted runtime state"
+        );
+    }
+
     async fn build_prompt_blocks(&self, data: &SendMessageData) -> Vec<ContentBlock> {
         let partition = crate::media::partition_media(&data.content, &data.files, self.prompt_media_caps());
         let link_media_paths = self.backend.capabilities().prompt_blocks.resource;
@@ -1515,6 +1560,11 @@ impl IAgentTask for SessionAgentTask {
 
     async fn send_message(&self, data: SendMessageData) -> Result<(), AgentSendError> {
         self.runtime.touch();
+        // REQ-021 fix: a freshly built task (process restart / idle reclaim) has
+        // no live usage reading until this turn's terminal, so the hint would be
+        // missing from the FIRST message of every session. Seed from the
+        // persisted runtime snapshot instead.
+        self.seed_usage_from_persisted().await;
         let content = self.build_prompt_blocks(&data).await;
         // DEV (`--dump-prompts`): borrow the final blocks BEFORE they move into
         // Command::Send. No-op / best-effort — never affects the dispatch.
@@ -7253,6 +7303,120 @@ mod pump_tests {
         );
     }
 
+    // REQ-021 fix: the force latch must re-arm once the context actually
+    // shrinks (measured 84% -> 8.8% after a real compaction). Without this the
+    // 75% backstop could never fire a second time.
+    #[tokio::test]
+    async fn force_latch_rearms_after_context_shrinks() {
+        let backend = Arc::new(RecordingBackend {
+            commands: std::sync::Mutex::new(Vec::new()),
+            blocks: aionui_session::BlockSet::default(),
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-compact-3".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend as Arc<dyn SessionBackend>,
+            None,
+        );
+
+        task.runtime.record_usage(80_000, 100_000);
+        task.runtime.compact_on_terminal(false, "c");
+        assert!(task.runtime.has_compacted.load(Ordering::SeqCst), "80% must force once");
+
+        // The compaction landed: a much smaller reading re-arms the latch.
+        task.runtime.record_usage(10_000, 100_000);
+        assert!(
+            !task.runtime.has_compacted.load(Ordering::SeqCst),
+            "a below-threshold reading must reset the latch"
+        );
+
+        // Climbing back to the threshold forces again.
+        task.runtime.record_usage(75_000, 100_000);
+        task.runtime.compact_on_terminal(false, "c");
+        assert!(
+            task.runtime.has_compacted.load(Ordering::SeqCst),
+            "a second climb to 75% must force again"
+        );
+    }
+
+    // REQ-021 fix: a freshly built task has no live usage reading, so the first
+    // turn after a restart must seed it from the persisted runtime snapshot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn first_turn_after_restart_seeds_usage_from_persisted_snapshot() {
+        let db = aionui_db::init_database_memory().await.unwrap();
+        let pool = db.pool();
+        let now = aionui_common::now_ms();
+        sqlx::query(
+            "INSERT INTO conversations (id, user_id, name, type, extra, status, created_at, updated_at) \
+             VALUES ('conv-seed', 'system_default_user', 'seeded', 'acp', '{}', 'pending', ?, ?)",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO acp_session (conversation_id, agent_source, agent_id, session_config) \
+             VALUES ('conv-seed', 'builtin', 'claude', ?)",
+        )
+        .bind(r#"{"runtime":{"context_usage":{"used":80000,"size":100000}}}"#)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        let repo: Arc<dyn aionui_db::IAcpSessionRepository> =
+            Arc::new(aionui_db::SqliteAcpSessionRepository::new(pool.clone()));
+        let backend = Arc::new(RecordingBackend {
+            commands: std::sync::Mutex::new(Vec::new()),
+            blocks: aionui_session::BlockSet {
+                text: true,
+                image: false,
+                audio: false,
+                resource: false,
+                ..Default::default()
+            },
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-seed".into(),
+            "system_default_user".into(),
+            "/w".into(),
+            backend.clone() as Arc<dyn SessionBackend>,
+            Some(repo),
+        );
+
+        crate::agent_task::IAgentTask::send_message(
+            task.as_ref(),
+            SendMessageData {
+                content: "first message after restart".into(),
+                msg_id: "m-seed".into(),
+                turn_id: None,
+                files: Vec::new(),
+                inject_skills: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let commands = backend.commands.lock().unwrap();
+        let Some(Command::Send { content, .. }) = commands.first() else {
+            panic!("expected a Send");
+        };
+        let texts: Vec<&str> = content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|t| t.contains("[AionCore]") && t.contains("80%")),
+            "the persisted 80% snapshot must drive the first turn's hint: {texts:?}"
+        );
+    }
+
     // Image-capable backend: an image attachment leaves the [[AION_FILES]]
     // text and rides as a native Image block PAIRED with a link to the same
     // file; non-media files keep the path-text + resource-link form.
@@ -8209,11 +8373,11 @@ mod pump_tests {
             env(SessionEvent::TurnStarted { epoch: 1 }),
             env(SessionEvent::MessageDelta {
                 item_id: "m1".into(),
-                text: "done [COMP".into(),
+                text: "done\n[COMP".into(),
             }),
             env(SessionEvent::MessageDelta {
                 item_id: "m1".into(),
-                text: "ACT_NOW] ok".into(),
+                text: "ACT_NOW]\n ok".into(),
             }),
             env(SessionEvent::TurnResult {
                 is_error: false,
@@ -8234,7 +8398,7 @@ mod pump_tests {
             .collect();
         assert!(!text.contains("[COMPACT_NOW]"), "marker leaked to the user: {text:?}");
         assert!(!text.contains("[COMP"), "split marker prefix leaked: {text:?}");
-        assert!(text.contains("done "), "ordinary text must survive: {text:?}");
+        assert!(text.contains("done\n"), "ordinary text must survive: {text:?}");
         assert!(text.contains(" ok"), "ordinary text must survive: {text:?}");
     }
 
