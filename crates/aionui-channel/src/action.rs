@@ -7,7 +7,7 @@ use crate::error::ChannelError;
 use crate::pairing::PairingService;
 use crate::session::SessionManager;
 use crate::types::{
-    ActionBehavior, ActionButton, ActionCategory, ActionResponse, UnifiedAction, UnifiedIncomingMessage,
+    ActionBehavior, ActionButton, ActionCategory, ActionResponse, PluginType, UnifiedAction, UnifiedIncomingMessage,
 };
 
 /// Result of processing an incoming message.
@@ -28,6 +28,10 @@ pub enum MessageResult {
     /// Message was a text but user already has an active agent stream
     /// (no duplicate dispatch needed).
     AlreadyProcessing,
+    /// Message was ignored — e.g. it predates the user's authorization
+    /// (a pairing-trigger message redelivered by the platform). No dispatch,
+    /// no reply.
+    Ignored,
 }
 
 /// Processes incoming IM messages: authorization → action routing → AI dispatch.
@@ -79,14 +83,13 @@ impl ActionExecutor {
             .or(self.owner_user_id.as_deref())
             .ok_or_else(|| ChannelError::InvalidConfig("channel owner user is required".to_owned()))?;
 
-        // 1. Authorization check — resolve platform user → internal user ID
-        let internal_user_id = self
+        // 1. Authorization check — resolve platform user → (internal ID, authorized_at)
+        let (internal_user_id, authorized_at) = match self
             .pairing
-            .get_internal_user_id(owner_user_id, user_id, &platform_type)
-            .await?;
-
-        let internal_user_id = match internal_user_id {
-            Some(id) => id,
+            .get_authorized_user(owner_user_id, user_id, &platform_type)
+            .await?
+        {
+            Some(pair) => pair,
             None => {
                 let response = self
                     .handle_unauthorized(owner_user_id, user_id, &platform_type, &msg.user.display_name)
@@ -101,7 +104,25 @@ impl ActionExecutor {
             return Ok(MessageResult::Action(response));
         }
 
-        // 3. Text message → session resolution → AI dispatch
+        // 3. Drop messages that predate authorization. The message that triggers
+        // pairing is only used to hand out a pairing code; if the platform later
+        // redelivers it (or it arrives late), it must not be replayed as a chat
+        // message. Platforms that report no reliable creation time are skipped.
+        if let Some(msg_ms) = message_timestamp_ms(msg.platform, msg.timestamp)
+            && msg_ms < authorized_at
+        {
+            info!(
+                platform = %msg.platform,
+                message_id = %msg.id,
+                chat_id = %chat_id,
+                msg_timestamp_ms = msg_ms,
+                authorized_at,
+                "ignoring message sent before authorization"
+            );
+            return Ok(MessageResult::Ignored);
+        }
+
+        // 4. Text message → session resolution → AI dispatch
         let agent_config = self.settings.get_agent_config(owner_user_id, msg.platform).await?;
         let session = self
             .session_mgr
@@ -536,6 +557,28 @@ fn build_unknown_action_response(action: &str) -> ActionResponse {
     }
 }
 
+/// Message creation time in milliseconds, or `None` when this platform's
+/// `timestamp` is not a reliable message-creation time — callers must then
+/// skip the pre-authorization drop rather than guess.
+///
+/// Units verified in the plugins:
+/// - seconds: Lark (`create_time` ms → `/1000`), Telegram (`date`),
+///   DingTalk (`create_at` ms → `/1000`)
+/// - milliseconds: Discord (snowflake), Slack (`ts` * 1000)
+/// - WeChat: fills the receive time, not the message time → `None`
+fn message_timestamp_ms(platform: PluginType, timestamp: i64) -> Option<i64> {
+    if timestamp <= 0 {
+        return None;
+    }
+    match platform {
+        PluginType::Lark | PluginType::Telegram | PluginType::Dingtalk => Some(timestamp.saturating_mul(1000)),
+        PluginType::Discord | PluginType::Slack => Some(timestamp),
+        // A redelivered old message gets a fresh receive-time stamp here, so
+        // comparing it against authorized_at would never drop anything.
+        PluginType::Weixin => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -917,6 +960,77 @@ mod tests {
             }
             _ => panic!("Expected Dispatched result for authorized user"),
         }
+    }
+
+    // #603: the message that triggered pairing can be redelivered after the
+    // user approves; it must not be replayed as a chat message.
+    #[tokio::test]
+    async fn message_from_before_authorization_is_ignored() {
+        let (executor, repo) = setup();
+        repo.add_authorized_user("tg_42", "telegram");
+
+        let mut msg = make_text_message("tg_42", "chat_1", "hi", PluginType::Telegram);
+        msg.timestamp = now_ms() / 1000 - 60; // Telegram reports unix seconds
+
+        let result = executor.handle_incoming_message(&msg).await.unwrap();
+        assert!(
+            matches!(result, MessageResult::Ignored),
+            "a pre-authorization message must not be replayed"
+        );
+    }
+
+    #[tokio::test]
+    async fn millisecond_channel_pre_authorization_message_is_ignored() {
+        let (executor, repo) = setup();
+        repo.add_authorized_user("sl_42", "slack");
+
+        let mut msg = make_text_message("sl_42", "chat_1", "hi", PluginType::Slack);
+        msg.timestamp = now_ms() - 60_000; // Slack reports milliseconds
+
+        let result = executor.handle_incoming_message(&msg).await.unwrap();
+        assert!(matches!(result, MessageResult::Ignored));
+    }
+
+    #[tokio::test]
+    async fn zero_timestamp_is_not_dropped() {
+        let (executor, repo) = setup();
+        repo.add_authorized_user("tg_42", "telegram");
+
+        let mut msg = make_text_message("tg_42", "chat_1", "hi", PluginType::Telegram);
+        msg.timestamp = 0; // unknown time: never treat as pre-authorization
+
+        let result = executor.handle_incoming_message(&msg).await.unwrap();
+        assert!(matches!(result, MessageResult::Dispatched { .. }));
+    }
+
+    #[test]
+    fn timestamp_units_are_normalised_per_platform() {
+        // seconds-based platforms are converted to ms
+        assert_eq!(
+            message_timestamp_ms(PluginType::Telegram, 1_700_000_000),
+            Some(1_700_000_000_000)
+        );
+        assert_eq!(
+            message_timestamp_ms(PluginType::Lark, 1_700_000_000),
+            Some(1_700_000_000_000)
+        );
+        assert_eq!(
+            message_timestamp_ms(PluginType::Dingtalk, 1_700_000_000),
+            Some(1_700_000_000_000)
+        );
+        // ms-based platforms pass through
+        assert_eq!(
+            message_timestamp_ms(PluginType::Slack, 1_700_000_000_000),
+            Some(1_700_000_000_000)
+        );
+        assert_eq!(
+            message_timestamp_ms(PluginType::Discord, 1_700_000_000_000),
+            Some(1_700_000_000_000)
+        );
+        // weixin stamps receive time; zero/unknown is never compared
+        assert_eq!(message_timestamp_ms(PluginType::Weixin, 1_700_000_000), None);
+        assert_eq!(message_timestamp_ms(PluginType::Telegram, 0), None);
+        assert_eq!(message_timestamp_ms(PluginType::Telegram, -5), None);
     }
 
     // ── Platform action tests ──────────────────────────────────────────
