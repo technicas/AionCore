@@ -260,7 +260,10 @@ impl ChannelMessageService {
             | AgentStreamEvent::AcpDialectSignal(_)
             // Internal-only correlation frame for mid-turn interjection; never
             // user-facing (consumed by the conversation layer's watcher).
-            | AgentStreamEvent::MessageLifecycle(_) => None,
+            | AgentStreamEvent::MessageLifecycle(_)
+            // REQ-009 next-prompt hint: a composer affordance in the desktop UI;
+            // IM platforms have no input box to hint at.
+            | AgentStreamEvent::ReplySuggestion(_) => None,
         }
     }
 
