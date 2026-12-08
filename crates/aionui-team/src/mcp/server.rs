@@ -996,6 +996,23 @@ fn task_json(task: &TeamTask) -> Value {
     })
 }
 
+/// One `team_task_list` item.
+///
+/// Goes through `TeamTask`'s own serde so the `skip_serializing_if` on
+/// `description`/`owner` applies: a hand-written `json!` turns a `None` into a
+/// JSON `null`, which breaks callers that parse those fields as strings
+/// (#390). Keys the task list never exposed are dropped afterwards.
+fn task_list_item(task: &TeamTask) -> Result<Value, ToolCallError> {
+    let mut value =
+        serde_json::to_value(task).map_err(|e| ToolCallError::from_message(format!("Serialization error: {e}")))?;
+    if let Some(object) = value.as_object_mut() {
+        for key in ["team_id", "metadata", "created_at", "updated_at"] {
+            object.remove(key);
+        }
+    }
+    Ok(value)
+}
+
 const MAX_TASK_LIST_LIMIT: usize = 200;
 
 #[derive(Debug)]
@@ -1282,7 +1299,8 @@ async fn exec_task_list(args: &Value, scheduler: &TeammateManager) -> Result<Str
         .list_tasks()
         .await
         .map_err(|e| ToolCallError::from_message(e.to_string()))?;
-    let mut output: Vec<Value> = tasks
+    let mut output: Vec<Value> = Vec::new();
+    for task in tasks
         .iter()
         .filter(|task| match filters.owner.as_deref() {
             Some(owner) => task.owner.as_deref() == Some(owner),
@@ -1293,18 +1311,9 @@ async fn exec_task_list(args: &Value, scheduler: &TeammateManager) -> Result<Str
             None if !filters.include_deleted => task.status != TaskStatus::Deleted,
             None => true,
         })
-        .map(|t| {
-            json!({
-                "id": t.id,
-                "subject": t.subject,
-                "description": t.description,
-                "status": t.status,
-                "owner": t.owner,
-                "blocked_by": t.blocked_by,
-                "blocks": t.blocks,
-            })
-        })
-        .collect();
+    {
+        output.push(task_list_item(task)?);
+    }
     if let Some(limit) = filters.limit {
         output.truncate(limit);
     }
@@ -1942,6 +1951,46 @@ mod tests {
             started_at.elapsed() >= std::time::Duration::from_millis(100),
             "the wait must be bounded but actually wait"
         );
+    }
+
+    fn sample_task(owner: Option<&str>, description: Option<&str>) -> TeamTask {
+        TeamTask {
+            id: "tk1".into(),
+            team_id: "team-1".into(),
+            subject: "Ship it".into(),
+            description: description.map(str::to_owned),
+            status: TaskStatus::Pending,
+            owner: owner.map(str::to_owned),
+            blocked_by: vec![],
+            blocks: vec![],
+            metadata: None,
+            created_at: 1,
+            updated_at: 2,
+        }
+    }
+
+    // #390: a bare `json!` rendered `None` as `null`, which callers parsing
+    // these fields as strings choke on.
+    #[test]
+    fn task_list_item_omits_none_fields_instead_of_null() {
+        let item = task_list_item(&sample_task(None, None)).unwrap();
+        assert!(item.get("description").is_none(), "description must be omitted: {item}");
+        assert!(item.get("owner").is_none(), "owner must be omitted: {item}");
+        for key in ["team_id", "metadata", "created_at", "updated_at"] {
+            assert!(item.get(key).is_none(), "{key} is not part of the list shape");
+        }
+        assert_eq!(item["id"], "tk1");
+        assert_eq!(item["status"], "pending");
+        let rendered = serde_json::to_string(&vec![item]).unwrap();
+        assert!(!rendered.contains("null"), "no null may reach the caller: {rendered}");
+    }
+
+    #[test]
+    fn task_list_item_keeps_populated_fields_as_strings() {
+        let item = task_list_item(&sample_task(Some("worker-1"), Some("desc"))).unwrap();
+        assert_eq!(item["owner"], "worker-1");
+        assert_eq!(item["description"], "desc");
+        assert_eq!(item["id"], "tk1");
     }
 
     #[test]
