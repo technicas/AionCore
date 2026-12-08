@@ -196,6 +196,19 @@ impl AionrsAgentManager {
 
         let mut config = resolve_aionui_config(&cli_args)?;
 
+        // Size the engine's compaction thresholds to the provider row's
+        // context window (AionUi #1090); without one the defaults stand.
+        if let Some(window) =
+            super::compact_window::apply_context_window(&mut config.compact, config_extra.context_limit)
+        {
+            info!(
+                conversation_id = %conversation_id,
+                provider = %config_extra.provider,
+                window_tokens = window,
+                "sized compaction thresholds to the provider context window"
+            );
+        }
+
         // Backend-specific overrides
         config.bedrock = config_extra.bedrock_config;
         config.session.enabled = true;

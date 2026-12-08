@@ -151,6 +151,9 @@ pub struct AionrsResolvedConfig {
     pub max_tool_call_failure_turns: Option<usize>,
     /// Provider-specific compat overrides.
     pub compat_overrides: AionrsCompatOverrides,
+    /// Provider-configured context window in tokens (`> 0` when set). Used to
+    /// size the engine's compaction thresholds; `None` keeps aionrs defaults.
+    pub context_limit: Option<i64>,
     /// Directory for aionrs session persistence files.
     pub session_directory: PathBuf,
     /// Session mode (default, auto_edit, yolo).

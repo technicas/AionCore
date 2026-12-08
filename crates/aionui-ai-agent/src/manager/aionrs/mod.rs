@@ -1,3 +1,4 @@
+mod compact_window;
 mod content;
 mod error;
 
