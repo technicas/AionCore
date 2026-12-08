@@ -633,7 +633,13 @@ async fn handle_message_event(event_data: serde_json::Value, message_tx: &mpsc::
     let evt: MessageEvent = match serde_json::from_value(event_data.clone()) {
         Ok(e) => e,
         Err(e) => {
-            warn!(error = %e, raw = %event_data, "Failed to parse Lark message event");
+            // Never log the raw event: it carries the user's message text,
+            // sender and chat ids.
+            warn!(
+                error = %e,
+                payload_bytes = event_data.to_string().len(),
+                "Failed to parse Lark message event"
+            );
             return;
         }
     };

@@ -653,7 +653,13 @@ async fn handle_bot_message(data_str: &str, message_tx: &mpsc::Sender<UnifiedInc
     let cb: BotMessageCallback = match serde_json::from_str(data_str) {
         Ok(c) => c,
         Err(e) => {
-            warn!(error = %e, raw = %&data_str[..data_str.len().min(200)], "Failed to parse DingTalk bot message");
+            // Never log the raw callback: it carries the user's message text.
+            // (Byte slicing it for the log could also panic mid-UTF-8.)
+            warn!(
+                error = %e,
+                payload_bytes = data_str.len(),
+                "Failed to parse DingTalk bot message"
+            );
             return;
         }
     };
