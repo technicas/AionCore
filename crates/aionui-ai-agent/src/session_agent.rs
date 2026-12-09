@@ -144,6 +144,36 @@ struct SessionRuntime {
     has_compacted: std::sync::atomic::AtomicBool,
     /// Pump → worker signal: "the turn ended and asked to compact".
     compact_tx: tokio::sync::mpsc::UnboundedSender<()>,
+    /// REQ-023 consultation settings (env-configured with defaults).
+    consult: crate::compact_policy::ConsultConfig,
+    /// Highest occupancy level already asked about. `0` = never asked. Written
+    /// just before the invisible turn is dispatched; the next question needs
+    /// `percent >= last + step`.
+    last_consult_percent: std::sync::atomic::AtomicU8,
+    /// An invisible consultation turn is in flight. The pump suppresses ALL its
+    /// frames (it must not render, persist, or flip status) and resolves it on
+    /// the turn's terminal instead of forwarding a Finish.
+    consult_in_flight: std::sync::atomic::AtomicBool,
+    /// A user message arrived while the current turn was running (mid-turn
+    /// steer). Cleared at each new turn and when a terminal is evaluated: a
+    /// consultation must not compete with a message the user is already
+    /// waiting on.
+    ///
+    /// This is the whole definition of "user queued messages" for REQ-023: the
+    /// conversation-side 409 retry queue lives above this layer and is not
+    /// observable here, so a message retrying client-side is NOT covered. A
+    /// consultation turn in that situation only delays such a message by one
+    /// short exchange — it is never lost.
+    user_input_during_turn: std::sync::atomic::AtomicBool,
+    /// Pump → worker signal: "start the invisible consultation turn at `percent`".
+    consult_tx: tokio::sync::mpsc::UnboundedSender<u8>,
+    /// Pump → worker signal: "the consultation turn needs to be cancelled"
+    /// (it attempted a tool call / asked for permission; nobody can answer, or
+    /// the hard evaluation timeout elapsed).
+    consult_abort_tx: tokio::sync::mpsc::UnboundedSender<()>,
+    /// Hard ceiling for one consultation turn, in seconds. A test seam over
+    /// `ConsultConfig::timeout_secs`; production keeps the configured default.
+    consult_timeout_secs: std::sync::atomic::AtomicU64,
 }
 
 /// Backend-reported current values, mirrored out of `capabilities()` so the
@@ -187,27 +217,22 @@ impl SessionRuntime {
         crate::compact_policy::usage_percent(used, window)
     }
 
-    /// Current `(used, window, percent)` reading, or `None` before the first
-    /// real report (or when the window is unknown).
-    fn last_usage_reading(&self) -> Option<(u64, u64, u8)> {
-        let (used, window) = (*self.last_usage.lock().ok()?)?;
-        let percent = crate::compact_policy::usage_percent(used, window)?;
-        Some((used, window, percent))
-    }
-
     /// After a turn's terminal: dispatch `/compact` when the model asked
     /// (`[COMPACT_NOW]`) or the hard threshold forces it. Never while a
     /// compaction is already outstanding.
-    fn compact_on_terminal(&self, model_requested: bool, conversation_id: &str) {
+    ///
+    /// Returns whether a compaction was scheduled, so the caller can withhold
+    /// the proactive consultation for this terminal (the two must not race).
+    fn compact_on_terminal(&self, model_requested: bool, conversation_id: &str) -> bool {
         let percent = self.last_usage_percent();
         // A terminal that lands while a compaction is outstanding IS that
         // compaction turn's terminal; clear the latch and schedule nothing.
         if self.compact_in_flight.swap(false, Ordering::SeqCst) {
-            return;
+            return false;
         }
         let forced = crate::compact_policy::should_force(percent, self.has_compacted.load(Ordering::SeqCst));
         if !model_requested && !forced {
-            return;
+            return false;
         }
         let reason = if model_requested {
             "model_marker"
@@ -222,8 +247,79 @@ impl SessionRuntime {
         );
         if self.compact_tx.send(()).is_ok() {
             self.has_compacted.store(true, Ordering::SeqCst);
+            true
+        } else {
+            false
         }
     }
+
+    /// After a normal turn's terminal: start an invisible consultation turn when
+    /// the REQ-023 conditions hold. Called only when no compaction was scheduled
+    /// for this terminal.
+    ///
+    /// "User queued messages" is represented by `user_input_during_turn`: a
+    /// mid-turn steer that arrived while this turn was running. The
+    /// conversation-side 409 retry queue is not visible to this layer (see
+    /// `deliver_midturn`), so a message still waiting client-side cannot be
+    /// observed here; the consultation turn would simply delay it by one short
+    /// exchange.
+    fn maybe_consult_on_terminal(&self, conversation_id: &str) {
+        let user_queued = self.user_input_during_turn.swap(false, Ordering::SeqCst);
+        let busy = self.consult_in_flight.load(Ordering::SeqCst) || self.compact_in_flight.load(Ordering::SeqCst);
+        let percent = self.last_usage_percent();
+        let last_asked = self.last_consult_percent.load(Ordering::SeqCst);
+        let last_asked = (last_asked > 0).then_some(last_asked);
+        if !self.consult.should_consult(percent, last_asked, user_queued, busy) {
+            return;
+        }
+        let Some(percent) = percent else {
+            return;
+        };
+        tracing::info!(
+            conversation_id,
+            percent,
+            last_asked = ?last_asked,
+            "compact consult: scheduling invisible consultation turn"
+        );
+        let _ = self.consult_tx.send(percent);
+    }
+    /// Resolve the invisible consultation turn when its terminal arrives.
+    ///
+    /// `requested` is the marker filter's verdict (the model emitted a standalone
+    /// `[COMPACT_NOW]`); `reply`/`is_error` describe the terminal text so a
+    /// standalone `NO_COMPACT` can be recognised. An unclear or missing answer
+    /// is treated exactly like `NO_COMPACT` — the level was already recorded at
+    /// dispatch time, so the model is not asked again until occupancy grows by
+    /// the configured step.
+    fn resolve_consult_on_terminal(&self, requested: bool, reply: &str, is_error: bool, conversation_id: &str) {
+        self.consult_in_flight.store(false, Ordering::SeqCst);
+        let percent = self.last_usage_percent();
+        if requested {
+            tracing::info!(
+                conversation_id,
+                percent = ?percent,
+                result = "compact_now",
+                "compact consult: model approved compaction"
+            );
+            self.compact_on_terminal(true, conversation_id);
+        } else if crate::compact_policy::answers_no_compact(reply) {
+            tracing::info!(
+                conversation_id,
+                percent = ?percent,
+                result = "no_compact",
+                "compact consult: model declined; will re-ask after the next growth step"
+            );
+        } else {
+            tracing::warn!(
+                conversation_id,
+                percent = ?percent,
+                is_error,
+                result = "no_answer",
+                "compact consult: no clear answer; treating as NO_COMPACT"
+            );
+        }
+    }
+
     fn set_live_background_tasks(&self, count: usize) {
         self.live_background_tasks.store(count, Ordering::Relaxed);
     }
@@ -595,6 +691,9 @@ impl SessionAgentTask {
     ) -> Arc<Self> {
         let (tx, _rx) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let (compact_tx, compact_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (consult_tx, consult_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (consult_abort_tx, consult_abort_rx) = tokio::sync::mpsc::unbounded_channel();
+        let consult_config = crate::compact_policy::ConsultConfig::from_env();
         let runtime = Arc::new(SessionRuntime {
             tx,
             last_activity_ms: AtomicI64::new(now_ms()),
@@ -610,6 +709,13 @@ impl SessionAgentTask {
             compact_in_flight: std::sync::atomic::AtomicBool::new(false),
             has_compacted: std::sync::atomic::AtomicBool::new(false),
             compact_tx,
+            consult: consult_config,
+            last_consult_percent: std::sync::atomic::AtomicU8::new(0),
+            consult_in_flight: std::sync::atomic::AtomicBool::new(false),
+            user_input_during_turn: std::sync::atomic::AtomicBool::new(false),
+            consult_tx,
+            consult_abort_tx,
+            consult_timeout_secs: std::sync::atomic::AtomicU64::new(consult_config.timeout_secs),
         });
         // Subscribe to the backend's event stream HERE (sync), then hand ONLY the
         // stream to the pump — never a backend Arc (see `spawn_event_pump` for why
@@ -679,6 +785,123 @@ impl SessionAgentTask {
                         );
                     }
                     drop(task);
+                }
+            });
+        }
+        // REQ-023 consultation worker: dispatches the invisible evaluation turn
+        // directly rather than through `send_message` — that path emits a Start
+        // frame and flips the status to Running, both of which must stay hidden
+        // from the user. It also owns the turn's hard deadline and the abort
+        // signal from the pump: a tool call / permission request inside a turn
+        // nobody can answer, or a model that never answers within the window,
+        // cancels the turn and resolves as "no clear answer" (NO_COMPACT).
+        {
+            let weak_task = Arc::downgrade(&task);
+            let mut consult_rx = consult_rx;
+            let mut abort_rx = consult_abort_rx;
+            tokio::spawn(async move {
+                let mut deadline: Option<tokio::time::Instant> = None;
+                loop {
+                    tokio::select! {
+                        request = consult_rx.recv() => {
+                            let Some(percent) = request else { break };
+                            let Some(task) = weak_task.upgrade() else { break };
+                            if task.runtime.consult_in_flight.swap(true, Ordering::SeqCst) {
+                                continue;
+                            }
+                            task.runtime.last_consult_percent.store(percent, Ordering::SeqCst);
+                            let timeout_secs = task
+                                .runtime
+                                .consult_timeout_secs
+                                .load(Ordering::SeqCst)
+                                .max(1);
+                            deadline = Some(
+                                tokio::time::Instant::now()
+                                    + std::time::Duration::from_secs(timeout_secs),
+                            );
+                            let cmd = Command::Send {
+                                content: vec![ContentBlock::Text(
+                                    crate::compact_policy::COMPACT_CONSULT_PROMPT.to_owned(),
+                                )],
+                                metadata: CommandMeta {
+                                    command_id: task.next_command_id(),
+                                    cwd: None,
+                                    extra_args: Vec::new(),
+                                    client_msg_id: Some(format!(
+                                        "compact-consult-{}",
+                                        aionui_common::now_ms()
+                                    )),
+                                },
+                            };
+                            match task.backend.dispatch(cmd).await {
+                                Ok(_) => tracing::info!(
+                                    conversation_id = %task.conversation_id,
+                                    percent,
+                                    timeout_secs,
+                                    "compact consult: invisible turn dispatched"
+                                ),
+                                Err(error) => {
+                                    deadline = None;
+                                    task.runtime.consult_in_flight.store(false, Ordering::SeqCst);
+                                    tracing::warn!(
+                                        conversation_id = %task.conversation_id,
+                                        percent,
+                                        error = %error,
+                                        "compact consult: dispatch failed"
+                                    );
+                                }
+                            }
+                            drop(task);
+                        }
+                        abort = abort_rx.recv() => {
+                            let Some(()) = abort else { break };
+                            let Some(task) = weak_task.upgrade() else { break };
+                            deadline = None;
+                            if !task.runtime.consult_in_flight.swap(false, Ordering::SeqCst) {
+                                continue;
+                            }
+                            tracing::warn!(
+                                conversation_id = %task.conversation_id,
+                                result = "aborted",
+                                "compact consult: cancelling invisible turn (tool use or permission attempted)"
+                            );
+                            let _ = task
+                                .backend
+                                .dispatch(Command::Cancel {
+                                    target: aionui_session::CancelTarget::Turn,
+                                })
+                                .await;
+                            drop(task);
+                        }
+                        _ = async {
+                            match deadline {
+                                Some(at) => tokio::time::sleep_until(at).await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {
+                            deadline = None;
+                            let Some(task) = weak_task.upgrade() else { break };
+                            if !task.runtime.consult_in_flight.swap(false, Ordering::SeqCst) {
+                                continue;
+                            }
+                            tracing::warn!(
+                                conversation_id = %task.conversation_id,
+                                timeout_secs = task
+                                    .runtime
+                                    .consult_timeout_secs
+                                    .load(Ordering::SeqCst),
+                                result = "timeout",
+                                "compact consult: evaluation timed out; treating as NO_COMPACT and releasing the turn"
+                            );
+                            let _ = task
+                                .backend
+                                .dispatch(Command::Cancel {
+                                    target: aionui_session::CancelTarget::Turn,
+                                })
+                                .await;
+                            drop(task);
+                        }
+                    }
                 }
             });
         }
@@ -805,21 +1028,10 @@ impl SessionAgentTask {
                 "session prompt carries native media content blocks"
             );
         }
-        // REQ-021 (degraded injection): the CLI exposes no per-turn system
-        // channel — `--append-system-prompt` is spawn-time only and respawning
-        // per turn would kill the session — so the hint rides as a TRAILING text
-        // block of this turn. It is not part of the persisted user message (the
-        // conversation layer saved the original request) and is never attached to
-        // a slash command (`/compact` itself included).
-        if !data.content.trim_start().starts_with('/')
-            && let Some((used, window, percent)) = self.runtime.last_usage_reading()
-            && crate::compact_policy::should_hint(Some(percent))
-        {
-            content.push(ContentBlock::Text(format!(
-                "[AionCore] {}",
-                crate::compact_policy::compact_hint_text(percent, used, window)
-            )));
-        }
+        // REQ-023: compaction is no longer hinted on the outbound turn — the
+        // model sees a trailing hint while it is mid-task and almost never acts
+        // on it. The software now asks in a dedicated invisible turn after the
+        // terminal (see `maybe_consult_on_terminal`).
         content
     }
 
@@ -835,8 +1047,11 @@ impl SessionAgentTask {
     /// boundary mid-stream).
     pub async fn deliver_midturn(&self, data: SendMessageData) -> Result<(), AgentSendError> {
         self.runtime.touch();
+        // A user message arrived while this turn is running: the REQ-023
+        // consultation must not compete with it once the turn ends.
+        self.runtime.user_input_during_turn.store(true, Ordering::SeqCst);
         // A restart can make mid-turn delivery the FIRST post-boot turn; without
-        // the persisted snapshot it would carry no compaction hint (REQ-021).
+        // the persisted snapshot it would start with no usage reading (REQ-021).
         self.seed_usage_from_persisted().await;
         let content = self.build_prompt_blocks(&data).await;
         self.dump_session_cli_final_input(&content, Some(data.msg_id.as_str()));
@@ -1571,6 +1786,9 @@ impl IAgentTask for SessionAgentTask {
 
     async fn send_message(&self, data: SendMessageData) -> Result<(), AgentSendError> {
         self.runtime.touch();
+        // A new turn starts with a clean per-turn interjection flag; only
+        // `deliver_midturn` (a steer into THIS turn) raises it again.
+        self.runtime.user_input_during_turn.store(false, Ordering::SeqCst);
         // REQ-021 fix: a freshly built task (process restart / idle reclaim) has
         // no live usage reading until this turn's terminal, so the hint would be
         // missing from the FIRST message of every session. Seed from the
@@ -3104,6 +3322,11 @@ fn spawn_event_pump(
             runtime.touch();
             tracing::debug!(conv_id = %conversation_id, event = session_event_name(&env.event), "session-pump: backend event");
 
+            // REQ-023: the invisible consultation turn must not render, persist,
+            // flip status, or forward a Finish. Its frames are dropped below and
+            // its terminal resolves the consultation instead.
+            let consult_turn = runtime.consult_in_flight.load(Ordering::SeqCst);
+
             if env.turn_gen > last_seen_turn_gen {
                 if last_seen_turn_gen > 0 {
                     tracing::debug!(
@@ -3114,7 +3337,9 @@ fn spawn_event_pump(
                     );
                 }
                 last_seen_turn_gen = env.turn_gen;
-                runtime.set_status(ConversationStatus::Running);
+                if !consult_turn {
+                    runtime.set_status(ConversationStatus::Running);
+                }
                 terminal_result_seen = false;
                 // Per-turn workflow-suppression state must not leak across turns —
                 // same rationale as the TurnStarted arm below, which claude never
@@ -3450,7 +3675,9 @@ fn spawn_event_pump(
             // reflects running/finished (the app gates the sidebar spinner on it).
             match &env.event {
                 SessionEvent::TurnStarted { .. } => {
-                    runtime.set_status(ConversationStatus::Running);
+                    if !consult_turn {
+                        runtime.set_status(ConversationStatus::Running);
+                    }
                     // New turn: the prior turn's terminal no longer applies.
                     terminal_result_seen = false;
                     // Per-turn workflow-suppression state must not leak across turns:
@@ -3482,7 +3709,9 @@ fn spawn_event_pump(
                     // A real (unsuppressed) terminal settles any owed launch Finish —
                     // its own Finish/Error closes the turn.
                     finish_suppressed_pending = false;
-                    runtime.set_status(ConversationStatus::Finished);
+                    if !consult_turn {
+                        runtime.set_status(ConversationStatus::Finished);
+                    }
                     // Close every tool call the turn left open (cancel/crash/dropped
                     // result): emit a terminal `Canceled` frame per call so the
                     // persisted row leaves "work" and the frontend spinner stops.
@@ -3507,7 +3736,9 @@ fn spawn_event_pump(
                         aionui_common::now_ms(),
                         &conversation_id,
                     ) {
-                        let _ = runtime.tx.send(AgentStreamEvent::WorkflowProgress(data));
+                        if !consult_turn {
+                            let _ = runtime.tx.send(AgentStreamEvent::WorkflowProgress(data));
+                        }
                     }
                     runtime.set_live_background_tasks(workflow_cards.len());
                     // Calls deliberately left running past this turn end (see below);
@@ -3539,16 +3770,18 @@ fn spawn_event_pump(
                             tool = %name,
                             "session-pump: closing tool call left open at turn end as canceled"
                         );
-                        let _ = runtime.tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
-                            call_id,
-                            name,
-                            args: serde_json::Value::Null,
-                            status: ToolCallStatus::Canceled,
-                            input: None,
-                            output: None,
-                            description: None,
-                            parent_call_id: None,
-                        }));
+                        if !consult_turn {
+                            let _ = runtime.tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
+                                call_id,
+                                name,
+                                args: serde_json::Value::Null,
+                                status: ToolCallStatus::Canceled,
+                                input: None,
+                                output: None,
+                                description: None,
+                                parent_call_id: None,
+                            }));
+                        }
                     }
                     for (call_id, name) in kept_open {
                         open_tools.insert(call_id, name);
@@ -3578,6 +3811,9 @@ fn spawn_event_pump(
                         // empty-turn Tip would surface as a spurious "the model had
                         // nothing to say" bubble in the user's conversation.
                         && !runtime.compact_in_flight.load(Ordering::SeqCst)
+                        // REQ-023: the invisible consultation turn is not a blank
+                        // reply and must never surface a tip.
+                        && !consult_turn
                     {
                         pending_empty_turn_tip = empty_turn_tip(outcome);
                     }
@@ -3613,6 +3849,18 @@ fn spawn_event_pump(
             if let (Some(bus), Some(_)) = (broadcaster.as_ref(), informative_usage(&env.event)) {
                 broadcast_usage_frame(bus.as_ref(), &conversation_id, &user_id, &env.event);
             }
+            // The model's answer text for a consultation turn arrives on the
+            // terminal, not only as deltas: capture it before `env.event` moves.
+            let consult_result: Option<(String, bool)> = if consult_turn {
+                match &env.event {
+                    SessionEvent::TurnResult {
+                        result_text, is_error, ..
+                    } => Some((result_text.clone(), *is_error)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             for mut ev in translate_event(env.event, &conversation_id, terminal_result_seen) {
                 // Keep the tool name alive across a call's multi-frame lifecycle (see
                 // `stamp_tool_name`): the terminal ToolResult frame leaves the name
@@ -3705,6 +3953,17 @@ fn spawn_event_pump(
                     }
                     data.content = cleaned;
                 }
+                // REQ-023: this turn has no user behind it. A permission card or
+                // question would block forever if forwarded, so tell the worker
+                // to cancel the turn and treat the attempt as "no clear answer".
+                if consult_turn
+                    && matches!(
+                        ev,
+                        AgentStreamEvent::Permission(_) | AgentStreamEvent::AcpPermission(_) | AgentStreamEvent::Ask(_)
+                    )
+                {
+                    let _ = runtime.consult_abort_tx.send(());
+                }
                 // A terminal ends the turn: release any held tail (it was not the
                 // marker), reset the tracker, and act on a compaction request once
                 // the terminal has been delivered.
@@ -3712,11 +3971,30 @@ fn spawn_event_pump(
                 if terminal {
                     let requested = compact_filter.requested;
                     let tail = compact_filter.finish();
+                    compact_filter = crate::compact_policy::CompactMarkerFilter::new();
+                    if consult_turn {
+                        // Resolve the invisible consultation: the marker filter has
+                        // already seen the reply text; `result_text` covers the case
+                        // where the answer only rode the terminal (NO_COMPACT).
+                        let (text, is_error) = consult_result
+                            .as_ref()
+                            .map(|(text, is_error)| (text.as_str(), *is_error))
+                            .unwrap_or(("", false));
+                        runtime.resolve_consult_on_terminal(requested, text, is_error, &conversation_id);
+                        continue;
+                    }
                     if !tail.is_empty() {
                         let _ = runtime.tx.send(AgentStreamEvent::Text(TextEventData { content: tail }));
                     }
-                    compact_filter = crate::compact_policy::CompactMarkerFilter::new();
-                    runtime.compact_on_terminal(requested, &conversation_id);
+                    let compact_scheduled = runtime.compact_on_terminal(requested, &conversation_id);
+                    if !compact_scheduled {
+                        runtime.maybe_consult_on_terminal(&conversation_id);
+                    }
+                }
+                // REQ-023: nothing from the invisible turn may reach the user,
+                // the persistence layer, or the relay.
+                if consult_turn {
+                    continue;
                 }
                 // A send error only means no live subscribers — harmless.
                 let _ = runtime.tx.send(ev);
@@ -7198,132 +7476,6 @@ mod pump_tests {
         }
     }
 
-    // REQ-021: the compaction hint rides only when occupancy is at/above the
-    // soft threshold, and never on a slash command (notably `/compact` itself).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn compact_hint_rides_the_turn_at_the_soft_threshold_only() {
-        let backend = Arc::new(RecordingBackend {
-            commands: std::sync::Mutex::new(Vec::new()),
-            blocks: aionui_session::BlockSet {
-                text: true,
-                image: false,
-                audio: false,
-                resource: false,
-                ..Default::default()
-            },
-        });
-        let task = SessionAgentTask::new(
-            AgentType::Acp,
-            "conv-compact".into(),
-            "user-1".into(),
-            "/w".into(),
-            backend.clone() as Arc<dyn SessionBackend>,
-            None,
-        );
-        let send = |content: &'static str| {
-            let task = task.clone();
-            async move {
-                crate::agent_task::IAgentTask::send_message(
-                    task.as_ref(),
-                    SendMessageData {
-                        content: content.into(),
-                        msg_id: format!("m-{content}"),
-                        turn_id: None,
-                        files: Vec::new(),
-                        inject_skills: Vec::new(),
-                    },
-                )
-                .await
-                .unwrap();
-            }
-        };
-        let hint_in_last_command = || {
-            let commands = backend.commands.lock().unwrap();
-            let Some(Command::Send { content, .. }) = commands.last() else {
-                panic!("expected a Send");
-            };
-            content
-                .iter()
-                .filter_map(|b| match b {
-                    ContentBlock::Text(t) => Some(t.clone()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-
-        *task.runtime.last_usage.lock().unwrap() = Some((30, 100));
-        send("hi").await;
-        assert!(
-            !hint_in_last_command().iter().any(|t| t.contains("[AionCore]")),
-            "below 60% there must be no hint"
-        );
-
-        *task.runtime.last_usage.lock().unwrap() = Some((60, 100));
-        send("again").await;
-        let texts = hint_in_last_command();
-        assert!(
-            texts.iter().any(|t| t.contains("[AionCore]") && t.contains("60%")),
-            "at 60% the hint must ride the turn: {texts:?}"
-        );
-        assert!(
-            texts
-                .iter()
-                .any(|t| t.contains("100-token window") && t.contains("60 tokens used")),
-            "the hint must name the window and used tokens: {texts:?}"
-        );
-
-        send("/compact").await;
-        assert!(
-            !hint_in_last_command().iter().any(|t| t.contains("[AionCore]")),
-            "a slash command must never carry the hint"
-        );
-    }
-
-    // A zero/unknown window must never read as "0% — safe" or produce a hint.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn compact_hint_is_absent_without_a_known_window() {
-        let backend = Arc::new(RecordingBackend {
-            commands: std::sync::Mutex::new(Vec::new()),
-            blocks: aionui_session::BlockSet {
-                text: true,
-                ..Default::default()
-            },
-        });
-        let task = SessionAgentTask::new(
-            AgentType::Acp,
-            "conv-compact-window".into(),
-            "user-1".into(),
-            "/w".into(),
-            backend.clone() as Arc<dyn SessionBackend>,
-            None,
-        );
-        *task.runtime.last_usage.lock().unwrap() = Some((80_000, 0));
-
-        crate::agent_task::IAgentTask::send_message(
-            task.as_ref(),
-            SendMessageData {
-                content: "hi".into(),
-                msg_id: "m-window".into(),
-                turn_id: None,
-                files: Vec::new(),
-                inject_skills: Vec::new(),
-            },
-        )
-        .await
-        .unwrap();
-
-        let commands = backend.commands.lock().unwrap();
-        let Some(Command::Send { content, .. }) = commands.last() else {
-            panic!("expected a Send");
-        };
-        assert!(
-            !content
-                .iter()
-                .any(|b| matches!(b, ContentBlock::Text(t) if t.contains("[AionCore]"))),
-            "an unknown window must not produce a hint"
-        );
-    }
-
     // REQ-021: terminal-time decision — no usage/marker schedules nothing, 75%
     // forces once, and a terminal arriving while a compaction is outstanding
     // settles it instead of scheduling a second one.
@@ -7403,6 +7555,284 @@ mod pump_tests {
         );
     }
 
+    // REQ-023: the consultation starts only after the terminal, at/above the
+    // start threshold, and dispatches an INVISIBLE turn: no Start frame, no
+    // status flip, prompt-only content.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn consult_dispatches_an_invisible_turn_without_start() {
+        let backend = Arc::new(RecordingBackend {
+            commands: std::sync::Mutex::new(Vec::new()),
+            blocks: aionui_session::BlockSet {
+                text: true,
+                ..Default::default()
+            },
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-consult".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend.clone() as Arc<dyn SessionBackend>,
+            None,
+        );
+        let mut events = task.runtime.tx.subscribe();
+        task.runtime.record_usage(60_000, 100_000);
+
+        task.runtime.maybe_consult_on_terminal("c");
+        wait_for_consult_dispatch(&backend, 1).await;
+
+        let commands = backend.commands.lock().unwrap();
+        let Some(Command::Send { content, .. }) = commands.last() else {
+            panic!("expected the invisible consultation Send");
+        };
+        let texts: Vec<&str> = content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            vec![crate::compact_policy::COMPACT_CONSULT_PROMPT],
+            "the consultation turn must carry ONLY the evaluation prompt"
+        );
+        drop(commands);
+
+        assert!(
+            task.runtime.consult_in_flight.load(Ordering::SeqCst),
+            "the consultation turn must be marked in flight"
+        );
+        assert_eq!(task.runtime.last_consult_percent.load(Ordering::SeqCst), 60);
+        // Nothing user-visible was emitted while the evaluation was dispatched.
+        assert!(
+            !matches!(events.try_recv(), Ok(AgentStreamEvent::Start(_))),
+            "an invisible turn must not emit a Start frame"
+        );
+    }
+
+    // REQ-023: the same level is asked once; the question re-arms only after the
+    // configured growth step. A NO_COMPACT answer therefore does not loop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn consult_is_asked_once_per_growth_step() {
+        let backend = Arc::new(RecordingBackend {
+            commands: std::sync::Mutex::new(Vec::new()),
+            blocks: aionui_session::BlockSet {
+                text: true,
+                ..Default::default()
+            },
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-consult-step".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend.clone() as Arc<dyn SessionBackend>,
+            None,
+        );
+        task.runtime.record_usage(60_000, 100_000);
+        task.runtime.maybe_consult_on_terminal("c");
+        wait_for_consult_dispatch(&backend, 1).await;
+
+        // The consultation turn's terminal resolved as NO_COMPACT: nothing more
+        // until occupancy grows by the 1-point step.
+        task.runtime.consult_in_flight.store(false, Ordering::SeqCst);
+        task.runtime.maybe_consult_on_terminal("c");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            backend.commands.lock().unwrap().len(),
+            1,
+            "the same level must not be asked again"
+        );
+
+        task.runtime.record_usage(62_000, 100_000);
+        task.runtime.maybe_consult_on_terminal("c");
+        wait_for_consult_dispatch(&backend, 2).await;
+        assert_eq!(task.runtime.last_consult_percent.load(Ordering::SeqCst), 62);
+    }
+
+    // REQ-023: a user message that arrived during the turn suppresses the
+    // consultation for that terminal (and the flag is consumed).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn consult_is_skipped_when_the_user_spoke_during_the_turn() {
+        let backend = Arc::new(RecordingBackend {
+            commands: std::sync::Mutex::new(Vec::new()),
+            blocks: aionui_session::BlockSet {
+                text: true,
+                ..Default::default()
+            },
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-consult-queued".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend.clone() as Arc<dyn SessionBackend>,
+            None,
+        );
+        task.runtime.record_usage(70_000, 100_000);
+        task.runtime.user_input_during_turn.store(true, Ordering::SeqCst);
+
+        task.runtime.maybe_consult_on_terminal("c");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            backend.commands.lock().unwrap().is_empty(),
+            "no consultation may compete with a queued user message"
+        );
+        assert!(
+            !task.runtime.user_input_during_turn.load(Ordering::SeqCst),
+            "the per-turn flag must be consumed"
+        );
+    }
+
+    // REQ-023: an approval marker resolves into the existing `/compact` dispatch;
+    // an unclear answer behaves like NO_COMPACT and never re-asks at the same
+    // level.
+    #[tokio::test]
+    async fn consult_resolution_routes_marker_to_compact_and_treats_unclear_as_no() {
+        let backend = Arc::new(RecordingBackend {
+            commands: std::sync::Mutex::new(Vec::new()),
+            blocks: aionui_session::BlockSet::default(),
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-consult-resolve".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend as Arc<dyn SessionBackend>,
+            None,
+        );
+
+        // Unclear answer: no compaction, and the level stays recorded.
+        task.runtime.record_usage(61_000, 100_000);
+        task.runtime.last_consult_percent.store(61, Ordering::SeqCst);
+        task.runtime.consult_in_flight.store(true, Ordering::SeqCst);
+        task.runtime
+            .resolve_consult_on_terminal(false, "I might compact later", false, "c");
+        assert!(!task.runtime.consult_in_flight.load(Ordering::SeqCst));
+        assert!(
+            !task.runtime.has_compacted.load(Ordering::SeqCst),
+            "an unclear answer must not compact"
+        );
+
+        // A marker routes to the existing compaction dispatch.
+        task.runtime.consult_in_flight.store(true, Ordering::SeqCst);
+        task.runtime.resolve_consult_on_terminal(true, "", false, "c");
+        assert!(
+            task.runtime.has_compacted.load(Ordering::SeqCst),
+            "the approval marker must schedule /compact"
+        );
+    }
+
+    /// Poll until the worker has recorded `expected` Send commands.
+    async fn wait_for_consult_dispatch(backend: &Arc<RecordingBackend>, expected: usize) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let count = backend.commands.lock().unwrap().len();
+            if count >= expected {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the consultation turn was not dispatched in time (sends: {count})"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    // REQ-023: the evaluation turn has a hard deadline; a model that never
+    // answers is treated as NO_COMPACT and its turn is cancelled (never left
+    // holding the session).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn consult_turn_is_cancelled_when_it_times_out() {
+        let backend = Arc::new(RecordingBackend {
+            commands: std::sync::Mutex::new(Vec::new()),
+            blocks: aionui_session::BlockSet {
+                text: true,
+                ..Default::default()
+            },
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-consult-timeout".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend.clone() as Arc<dyn SessionBackend>,
+            None,
+        );
+        task.runtime.consult_timeout_secs.store(1, Ordering::SeqCst);
+        task.runtime.record_usage(70_000, 100_000);
+
+        task.runtime.maybe_consult_on_terminal("c");
+        wait_for_consult_dispatch(&backend, 1).await;
+        assert!(task.runtime.consult_in_flight.load(Ordering::SeqCst));
+
+        wait_for_consult_cancel(&backend).await;
+        assert!(
+            !task.runtime.consult_in_flight.load(Ordering::SeqCst),
+            "the timed-out evaluation must release the turn"
+        );
+        assert_eq!(
+            task.runtime.last_consult_percent.load(Ordering::SeqCst),
+            70,
+            "the level stays recorded so it is not re-asked immediately"
+        );
+    }
+
+    // REQ-023: a tool call / permission request inside the invisible turn makes
+    // the pump raise the abort signal; the worker cancels the turn instead of
+    // leaving a card nobody can answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn consult_turn_is_cancelled_on_abort_signal() {
+        let backend = Arc::new(RecordingBackend {
+            commands: std::sync::Mutex::new(Vec::new()),
+            blocks: aionui_session::BlockSet {
+                text: true,
+                ..Default::default()
+            },
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-consult-abort".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend.clone() as Arc<dyn SessionBackend>,
+            None,
+        );
+        task.runtime.record_usage(70_000, 100_000);
+
+        task.runtime.maybe_consult_on_terminal("c");
+        wait_for_consult_dispatch(&backend, 1).await;
+        let _ = task.runtime.consult_abort_tx.send(());
+
+        wait_for_consult_cancel(&backend).await;
+        assert!(
+            !task.runtime.consult_in_flight.load(Ordering::SeqCst),
+            "the aborted evaluation must release the turn"
+        );
+    }
+
+    /// Poll until the worker has dispatched a `Command::Cancel`.
+    async fn wait_for_consult_cancel(backend: &Arc<RecordingBackend>) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if backend
+                .commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|command| matches!(command, Command::Cancel { .. }))
+            {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the consultation turn was not cancelled in time"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
     // REQ-021 fix: a freshly built task has no live usage reading, so the first
     // turn after a restart must seed it from the persisted runtime snapshot.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7473,15 +7903,21 @@ mod pump_tests {
                 _ => None,
             })
             .collect();
-        assert!(
-            texts.iter().any(|t| t.contains("[AionCore]") && t.contains("80%")),
-            "the persisted 80% snapshot must drive the first turn's hint: {texts:?}"
+        assert_eq!(
+            texts,
+            vec!["first message after restart"],
+            "REQ-023: the outbound turn carries only the user's text (the compaction hint is gone)"
+        );
+        assert_eq!(
+            task.runtime.last_usage_percent(),
+            Some(80),
+            "the persisted 80% snapshot must seed the context reading the consultation depends on"
         );
     }
 
     // Symmetric to `first_turn_after_restart_seeds_usage_from_persisted_snapshot`:
     // if the first post-restart action is a mid-turn delivery, the Steer must
-    // carry the hint from the persisted snapshot too.
+    // start from the persisted usage snapshot too (the consultation depends on it).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn midturn_delivery_after_restart_seeds_usage_from_persisted_snapshot() {
         let db = aionui_db::init_database_memory().await.unwrap();
@@ -7547,9 +7983,15 @@ mod pump_tests {
                 _ => None,
             })
             .collect();
-        assert!(
-            texts.iter().any(|t| t.contains("[AionCore]") && t.contains("80%")),
-            "the persisted 80% snapshot must drive the first mid-turn delivery: {texts:?}"
+        assert_eq!(
+            texts,
+            vec!["steer after restart"],
+            "REQ-023: the steer carries only the user's text (the compaction hint is gone)"
+        );
+        assert_eq!(
+            task.runtime.last_usage_percent(),
+            Some(80),
+            "the persisted 80% snapshot must seed the context reading the consultation depends on"
         );
     }
 

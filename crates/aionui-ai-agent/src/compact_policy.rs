@@ -1,39 +1,153 @@
-//! Context-compaction policy (REQ-021).
+//! Context-compaction policy (REQ-021 / REQ-023).
 //!
 //! Long conversations periodically degrade because the model's chunked KV cache
 //! develops blind spots; compacting the context is the only client-side relief.
-//! The model, not the client, decides WHEN: above a soft threshold every turn
-//! carries a hint, and the model answers `[COMPACT_NOW]` at a natural stopping
-//! point. A hard threshold is the backstop for a model that never cooperates.
+//! The model, not the client, decides WHEN: once occupancy passes a soft
+//! threshold, the client asks the model — in its own invisible turn — whether
+//! this is a good moment, and the model answers `[COMPACT_NOW]` or
+//! `NO_COMPACT`. The client re-asks only after occupancy has grown by a step,
+//! and a hard threshold is the backstop for a model that never cooperates.
 //!
-//! Pure policy only — the pump owns the wiring (usage latch, stream filtering,
-//! post-terminal dispatch), which keeps every rule here unit-testable.
+//! Pure policy only — the pump owns the wiring (usage latch, invisible turn,
+//! stream filtering, post-terminal dispatch), which keeps every rule here
+//! unit-testable.
 
-/// Usage (%) at or above which every outbound turn carries the compaction hint.
+/// Default occupancy (%) at which proactive consultation starts.
 pub const COMPACT_PROMPT_PERCENT: u8 = 60;
 
 /// Usage (%) at or above which compaction is forced without waiting for the
 /// model's marker. Backstop only: it costs a possibly-premature compaction.
-/// Usage (%) at or above which compaction is forced without waiting for the
-/// model's marker. Backstop only: it costs a possibly-premature compaction.
 pub const COMPACT_FORCE_PERCENT: u8 = 75;
 
-/// The exact token the model is asked to emit. Stripped before it can reach the
-/// user, so it is a private contract between the hint and this filter.
+/// The exact token the model is asked to emit for "yes". Stripped before it can
+/// reach the user, so it is a private contract between the prompt and this
+/// filter.
 pub const COMPACT_MARKER: &str = "[COMPACT_NOW]";
+
+/// The exact token the model is asked to emit for "not now".
+pub const NO_COMPACT_MARKER: &str = "NO_COMPACT";
+
+/// Hard ceiling for the invisible consultation turn. A model that does not
+/// answer within this window is treated as NO_COMPACT and its turn is
+/// cancelled: the evaluation must never hold the session indefinitely.
+pub const COMPACT_CONSULT_TIMEOUT_SECS: u64 = 60;
+
+/// Prompt for the invisible consultation turn. It asks for exactly one marker
+/// line and forbids tool use (the turn has no user behind it to answer
+/// permission cards).
+pub const COMPACT_CONSULT_PROMPT: &str = "Context compaction check. Reply with exactly one line and nothing else: \
+[COMPACT_NOW] if this is a good moment to compact this conversation, or NO_COMPACT if it is not. \
+Do not call any tools. Do not explain your answer.";
 
 /// Compile-time sanity: the soft threshold must stay below the hard one.
 const _: () = assert!(COMPACT_PROMPT_PERCENT < COMPACT_FORCE_PERCENT);
 
-/// Model-facing hint for a turn sent at `percent` occupancy of a `window`-token
-/// context, with `used` tokens currently occupied.
-pub fn compact_hint_text(percent: u8, used: u64, window: u64) -> String {
-    format!(
-        "The conversation context is at {percent}% of a {window}-token window \
-         ({used} tokens used). If you have reached a natural stopping point in the current \
-         task, reply with {COMPACT_MARKER} on its own line to compact the conversation. \
-         Do not emit it mid-task."
-    )
+/// Proactive-consultation settings (REQ-023).
+///
+/// Read from the environment once per session. Missing or malformed values fall
+/// back to the defaults; the switch defaults to enabled because consultation
+/// replaces the old always-on trailing hint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConsultConfig {
+    pub enabled: bool,
+    pub start_percent: u8,
+    pub step_percent: u8,
+    /// Seconds the invisible evaluation turn may take before it is cancelled
+    /// and treated as NO_COMPACT.
+    pub timeout_secs: u64,
+}
+
+impl Default for ConsultConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            start_percent: COMPACT_PROMPT_PERCENT,
+            step_percent: 1,
+            timeout_secs: COMPACT_CONSULT_TIMEOUT_SECS,
+        }
+    }
+}
+
+impl ConsultConfig {
+    /// `AIONUI_COMPACT_CONSULT_ENABLED` / `..._START_PERCENT` /
+    /// `..._STEP_PERCENT` / `..._TIMEOUT_SECS`
+    pub fn from_env() -> Self {
+        Self::from_values(
+            std::env::var("AIONUI_COMPACT_CONSULT_ENABLED").ok().as_deref(),
+            std::env::var("AIONUI_COMPACT_CONSULT_START_PERCENT").ok().as_deref(),
+            std::env::var("AIONUI_COMPACT_CONSULT_STEP_PERCENT").ok().as_deref(),
+            std::env::var("AIONUI_COMPACT_CONSULT_TIMEOUT_SECS").ok().as_deref(),
+        )
+    }
+
+    /// Pure parser behind [`Self::from_env`] (also the unit-test seam).
+    pub fn from_values(
+        enabled: Option<&str>,
+        start_percent: Option<&str>,
+        step_percent: Option<&str>,
+        timeout_secs: Option<&str>,
+    ) -> Self {
+        let defaults = Self::default();
+        let enabled = match enabled.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            None | Some("") => defaults.enabled,
+            Some("1" | "true" | "yes" | "on") => true,
+            Some("0" | "false" | "no" | "off") => false,
+            Some(_) => defaults.enabled,
+        };
+        let start_percent = start_percent
+            .and_then(|value| value.trim().parse::<u8>().ok())
+            .filter(|value| (1..=100).contains(value))
+            .unwrap_or(defaults.start_percent);
+        let step_percent = step_percent
+            .and_then(|value| value.trim().parse::<u8>().ok())
+            .filter(|value| *value >= 1)
+            .unwrap_or(defaults.step_percent);
+        let timeout_secs = timeout_secs
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|value| *value >= 1)
+            .unwrap_or(defaults.timeout_secs);
+        Self {
+            enabled,
+            start_percent,
+            step_percent,
+            timeout_secs,
+        }
+    }
+
+    /// Whether this terminal should start an invisible consultation turn.
+    ///
+    /// All of the following must hold:
+    /// 1. consultation is enabled and no compaction/consultation is in flight;
+    /// 2. the latest occupancy is at/above `start_percent`;
+    /// 3. no user message arrived during the turn (`user_queued`);
+    /// 4. occupancy has grown by at least `step_percent` since the last ask.
+    pub fn should_consult(
+        &self,
+        percent: Option<u8>,
+        last_asked_percent: Option<u8>,
+        user_queued: bool,
+        busy: bool,
+    ) -> bool {
+        if !self.enabled || busy || user_queued {
+            return false;
+        }
+        let Some(percent) = percent else {
+            return false;
+        };
+        if percent < self.start_percent {
+            return false;
+        }
+        match last_asked_percent {
+            None => true,
+            Some(last) => percent.saturating_sub(last) >= self.step_percent,
+        }
+    }
+}
+
+/// Whether a consultation reply says "not now". Only a standalone
+/// `NO_COMPACT` line counts, mirroring the marker filter's standalone rule.
+pub fn answers_no_compact(text: &str) -> bool {
+    text.lines().any(|line| line.trim() == NO_COMPACT_MARKER)
 }
 
 /// Rounded percentage, or `None` when the window is unknown/zero (a zero window
@@ -44,11 +158,6 @@ pub fn usage_percent(used: u64, window: u64) -> Option<u8> {
     }
     let pct = (used as f64 * 100.0 / window as f64).round();
     Some(pct.clamp(0.0, 100.0) as u8)
-}
-
-/// Whether the soft hint belongs on the next outbound turn.
-pub fn should_hint(percent: Option<u8>) -> bool {
-    percent.is_some_and(|p| p >= COMPACT_PROMPT_PERCENT)
 }
 
 /// Whether compaction must be forced regardless of the model's cooperation.
@@ -222,11 +331,87 @@ mod tests {
     }
 
     #[test]
-    fn hint_starts_at_the_soft_threshold_only() {
-        assert!(!should_hint(None));
-        assert!(!should_hint(Some(59)));
-        assert!(should_hint(Some(60)));
-        assert!(should_hint(Some(74)));
+    fn consult_starts_at_the_threshold_and_respects_growth_step() {
+        let policy = ConsultConfig::default();
+        // 59/60/61 boundary.
+        assert!(!policy.should_consult(Some(59), None, false, false));
+        assert!(policy.should_consult(Some(60), None, false, false));
+        assert!(policy.should_consult(Some(61), None, false, false));
+        // Step 1: one point of growth since the last ask re-arms the question;
+        // the same level (or a drop) does not.
+        assert!(policy.should_consult(Some(62), Some(61), false, false));
+        assert!(!policy.should_consult(Some(61), Some(62), false, false));
+        assert!(!policy.should_consult(Some(62), Some(62), false, false));
+        // No reading / unknown window never consults.
+        assert!(!policy.should_consult(None, None, false, false));
+    }
+
+    #[test]
+    fn consult_requires_no_queued_user_message_and_no_compaction_in_flight() {
+        let policy = ConsultConfig::default();
+        assert!(
+            !policy.should_consult(Some(70), None, true, false),
+            "a user message waiting for the next turn must suppress the consultation"
+        );
+        assert!(
+            !policy.should_consult(Some(70), None, false, true),
+            "never consult while a compaction/consultation is in flight"
+        );
+        assert!(
+            !ConsultConfig {
+                enabled: false,
+                ..Default::default()
+            }
+            .should_consult(Some(70), None, false, false)
+        );
+    }
+
+    #[test]
+    fn consult_step_is_configurable() {
+        let policy = ConsultConfig {
+            step_percent: 5,
+            ..Default::default()
+        };
+        assert!(!policy.should_consult(Some(64), Some(60), false, false));
+        assert!(policy.should_consult(Some(65), Some(60), false, false));
+    }
+
+    #[test]
+    fn consult_config_parses_env_values_with_defaults_and_clamps() {
+        // Missing → defaults.
+        let defaults = ConsultConfig::from_values(None, None, None, None);
+        assert_eq!(defaults, ConsultConfig::default());
+        // Explicit values.
+        let configured = ConsultConfig::from_values(Some("false"), Some("70"), Some("3"), Some("15"));
+        assert_eq!(
+            configured,
+            ConsultConfig {
+                enabled: false,
+                start_percent: 70,
+                step_percent: 3,
+                timeout_secs: 15
+            }
+        );
+        // Malformed values fall back; out-of-range start, zero step and zero
+        // timeout are not accepted (a zero step would ask on every terminal,
+        // a zero timeout would cancel every evaluation immediately).
+        let malformed = ConsultConfig::from_values(Some("maybe"), Some("0"), Some("0"), Some("0"));
+        assert_eq!(malformed, ConsultConfig::default());
+        let too_high = ConsultConfig::from_values(None, Some("101"), None, None);
+        assert_eq!(too_high.start_percent, COMPACT_PROMPT_PERCENT);
+        // Common truthy spellings.
+        assert!(ConsultConfig::from_values(Some("ON"), None, None, None).enabled);
+        assert!(!ConsultConfig::from_values(Some("0"), None, None, None).enabled);
+    }
+
+    #[test]
+    fn no_compact_requires_a_standalone_line() {
+        assert!(answers_no_compact("NO_COMPACT"));
+        assert!(answers_no_compact("  NO_COMPACT  \n"));
+        assert!(answers_no_compact("Sure.\nNO_COMPACT\n"));
+        assert!(!answers_no_compact("NO_COMPACT is not needed"));
+        assert!(!answers_no_compact("I would say no_compact"));
+        assert!(!answers_no_compact(""));
     }
 
     #[test]
@@ -238,17 +423,6 @@ mod tests {
             "a second compaction must not be forced by the same threshold"
         );
         assert!(!should_force(None, false));
-    }
-
-    #[test]
-    fn hint_names_the_marker_and_the_usage() {
-        let text = compact_hint_text(63, 63_000, 100_000);
-        assert!(text.contains("63%"));
-        assert!(text.contains("100000-token window"));
-        assert!(text.contains("63000 tokens used"));
-        assert!(text.contains(COMPACT_MARKER));
-        assert!(text.contains("own line"));
-        assert!(text.contains("mid-task"));
     }
 
     #[test]
