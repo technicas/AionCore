@@ -812,12 +812,26 @@ pub async fn build_channel_state(
 
     let message_service = build_channel_message_service(services, Arc::clone(&channel_settings)).await;
 
+    let outbound = Arc::new(aionui_channel::outbound::OutboundRegistry::default());
     let orchestrator = aionui_channel::orchestrator::ChannelOrchestrator::new(
         action_executor,
         message_service,
         Arc::clone(&session_manager),
         manager.clone() as Arc<dyn aionui_channel::stream_relay::ChannelSender>,
+        Arc::clone(&outbound),
     );
+
+    // BUG-040: give the conversation layer a channel-side outlet for turns that
+    // no inbound relay watched (cross-session reports). The port is a trait in
+    // `aionui-conversation`, so the dependency direction stays channel →
+    // conversation; both paths share the same per-chat registry.
+    let turn_delivery = Arc::new(aionui_channel::outbound::ChannelTurnDelivery::new(
+        services.conversation_repo.clone(),
+        manager.clone() as Arc<dyn aionui_channel::stream_relay::ChannelSender>,
+        // Shares the same inner map as the orchestrator's registry.
+        (*outbound).clone(),
+    ));
+    services.conversation_service.set_turn_delivery_port(turn_delivery);
 
     let state = ChannelRouterState {
         manager: Arc::clone(&manager),

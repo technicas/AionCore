@@ -19,6 +19,11 @@ pub struct ConversationRuntimeStateService {
 #[derive(Debug, Default)]
 struct ConversationRuntimeState {
     active_turns: HashMap<String, String>,
+    /// Origin of the conversation's current turn (BUG-040). Set when the turn
+    /// is claimed and removed when it is released; the channel orchestrator
+    /// reads it to decide whether a mid-turn interjection must stay out of the
+    /// way of the turn-completion delivery outlet.
+    turn_origins: HashMap<String, crate::turn_delivery::SendOrigin>,
     deleting_conversations: HashSet<String>,
     cancelling_conversations: HashSet<String>,
     restarting_conversations: HashSet<String>,
@@ -66,6 +71,18 @@ impl ConversationRuntimeStateService {
         self: &Arc<Self>,
         conversation_id: &str,
         turn_id: &str,
+    ) -> Result<TurnClaim, ConversationError> {
+        self.try_claim_turn_with_origin(conversation_id, turn_id, crate::turn_delivery::SendOrigin::Rest)
+    }
+
+    /// Same as [`Self::try_claim_turn`], but records who started the turn so
+    /// the channel layer can tell an inbound turn (its own relay delivers) from
+    /// an externally triggered one (the turn-completion outlet delivers).
+    pub fn try_claim_turn_with_origin(
+        self: &Arc<Self>,
+        conversation_id: &str,
+        turn_id: &str,
+        origin: crate::turn_delivery::SendOrigin,
     ) -> Result<TurnClaim, ConversationError> {
         let mut state = self.state.lock().map_err(|_| {
             warn!(
@@ -143,6 +160,7 @@ impl ConversationRuntimeStateService {
         state
             .active_turns
             .insert(conversation_id.to_owned(), turn_id.to_owned());
+        state.turn_origins.insert(conversation_id.to_owned(), origin);
 
         info!(conversation_id, turn_id, "conversation runtime turn claimed");
 
@@ -177,6 +195,15 @@ impl ConversationRuntimeStateService {
             .lock()
             .ok()
             .and_then(|state| state.active_turns.get(conversation_id).cloned())
+    }
+
+    /// Who started the conversation's active turn (BUG-040). `None` when no
+    /// turn is claimed.
+    pub fn active_turn_origin(&self, conversation_id: &str) -> Option<crate::turn_delivery::SendOrigin> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|state| state.turn_origins.get(conversation_id).copied())
     }
 
     pub async fn wait_until_unclaimed(&self, conversation_id: &str) {
@@ -539,6 +566,7 @@ impl ConversationRuntimeStateService {
                 let removed = match state.active_turns.get(conversation_id) {
                     Some(active_turn_id) if active_turn_id == turn_id => {
                         state.active_turns.remove(conversation_id);
+                        state.turn_origins.remove(conversation_id);
                         true
                     }
                     Some(active_turn_id) => {

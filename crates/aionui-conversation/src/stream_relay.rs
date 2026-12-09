@@ -173,6 +173,12 @@ pub struct StreamRelay {
     complete_turn: bool,
     defer_clean_terminal_errors: bool,
     superseding_tips: SupersedingTipTotals,
+    /// BUG-040: who started this turn. Only [`SendOrigin::External`] turns hand
+    /// their final answer to the channel delivery outlet.
+    send_origin: crate::turn_delivery::SendOrigin,
+    /// BUG-040: channel-side delivery outlet (absent when no channel module is
+    /// wired).
+    turn_delivery: Option<Arc<dyn crate::turn_delivery::ExternalTurnDeliveryPort>>,
 }
 
 impl StreamRelay {
@@ -206,6 +212,8 @@ impl StreamRelay {
             complete_turn: true,
             defer_clean_terminal_errors: false,
             superseding_tips: SupersedingTipTotals::default(),
+            send_origin: crate::turn_delivery::SendOrigin::Rest,
+            turn_delivery: None,
         }
     }
 
@@ -245,6 +253,18 @@ impl StreamRelay {
 
     pub fn with_defer_clean_terminal_errors(mut self, enabled: bool) -> Self {
         self.defer_clean_terminal_errors = enabled;
+        self
+    }
+
+    /// BUG-040: mark who started this turn. Only `External` turns reach the
+    /// delivery outlet; inbound channel turns keep their own relay.
+    pub fn with_send_origin(mut self, origin: crate::turn_delivery::SendOrigin) -> Self {
+        self.send_origin = origin;
+        self
+    }
+
+    pub fn with_turn_delivery(mut self, port: Option<Arc<dyn crate::turn_delivery::ExternalTurnDeliveryPort>>) -> Self {
+        self.turn_delivery = port;
         self
     }
 
@@ -913,6 +933,35 @@ impl StreamRelay {
 
             self.send_system_responses(&processed.system_responses);
             outcome.system_responses = processed.system_responses;
+
+            // BUG-040: an externally triggered turn (cross-session report,
+            // team-originated delivery) has no channel relay watching it. Hand
+            // its final answer to the channel outlet so the IM side sees it.
+            // Inbound channel turns keep their own relay; UI turns belong to
+            // the app — neither reaches this branch.
+            if self.send_origin == crate::turn_delivery::SendOrigin::External
+                && matches!(outcome.terminal, RelayTerminal::Finish)
+                && !final_text.is_empty()
+                && let Some(port) = self.turn_delivery.as_ref()
+            {
+                let delivery = crate::turn_delivery::TurnOutputDelivery {
+                    conversation_id: self.conversation_id.clone(),
+                    user_id: self.user_id.clone(),
+                    turn_id: self.turn_id.clone(),
+                    msg_id: self.msg_id.clone(),
+                    origin: self.send_origin,
+                    segments: vec![crate::turn_delivery::TurnOutputSegment {
+                        index: 0,
+                        text: final_text.clone(),
+                    }],
+                };
+                let port = Arc::clone(port);
+                // Fire-and-forget: a slow IM API must never hold the turn's
+                // claim release open. The port logs its own failure.
+                tokio::spawn(async move {
+                    port.deliver_turn_output(delivery).await;
+                });
+            }
         } else if let AgentStreamEvent::Error(data) = event {
             self.adapter.persist_error_tip(data).await;
         }
@@ -3303,6 +3352,78 @@ mod tests {
                 total: 0,
                 has_more: false,
             })
+        }
+    }
+
+    // ── BUG-040: external-turn channel delivery ────────────────────
+
+    #[derive(Default)]
+    struct RecordingDeliveryPort {
+        deliveries: Mutex<Vec<crate::turn_delivery::TurnOutputDelivery>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::turn_delivery::ExternalTurnDeliveryPort for RecordingDeliveryPort {
+        async fn deliver_turn_output(&self, delivery: crate::turn_delivery::TurnOutputDelivery) {
+            self.deliveries.lock().unwrap().push(delivery);
+        }
+    }
+
+    async fn run_relay_with_origin(origin: crate::turn_delivery::SendOrigin) -> Arc<RecordingDeliveryPort> {
+        let repo = Arc::new(RecordingRepo::new());
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
+        let port = Arc::new(RecordingDeliveryPort::default());
+        let (tx, rx) = broadcast::channel(8);
+        let relay = StreamRelay::new(
+            "conv-1".into(),
+            "msg-1".into(),
+            "turn-1".into(),
+            "user-1".into(),
+            repo,
+            bus,
+        )
+        .with_send_origin(origin)
+        .with_turn_delivery(Some(port.clone()));
+        tx.send(AgentStreamEvent::Text(TextEventData {
+            content: "report body".into(),
+        }))
+        .unwrap();
+        tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+        drop(tx);
+        relay.consume(rx).await;
+        // The delivery is fire-and-forget; give the spawned task a moment.
+        for _ in 0..40 {
+            if !port.deliveries.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        port
+    }
+
+    #[tokio::test]
+    async fn external_turn_is_delivered_to_the_channel_port_once() {
+        let port = run_relay_with_origin(crate::turn_delivery::SendOrigin::External).await;
+        let deliveries = port.deliveries.lock().unwrap();
+        assert_eq!(deliveries.len(), 1, "one external turn → one delivery");
+        assert_eq!(deliveries[0].turn_id, "turn-1");
+        assert_eq!(deliveries[0].msg_id, "msg-1");
+        assert_eq!(deliveries[0].origin, crate::turn_delivery::SendOrigin::External);
+        assert_eq!(deliveries[0].segments.len(), 1);
+        assert_eq!(deliveries[0].segments[0].text, "report body");
+    }
+
+    #[tokio::test]
+    async fn inbound_and_rest_turns_never_reach_the_channel_port() {
+        for origin in [
+            crate::turn_delivery::SendOrigin::ChannelInbound,
+            crate::turn_delivery::SendOrigin::Rest,
+        ] {
+            let port = run_relay_with_origin(origin).await;
+            assert!(
+                port.deliveries.lock().unwrap().is_empty(),
+                "{origin:?} turns are delivered by their own path, not the outlet"
+            );
         }
     }
 }

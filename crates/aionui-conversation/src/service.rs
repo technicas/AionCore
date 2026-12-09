@@ -14,6 +14,7 @@ use crate::message_cursor::{decode_message_cursor, encode_message_cursor};
 use crate::runtime_completion::RuntimeCompletionPublisher;
 use crate::runtime_persistence::{RuntimePersistenceCoordinator, RuntimeWriteKind};
 use crate::runtime_state::ConversationRuntimeStateService;
+use crate::turn_delivery::SendOrigin;
 use aionui_api_types::{
     ASSISTANT_MCP_BINDING_CHANGED_EVENT, ApprovalCheckResponse, AssistantConversationOverridesRequest,
     AssistantMcpBindingChanged, CancelConversationResponse, CloneConversationRequest, ConfirmRequest,
@@ -349,6 +350,10 @@ pub struct ConversationService {
     /// relay to deliver them.
     background_watchers:
         Arc<std::sync::Mutex<std::collections::HashMap<String, crate::background_stream::BackgroundWatcherHandle>>>,
+    /// BUG-040: delivers an externally triggered turn's final answer to the
+    /// channel layer. `None` when no channel module is wired (tests, CLI-only).
+    /// Behind a lock so the composition root can register it after construction.
+    turn_delivery: Arc<RwLock<Option<Arc<dyn crate::turn_delivery::ExternalTurnDeliveryPort>>>>,
 
     // Repos for conversation, acp_session and agent_metadata access.
     conversation_repo: Arc<dyn IConversationRepository>,
@@ -426,6 +431,7 @@ impl ConversationService {
             runtime_base_url: None,
             runtime_token_service: None,
             background_watchers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            turn_delivery: Arc::new(RwLock::new(None)),
 
             conversation_repo,
             agent_metadata_repo,
@@ -447,6 +453,26 @@ impl ConversationService {
     pub fn with_runtime_token_service(mut self, runtime_token_service: Arc<RuntimeTokenService>) -> Self {
         self.runtime_token_service = Some(runtime_token_service);
         self
+    }
+
+    /// BUG-040: register the channel-side outlet for externally triggered
+    /// turns. Called once by the composition root after the channel module is
+    /// built; a later call replaces the previous port.
+    pub fn set_turn_delivery_port(&self, port: Arc<dyn crate::turn_delivery::ExternalTurnDeliveryPort>) {
+        if let Ok(mut slot) = self.turn_delivery.write() {
+            *slot = Some(port);
+        }
+    }
+
+    pub(crate) fn turn_delivery_port(&self) -> Option<Arc<dyn crate::turn_delivery::ExternalTurnDeliveryPort>> {
+        self.turn_delivery.read().ok().and_then(|slot| slot.clone())
+    }
+
+    /// BUG-040: who started the conversation's currently running turn, if any.
+    /// The channel layer uses this to decide whether a mid-turn interjection
+    /// must leave delivery to the turn-completion outlet.
+    pub fn active_turn_origin(&self, conversation_id: &str) -> Option<SendOrigin> {
+        self.runtime_state.active_turn_origin(conversation_id)
     }
 
     pub fn create_team_temp_workspace(&self, user_id: &str, team_id: &str) -> Result<String, ConversationError> {
@@ -3837,6 +3863,26 @@ impl ConversationService {
         req: SendMessageRequest,
         task_manager: &Arc<dyn IWorkerTaskManager>,
     ) -> Result<SendMessageResponse, ConversationError> {
+        self.send_message_with_origin(user_id, conversation_id, req, SendOrigin::Rest, task_manager)
+            .await
+    }
+
+    /// BUG-040: [`Self::send_message`] with an explicit turn origin.
+    ///
+    /// The origin is decided by the CALLER (server-side), never read from the
+    /// request body: a REST client must not be able to declare its message
+    /// "external" and push its answer into a channel. Channel inbound traffic
+    /// passes [`SendOrigin::ChannelInbound`] (its relay streams the reply);
+    /// cross-session delivery passes [`SendOrigin::External`] so the
+    /// turn-completion outlet delivers the answer.
+    pub async fn send_message_with_origin(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        req: SendMessageRequest,
+        origin: SendOrigin,
+        task_manager: &Arc<dyn IWorkerTaskManager>,
+    ) -> Result<SendMessageResponse, ConversationError> {
         if req.content.trim().is_empty() {
             return Err(ConversationError::BadRequest {
                 reason: "Message content must not be empty".into(),
@@ -3961,7 +4007,9 @@ impl ConversationService {
         // phantom turn id minted outside an actual claim must never exist.
         let (turn_id, turn_claim) = {
             let turn_id = Self::mint_turn_id();
-            let turn_claim = self.runtime_state.try_claim_turn(conversation_id, &turn_id)?;
+            let turn_claim = self
+                .runtime_state
+                .try_claim_turn_with_origin(conversation_id, &turn_id, origin)?;
             (turn_id, turn_claim)
         };
 
@@ -4063,6 +4111,7 @@ impl ConversationService {
             stored_workspace,
             turn_id: turn_id.clone(),
             turn_claim,
+            origin,
         });
 
         info!(
@@ -4185,6 +4234,7 @@ impl ConversationService {
                 stored_workspace,
                 turn_id: turn_id.clone(),
                 turn_claim,
+                origin: SendOrigin::Rest,
             })
             .await;
 

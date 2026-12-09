@@ -43,6 +43,9 @@ pub(crate) struct TurnStartInput {
     pub stored_workspace: String,
     pub turn_id: String,
     pub turn_claim: TurnClaim,
+    /// BUG-040: who started this turn; decides whether the final answer is
+    /// handed to the channel delivery outlet.
+    pub origin: crate::turn_delivery::SendOrigin,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +78,8 @@ struct TurnAttemptInput {
     defer_clean_terminal_errors: bool,
     /// Shared by every attempt of this turn — see the field's use in run_attempt.
     superseding_tips: SupersedingTipTotals,
+    /// BUG-040: origin carried from the turn start.
+    origin: crate::turn_delivery::SendOrigin,
 }
 
 struct TurnAttemptResult {
@@ -292,6 +297,8 @@ impl ConversationTurnOrchestrator {
             .with_allowed_skill_names(input.allowed_skill_names.clone())
             .with_runtime_state(Arc::clone(&runtime_state))
             .with_persistence(persistence.clone())
+            .with_send_origin(input.origin)
+            .with_turn_delivery(self.service.turn_delivery_port())
             .with_turn_completion(false)
             .with_defer_clean_terminal_errors(defer_clean_terminal_errors)
             // A replay spawns a fresh CLI whose own retry counter starts at one,
@@ -496,6 +503,7 @@ impl ConversationTurnOrchestrator {
                     continuation_count: 0,
                     defer_clean_terminal_errors: !replayed,
                     superseding_tips: superseding_tips.clone(),
+                    origin: input.origin,
                 })
                 .await
             {

@@ -28,6 +28,7 @@ mod stream_persistence;
 pub mod stream_relay;
 pub mod task_options;
 mod turn_continuation_policy;
+pub mod turn_delivery;
 mod turn_orchestrator;
 mod turn_recovery_policy;
 
@@ -44,6 +45,7 @@ pub use service::{
     ConversationAgentTurnStartedCallback, ConversationAgentTurnStatus, ConversationService,
 };
 pub use state::ConversationRouterState;
+pub use turn_delivery::{ExternalTurnDeliveryPort, SendOrigin, TurnOutputDelivery, TurnOutputSegment};
 
 #[cfg(test)]
 #[path = "service_test.rs"]

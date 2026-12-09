@@ -368,7 +368,16 @@ impl SessionMessageService {
         match self
             .deps
             .conversation_service
-            .send_message(user_id, to, request, &self.deps.task_manager)
+            .send_message_with_origin(
+                user_id,
+                to,
+                request,
+                // BUG-040: cross-session delivery is an event-triggered turn —
+                // if the recipient conversation is channel-bound, the
+                // turn-completion outlet must deliver the answer.
+                aionui_conversation::turn_delivery::SendOrigin::External,
+                &self.deps.task_manager,
+            )
             .await
         {
             Ok(response) => Ok(response),

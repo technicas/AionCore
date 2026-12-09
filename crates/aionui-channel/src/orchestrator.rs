@@ -1,14 +1,15 @@
 use std::sync::Arc;
 
-use dashmap::DashMap;
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
 use crate::action::{ActionExecutor, MessageResult};
 use crate::message_service::ChannelMessageService;
+use crate::outbound::OutboundRegistry;
 use crate::session::SessionManager;
 use crate::stream_relay::{ChannelSender, ChannelStreamRelay, RelayConfig, throttle_ms_for_platform};
 use crate::types::{ActionBehavior, OutgoingMessageType, UnifiedIncomingMessage, UnifiedOutgoingMessage};
+use aionui_conversation::turn_delivery::SendOrigin;
 
 /// Orchestrates the full channel message lifecycle.
 ///
@@ -23,32 +24,12 @@ pub struct ChannelOrchestrator {
     message_service: Arc<ChannelMessageService>,
     session_manager: Arc<SessionManager>,
     sender: Arc<dyn ChannelSender>,
-    /// One relay per chat. A chat maps to one channel conversation, so a second
-    /// dispatch while a relay is alive must reuse it — two relays would both
-    /// consume the same `Finish` and send the answer twice. The entry is
-    /// released when the relay task exits, so a later turn can spawn a new one.
-    relay_registry: RelayRegistry,
-}
-
-/// Tracks live per-chat relays. Keyed by `(owner, plugin, chat)`.
-#[derive(Clone, Default)]
-struct RelayRegistry {
-    active: Arc<DashMap<String, ()>>,
-}
-
-impl RelayRegistry {
-    fn key(owner_user_id: &str, plugin_id: &str, chat_id: &str) -> String {
-        format!("{owner_user_id}\u{1f}{plugin_id}\u{1f}{chat_id}")
-    }
-
-    /// Returns true when this caller acquired the slot (no relay was live).
-    fn try_acquire(&self, key: &str) -> bool {
-        self.active.insert(key.to_owned(), ()).is_none()
-    }
-
-    fn release(&self, key: &str) {
-        self.active.remove(key);
-    }
+    /// One delivery per chat, shared with the external-turn outlet (BUG-040).
+    /// A chat maps to one channel conversation, so a second dispatch while a
+    /// relay is alive must reuse it — two relays would both consume the same
+    /// `Finish` and send the answer twice. The same registry is what makes the
+    /// external-turn outlet skip a chat an inbound relay already owns.
+    outbound: Arc<OutboundRegistry>,
 }
 
 impl ChannelOrchestrator {
@@ -57,13 +38,14 @@ impl ChannelOrchestrator {
         message_service: Arc<ChannelMessageService>,
         session_manager: Arc<SessionManager>,
         sender: Arc<dyn ChannelSender>,
+        outbound: Arc<OutboundRegistry>,
     ) -> Self {
         Self {
             action_executor,
             message_service,
             session_manager,
             sender,
-            relay_registry: RelayRegistry::default(),
+            outbound,
         }
     }
 
@@ -104,7 +86,7 @@ impl ChannelOrchestrator {
         let msg_svc = Arc::clone(&self.message_service);
         let session_mgr = Arc::clone(&self.session_manager);
         let sender = Arc::clone(&self.sender);
-        let relay_registry = self.relay_registry.clone();
+        let outbound = Arc::clone(&self.outbound);
 
         tokio::spawn(async move {
             match executor.handle_incoming_message(&msg).await {
@@ -124,7 +106,7 @@ impl ChannelOrchestrator {
                         &msg_svc,
                         &session_mgr,
                         &sender,
-                        &relay_registry,
+                        &outbound,
                         &owner_user_id,
                         &session_id,
                         conversation_id.as_deref(),
@@ -191,7 +173,7 @@ async fn handle_dispatched(
     msg_svc: &Arc<ChannelMessageService>,
     session_mgr: &Arc<SessionManager>,
     sender: &Arc<dyn ChannelSender>,
-    relay_registry: &RelayRegistry,
+    outbound: &Arc<OutboundRegistry>,
     owner_user_id: &str,
     session_id: &str,
     conversation_id: Option<&str>,
@@ -243,12 +225,25 @@ async fn handle_dispatched(
         warn!(error = %e, "failed to bind conversation to session");
     }
 
+    // BUG-040: a mid-turn interjection into an EXTERNAL turn must not spawn a
+    // relay — the turn-completion outlet delivers that turn's answer, so a
+    // relay here would send the same answer twice. An inbound turn already has
+    // its relay (the registry refuses a second below); a UI-origin turn has no
+    // outlet delivery, so the channel user's interjection still needs a relay.
+    if !should_spawn_relay(send_result.delivered_midturn, send_result.active_turn_origin) {
+        info!(
+            conversation_id = %send_result.conversation_id,
+            chat_id = %chat_id,
+            "mid-turn delivery into an external turn; the turn-completion outlet owns delivery"
+        );
+        return;
+    }
+
     // Spawn stream relay if we got a subscription. A live relay for this chat
     // already consumes the same broadcast stream (a mid-turn delivery or a
     // duplicate dispatch), so reuse it instead of double-delivering the turn.
     if let Some(rx) = send_result.stream_rx {
-        let relay_key = RelayRegistry::key(owner_user_id, plugin_id, chat_id);
-        if !relay_registry.try_acquire(&relay_key) {
+        let Some(guard) = outbound.try_acquire(owner_user_id, plugin_id, chat_id) else {
             info!(
                 conversation_id = %send_result.conversation_id,
                 chat_id = %chat_id,
@@ -256,7 +251,7 @@ async fn handle_dispatched(
                 "stream relay already active for this chat; not spawning a duplicate"
             );
             return;
-        }
+        };
         let relay_config = RelayConfig {
             owner_user_id: owner_user_id.to_owned(),
             platform,
@@ -265,10 +260,10 @@ async fn handle_dispatched(
             throttle_ms: throttle_ms_for_platform(platform),
         };
         let relay = ChannelStreamRelay::new(relay_config, Arc::clone(sender));
-        let registry = relay_registry.clone();
         tokio::spawn(async move {
             relay.run(rx).await;
-            registry.release(&relay_key);
+            // Released on task completion (including a panic in the relay).
+            drop(guard);
         });
     } else {
         warn!(
@@ -276,6 +271,15 @@ async fn handle_dispatched(
             "no agent task for stream subscription"
         );
     }
+}
+
+/// Whether this dispatch may start a channel relay.
+///
+/// `false` exactly when a channel user's message merged into an externally
+/// triggered turn: that turn's answer is delivered by the turn-completion
+/// outlet, and a relay would deliver it a second time.
+fn should_spawn_relay(delivered_midturn: bool, active_turn_origin: Option<SendOrigin>) -> bool {
+    !(delivered_midturn && active_turn_origin == Some(SendOrigin::External))
 }
 
 /// Forward a tool confirmation callback to the active agent.
@@ -288,31 +292,30 @@ fn handle_confirm(call_id: &str, value: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::RelayRegistry;
+    use super::{SendOrigin, should_spawn_relay};
 
+    // BUG-040 double-delivery regression: a channel user's mid-turn message
+    // merged into an externally triggered turn must NOT start a relay — that
+    // turn's answer is delivered by the turn-completion outlet, and a relay
+    // would send it a second time.
     #[test]
-    fn relay_registry_reuses_a_live_relay_per_chat() {
-        let registry = RelayRegistry::default();
-        let key = RelayRegistry::key("owner", "lark", "oc_1");
-
-        assert!(registry.try_acquire(&key), "first dispatch acquires the slot");
+    fn external_midturn_delivery_does_not_spawn_a_relay() {
         assert!(
-            !registry.try_acquire(&key),
-            "a second dispatch must reuse the live relay"
+            !should_spawn_relay(true, Some(SendOrigin::External)),
+            "external turn + mid-turn interjection: outlet owns delivery, no relay"
         );
-
-        registry.release(&key);
         assert!(
-            registry.try_acquire(&key),
-            "after the relay exits a new turn gets a relay again"
+            should_spawn_relay(true, Some(SendOrigin::ChannelInbound)),
+            "an inbound turn keeps its relay (the registry refuses a duplicate)"
         );
-    }
-
-    #[test]
-    fn relay_registry_is_scoped_per_chat() {
-        let registry = RelayRegistry::default();
-        assert!(registry.try_acquire(&RelayRegistry::key("owner", "lark", "oc_1")));
-        assert!(registry.try_acquire(&RelayRegistry::key("owner", "lark", "oc_2")));
-        assert!(registry.try_acquire(&RelayRegistry::key("other", "lark", "oc_1")));
+        assert!(
+            should_spawn_relay(true, Some(SendOrigin::Rest)),
+            "a channel user interjecting into a UI turn still needs a relay — the outlet skips Rest"
+        );
+        assert!(
+            should_spawn_relay(false, Some(SendOrigin::External)),
+            "a fresh dispatch always spawns"
+        );
+        assert!(should_spawn_relay(true, None), "unknown origin: keep today's behaviour");
     }
 }

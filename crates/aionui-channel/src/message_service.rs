@@ -102,7 +102,13 @@ impl ChannelMessageService {
 
         let response = self
             .conversation_svc
-            .send_message(user_id, &conversation_id, req, &self.task_manager)
+            .send_message_with_origin(
+                user_id,
+                &conversation_id,
+                req,
+                aionui_conversation::turn_delivery::SendOrigin::ChannelInbound,
+                &self.task_manager,
+            )
             .await
             .map_err(|e| ChannelError::MessageSendFailed(e.to_string()))?;
 
@@ -111,6 +117,15 @@ impl ChannelMessageService {
         // the active turn's relay is still alive. Dropping it here would lose
         // the reply when the previous relay had already exited.
         let delivered_midturn = response.delivered_midturn;
+        // BUG-040: when this message merged into a running turn, the turn's
+        // origin (recorded at claim time) decides whether the channel relay may
+        // still spawn: an External turn is delivered by the turn-completion
+        // outlet instead, and a second sender would double-post.
+        let active_turn_origin = if delivered_midturn {
+            self.conversation_svc.active_turn_origin(&conversation_id)
+        } else {
+            None
+        };
 
         info!(
             conversation_id = %conversation_id,
@@ -124,6 +139,7 @@ impl ChannelMessageService {
             conversation_id,
             stream_rx: Some(stream_rx),
             delivered_midturn,
+            active_turn_origin,
         })
     }
 
@@ -374,6 +390,10 @@ pub struct SendResult {
     /// opening a new one. Used for diagnostics; relay reuse is decided by the
     /// orchestrator's liveness registry, not by this flag.
     pub delivered_midturn: bool,
+    /// BUG-040: origin of the RUNNING turn this message merged into (only set
+    /// when `delivered_midturn`). `External` means the turn-completion outlet
+    /// owns delivery, so the orchestrator must not spawn a relay.
+    pub active_turn_origin: Option<aionui_conversation::turn_delivery::SendOrigin>,
 }
 
 /// Actions derived from agent stream events.
