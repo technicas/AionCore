@@ -1,10 +1,15 @@
 use std::sync::Arc;
 
+use aionui_api_types::{
+    CONVERSATION_RUNTIME_READY_EVENT, CONVERSATION_RUNTIME_RESTORING_EVENT, ConversationRuntimeLifecyclePayload,
+    WebSocketMessage,
+};
 use aionui_common::{
     AgentKillReason, AgentType, ConversationStatus, ErrorChain, OnConversationDelete, TimestampMs, now_ms,
 };
+use aionui_realtime::EventBroadcaster;
 use async_trait::async_trait;
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use futures_util::future::{BoxFuture, join_all};
 use tokio::sync::OnceCell;
 use tracing::{debug, info, warn};
@@ -96,6 +101,14 @@ pub struct WorkerTaskManagerImpl {
     factory: AgentFactory,
     active_leases: Arc<ActiveLeaseRegistry>,
     runtime_token_service: Option<Arc<RuntimeTokenService>>,
+    /// Conversations that have completed at least one build in THIS process.
+    /// A build for an id in this set is an in-process REBUILD (the runtime was
+    /// reclaimed — e.g. idle reclamation — and is being recreated); its first
+    /// build is not. Deliberately process-local: after a restart the set is
+    /// empty, so the first build of every conversation stays silent (that is a
+    /// cold start, not a "restoring" transition).
+    previously_built: DashSet<String>,
+    broadcaster: Option<Arc<dyn EventBroadcaster>>,
 }
 
 impl WorkerTaskManagerImpl {
@@ -109,7 +122,15 @@ impl WorkerTaskManagerImpl {
             factory,
             active_leases,
             runtime_token_service: None,
+            previously_built: DashSet::new(),
+            broadcaster: None,
         }
+    }
+
+    /// REQ-024: attach the event bus used for runtime restoring/ready frames.
+    pub fn with_broadcaster(mut self, broadcaster: Arc<dyn EventBroadcaster>) -> Self {
+        self.broadcaster = Some(broadcaster);
+        self
     }
 
     pub fn with_runtime_token_service(mut self, runtime_token_service: Arc<RuntimeTokenService>) -> Self {
@@ -198,15 +219,44 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
         // failure the cell stays empty so a later caller can retry.
         let factory = self.factory.clone();
         let runtime_capabilities = options.runtime_capabilities.clone();
+        // REQ-024: a build for a conversation this process already built is a
+        // rebuild (idle reclamation, capability change) — announce it so the UI
+        // can show "restoring" instead of appearing frozen. A first build (new
+        // conversation, or first build after a process restart) is silent.
+        let is_rebuild = self.previously_built.contains(conversation_id);
+        let broadcaster = self.broadcaster.clone();
+        let conversation_id_for_events = conversation_id.to_owned();
         let managed = slot
             .get_or_try_init(|| async move {
+                if is_rebuild {
+                    broadcast_runtime_lifecycle(
+                        broadcaster.as_ref(),
+                        &conversation_id_for_events,
+                        CONVERSATION_RUNTIME_RESTORING_EVENT,
+                        None,
+                    );
+                }
+                let started_at = std::time::Instant::now();
                 let agent = factory(options).await?;
+                if is_rebuild {
+                    broadcast_runtime_lifecycle(
+                        broadcaster.as_ref(),
+                        &conversation_id_for_events,
+                        CONVERSATION_RUNTIME_READY_EVENT,
+                        Some(started_at.elapsed().as_millis() as u64),
+                    );
+                }
                 Ok::<ManagedAgentTask, AgentError>(ManagedAgentTask {
                     agent,
                     runtime_capabilities,
                 })
             })
             .await?;
+        // Record the successful build AFTER the closure: `DashSet::clone` is a
+        // deep copy, so mutating a clone inside the factory would not be
+        // visible to the next call. A failed build must not mark the
+        // conversation, or its retry would be misclassified as a rebuild.
+        self.previously_built.insert(conversation_id.to_owned());
         Ok(managed.agent.clone())
     }
 
@@ -379,6 +429,38 @@ impl OnConversationDelete for WorkerTaskManagerImpl {
                 "Failed to kill agent task on conversation delete (non-fatal)",
             );
         }
+    }
+}
+
+/// REQ-024: broadcast one runtime lifecycle frame. Best-effort: a missing
+/// broadcaster or a serialization failure is logged and never affects the build.
+fn broadcast_runtime_lifecycle(
+    broadcaster: Option<&Arc<dyn EventBroadcaster>>,
+    conversation_id: &str,
+    event_name: &'static str,
+    elapsed_ms: Option<u64>,
+) {
+    let Some(broadcaster) = broadcaster else {
+        return;
+    };
+    let phase = if event_name == CONVERSATION_RUNTIME_READY_EVENT {
+        "ready"
+    } else {
+        "restoring"
+    };
+    let payload = ConversationRuntimeLifecyclePayload {
+        conversation_id: conversation_id.to_owned(),
+        phase: phase.to_owned(),
+        elapsed_ms,
+    };
+    match serde_json::to_value(payload) {
+        Ok(value) => broadcaster.broadcast(WebSocketMessage::new(event_name, value)),
+        Err(error) => warn!(
+            conversation_id,
+            event = event_name,
+            error = %error,
+            "failed to serialize conversation runtime lifecycle payload"
+        ),
     }
 }
 
@@ -1063,5 +1145,147 @@ mod tests {
         let mgr = make_manager();
         let idle = mgr.collect_idle(300_000);
         assert!(idle.is_empty());
+    }
+    #[derive(Default)]
+    struct RecordingRuntimeBroadcaster {
+        events: std::sync::Mutex<Vec<WebSocketMessage<serde_json::Value>>>,
+    }
+
+    impl RecordingRuntimeBroadcaster {
+        fn named(&self, name: &str) -> Vec<WebSocketMessage<serde_json::Value>> {
+            self.events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| event.name == name)
+                .cloned()
+                .collect()
+        }
+    }
+
+    impl EventBroadcaster for RecordingRuntimeBroadcaster {
+        fn broadcast(&self, message: WebSocketMessage<serde_json::Value>) {
+            self.events.lock().unwrap().push(message);
+        }
+    }
+
+    fn manager_with_broadcaster(broadcaster: Arc<RecordingRuntimeBroadcaster>) -> WorkerTaskManagerImpl {
+        let factory: AgentFactory = Arc::new(|opts: BuildTaskOptions| {
+            async move { Ok(mock_instance(MockAgent::new(opts.conversation_id(), None))) }.boxed()
+        });
+        WorkerTaskManagerImpl::new(factory).with_broadcaster(broadcaster)
+    }
+
+    // REQ-024: a NEW conversation must not announce "restoring"; only an
+    // in-process rebuild after the runtime was reclaimed does.
+    #[tokio::test]
+    async fn first_build_is_silent_and_idle_rebuild_emits_restoring_then_ready() {
+        let recorder = Arc::new(RecordingRuntimeBroadcaster::default());
+        let manager = manager_with_broadcaster(recorder.clone());
+
+        manager
+            .get_or_build_task("conv-rebuild", make_options("conv-rebuild"))
+            .await
+            .unwrap();
+        assert!(recorder.events.lock().unwrap().is_empty(), "first build must be silent");
+
+        manager
+            .kill("conv-rebuild", Some(AgentKillReason::IdleTimeout))
+            .unwrap();
+        manager
+            .get_or_build_task("conv-rebuild", make_options("conv-rebuild"))
+            .await
+            .unwrap();
+
+        let restoring = recorder.named(CONVERSATION_RUNTIME_RESTORING_EVENT);
+        let ready = recorder.named(CONVERSATION_RUNTIME_READY_EVENT);
+        assert_eq!(restoring.len(), 1, "one restoring frame per rebuild");
+        assert_eq!(ready.len(), 1, "one ready frame per rebuild");
+        assert_eq!(restoring[0].data["conversation_id"], "conv-rebuild");
+        assert_eq!(restoring[0].data["phase"], "restoring");
+        assert!(restoring[0].data.get("elapsed_ms").is_none());
+        assert_eq!(ready[0].data["phase"], "ready");
+        assert!(ready[0].data["elapsed_ms"].is_u64());
+        // One lock for both positions: a second `.lock()` in the same
+        // expression would deadlock on the first guard (std Mutex, not reentrant).
+        let events = recorder.events.lock().unwrap();
+        let restoring_at = events
+            .iter()
+            .position(|event| event.name == CONVERSATION_RUNTIME_RESTORING_EVENT);
+        let ready_at = events
+            .iter()
+            .position(|event| event.name == CONVERSATION_RUNTIME_READY_EVENT);
+        assert!(restoring_at < ready_at, "restoring must precede ready");
+        drop(events);
+    }
+
+    // REQ-024: a failed rebuild emits no "ready" — the UI must not claim the
+    // runtime is available when the factory errored.
+    #[tokio::test]
+    async fn failed_rebuild_emits_restoring_but_never_ready() {
+        let recorder = Arc::new(RecordingRuntimeBroadcaster::default());
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_for_factory = Arc::clone(&fail);
+        let factory: AgentFactory = Arc::new(move |opts: BuildTaskOptions| {
+            let should_fail = fail_for_factory.load(std::sync::atomic::Ordering::SeqCst);
+            async move {
+                if should_fail {
+                    Err(AgentError::internal("factory failed"))
+                } else {
+                    Ok(mock_instance(MockAgent::new(opts.conversation_id(), None)))
+                }
+            }
+            .boxed()
+        });
+        let manager = WorkerTaskManagerImpl::new(factory).with_broadcaster(recorder.clone());
+
+        manager
+            .get_or_build_task("conv-fail", make_options("conv-fail"))
+            .await
+            .unwrap();
+        manager.kill("conv-fail", Some(AgentKillReason::IdleTimeout)).unwrap();
+        fail.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        assert!(
+            manager
+                .get_or_build_task("conv-fail", make_options("conv-fail"))
+                .await
+                .is_err()
+        );
+        assert_eq!(recorder.named(CONVERSATION_RUNTIME_RESTORING_EVENT).len(), 1);
+        assert!(
+            recorder.named(CONVERSATION_RUNTIME_READY_EVENT).is_empty(),
+            "a failed rebuild must not announce readiness"
+        );
+    }
+
+    // REQ-024: concurrent callers share one OnceCell initialisation, so a
+    // rebuild emits exactly one restoring/ready pair.
+    #[tokio::test]
+    async fn concurrent_rebuild_emits_a_single_lifecycle_pair() {
+        let recorder = Arc::new(RecordingRuntimeBroadcaster::default());
+        let manager = Arc::new(manager_with_broadcaster(recorder.clone()));
+        manager
+            .get_or_build_task("conv-race", make_options("conv-race"))
+            .await
+            .unwrap();
+        manager.kill("conv-race", Some(AgentKillReason::IdleTimeout)).unwrap();
+
+        let mut waits = Vec::new();
+        for _ in 0..4 {
+            let manager = Arc::clone(&manager);
+            waits.push(tokio::spawn(async move {
+                manager
+                    .get_or_build_task("conv-race", make_options("conv-race"))
+                    .await
+                    .map(|_| ())
+            }));
+        }
+        for wait in waits {
+            wait.await.unwrap().unwrap();
+        }
+
+        assert_eq!(recorder.named(CONVERSATION_RUNTIME_RESTORING_EVENT).len(), 1);
+        assert_eq!(recorder.named(CONVERSATION_RUNTIME_READY_EVENT).len(), 1);
     }
 }

@@ -430,6 +430,26 @@ pub struct ConversationNameUpdatedPayload {
     pub name: String,
 }
 
+/// Event name: a conversation's runtime is being rebuilt after idle reclamation
+/// (REQ-024). Emitted only for an in-process rebuild — a fresh process has no
+/// history, so its first build is silent.
+pub const CONVERSATION_RUNTIME_RESTORING_EVENT: &str = "conversation.runtimeRestoring";
+
+/// Event name: the rebuilt runtime is usable again (REQ-024).
+pub const CONVERSATION_RUNTIME_READY_EVENT: &str = "conversation.runtimeReady";
+
+/// Payload of `conversation.runtimeRestoring` / `conversation.runtimeReady`.
+///
+/// `phase` mirrors the event name (`"restoring"` / `"ready"`); `elapsed_ms` is
+/// present only on `ready` and measures the rebuild duration.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConversationRuntimeLifecyclePayload {
+    pub conversation_id: String,
+    pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+}
+
 /// Payload of the `message.statusChanged` websocket event (B5 mid-turn
 /// interjection): a persisted message's `status` field changed outside the
 /// normal stream flow. Today it carries the mid-turn user-message receipt
@@ -609,6 +629,37 @@ mod tests {
         assert_eq!(value, json!({ "conversation_id": "conv_1", "name": "Fix login bug" }));
         let back: ConversationNameUpdatedPayload = serde_json::from_value(value).unwrap();
         assert_eq!(back, payload);
+    }
+
+    #[test]
+    fn conversation_runtime_lifecycle_payload_round_trip() {
+        assert_eq!(CONVERSATION_RUNTIME_RESTORING_EVENT, "conversation.runtimeRestoring");
+        assert_eq!(CONVERSATION_RUNTIME_READY_EVENT, "conversation.runtimeReady");
+
+        let restoring = ConversationRuntimeLifecyclePayload {
+            conversation_id: "conv_1".into(),
+            phase: "restoring".into(),
+            elapsed_ms: None,
+        };
+        let value = serde_json::to_value(&restoring).unwrap();
+        assert_eq!(
+            value,
+            json!({ "conversation_id": "conv_1", "phase": "restoring" }),
+            "restoring must not serialize an elapsed time"
+        );
+
+        let ready = ConversationRuntimeLifecyclePayload {
+            conversation_id: "conv_1".into(),
+            phase: "ready".into(),
+            elapsed_ms: Some(1234),
+        };
+        let value = serde_json::to_value(&ready).unwrap();
+        assert_eq!(
+            value,
+            json!({ "conversation_id": "conv_1", "phase": "ready", "elapsed_ms": 1234 })
+        );
+        let back: ConversationRuntimeLifecyclePayload = serde_json::from_value(value).unwrap();
+        assert_eq!(back, ready);
     }
 
     #[test]

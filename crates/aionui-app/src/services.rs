@@ -384,7 +384,9 @@ impl AppServices {
         let runtime_token_service = Arc::new(RuntimeTokenService::new());
         let task_manager_concrete = Arc::new(
             WorkerTaskManagerImpl::new_with_active_leases(factory, active_lease_registry.clone())
-                .with_runtime_token_service(runtime_token_service.clone()),
+                .with_runtime_token_service(runtime_token_service.clone())
+                // REQ-024: runtime restoring/ready frames for rebuilt conversations.
+                .with_broadcaster(event_bus.clone()),
         );
         let worker_task_manager: Arc<dyn IWorkerTaskManager> = task_manager_concrete.clone();
         let task_manager_delete_hook: Arc<dyn OnConversationDelete> = task_manager_concrete;

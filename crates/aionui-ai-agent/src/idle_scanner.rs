@@ -7,14 +7,24 @@ use tracing::{debug, info, warn};
 
 use crate::task_manager::IWorkerTaskManager;
 
-/// Default idle timeout for solo (single-chat) ACP agents (10 minutes).
-const DEFAULT_SOLO_IDLE_TIMEOUT_SECS: i64 = 10 * 60;
+/// Default idle timeout for solo (single-chat) ACP agents (30 minutes).
+///
+/// REQ-024 raised this from 10 minutes: long-running conversations were being
+/// reclaimed mid-thought, and every rebuild costs a cold start + warmup. 30
+/// minutes keeps a typical work session warm while still bounding idle memory.
+const DEFAULT_SOLO_IDLE_TIMEOUT_SECS: i64 = 30 * 60;
 
 /// Default idle timeout for team sessions (30 minutes).
 const DEFAULT_TEAM_IDLE_TIMEOUT_SECS: i64 = 30 * 60;
 
 /// Default scan interval for idle agent cleanup (1 minute).
 const DEFAULT_SCAN_INTERVAL_SECS: u64 = 60;
+
+/// REQ-024 activity-protection window: a conversation with activity inside this
+/// window is never reclaimed, even if the configured threshold is smaller. The
+/// frontend's "page is open" signal is unavailable to this layer, so recent
+/// backend activity is the conservative substitute.
+const ACTIVITY_PROTECTION_SECS: i64 = 5 * 60;
 
 /// Environment variable overriding the solo (single-chat) idle timeout, in seconds.
 const ENV_SOLO_IDLE_TIMEOUT_SECS: &str = "AIONUI_IDLE_TIMEOUT_SECS";
@@ -63,8 +73,8 @@ pub fn start_idle_scanner_with_coordinator(
     scan_interval_secs: Option<u64>,
     idle_cleanup_coordinator: Option<Arc<dyn IdleCleanupCoordinator>>,
 ) -> tokio::task::JoinHandle<()> {
-    let solo_threshold = solo_timeout_secs.unwrap_or(DEFAULT_SOLO_IDLE_TIMEOUT_SECS);
-    let team_threshold = team_timeout_secs.unwrap_or(DEFAULT_TEAM_IDLE_TIMEOUT_SECS);
+    let solo_threshold = protect_recent_activity(solo_timeout_secs.unwrap_or(DEFAULT_SOLO_IDLE_TIMEOUT_SECS));
+    let team_threshold = protect_recent_activity(team_timeout_secs.unwrap_or(DEFAULT_TEAM_IDLE_TIMEOUT_SECS));
     let scan_interval = scan_interval_secs.unwrap_or(DEFAULT_SCAN_INTERVAL_SECS);
     info!(
         solo_timeout_secs = solo_threshold,
@@ -162,6 +172,13 @@ async fn scan_and_cleanup(
     );
 }
 
+/// Floor a configured idle threshold at the activity-protection window, so a
+/// too-small configuration cannot reclaim a conversation that was active within
+/// the last [`ACTIVITY_PROTECTION_SECS`].
+fn protect_recent_activity(seconds: i64) -> i64 {
+    seconds.max(ACTIVITY_PROTECTION_SECS)
+}
+
 /// Parse a positive `i64` seconds value, falling back to `default` on
 /// missing/invalid input (non-numeric, empty, or `<= 0`).
 fn parse_positive_i64(raw: Option<String>, var: &str, default: i64) -> i64 {
@@ -200,8 +217,16 @@ fn resolve_idle_config(
     team_raw: Option<String>,
     scan_raw: Option<String>,
 ) -> (i64, i64, u64) {
-    let solo = parse_positive_i64(solo_raw, ENV_SOLO_IDLE_TIMEOUT_SECS, DEFAULT_SOLO_IDLE_TIMEOUT_SECS);
-    let team = parse_positive_i64(team_raw, ENV_TEAM_IDLE_TIMEOUT_SECS, DEFAULT_TEAM_IDLE_TIMEOUT_SECS);
+    let solo = protect_recent_activity(parse_positive_i64(
+        solo_raw,
+        ENV_SOLO_IDLE_TIMEOUT_SECS,
+        DEFAULT_SOLO_IDLE_TIMEOUT_SECS,
+    ));
+    let team = protect_recent_activity(parse_positive_i64(
+        team_raw,
+        ENV_TEAM_IDLE_TIMEOUT_SECS,
+        DEFAULT_TEAM_IDLE_TIMEOUT_SECS,
+    ));
     let scan = parse_positive_u64(scan_raw, ENV_IDLE_SCAN_INTERVAL_SECS, DEFAULT_SCAN_INTERVAL_SECS);
     (solo, team, scan)
 }
@@ -345,7 +370,7 @@ mod tests {
     #[test]
     fn resolve_idle_config_defaults_when_absent() {
         let (solo, team, scan) = resolve_idle_config(None, None, None);
-        assert_eq!(solo, 600);
+        assert_eq!(solo, 1800, "REQ-024 raised the solo default to 30 minutes");
         assert_eq!(team, 1800);
         assert_eq!(scan, 60);
     }
@@ -364,11 +389,23 @@ mod tests {
         // negative, zero, non-numeric, empty -> defaults
         let (solo, team, scan) =
             resolve_idle_config(Some("-5".to_string()), Some("0".to_string()), Some("abc".to_string()));
-        assert_eq!(solo, 600);
+        assert_eq!(solo, 1800);
         assert_eq!(team, 1800);
         assert_eq!(scan, 60);
 
         let (solo2, _, _) = resolve_idle_config(Some("".to_string()), None, None);
-        assert_eq!(solo2, 600);
+        assert_eq!(solo2, 1800);
+    }
+
+    #[test]
+    fn resolve_idle_config_floors_at_the_activity_protection_window() {
+        // REQ-024: a too-small configured threshold cannot reclaim a
+        // conversation that was active within the last 5 minutes.
+        let (solo, team, _) = resolve_idle_config(Some("120".to_string()), Some("60".to_string()), None);
+        assert_eq!(solo, ACTIVITY_PROTECTION_SECS);
+        assert_eq!(team, ACTIVITY_PROTECTION_SECS);
+
+        let (solo, _, _) = resolve_idle_config(Some("300".to_string()), None, None);
+        assert_eq!(solo, ACTIVITY_PROTECTION_SECS, "the window itself is allowed");
     }
 }
