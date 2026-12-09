@@ -179,6 +179,25 @@ struct SessionRuntime {
     /// Hard ceiling for one consultation turn, in seconds. A test seam over
     /// `ConsultConfig::timeout_secs`; production keeps the configured default.
     consult_timeout_secs: std::sync::atomic::AtomicU64,
+    /// BUG-043: a user message arrived while the consultation turn was in
+    /// flight. The pump suppresses that turn's frames and then settles the
+    /// latch WITHOUT resolving; the queued user Send waits for that settle.
+    consult_preempted: std::sync::atomic::AtomicBool,
+    /// BUG-043: a user Send is being processed. The consultation's timeout must
+    /// not fire `Cancel{Turn}` while this is true — it would kill the user's
+    /// live turn.
+    user_send_active: std::sync::atomic::AtomicBool,
+}
+
+/// BUG-043: clears `user_send_active` on every exit path of `send_message`
+/// (including early returns and errors), so the consultation timeout can Cancel
+/// again once the user's send is no longer in flight.
+struct UserSendFlag<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for UserSendFlag<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 /// Backend-reported current values, mirrored out of `capabilities()` so the
@@ -220,6 +239,16 @@ impl SessionRuntime {
     fn last_usage_percent(&self) -> Option<u8> {
         let (used, window) = (*self.last_usage.lock().ok()?)?;
         crate::compact_policy::usage_percent(used, window)
+    }
+
+    /// BUG-043: release the consultation latch without resolving it. Idempotent;
+    /// called by the pump when the preempted turn's terminal arrives, and by the
+    /// worker on timeout when a user Send is active. A waiting user Send polls
+    /// `consult_in_flight` and proceeds once this clears it.
+    fn settle_consult(&self) {
+        self.consult_in_flight.store(false, Ordering::SeqCst);
+        self.consult_epoch.store(0, Ordering::SeqCst);
+        self.consult_preempted.store(false, Ordering::SeqCst);
     }
 
     /// After a turn's terminal: dispatch `/compact` when the model asked
@@ -758,6 +787,8 @@ impl SessionAgentTask {
             consult_tx,
             consult_abort_tx,
             consult_timeout_secs: std::sync::atomic::AtomicU64::new(consult_config.timeout_secs),
+            consult_preempted: std::sync::atomic::AtomicBool::new(false),
+            user_send_active: std::sync::atomic::AtomicBool::new(false),
         });
         // Subscribe to the backend's event stream HERE (sync), then hand ONLY the
         // stream to the pump — never a backend Arc (see `spawn_event_pump` for why
@@ -851,6 +882,9 @@ impl SessionAgentTask {
                             if task.runtime.consult_in_flight.swap(true, Ordering::SeqCst) {
                                 continue;
                             }
+                            // A fresh consultation starts un-preempted; a stale
+                            // flag from the previous one must not settle this turn.
+                            task.runtime.consult_preempted.store(false, Ordering::SeqCst);
                             task.runtime.last_consult_percent.store(percent, Ordering::SeqCst);
                             let timeout_secs = task
                                 .runtime
@@ -912,19 +946,32 @@ impl SessionAgentTask {
                             if !task.runtime.consult_in_flight.swap(false, Ordering::SeqCst) {
                                 continue;
                             }
-                            task.runtime.consult_epoch.store(0, Ordering::SeqCst);
-                            tracing::warn!(
-                                conversation_id = %task.conversation_id,
-                                result = "aborted",
-                                "compact consult: cancelling invisible turn (tool use or permission attempted)"
-                            );
-                            let _ = task
-                                .backend
-                                .dispatch(Command::Cancel {
-                                    target: aionui_session::CancelTarget::Turn,
-                                })
-                                .await;
-                            drop(task);
+                            let preempted = task.runtime.consult_preempted.load(Ordering::SeqCst);
+                            task.runtime.settle_consult();
+                            if preempted {
+                                // BUG-043: a user message owns the session now;
+                                // cancelling the turn here could kill the user's
+                                // queued/live turn. Just release the latch.
+                                tracing::warn!(
+                                    conversation_id = %task.conversation_id,
+                                    result = "preempted",
+                                    "compact consult: abort after a user preempted it; skipping Cancel"
+                                );
+                                drop(task);
+                            } else {
+                                tracing::warn!(
+                                    conversation_id = %task.conversation_id,
+                                    result = "aborted",
+                                    "compact consult: cancelling invisible turn (tool use or permission attempted)"
+                                );
+                                let _ = task
+                                    .backend
+                                    .dispatch(Command::Cancel {
+                                        target: aionui_session::CancelTarget::Turn,
+                                    })
+                                    .await;
+                                drop(task);
+                            }
                         }
                         _ = async {
                             match deadline {
@@ -937,22 +984,39 @@ impl SessionAgentTask {
                             if !task.runtime.consult_in_flight.swap(false, Ordering::SeqCst) {
                                 continue;
                             }
-                            task.runtime.consult_epoch.store(0, Ordering::SeqCst);
-                            tracing::warn!(
-                                conversation_id = %task.conversation_id,
-                                timeout_secs = task
-                                    .runtime
-                                    .consult_timeout_secs
-                                    .load(Ordering::SeqCst),
-                                result = "timeout",
-                                "compact consult: evaluation timed out; treating as NO_COMPACT and releasing the turn"
-                            );
-                            let _ = task
-                                .backend
-                                .dispatch(Command::Cancel {
-                                    target: aionui_session::CancelTarget::Turn,
-                                })
-                                .await;
+                            // BUG-043: never Cancel a turn the user now owns —
+                            // the timeout can fire while the user's Send is being
+                            // dispatched (or already running).
+                            let taken_over = task.runtime.consult_preempted.load(Ordering::SeqCst)
+                                || task.runtime.user_send_active.load(Ordering::SeqCst);
+                            task.runtime.settle_consult();
+                            if taken_over {
+                                tracing::warn!(
+                                    conversation_id = %task.conversation_id,
+                                    timeout_secs = task
+                                        .runtime
+                                        .consult_timeout_secs
+                                        .load(Ordering::SeqCst),
+                                    result = "preempted",
+                                    "compact consult: timeout while a user message owns the session; releasing without Cancel"
+                                );
+                            } else {
+                                tracing::warn!(
+                                    conversation_id = %task.conversation_id,
+                                    timeout_secs = task
+                                        .runtime
+                                        .consult_timeout_secs
+                                        .load(Ordering::SeqCst),
+                                    result = "timeout",
+                                    "compact consult: evaluation timed out; treating as NO_COMPACT and releasing the turn"
+                                );
+                                let _ = task
+                                    .backend
+                                    .dispatch(Command::Cancel {
+                                        target: aionui_session::CancelTarget::Turn,
+                                    })
+                                    .await;
+                            }
                             drop(task);
                         }
                     }
@@ -962,10 +1026,36 @@ impl SessionAgentTask {
         task
     }
 
+    /// BUG-043: a user message takes the session from an in-flight consultation.
+    ///
+    /// Marks the consultation preempted (the pump settles it on its next
+    /// terminal without resolving), then waits — bounded by the consult timeout
+    /// plus one second — for the invisible turn to end, so the consult prompt and
+    /// the user prompt are never merged into one CLI turn. Deliberately does NOT
+    /// dispatch `Cancel`: that could kill the user's own turn.
+    async fn preempt_consult(&self) {
+        self.runtime.consult_preempted.store(true, Ordering::SeqCst);
+        let timeout_secs = self.runtime.consult_timeout_secs.load(Ordering::SeqCst).max(1);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs + 1);
+        while self.runtime.consult_in_flight.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        if self.runtime.consult_in_flight.load(Ordering::SeqCst) {
+            tracing::warn!(
+                conversation_id = %self.conversation_id,
+                "compact consult: preempted turn did not settle before the deadline; forcing release"
+            );
+        }
+        self.runtime.settle_consult();
+        tracing::info!(
+            conversation_id = %self.conversation_id,
+            "compact consult: preempted by a user message"
+        );
+    }
+
     fn next_command_id(&self) -> u64 {
         self.command_seq.fetch_add(1, Ordering::Relaxed) as u64
     }
-
     /// Build the multimodal `ContentBlock` vector for a prompt: partition
     /// attachments by the backend's declared prompt blocks — capable media
     /// becomes native Image/Audio blocks; everything else keeps the
@@ -1840,6 +1930,14 @@ impl IAgentTask for SessionAgentTask {
 
     async fn send_message(&self, data: SendMessageData) -> Result<(), AgentSendError> {
         self.runtime.touch();
+        // BUG-043: a user message preempts an in-flight consultation. Mark the
+        // Send active (the consult timeout must not Cancel it) and wait for the
+        // invisible turn to finish so the two prompts never merge.
+        self.runtime.user_send_active.store(true, Ordering::SeqCst);
+        let _send_flag = UserSendFlag(&self.runtime.user_send_active);
+        if self.runtime.consult_in_flight.load(Ordering::SeqCst) {
+            self.preempt_consult().await;
+        }
         // A new turn starts with a clean per-turn interjection flag; only
         // `deliver_midturn` (a steer into THIS turn) raises it again.
         self.runtime.user_input_during_turn.store(false, Ordering::SeqCst);
@@ -3400,12 +3498,18 @@ fn spawn_event_pump(
             runtime.touch();
             tracing::debug!(conv_id = %conversation_id, event = session_event_name(&env.event), "session-pump: backend event");
 
-            // REQ-023: the invisible consultation turn must not render, persist,
-            // flip status, or forward a Finish. Its frames are dropped below and
-            // its terminal resolves the consultation instead.
-            let consult_turn = runtime.consult_in_flight.load(Ordering::SeqCst);
+            // REQ-023 + BUG-043: suppress ONLY the consultation's own turn, not
+            // every frame while the latch is set. A user Send can advance the
+            // conversation's turn_gen before the consultation turn's init, so
+            // gating on the latch alone swallowed the user turn's frames and
+            // terminal (its relay never finished → claim stuck → spinner).
+            let consult_in_flight = runtime.consult_in_flight.load(Ordering::SeqCst);
+            let consult_epoch_now = runtime.consult_epoch.load(Ordering::SeqCst);
             let envelope_turn_gen = env.turn_gen;
-            if !consult_turn {
+            // `epoch == 0` = receipt not landed yet: stay conservative and let
+            // the consultation own the frames (a one-dispatch-wide window).
+            let consult_turn = consult_in_flight && (consult_epoch_now == 0 || envelope_turn_gen == consult_epoch_now);
+            if !consult_in_flight {
                 consult_reply.clear();
             }
 
@@ -4113,6 +4217,20 @@ fn spawn_event_pump(
                     let requested = compact_filter.requested;
                     compact_filter = crate::compact_policy::CompactMarkerFilter::new();
                     if consult_turn {
+                        // BUG-043: a user message preempted the consultation.
+                        // Suppress this turn's terminal but settle the latch so
+                        // the queued user Send can go out WITHOUT resolving the
+                        // consultation (its answer is not the model's opinion
+                        // any more).
+                        if runtime.consult_preempted.load(Ordering::SeqCst) {
+                            runtime.settle_consult();
+                            tracing::info!(
+                                conversation_id,
+                                envelope_turn_gen,
+                                "compact consult: preempted by a user message; settling without resolving"
+                            );
+                            continue;
+                        }
                         // BUG-041: a delayed result from the PREVIOUS turn can be
                         // labelled with the consultation's epoch by the reader, so
                         // the epoch check alone is not enough — an empty, non-error
@@ -8074,6 +8192,230 @@ mod pump_tests {
         assert!(
             !task.runtime.consult_in_flight.load(Ordering::SeqCst),
             "the aborted evaluation must release the turn"
+        );
+    }
+
+    // BUG-043 (B): consultation suppression is scoped to the consultation's own
+    // turn_gen. Frames from a user turn that advanced turn_gen while the consult
+    // was in flight must still reach the relay, or its claim never finishes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn consult_suppression_is_scoped_to_its_own_turn() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let script = vec![
+            env_gen(
+                3,
+                SessionEvent::MessageDelta {
+                    item_id: "user-1".into(),
+                    text: "user turn answer".into(),
+                },
+            ),
+            env_gen(
+                3,
+                SessionEvent::TurnResult {
+                    is_error: false,
+                    api_error_status: None,
+                    result_text: "done".into(),
+                    epoch: 0,
+                    outcome: aionui_session::TurnOutcome::EndTurn,
+                },
+            ),
+        ];
+        let backend: Arc<dyn SessionBackend> = Arc::new(GatedScriptBackend {
+            script,
+            gate: gate.clone(),
+            caps: Capabilities::default(),
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-1".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend,
+            None,
+        );
+        let mut rx = crate::agent_task::IAgentTask::subscribe(task.as_ref());
+        // The invisible consultation owns turn 2; the scripted frames are turn 3.
+        task.runtime.consult_in_flight.store(true, Ordering::SeqCst);
+        task.runtime.consult_epoch.store(2, Ordering::SeqCst);
+        gate.notify_one();
+
+        let mut texts = Vec::new();
+        let mut names = Vec::new();
+        while let Ok(Ok(ev)) = tokio::time::timeout(std::time::Duration::from_millis(300), rx.recv()).await {
+            match ev {
+                AgentStreamEvent::Text(data) => texts.push(data.content),
+                other => names.push(frame_name(&other)),
+            }
+        }
+        assert!(
+            texts.iter().any(|text| text.contains("user turn answer")),
+            "a frame from another turn must not be suppressed, got {texts:?}"
+        );
+        assert!(
+            names.contains(&"finish"),
+            "the other turn's terminal must reach the relay, got {names:?}"
+        );
+        drop(task);
+    }
+
+    // BUG-043 (A): a preempted consultation's terminal is suppressed AND settles
+    // the latch without resolving; nothing from that turn may leak.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn preempted_consult_settles_without_leaking_its_turn() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let script = vec![
+            env_gen(
+                2,
+                SessionEvent::MessageDelta {
+                    item_id: "consult-1".into(),
+                    text: "consult answer".into(),
+                },
+            ),
+            env_gen(
+                2,
+                SessionEvent::TurnResult {
+                    is_error: false,
+                    api_error_status: None,
+                    result_text: "[COMPACT_NOW]".into(),
+                    epoch: 0,
+                    outcome: aionui_session::TurnOutcome::EndTurn,
+                },
+            ),
+        ];
+        let backend: Arc<dyn SessionBackend> = Arc::new(GatedScriptBackend {
+            script,
+            gate: gate.clone(),
+            caps: Capabilities::default(),
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-1".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend,
+            None,
+        );
+        let mut rx = crate::agent_task::IAgentTask::subscribe(task.as_ref());
+        task.runtime.consult_in_flight.store(true, Ordering::SeqCst);
+        task.runtime.consult_epoch.store(2, Ordering::SeqCst);
+        task.runtime.consult_preempted.store(true, Ordering::SeqCst);
+        gate.notify_one();
+
+        let mut leaked_text = false;
+        let mut leaked_finish = false;
+        while let Ok(Ok(ev)) = tokio::time::timeout(std::time::Duration::from_millis(300), rx.recv()).await {
+            match ev {
+                AgentStreamEvent::Text(data) => leaked_text |= data.content.contains("consult answer"),
+                AgentStreamEvent::Finish(_) => leaked_finish = true,
+                _ => {}
+            }
+        }
+        assert!(!leaked_text, "a preempted consult's text must not reach the user");
+        assert!(!leaked_finish, "a preempted consult must not forward a Finish");
+        assert!(
+            !task.runtime.consult_in_flight.load(Ordering::SeqCst),
+            "the preempted terminal must settle the consult latch"
+        );
+        assert!(
+            !task.runtime.consult_preempted.load(Ordering::SeqCst),
+            "the preempt flag is consumed by the settle"
+        );
+        drop(task);
+    }
+
+    // BUG-043 (A): a user Send arriving during a consultation waits for that
+    // turn to settle before it is written, and the preemption never Cancels.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn user_send_waits_for_a_preempted_consult_then_dispatches() {
+        let backend = Arc::new(RecordingBackend {
+            commands: std::sync::Mutex::new(Vec::new()),
+            blocks: aionui_session::BlockSet {
+                text: true,
+                ..Default::default()
+            },
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-consult-preempt".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend.clone() as Arc<dyn SessionBackend>,
+            None,
+        );
+        task.runtime.consult_timeout_secs.store(5, Ordering::SeqCst);
+        task.runtime.consult_in_flight.store(true, Ordering::SeqCst);
+        task.runtime.consult_epoch.store(2, Ordering::SeqCst);
+
+        let started = std::time::Instant::now();
+        let settle = async {
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            task.runtime.settle_consult();
+        };
+        let send = crate::agent_task::IAgentTask::send_message(
+            task.as_ref(),
+            SendMessageData {
+                content: "user message".into(),
+                msg_id: "m1".into(),
+                turn_id: None,
+                files: Vec::new(),
+                inject_skills: Vec::new(),
+            },
+        );
+        let (result, ()) = tokio::join!(send, settle);
+        result.expect("the user send must complete after the consult settles");
+
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(100),
+            "the user send must wait for the consultation turn to end"
+        );
+        let commands = backend.commands.lock().unwrap();
+        assert!(
+            matches!(commands.last(), Some(Command::Send { .. })),
+            "the user Send goes out after the settle"
+        );
+        assert!(
+            !commands.iter().any(|command| matches!(command, Command::Cancel { .. })),
+            "preemption must never Cancel the session"
+        );
+        drop(commands);
+        drop(task);
+    }
+
+    // BUG-043 (C): the consult timeout must not Cancel while a user Send is
+    // active — that Cancel would kill the user's own turn.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn consult_timeout_does_not_cancel_while_a_user_send_is_active() {
+        let backend = Arc::new(RecordingBackend {
+            commands: std::sync::Mutex::new(Vec::new()),
+            blocks: aionui_session::BlockSet {
+                text: true,
+                ..Default::default()
+            },
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-consult-guard".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend.clone() as Arc<dyn SessionBackend>,
+            None,
+        );
+        task.runtime.consult_timeout_secs.store(1, Ordering::SeqCst);
+        task.runtime.user_send_active.store(true, Ordering::SeqCst);
+        task.runtime.record_usage(70_000, 100_000);
+
+        task.runtime.maybe_consult_on_terminal("c");
+        wait_for_consult_dispatch(&backend, 1).await;
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+
+        assert!(
+            !task.runtime.consult_in_flight.load(Ordering::SeqCst),
+            "the timeout still releases the consult latch"
+        );
+        let commands = backend.commands.lock().unwrap();
+        assert!(
+            !commands.iter().any(|command| matches!(command, Command::Cancel { .. })),
+            "the timeout must not Cancel a turn the user owns"
         );
     }
 
