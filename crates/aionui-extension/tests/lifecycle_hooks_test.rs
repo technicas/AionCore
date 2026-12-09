@@ -284,3 +284,27 @@ async fn hook_working_directory_is_ext_dir() {
     let actual = std::path::Path::new(cwd.trim()).canonicalize().unwrap();
     assert_eq!(actual, expected);
 }
+
+// ---------------------------------------------------------------------------
+// BUG-038: .cmd/.bat hooks must run through `cmd /C`.
+// ---------------------------------------------------------------------------
+
+/// A `.cmd` hook in a directory whose path contains spaces must actually run.
+/// Without `/C`, `cmd.exe <script>` exits 0 without executing the body; the
+/// quoted path is also the regression guard for argv quoting.
+#[cfg(windows)]
+#[tokio::test]
+async fn cmd_hook_runs_in_a_path_with_spaces() {
+    let base = tempfile::tempdir().unwrap();
+    let ext_dir = base.path().join("ext with space");
+    fs::create_dir_all(&ext_dir).unwrap();
+    fs::write(ext_dir.join("hook.cmd"), "@echo off\r\necho fired>cmd_marker.txt\r\n").unwrap();
+
+    execute_hook(&ext_dir, "hook.cmd", HookKind::OnActivate, "cmd-ext")
+        .await
+        .expect("the cmd hook must execute");
+
+    let marker = ext_dir.join("cmd_marker.txt");
+    assert!(marker.exists(), "the hook body must actually run");
+    assert!(fs::read_to_string(&marker).unwrap().contains("fired"));
+}

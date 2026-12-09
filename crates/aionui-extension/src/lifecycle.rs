@@ -202,11 +202,30 @@ pub fn resolve_hook_invocation(script: &Path, interpreter: Option<&str>) -> Opti
     let script_arg = script.as_os_str().to_os_string();
 
     if let Some(interpreter) = hook_interpreter_name(script, interpreter) {
-        return Some((resolve_interpreter(interpreter)?, vec![script_arg]));
+        let program = resolve_interpreter(interpreter)?;
+        let mut args = Vec::new();
+        // `cmd.exe script.cmd` starts an interactive shell and exits 0 without
+        // running the script; the command processor needs `/C <command>`.
+        // Matches implicit `.cmd`/`.bat` dispatch and an explicit `cmd` or
+        // `cmd.exe` interpreter.
+        if is_command_processor(interpreter) {
+            args.push(OsString::from("/C"));
+        }
+        args.push(script_arg);
+        return Some((program, args));
     }
 
     // No interpreter selected: legacy direct execution.
     Some((script_arg, Vec::new()))
+}
+
+/// Whether `name` is the Windows command processor (`cmd` / `cmd.exe`).
+fn is_command_processor(name: &str) -> bool {
+    let file_name = Path::new(name)
+        .file_name()
+        .and_then(|file| file.to_str())
+        .unwrap_or(name);
+    file_name.eq_ignore_ascii_case("cmd") || file_name.eq_ignore_ascii_case("cmd.exe")
 }
 
 /// The interpreter that will be used for a hook, if any. Explicit manifest
@@ -364,6 +383,68 @@ mod tests {
         let (program, args) = resolve_hook_invocation(&script, None).expect("direct execution");
         assert_eq!(program, script.as_os_str());
         assert!(args.is_empty());
+    }
+
+    // `cmd.exe script.cmd` starts an interactive shell (exit 0, script never
+    // runs); the command processor must be given `/C <command>`.
+    #[cfg(windows)]
+    #[test]
+    fn cmd_and_bat_scripts_are_invoked_with_c_slash() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["hook.cmd", "hook.bat"] {
+            let script = dir.path().join(name);
+            std::fs::write(&script, "@echo off\r\nexit /b 0\r\n").unwrap();
+
+            let (program, args) = resolve_hook_invocation(&script, None).expect("cmd must be on PATH");
+            let program_name = std::path::Path::new(&program)
+                .file_name()
+                .map(|file| file.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            assert!(
+                program_name == "cmd" || program_name == "cmd.exe",
+                "{name}: {program_name}"
+            );
+            assert_eq!(
+                args,
+                vec![OsString::from("/C"), script.as_os_str().to_os_string()],
+                "{name} must be run as `cmd /C <script>`"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn explicit_cmd_interpreter_also_gets_c_slash() {
+        let dir = tempfile::tempdir().unwrap();
+        for interpreter in ["cmd", "cmd.exe"] {
+            let script = dir.path().join("hook.cmd");
+            std::fs::write(&script, "@echo off\r\nexit /b 0\r\n").unwrap();
+
+            let (program, args) = resolve_hook_invocation(&script, Some(interpreter)).expect("cmd must be on PATH");
+            let program_name = std::path::Path::new(&program)
+                .file_name()
+                .map(|file| file.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            assert!(
+                program_name == "cmd" || program_name == "cmd.exe",
+                "explicit interpreter {interpreter}: {program_name}"
+            );
+            assert_eq!(
+                args,
+                vec![OsString::from("/C"), script.as_os_str().to_os_string()],
+                "explicit interpreter {interpreter} must be run as `cmd /C <script>`"
+            );
+        }
+    }
+
+    #[test]
+    fn sh_scripts_do_not_get_a_c_slash() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("hook.sh");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+
+        let (_, args) = resolve_hook_invocation(&script, None).expect("`sh` must be available");
+        assert_eq!(args, vec![script.as_os_str().to_os_string()]);
     }
 
     #[test]
