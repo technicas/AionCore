@@ -32,7 +32,7 @@ use aionui_db::IConversationRepository;
 use aionui_realtime::EventBroadcaster;
 use serde_json::json;
 use tokio::sync::broadcast;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::runtime_persistence::RuntimePersistenceCoordinator;
 use crate::runtime_state::ConversationRuntimeStateService;
@@ -199,18 +199,40 @@ impl BackgroundStreamWatcher {
                 }
                 match data.phase {
                     MessageLifecyclePhase::Started => {
+                        // P5-125: only a real persisted user message can be
+                        // served by an agent-started turn. Synthetic ids (the
+                        // compact worker's `compact-<ms>`) have no message row;
+                        // arming one let a later background continuation be
+                        // claimed as if it served a user message, and chained
+                        // overwrites whenever two compactions ran.
+                        if !self.is_real_user_message(&data.client_msg_id).await {
+                            continue;
+                        }
                         if let Some((prev, _)) = pending_user_msg.as_ref()
                             && prev != &data.client_msg_id
                         {
                             // A Started should be terminated by its own
-                            // Completed/Cancelled before the next one arrives;
-                            // an overwrite means that echo was lost or reordered.
-                            warn!(
-                                conversation_id = %self.conversation_id,
-                                prev_client_msg_id = %prev,
-                                client_msg_id = %data.client_msg_id,
-                                "background stream: pending Started overwritten without a terminal echo"
-                            );
+                            // Completed/Cancelled before the next one arrives.
+                            // While a turn is live an overwrite is a real
+                            // anomaly; with no turn running the previous turn
+                            // already ended and the missing terminal echo is
+                            // this CLI's observed behaviour — log at debug so
+                            // ordinary back-to-back turns stay quiet.
+                            if overwrite_is_warn(self.runtime_state.is_claimed(&self.conversation_id)) {
+                                warn!(
+                                    conversation_id = %self.conversation_id,
+                                    prev_client_msg_id = %prev,
+                                    client_msg_id = %data.client_msg_id,
+                                    "background stream: pending Started overwritten without a terminal echo"
+                                );
+                            } else {
+                                debug!(
+                                    conversation_id = %self.conversation_id,
+                                    prev_client_msg_id = %prev,
+                                    client_msg_id = %data.client_msg_id,
+                                    "background stream: pending Started overwritten after the previous turn ended"
+                                );
+                            }
                         }
                         pending_user_msg = Some((data.client_msg_id.clone(), std::time::Instant::now()));
                     }
@@ -279,6 +301,36 @@ impl BackgroundStreamWatcher {
             conversation_id = %self.conversation_id,
             "background stream watcher stopped (stream closed)"
         );
+    }
+
+    /// P5-125: a Started may only arm for an id that is actually a persisted
+    /// message. Synthetic ids (the compact worker's `compact-<ms>`) have no row
+    /// and must never claim a turn, nor overwrite a real pending id.
+    ///
+    /// Deliberately type-agnostic: user messages are normally `text`, but the
+    /// check must not depend on that (attachments or a future message type must
+    /// not silently stop a real turn from being claimed). Any row for the
+    /// `msg_id` in this conversation is enough.
+    async fn is_real_user_message(&self, client_msg_id: &str) -> bool {
+        match self
+            .repo
+            .get_message_by_msg_id_any(&self.user_id, &self.conversation_id, client_msg_id)
+            .await
+        {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(error) => {
+                // The receipt flip uses the same read and also gives up on
+                // error; never arm on an unknown state.
+                warn!(
+                    conversation_id = %self.conversation_id,
+                    client_msg_id,
+                    error = %error,
+                    "background stream: message lookup failed; not arming Started"
+                );
+                false
+            }
+        }
     }
 
     /// A between-turns card refresh: forward the two frames the frontend already
@@ -483,6 +535,14 @@ impl BackgroundStreamWatcher {
             ),
         }
     }
+}
+
+/// P5-125: an overwritten Started is a WARN only while a turn is still live.
+/// With no turn running, the previous turn already ended and the missing
+/// terminal echo is this CLI's observed behaviour — ordinary back-to-back turns
+/// must not spam WARN.
+fn overwrite_is_warn(conversation_busy: bool) -> bool {
+    conversation_busy
 }
 
 fn frame_kind(ev: &AgentStreamEvent) -> &'static str {
@@ -818,6 +878,36 @@ mod tests {
         );
     }
 
+    /// P5-131: a Started arms only when the id names a persisted message.
+    async fn seed_user_message(rig: &Rig, id: &str) {
+        seed_user_message_with_content(rig, id, "queued while running").await;
+    }
+
+    async fn seed_user_message_with_content(rig: &Rig, id: &str, content: &str) {
+        seed_message(rig, id, "text", content).await;
+    }
+
+    async fn seed_message(rig: &Rig, id: &str, msg_type: &str, content: &str) {
+        rig.repo
+            .insert_message(
+                &rig.user_id,
+                &aionui_db::models::MessageRow {
+                    id: id.into(),
+                    conversation_id: "conv-1".into(),
+                    msg_id: Some(id.into()),
+                    r#type: msg_type.into(),
+                    content: serde_json::json!({ "content": content }).to_string(),
+                    position: Some("right".into()),
+                    status: Some("finish".into()),
+                    hidden: false,
+                    created_at: now_ms(),
+                    backend_turn_id: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
     /// Mid-turn interjection (Task 3): claude opens a follow-up turn for a
     /// queued user message and announces it with `MessageLifecycle{Started}`.
     /// That turn SERVES a user message, so the watcher must claim it — the UI
@@ -826,6 +916,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn agent_turn_serving_a_user_message_is_claimed() {
         let rig = rig().await;
+        seed_user_message(&rig, "cmsg-1").await;
         rig.tx
             .send(AgentStreamEvent::MessageLifecycle(MessageLifecycleData {
                 client_msg_id: "cmsg-1".into(),
@@ -845,6 +936,77 @@ mod tests {
         assert!(!turn.is_empty());
 
         // …and release it once the turn ends.
+        rig.tx
+            .send(AgentStreamEvent::Finish(FinishEventData::default()))
+            .unwrap();
+        eventually(async || (!rig.runtime_state.is_claimed("conv-1")).then_some(()))
+            .await
+            .expect("the claim must be released after the turn finished");
+    }
+
+    /// P5-131 regression guard: a user message WITH attachments is still one
+    /// `type="text"` row (attachments are inlined into its content — there is no
+    /// file/image message row), so the new existence check must not treat it as
+    /// synthetic. The turn is claimed exactly like a text-only message.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn attachment_user_message_still_arms_and_is_claimed() {
+        let rig = rig().await;
+        seed_user_message_with_content(
+            &rig,
+            "cmsg-files",
+            "please check these\n[[AION_FILES]]\n/tmp/a.png\n/tmp/b.pdf",
+        )
+        .await;
+        rig.tx
+            .send(AgentStreamEvent::MessageLifecycle(MessageLifecycleData {
+                client_msg_id: "cmsg-files".into(),
+                phase: MessageLifecyclePhase::Started,
+            }))
+            .unwrap();
+        rig.tx
+            .send(AgentStreamEvent::Text(TextEventData {
+                content: "answer to the attachment message".into(),
+            }))
+            .unwrap();
+
+        let turn = eventually(async || rig.runtime_state.active_turn_id_for("conv-1"))
+            .await
+            .expect("an attachment message must still arm and claim the turn");
+        assert!(!turn.is_empty());
+
+        rig.tx
+            .send(AgentStreamEvent::Finish(FinishEventData::default()))
+            .unwrap();
+        eventually(async || (!rig.runtime_state.is_claimed("conv-1")).then_some(()))
+            .await
+            .expect("the claim must be released after the turn finished");
+    }
+
+    /// P5-131: the existence check is type-agnostic — a msg_id that only has a
+    /// non-text row (e.g. a `tool_call` row) still counts as persisted, so the
+    /// Started arms and claims. Guards against a future message type silently
+    /// disabling the mid-turn claim.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn any_persisted_message_type_still_arms_a_started() {
+        let rig = rig().await;
+        seed_message(&rig, "cmsg-tool", "tool_call", "{}").await;
+        rig.tx
+            .send(AgentStreamEvent::MessageLifecycle(MessageLifecycleData {
+                client_msg_id: "cmsg-tool".into(),
+                phase: MessageLifecyclePhase::Started,
+            }))
+            .unwrap();
+        rig.tx
+            .send(AgentStreamEvent::Text(TextEventData {
+                content: "answer tied to a non-text row".into(),
+            }))
+            .unwrap();
+
+        let turn = eventually(async || rig.runtime_state.active_turn_id_for("conv-1"))
+            .await
+            .expect("any persisted row for the msg_id must arm the Started");
+        assert!(!turn.is_empty());
+
         rig.tx
             .send(AgentStreamEvent::Finish(FinishEventData::default()))
             .unwrap();
@@ -987,6 +1149,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stale_started_without_terminal_echo_does_not_claim_a_later_turn() {
         let rig = rig_with_opts(false, std::time::Duration::from_millis(50)).await;
+        seed_user_message(&rig, "cmsg-lost").await;
         rig.tx
             .send(AgentStreamEvent::MessageLifecycle(MessageLifecycleData {
                 client_msg_id: "cmsg-lost".into(),
@@ -1015,12 +1178,50 @@ mod tests {
             .expect("background turn content must still be delivered");
     }
 
-    /// A `Completed`/`Cancelled` lifecycle echo consumes the pending Started:
+    /// P5-125/P5-131: the compact worker's synthetic `compact-<ms>` id has no
+    /// persisted user message, so its Started must not arm — a later background
+    /// continuation must never be claimed as if it served that message.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn synthetic_compact_started_does_not_arm_a_pending_user_message() {
+        let rig = rig().await;
+        rig.tx
+            .send(AgentStreamEvent::MessageLifecycle(MessageLifecycleData {
+                client_msg_id: "compact-1796832871374".into(),
+                phase: MessageLifecyclePhase::Started,
+            }))
+            .unwrap();
+        rig.tx
+            .send(AgentStreamEvent::Text(TextEventData {
+                content: "background report after a compaction".into(),
+            }))
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !rig.runtime_state.is_claimed("conv-1"),
+            "a synthetic compact id must never claim a turn"
+        );
+        rig.tx
+            .send(AgentStreamEvent::Finish(FinishEventData::default()))
+            .unwrap();
+        eventually(async || rows_of_type(&rig, "text").await.into_iter().next())
+            .await
+            .expect("the background turn is still delivered");
+    }
+
+    /// P5-131: only a live turn makes an overwritten Started a WARN; ordinary
+    /// back-to-back turns (previous turn already ended, terminal echo absent in
+    /// this CLI) stay at debug.
+    #[test]
+    fn overwrite_is_a_warn_only_while_a_turn_is_live() {
+        assert!(overwrite_is_warn(true), "an overwrite during a live turn is a warning");
+        assert!(!overwrite_is_warn(false), "a finished-turn overwrite is expected noise");
+    }
     /// a LATER agent-started turn with no fresh association is a pure
     /// background continuation again and must not inherit a stale claim.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn completed_lifecycle_clears_the_pending_user_message() {
         let rig = rig().await;
+        seed_user_message(&rig, "cmsg-1").await;
         rig.tx
             .send(AgentStreamEvent::MessageLifecycle(MessageLifecycleData {
                 client_msg_id: "cmsg-1".into(),

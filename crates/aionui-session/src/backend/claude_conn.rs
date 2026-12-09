@@ -1711,6 +1711,23 @@ async fn reader_task(
                     turn_open_epoch = cur_gen;
                 }
                 register_or_clear_pending(v, &pending_perms);
+                // P5-131 diagnostic, env-gated: record every command_lifecycle
+                // echo so a live run can confirm whether this CLI version still
+                // emits a terminal (completed/cancelled) state for ordinary
+                // turns. Off unless AIONUI_DEBUG_COMMAND_LIFECYCLE is truthy.
+                if command_lifecycle_debug_enabled()
+                    && v.get("type").and_then(serde_json::Value::as_str) == Some("command_lifecycle")
+                {
+                    tracing::info!(
+                        session_id = %session_id,
+                        state = v.get("state").and_then(serde_json::Value::as_str).unwrap_or(""),
+                        command_uuid = v
+                            .get("command_uuid")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or(""),
+                        "claude command_lifecycle echo (diagnostic)"
+                    );
+                }
                 // B-CLAUDE-INIT: sniff the system/init frame for the current
                 // model + MCP server statuses (the init broadcast the legacy
                 // parse_system drops). Done on the RAW frame so parse_chunk's
@@ -2203,6 +2220,15 @@ fn register_or_clear_pending(
 /// is REQUESTED (it overrides the env), not what an unrequested run resolves to
 /// (LIVE-PROBED 2.1.231, both directions). Comparing the two would fire a false mismatch
 /// on every session that made no pick.
+/// P5-131 diagnostic gate for `command_lifecycle` echoes. Off by default;
+/// enable with `AIONUI_DEBUG_COMMAND_LIFECYCLE=1` (or true/yes/on) to confirm
+/// whether the CLI still emits completed/cancelled states for normal turns.
+fn command_lifecycle_debug_enabled() -> bool {
+    std::env::var("AIONUI_DEBUG_COMMAND_LIFECYCLE")
+        .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false)
+}
+
 fn reconcile_init_model(
     frame: &serde_json::Value,
     desired_model: &Arc<std::sync::Mutex<Option<String>>>,
