@@ -18,13 +18,35 @@ pub async fn is_port_listening(port: u16) -> bool {
     is_port_listening_with_timeout(port, CONNECT_TIMEOUT).await
 }
 
-/// Probe with an explicit connect timeout. Both a refused connection (RST, the
-/// common "nothing is listening yet" case) and a timed-out one are reported as
-/// "not listening", but the logs distinguish them.
+/// BUG-036: classified outcome of one bounded connect attempt. A plain enum so
+/// the "what counts as listening" decision is unit-testable without a real
+/// socket or scheduler timing (a 1ns timeout is NOT a deterministic way to
+/// force `Elapsed` — loopback connect can win the race).
+#[derive(Debug)]
+enum ConnectOutcome {
+    Connected,
+    Refused(std::io::Error),
+    TimedOut { timeout_ms: u64 },
+}
+
 pub(crate) async fn is_port_listening_with_timeout(port: u16, timeout: Duration) -> bool {
-    match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(("127.0.0.1", port))).await {
-        Ok(Ok(_)) => true,
-        Ok(Err(error)) => {
+    let outcome = match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(("127.0.0.1", port))).await {
+        Ok(Ok(_)) => ConnectOutcome::Connected,
+        Ok(Err(error)) => ConnectOutcome::Refused(error),
+        Err(_) => ConnectOutcome::TimedOut {
+            timeout_ms: timeout.as_millis() as u64,
+        },
+    };
+    classify_connect_outcome(port, &outcome)
+}
+
+/// Both a refused connection (RST — the common "nothing is listening yet"
+/// case) and a timed-out one are reported as "not listening", but the logs
+/// distinguish them.
+fn classify_connect_outcome(port: u16, outcome: &ConnectOutcome) -> bool {
+    match outcome {
+        ConnectOutcome::Connected => true,
+        ConnectOutcome::Refused(error) => {
             tracing::debug!(
                 port,
                 reason = "connect_error",
@@ -33,11 +55,11 @@ pub(crate) async fn is_port_listening_with_timeout(port: u16, timeout: Duration)
             );
             false
         }
-        Err(_) => {
+        ConnectOutcome::TimedOut { timeout_ms } => {
             tracing::debug!(
                 port,
                 reason = "timeout",
-                timeout_ms = timeout.as_millis() as u64,
+                timeout_ms,
                 "port probe: connect timed out; treating as not listening"
             );
             false
@@ -75,16 +97,24 @@ mod tests {
         assert!(is_port_listening(port).await);
     }
 
-    // BUG-036: a deadline that fires before the connect completes must count as
-    // "not listening" (and not hang). `timeout` polls the timer first, so a
-    // 1ns deadline is deterministic even against a listening port.
-    #[tokio::test]
-    async fn connect_timeout_counts_as_not_listening() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
+    // BUG-036: the timeout/refusal → "not listening" mapping is tested on the
+    // classified outcome, NOT by racing a tiny timeout against a real connect
+    // (loopback connect can complete before the timer fires — that assertion
+    // was flaky on the gate). The timeout branch itself is verified on a real
+    // device via `reason=timeout` in the logs.
+    #[test]
+    fn connect_outcome_timeout_and_refusal_are_not_listening() {
+        assert!(classify_connect_outcome(1, &ConnectOutcome::Connected));
         assert!(
-            !is_port_listening_with_timeout(port, Duration::from_nanos(1)).await,
+            !classify_connect_outcome(1, &ConnectOutcome::TimedOut { timeout_ms: 250 }),
             "an elapsed connect timeout is 'not listening'"
+        );
+        assert!(
+            !classify_connect_outcome(
+                1,
+                &ConnectOutcome::Refused(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
+            ),
+            "a refused connect is 'not listening'"
         );
     }
 }
