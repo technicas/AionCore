@@ -40,6 +40,17 @@ pub trait IConversationRepository: Send + Sync {
     /// Partially updates a conversation. Returns `DbError::NotFound` if ID is missing for the user.
     async fn update(&self, user_id: &str, id: &str, updates: &ConversationRowUpdate) -> Result<(), DbError>;
 
+    /// REQ-025: conversations owned by `user_id` whose assistant snapshot is
+    /// bound to `assistant_id`. Default empty so lightweight test repositories
+    /// keep compiling; the SQLite implementation is the production source.
+    async fn list_conversations_by_assistant(
+        &self,
+        _user_id: &str,
+        _assistant_id: &str,
+    ) -> Result<Vec<ConversationRow>, DbError> {
+        Ok(Vec::new())
+    }
+
     /// Deletes a conversation (messages cascade via FK).
     /// Returns `DbError::NotFound` if ID is missing for the user.
     async fn delete(&self, user_id: &str, id: &str) -> Result<(), DbError>;

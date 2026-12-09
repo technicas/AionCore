@@ -46,9 +46,8 @@ impl<'a> SessionContextBuilder<'a> {
         row: &ConversationRow,
         seed: Option<AionrsRuntimePermissionSeed>,
     ) -> Result<BuildTaskOptions, ConversationError> {
-        Ok(BuildTaskOptions::new(
-            self.build_with_workspace_override(row, None, seed).await?,
-        ))
+        let context = self.build_with_workspace_override(row, None, seed).await?;
+        self.with_assistant_rules_revision(row, context)
     }
 
     pub(crate) async fn build_options_with_workspace_override(
@@ -57,10 +56,27 @@ impl<'a> SessionContextBuilder<'a> {
         workspace_override: Option<&str>,
         seed: Option<AionrsRuntimePermissionSeed>,
     ) -> Result<BuildTaskOptions, ConversationError> {
-        Ok(BuildTaskOptions::new(
-            self.build_with_workspace_override(row, workspace_override, seed)
-                .await?,
-        ))
+        let context = self
+            .build_with_workspace_override(row, workspace_override, seed)
+            .await?;
+        self.with_assistant_rules_revision(row, context)
+    }
+
+    /// REQ-025: thread the conversation's assistant-rules revision into the
+    /// build request so a saved edit forces a build-first rebuild at the next
+    /// turn boundary.
+    fn with_assistant_rules_revision(
+        &self,
+        row: &ConversationRow,
+        context: AgentSessionContext,
+    ) -> Result<BuildTaskOptions, ConversationError> {
+        let extra = parse_extra(row)?;
+        let revision = extra
+            .get("assistant_rules_revision")
+            .and_then(serde_json::Value::as_u64);
+        let mut options = BuildTaskOptions::new(context);
+        options.runtime_capabilities.assistant_rules_revision = revision;
+        Ok(options)
     }
 
     /// Test-only convenience wrapper. Production entry points thread a real
@@ -1551,5 +1567,18 @@ mod tests {
             Some("live-anchor"),
             "an unchanged anchor is left exactly as the turn-start snapshot had it"
         );
+    }
+    // REQ-025: the conversation's pending rules revision must ride every turn's
+    // build request, otherwise the manager cannot detect the edit.
+    #[tokio::test]
+    async fn build_options_carries_the_assistant_rules_revision() {
+        let repos = setup().await;
+        let with_revision = row("aionrs", serde_json::json!({ "assistant_rules_revision": 7 }), None);
+        let options = repos.builder().build_options(&with_revision, None).await.unwrap();
+        assert_eq!(options.runtime_capabilities.assistant_rules_revision, Some(7));
+
+        let without_revision = row("aionrs", serde_json::json!({}), None);
+        let options = repos.builder().build_options(&without_revision, None).await.unwrap();
+        assert_eq!(options.runtime_capabilities.assistant_rules_revision, None);
     }
 }

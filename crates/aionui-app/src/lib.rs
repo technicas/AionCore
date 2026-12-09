@@ -5,6 +5,7 @@
 //! This file is a public façade — it only re-exports symbols defined in
 //! submodules. All logic lives in the modules below.
 
+mod assistant_rules_listener;
 mod config;
 mod router;
 mod services;

@@ -382,11 +382,18 @@ impl AppServices {
         // relevant service calls `AgentRegistry::hydrate`.
         let active_lease_registry = Arc::new(ActiveLeaseRegistry::new());
         let runtime_token_service = Arc::new(RuntimeTokenService::new());
+        // REQ-025: persist applied/failed assistant-rules rebuilds and broadcast
+        // the conversation-level events.
+        let assistant_rules_listener = Arc::new(crate::assistant_rules_listener::AssistantRulesListener::new(
+            conversation_repo.clone(),
+            event_bus.clone(),
+        ));
         let task_manager_concrete = Arc::new(
             WorkerTaskManagerImpl::new_with_active_leases(factory, active_lease_registry.clone())
                 .with_runtime_token_service(runtime_token_service.clone())
                 // REQ-024: runtime restoring/ready frames for rebuilt conversations.
-                .with_broadcaster(event_bus.clone()),
+                .with_broadcaster(event_bus.clone())
+                .with_rules_rebuild_port(assistant_rules_listener),
         );
         let worker_task_manager: Arc<dyn IWorkerTaskManager> = task_manager_concrete.clone();
         let task_manager_delete_hook: Arc<dyn OnConversationDelete> = task_manager_concrete;

@@ -697,6 +697,21 @@ impl IConversationRepository for SqliteConversationRepository {
         Ok(rows)
     }
 
+    async fn list_conversations_by_assistant(
+        &self,
+        user_id: &str,
+        assistant_id: &str,
+    ) -> Result<Vec<ConversationRow>, DbError> {
+        let rows = sqlx::query_as::<_, ConversationRow>(
+            "SELECT c.* FROM conversations c              INNER JOIN conversation_assistant_snapshots s ON s.conversation_id = c.id              WHERE c.user_id = ? AND s.assistant_id = ?",
+        )
+        .bind(user_id)
+        .bind(assistant_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
     async fn get_assistant_snapshot(
         &self,
         user_id: &str,

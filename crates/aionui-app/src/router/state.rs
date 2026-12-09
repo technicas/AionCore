@@ -258,6 +258,13 @@ pub async fn build_module_states(
 
     let dispatcher: Arc<dyn AssistantRuleDispatcher> = assistant.service.clone();
     skill_state.assistant_dispatcher = Some(dispatcher);
+    // REQ-025: a rule save refreshes every bound conversation's pending
+    // revision in the background; the save response never waits on it.
+    skill_state.assistant_rules_listener =
+        Some(Arc::new(crate::assistant_rules_listener::AssistantRulesListener::new(
+            services.conversation_repo.clone(),
+            services.event_bus.clone(),
+        )));
 
     let generated_assistant_materializer: Arc<
         dyn aionui_channel::channel_settings::ChannelGeneratedAssistantMaterializer,
@@ -1136,6 +1143,7 @@ pub async fn build_extension_states(
         skill_repo: services.skill_repo.clone(),
         external_paths_manager: ext_paths_mgr,
         assistant_dispatcher: None,
+        assistant_rules_listener: None,
     };
 
     (ext_state, hub_state, skill_state)

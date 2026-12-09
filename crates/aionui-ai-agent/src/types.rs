@@ -105,16 +105,43 @@ pub const CONVERSATION_RUNTIME_CONTEXT_VERSION: u32 = 2;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RuntimeCapabilities {
     pub conversation_runtime_context_version: Option<u32>,
+    /// REQ-025: monotonically increasing revision of the assistant rules baked
+    /// into this runtime. A build request with a newer revision forces a
+    /// build-first swap at the next turn boundary.
+    pub assistant_rules_revision: Option<u64>,
 }
 
 impl RuntimeCapabilities {
     pub fn satisfies(&self, requested: &Self) -> bool {
-        match requested.conversation_runtime_context_version {
+        let context_ok = match requested.conversation_runtime_context_version {
             Some(version) => self
                 .conversation_runtime_context_version
                 .is_some_and(|actual| actual >= version),
             None => true,
+        };
+        if !context_ok {
+            return false;
         }
+        match requested.assistant_rules_revision {
+            Some(revision) => self.assistant_rules_revision.is_some_and(|actual| actual >= revision),
+            None => true,
+        }
+    }
+
+    /// Whether the only unsatisfied requirement is a newer assistant-rules
+    /// revision (REQ-025). That path rebuilds build-first and keeps the old
+    /// runtime if the new build fails; other capability changes keep the
+    /// legacy kill-first semantics.
+    pub fn differs_only_in_assistant_rules(&self, requested: &Self) -> bool {
+        let context_ok = match requested.conversation_runtime_context_version {
+            Some(version) => self
+                .conversation_runtime_context_version
+                .is_some_and(|actual| actual >= version),
+            None => true,
+        };
+        context_ok
+            && requested.assistant_rules_revision.is_some()
+            && self.assistant_rules_revision != requested.assistant_rules_revision
     }
 }
 
@@ -429,5 +456,46 @@ mod tests {
         });
         let extra: AionrsBuildExtra = serde_json::from_value(json).unwrap();
         assert_eq!(extra.skills, vec!["pdf".to_owned(), "cron".to_owned()]);
+    }
+    // REQ-025: a newer assistant-rules revision is the only case routed to the
+    // build-first swap; context-version upgrades keep the legacy kill-first path.
+    #[test]
+    fn runtime_capabilities_route_only_rule_revisions_to_build_first() {
+        let current = RuntimeCapabilities {
+            conversation_runtime_context_version: Some(2),
+            assistant_rules_revision: Some(3),
+        };
+
+        let newer_rules = RuntimeCapabilities {
+            conversation_runtime_context_version: Some(2),
+            assistant_rules_revision: Some(4),
+        };
+        assert!(!current.satisfies(&newer_rules));
+        assert!(current.differs_only_in_assistant_rules(&newer_rules));
+
+        let newer_context = RuntimeCapabilities {
+            conversation_runtime_context_version: Some(3),
+            assistant_rules_revision: Some(4),
+        };
+        assert!(
+            !current.differs_only_in_assistant_rules(&newer_context),
+            "a context-version change must keep the legacy kill-first rebuild"
+        );
+
+        let same = RuntimeCapabilities {
+            conversation_runtime_context_version: Some(2),
+            assistant_rules_revision: Some(3),
+        };
+        assert!(current.satisfies(&same));
+        assert!(!current.differs_only_in_assistant_rules(&same));
+
+        let no_revision = RuntimeCapabilities {
+            conversation_runtime_context_version: Some(2),
+            assistant_rules_revision: None,
+        };
+        assert!(
+            current.satisfies(&no_revision),
+            "no rules requirement is always satisfied"
+        );
     }
 }

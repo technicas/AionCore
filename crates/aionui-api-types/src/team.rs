@@ -448,6 +448,29 @@ pub struct TeamRunStateResponse {
     pub slot_work: Vec<TeamSlotWorkPayload>,
 }
 
+/// Event name: assistant rules were edited and are pending for the team's
+/// members at their next turn boundary (REQ-025).
+pub const TEAM_ASSISTANT_RULES_UPDATED_EVENT: &str = "team.assistantRulesUpdated";
+
+/// Payload of `team.assistantRulesUpdated`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TeamAssistantRulesUpdatedPayload {
+    pub team_id: String,
+    pub assistant_id: String,
+    pub updated_at: TimestampMs,
+    pub members: Vec<AssistantRulesMemberStatus>,
+}
+
+/// Per-member rules-application status inside a team.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AssistantRulesMemberStatus {
+    pub slot_id: String,
+    pub conversation_id: String,
+    /// `pending_next_turn` when the edit was saved; later conversation-level
+    /// events report `applied` / `failed`.
+    pub status: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TeamChildTurnPayload {
     pub team_id: String,
@@ -2058,5 +2081,25 @@ mod tests {
         assert_eq!(value["message"]["read"], json!(true));
         let restored: TeamMailboxChangedPayload = serde_json::from_value(value).unwrap();
         assert_eq!(restored, payload);
+    }
+    #[test]
+    fn team_assistant_rules_updated_payload_serializes_member_status() {
+        assert_eq!(TEAM_ASSISTANT_RULES_UPDATED_EVENT, "team.assistantRulesUpdated");
+        let payload = TeamAssistantRulesUpdatedPayload {
+            team_id: "team-1".into(),
+            assistant_id: "assistant-9".into(),
+            updated_at: 42,
+            members: vec![AssistantRulesMemberStatus {
+                slot_id: "slot-1".into(),
+                conversation_id: "conv-1".into(),
+                status: "pending_next_turn".into(),
+            }],
+        };
+        let value = serde_json::to_value(&payload).unwrap();
+        assert_eq!(value["team_id"], "team-1");
+        assert_eq!(value["assistant_id"], "assistant-9");
+        assert_eq!(value["members"][0]["slot_id"], "slot-1");
+        assert_eq!(value["members"][0]["conversation_id"], "conv-1");
+        assert_eq!(value["members"][0]["status"], "pending_next_turn");
     }
 }

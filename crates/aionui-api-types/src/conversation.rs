@@ -438,6 +438,34 @@ pub const CONVERSATION_RUNTIME_RESTORING_EVENT: &str = "conversation.runtimeRest
 /// Event name: the rebuilt runtime is usable again (REQ-024).
 pub const CONVERSATION_RUNTIME_READY_EVENT: &str = "conversation.runtimeReady";
 
+/// Event name: the rebuilt runtime now runs the edited assistant rules
+/// (REQ-025).
+pub const CONVERSATION_ASSISTANT_RULES_APPLIED_EVENT: &str = "conversation.assistantRulesApplied";
+
+/// Event name: rebuilding the runtime with edited assistant rules failed; the
+/// conversation keeps the previous rules (REQ-025).
+pub const CONVERSATION_ASSISTANT_RULES_REBUILD_FAILED_EVENT: &str = "conversation.assistantRulesRebuildFailed";
+
+/// Payload of `conversation.assistantRulesApplied`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConversationAssistantRulesAppliedPayload {
+    pub conversation_id: String,
+    pub assistant_id: String,
+    pub revision: u64,
+    pub applied_at: TimestampMs,
+}
+
+/// Payload of `conversation.assistantRulesRebuildFailed`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConversationAssistantRulesRebuildFailedPayload {
+    pub conversation_id: String,
+    pub assistant_id: String,
+    pub revision: u64,
+    pub error: String,
+    /// Always `"previous_rules"`: the old runtime/snapshot is kept.
+    pub kept: String,
+}
+
 /// Payload of `conversation.runtimeRestoring` / `conversation.runtimeReady`.
 ///
 /// `phase` mirrors the event name (`"restoring"` / `"ready"`); `elapsed_ms` is
@@ -1203,5 +1231,38 @@ mod tests {
         assert_eq!(raw["kind"], "skill_suggest");
         assert_eq!(raw["status"], "active");
         assert_eq!(raw["payload"]["name"], "daily-report");
+    }
+    #[test]
+    fn assistant_rules_result_payloads_serialize_contract() {
+        assert_eq!(
+            CONVERSATION_ASSISTANT_RULES_APPLIED_EVENT,
+            "conversation.assistantRulesApplied"
+        );
+        assert_eq!(
+            CONVERSATION_ASSISTANT_RULES_REBUILD_FAILED_EVENT,
+            "conversation.assistantRulesRebuildFailed"
+        );
+
+        let applied = ConversationAssistantRulesAppliedPayload {
+            conversation_id: "conv-1".into(),
+            assistant_id: "a-1".into(),
+            revision: 3,
+            applied_at: 99,
+        };
+        assert_eq!(
+            serde_json::to_value(&applied).unwrap(),
+            json!({ "conversation_id": "conv-1", "assistant_id": "a-1", "revision": 3, "applied_at": 99 })
+        );
+
+        let failed = ConversationAssistantRulesRebuildFailedPayload {
+            conversation_id: "conv-1".into(),
+            assistant_id: "a-1".into(),
+            revision: 4,
+            error: "build failed".into(),
+            kept: "previous_rules".into(),
+        };
+        let value = serde_json::to_value(&failed).unwrap();
+        assert_eq!(value["kept"], "previous_rules");
+        assert_eq!(value["error"], "build failed");
     }
 }

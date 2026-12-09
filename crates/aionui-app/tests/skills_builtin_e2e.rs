@@ -79,6 +79,7 @@ async fn fixture_embedded() -> Fixture {
         skill_repo: skill_repo.clone(),
         external_paths_manager: ext_paths_mgr,
         assistant_dispatcher: states.skill.assistant_dispatcher.clone(),
+        assistant_rules_listener: None,
     };
     aionui_extension::sync_skill_catalog_into_repo(&states.skill.skill_paths, skill_repo.as_ref())
         .await

@@ -43,6 +43,15 @@ fn is_auto_inject_builtin_skill(source: SkillSource, relative_location: Option<&
 // Router state
 // ---------------------------------------------------------------------------
 
+/// REQ-025: notified after an assistant rule is saved or deleted so running
+/// conversations bound to that assistant can pick the new rules up at their
+/// next turn boundary. Implemented by the composition layer.
+#[async_trait::async_trait]
+pub trait AssistantRulesUpdateListener: Send + Sync {
+    /// `content` is the new rule body; empty means all rules were deleted.
+    async fn on_rules_changed(&self, user_id: &str, assistant_id: &str, locale: Option<&str>, content: String);
+}
+
 /// Shared state for skill/rule route handlers.
 #[derive(Clone)]
 pub struct SkillRouterState {
@@ -54,6 +63,8 @@ pub struct SkillRouterState {
     /// `None`, the legacy user-directory-only behavior is preserved.
     #[allow(clippy::type_complexity)]
     pub assistant_dispatcher: Option<Arc<dyn AssistantRuleDispatcher>>,
+    /// REQ-025: optional listener that refreshes running conversations.
+    pub assistant_rules_listener: Option<Arc<dyn AssistantRulesUpdateListener>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -400,6 +411,28 @@ async fn materialize_for_agent(
     Ok(Json(ApiResponse::ok(MaterializeSkillsResponse { skills })))
 }
 
+/// REQ-025: fire-and-forget refresh hook. The save response never waits on it;
+/// a listener failure is logged by the listener itself and cannot fail the
+/// save.
+fn notify_rules_changed(
+    state: &SkillRouterState,
+    user_id: &str,
+    assistant_id: &str,
+    locale: Option<String>,
+    content: String,
+) {
+    let Some(listener) = state.assistant_rules_listener.clone() else {
+        return;
+    };
+    let user_id = user_id.to_owned();
+    let assistant_id = assistant_id.to_owned();
+    tokio::spawn(async move {
+        listener
+            .on_rules_changed(&user_id, &assistant_id, locale.as_deref(), content)
+            .await;
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Assistant rules CRUD
 // ---------------------------------------------------------------------------
@@ -442,6 +475,13 @@ async fn write_assistant_rule(
         dispatcher
             .write_rule(&current_user.id, &req.assistant_id, req.locale.as_deref(), &req.content)
             .await?;
+        notify_rules_changed(
+            &state,
+            &current_user.id,
+            &req.assistant_id,
+            req.locale.clone(),
+            req.content.clone(),
+        );
         return Ok(Json(ApiResponse::ok(true)));
     }
     tracing::warn!(
@@ -455,6 +495,15 @@ async fn write_assistant_rule(
         req.locale.as_deref(),
     )
     .await?;
+    if ok {
+        notify_rules_changed(
+            &state,
+            &current_user.id,
+            &req.assistant_id,
+            req.locale.clone(),
+            req.content.clone(),
+        );
+    }
     Ok(Json(ApiResponse::ok(ok)))
 }
 
@@ -466,6 +515,9 @@ async fn delete_assistant_rule(
 ) -> Result<Json<ApiResponse<bool>>, ApiError> {
     if let Some(dispatcher) = &state.assistant_dispatcher {
         let ok = dispatcher.delete_rule(&current_user.id, &id).await?;
+        if ok {
+            notify_rules_changed(&state, &current_user.id, &id, None, String::new());
+        }
         return Ok(Json(ApiResponse::ok(ok)));
     }
     tracing::warn!(
@@ -643,6 +695,7 @@ mod tests {
             skill_repo,
             external_paths_manager: ext_mgr,
             assistant_dispatcher: None,
+            assistant_rules_listener: None,
         }
     }
 
