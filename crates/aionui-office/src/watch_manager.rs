@@ -14,7 +14,11 @@ use crate::port::{allocate_port, is_port_listening};
 use crate::types::DocType;
 
 const POLL_INTERVAL_MS: u64 = 100;
-const POLL_MAX_ATTEMPTS: u32 = 150;
+/// BUG-036: hard wall-clock budget for one preview's readiness wait. The loop
+/// used to rely on 150 × 100ms of virtual sleeps, but a real connect can block
+/// for ~2s each, turning the "15s" budget into minutes. A wall-clock deadline
+/// bounds the whole wait regardless of per-connect latency.
+const PORT_READY_DEADLINE: Duration = Duration::from_secs(15);
 const START_PORT_MAX_ATTEMPTS: usize = 3;
 const STOP_DELAY_MS: u64 = 500;
 const VERSION_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -44,6 +48,22 @@ pub trait ProcessHandle: Send + Sync {
     fn is_alive(&self) -> bool;
 }
 
+/// BUG-036: injectable readiness probe. Production uses the real TCP connect;
+/// tests use a fixture so the deadline logic never depends on the network.
+#[async_trait::async_trait]
+pub trait PortProbe: Send + Sync {
+    async fn is_listening(&self, port: u16) -> bool;
+}
+
+struct TcpPortProbe;
+
+#[async_trait::async_trait]
+impl PortProbe for TcpPortProbe {
+    async fn is_listening(&self, port: u16) -> bool {
+        is_port_listening(port).await
+    }
+}
+
 // ---------------------------------------------------------------------------
 // WatchSession — per-file preview session
 // ---------------------------------------------------------------------------
@@ -66,6 +86,8 @@ pub struct OfficecliWatchManager {
     spawner: Arc<dyn ProcessSpawner>,
     broadcaster: Arc<dyn EventBroadcaster>,
     last_version_check: Mutex<Option<std::time::Instant>>,
+    /// BUG-036: readiness probe, injectable in tests.
+    probe: Arc<dyn PortProbe>,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -92,7 +114,14 @@ impl OfficecliWatchManager {
             spawner,
             broadcaster,
             last_version_check: Mutex::new(None),
+            probe: Arc::new(TcpPortProbe),
         }
+    }
+
+    /// BUG-036 test seam: replace the TCP readiness probe.
+    pub fn with_port_probe(mut self, probe: Arc<dyn PortProbe>) -> Self {
+        self.probe = probe;
+        self
     }
 
     pub async fn start(&self, file_path: &str, doc_type: DocType) -> Result<u16, OfficeError> {
@@ -206,11 +235,20 @@ impl OfficecliWatchManager {
     }
 
     async fn poll_port_ready(&self, port: u16, file_path: &str) -> Result<(), OfficeError> {
-        for _ in 0..POLL_MAX_ATTEMPTS {
-            if is_port_listening(port).await {
+        // BUG-036: wall-clock deadline, not a fixed attempt count. Each probe is
+        // itself bounded (250ms connect timeout), so this loop cannot stretch
+        // the wait past the budget even when the connect stalls.
+        let deadline = tokio::time::Instant::now() + PORT_READY_DEADLINE;
+        loop {
+            if self.probe.is_listening(port).await {
                 return Ok(());
             }
-            tokio::time::sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let sleep = (deadline - now).min(Duration::from_millis(POLL_INTERVAL_MS));
+            tokio::time::sleep(sleep).await;
         }
         Err(OfficeError::PortTimeout(file_path.to_owned()))
     }
@@ -576,6 +614,16 @@ fn public_preview_error_message(error: &OfficeError) -> String {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    /// BUG-036: deterministic readiness probe for the deadline tests.
+    struct FixedProbe(bool);
+
+    #[async_trait::async_trait]
+    impl PortProbe for FixedProbe {
+        async fn is_listening(&self, _port: u16) -> bool {
+            self.0
+        }
+    }
 
     struct MockProcessHandle {
         alive: AtomicBool,
@@ -1057,7 +1105,8 @@ mod tests {
         let spawner = Arc::new(MockSpawner::new());
         spawner.start_listener.store(false, Ordering::SeqCst);
         let broadcaster = Arc::new(RecordingBroadcaster::new());
-        let mgr = make_manager(Arc::clone(&spawner), Arc::clone(&broadcaster));
+        let mgr =
+            make_manager(Arc::clone(&spawner), Arc::clone(&broadcaster)).with_port_probe(Arc::new(FixedProbe(false)));
 
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("test.docx");
@@ -1065,8 +1114,64 @@ mod tests {
 
         let resolved = resolve_path(file.to_str().unwrap()).unwrap();
         let port = allocate_port().unwrap();
+        let started = std::time::Instant::now();
         let result = mgr.poll_port_ready(port, &resolved).await;
         assert!(matches!(result, Err(OfficeError::PortTimeout(_))));
+        // BUG-036: with the probe injected, the wait is pure virtual time — no
+        // real network, so the test returns immediately instead of ~5 minutes.
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the injected probe must make the timeout test fast, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    // BUG-036: the deadline (not an attempt count) bounds the wait at 15s of
+    // virtual time even though the loop might otherwise run longer.
+    #[tokio::test(start_paused = true)]
+    async fn poll_port_ready_deadline_is_wall_clock_bounded() {
+        let spawner = Arc::new(MockSpawner::new());
+        let broadcaster = Arc::new(RecordingBroadcaster::new());
+        let mgr =
+            make_manager(Arc::clone(&spawner), Arc::clone(&broadcaster)).with_port_probe(Arc::new(FixedProbe(false)));
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("test.docx");
+        std::fs::write(&file, b"test").unwrap();
+        let resolved = resolve_path(file.to_str().unwrap()).unwrap();
+        let port = allocate_port().unwrap();
+
+        let started = tokio::time::Instant::now();
+        let result = mgr.poll_port_ready(port, &resolved).await;
+        let elapsed = started.elapsed();
+        assert!(matches!(result, Err(OfficeError::PortTimeout(_))));
+        assert!(
+            elapsed >= PORT_READY_DEADLINE,
+            "must wait for the deadline, got {elapsed:?}"
+        );
+        assert!(
+            elapsed <= PORT_READY_DEADLINE + Duration::from_secs(1),
+            "must not overshoot the deadline by more than one poll, got {elapsed:?}"
+        );
+    }
+
+    // A port that is already ready must return immediately, never wait.
+    #[tokio::test(start_paused = true)]
+    async fn poll_port_ready_returns_immediately_when_listening() {
+        let spawner = Arc::new(MockSpawner::new());
+        let broadcaster = Arc::new(RecordingBroadcaster::new());
+        let mgr =
+            make_manager(Arc::clone(&spawner), Arc::clone(&broadcaster)).with_port_probe(Arc::new(FixedProbe(true)));
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("test.docx");
+        std::fs::write(&file, b"test").unwrap();
+        let resolved = resolve_path(file.to_str().unwrap()).unwrap();
+        let port = allocate_port().unwrap();
+
+        let started = tokio::time::Instant::now();
+        mgr.poll_port_ready(port, &resolved).await.unwrap();
+        assert_eq!(started.elapsed(), Duration::ZERO);
     }
 
     #[tokio::test]
