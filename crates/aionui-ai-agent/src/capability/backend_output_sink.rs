@@ -329,15 +329,21 @@ mod tests {
         }
     }
 
+    // BUG-037: usage (when present) precedes the terminal, and the sink emits
+    // exactly one Finish. The old assertion predated that order.
     #[test]
     fn emit_stream_end_sends_finish_event() {
         let (sink, mut rx) = make_sink();
         sink.emit_stream_end("msg-1", 3, 1000, 500, 100, 200);
-        let event = rx.try_recv().unwrap();
-        match event {
-            AgentStreamEvent::Finish(_) => {}
-            other => panic!("Expected Finish, got {:?}", other),
+        match rx.try_recv().unwrap() {
+            AgentStreamEvent::AcpContextUsage(_) => {}
+            other => panic!("Expected AcpContextUsage before Finish, got {other:?}"),
         }
+        match rx.try_recv().unwrap() {
+            AgentStreamEvent::Finish(_) => {}
+            other => panic!("Expected Finish, got {other:?}"),
+        }
+        assert!(rx.try_recv().is_err(), "exactly one terminal");
     }
 
     #[test]
