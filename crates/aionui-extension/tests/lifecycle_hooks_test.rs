@@ -8,7 +8,9 @@
 use std::fs;
 use std::path::Path;
 
-use aionui_extension::{HookKind, LifecycleHooks, execute_hook, needs_install_hook, resolve_hook_path};
+use aionui_extension::{
+    HookKind, LifecycleHooks, execute_hook, needs_install_hook, resolve_hook_invocation, resolve_hook_path,
+};
 use tempfile::TempDir;
 
 // ---------------------------------------------------------------------------
@@ -170,18 +172,27 @@ async fn lh5_hook_timeout() {
     write_script(dir.path(), "scripts/slow.sh", "sleep 120");
 
     // We can't easily override the built-in timeout constants in the public API,
-    // so we test the timeout mechanism by using tokio::time::timeout directly
-    // to simulate what execute_hook does internally with a very short deadline.
+    // so we test the timeout mechanism with the same interpreter dispatch
+    // execute_hook uses, but a very short deadline. Stdio is null so the
+    // sleeping grandchild cannot keep a pipe open past the test.
     let script_path = dir.path().join("scripts/slow.sh");
     assert!(script_path.exists());
+    let (program, args) =
+        resolve_hook_invocation(&script_path, None).expect("a .sh hook must resolve through the `sh` interpreter");
 
-    let child_future = tokio::process::Command::new(&script_path)
+    let mut child = tokio::process::Command::new(&program)
+        .args(&args)
         .current_dir(dir.path())
         .kill_on_drop(true)
-        .output();
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn sleeping hook");
 
-    let result = tokio::time::timeout(std::time::Duration::from_millis(200), child_future).await;
+    let result = tokio::time::timeout(std::time::Duration::from_millis(200), child.wait()).await;
     assert!(result.is_err(), "should time out before script completes");
+    let _ = aionui_runtime::kill_process_tree(&mut child).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -259,7 +270,9 @@ async fn hook_nonzero_exit_returns_hook_failed() {
 #[tokio::test]
 async fn hook_working_directory_is_ext_dir() {
     let dir = setup_ext_dir();
-    write_script(dir.path(), "check_dir.sh", "pwd > cwd_out.txt");
+    // `pwd -W` emits a Win32 path under MSYS (Git Bash); plain `pwd` is the
+    // Unix fallback, whose `/c/...` form Windows APIs cannot canonicalize.
+    write_script(dir.path(), "check_dir.sh", "(pwd -W 2>/dev/null || pwd) > cwd_out.txt");
 
     let result = execute_hook(dir.path(), "check_dir.sh", HookKind::OnActivate, "cwd-ext").await;
     assert!(result.is_ok());

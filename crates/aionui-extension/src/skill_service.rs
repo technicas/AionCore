@@ -1051,12 +1051,33 @@ async fn replace_existing_path(path: &Path) -> Result<(), ExtensionError> {
     };
 
     if metadata.file_type().is_symlink() || metadata.is_file() {
-        tokio::fs::remove_file(path).await?;
+        match tokio::fs::remove_file(path).await {
+            Ok(()) => {}
+            // On Windows a directory symlink is an NTFS junction (directory
+            // reparse point). `DeleteFile` refuses it with access-denied
+            // (os error 5) whether or not the target still exists;
+            // `RemoveDirectory` is the unlink that works, dangling included.
+            // File symlinks take the normal path and keep their error.
+            Err(_) if cfg!(windows) && is_directory_reparse_or_dir(path).await => {
+                tokio::fs::remove_dir_all(path).await?;
+            }
+            Err(e) => return Err(e.into()),
+        }
     } else {
         tokio::fs::remove_dir_all(path).await?;
     }
 
     Ok(())
+}
+
+/// Best-effort check used only to decide the Windows junction fallback: a
+/// directory reparse point reports a directory type through `symlink_metadata`
+/// even when its target is gone.
+async fn is_directory_reparse_or_dir(path: &Path) -> bool {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) => metadata.is_dir() || metadata.file_type().is_symlink(),
+        Err(_) => false,
+    }
 }
 
 fn user_skill_root_for_user(paths: &SkillPaths, user_id: &str) -> PathBuf {
@@ -2741,6 +2762,51 @@ mod tests {
                 .unwrap()
                 .contains("Fresh source")
         );
+    }
+
+    /// A dangling directory link must be unlinked, not walked. On Windows the
+    /// link is an NTFS junction and `remove_file` cannot delete it (access
+    /// denied); the replacement has to fall back to `remove_dir_all`.
+    #[tokio::test]
+    async fn replace_existing_path_unlinks_a_dangling_directory_link() {
+        let tmp = TempDir::new().unwrap();
+        let target_source = tmp.path().join("real");
+        std::fs::create_dir_all(&target_source).unwrap();
+        std::fs::write(target_source.join("f.txt"), b"x").unwrap();
+        let link = tmp.path().join("link");
+        create_symlink(&target_source, &link).await.unwrap();
+        std::fs::remove_dir_all(&target_source).unwrap();
+
+        replace_existing_path(&link)
+            .await
+            .expect("a dangling directory link must be replaced");
+        assert!(
+            std::fs::symlink_metadata(&link).is_err(),
+            "the link itself must be gone"
+        );
+    }
+
+    #[tokio::test]
+    async fn replace_existing_path_removes_a_plain_directory() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("plain");
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        std::fs::write(dir.join("nested/f.txt"), b"x").unwrap();
+
+        replace_existing_path(&dir)
+            .await
+            .expect("plain directory must be removed");
+        assert!(!dir.exists(), "plain directory must be gone");
+    }
+
+    #[tokio::test]
+    async fn replace_existing_path_removes_a_plain_file() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("plain.txt");
+        std::fs::write(&file, b"x").unwrap();
+
+        replace_existing_path(&file).await.expect("plain file must be removed");
+        assert!(!file.exists(), "plain file must be gone");
     }
 
     #[tokio::test]

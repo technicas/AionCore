@@ -5,6 +5,7 @@
 //! limit, non-existent file handling, and contentUpdate event broadcast.
 
 use std::fs;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use aionui_api_types::WebSocketMessage;
@@ -356,7 +357,10 @@ async fn write_file_nested_relative_path() {
 
     let events = recorder.take_events();
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0].data["relative_path"], "src/utils/helper.ts");
+    assert_eq!(
+        Path::new(events[0].data["relative_path"].as_str().unwrap()),
+        Path::new("src/utils/helper.ts")
+    );
 }
 
 // -----------------------------------------------------------------------

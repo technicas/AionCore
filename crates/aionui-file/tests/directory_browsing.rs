@@ -4,6 +4,7 @@
 //! including path validation, .gitignore handling, and caching behavior.
 
 use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 
 use aionui_api_types::WebSocketMessage;
@@ -75,8 +76,9 @@ async fn get_files_by_dir_subdirectory() {
     let items = svc.get_files_by_dir(sub.to_str().unwrap(), root).await.unwrap();
 
     assert_eq!(items.len(), 2);
-    // Relative paths should be relative to root, not to sub
-    assert!(items[0].relative_path.starts_with("src/"));
+    // Relative paths should be relative to root, not to sub. Compare through
+    // `Path` so the OS separator (Windows `\`) is not part of the assertion.
+    assert!(Path::new(&items[0].relative_path).starts_with("src"));
 }
 
 #[tokio::test]
@@ -245,7 +247,7 @@ async fn list_workspace_files_relative_paths() {
     let files = svc.list_workspace_files(dir.path().to_str().unwrap()).await.unwrap();
 
     let helper = files.iter().find(|f| f.name == "helper.ts").unwrap();
-    assert_eq!(helper.relative_path, "src/utils/helper.ts");
+    assert_eq!(Path::new(&helper.relative_path), Path::new("src/utils/helper.ts"));
 }
 
 #[cfg(unix)]

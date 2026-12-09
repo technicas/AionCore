@@ -17,6 +17,10 @@ fn init_repo(dir: &Path) -> Repository {
     let mut cfg = repo.config().expect("config");
     cfg.set_str("user.name", "scm test").expect("set name");
     cfg.set_str("user.email", "scm@test.local").expect("set email");
+    // Git for Windows' system config defaults `core.autocrlf` to true, which
+    // makes checkouts and status line-ending-dependent. Pin it off per repo so
+    // the assertions test SCM behaviour rather than the machine's git policy.
+    cfg.set_bool("core.autocrlf", false).expect("set autocrlf");
     repo
 }
 
@@ -26,6 +30,12 @@ fn write(dir: &Path, rel: &str, body: &str) {
         std::fs::create_dir_all(parent).expect("mkdir parent");
     }
     std::fs::write(path, body).expect("write file");
+}
+
+/// Content assertions are about what git stores, not the working-tree line
+/// ending: Git for Windows may check out with CRLF (`core.autocrlf`).
+fn text(path: &Path) -> String {
+    std::fs::read_to_string(path).expect("read file").replace("\r\n", "\n")
 }
 
 /// Commit everything currently in the work tree, returning the new commit.
@@ -671,7 +681,7 @@ async fn revert_restores_a_tracked_file() {
         .await
         .expect("revert ok");
 
-    let body = std::fs::read_to_string(tmp.path().join("r.txt")).expect("read back");
+    let body = text(&tmp.path().join("r.txt"));
     assert_eq!(body, "original\n", "tracked file restored to its committed content");
 }
 
@@ -1195,10 +1205,7 @@ async fn discard_of_a_tracked_file_does_not_touch_the_trash() {
         recorder.seen.lock().expect("recording sink poisoned").is_empty(),
         "a tracked file is restored, never trashed"
     );
-    assert_eq!(
-        std::fs::read_to_string(tmp.path().join("tracked.txt")).expect("read restored"),
-        "original\n",
-    );
+    assert_eq!(text(&tmp.path().join("tracked.txt")), "original\n",);
 }
 
 /// A sink that refuses only the paths it was told to, so a batch can be made to
@@ -1582,7 +1589,7 @@ async fn discard_restores_the_staged_version_and_drops_only_the_unstaged_change(
     // The staged version survives in the work tree — the staged edit was not asked
     // to be discarded.
     assert_eq!(
-        std::fs::read_to_string(tmp.path().join("f.txt")).expect("read back"),
+        text(&tmp.path().join("f.txt")),
         "staged-version\n",
         "restored from the index, not from the last commit"
     );
@@ -1628,10 +1635,7 @@ async fn discard_restores_committed_content_when_nothing_is_staged() {
         .await
         .expect("discard ok");
 
-    assert_eq!(
-        std::fs::read_to_string(tmp.path().join("f.txt")).expect("read back"),
-        "committed\n",
-    );
+    assert_eq!(text(&tmp.path().join("f.txt")), "committed\n",);
     assert!(
         provider
             .status(&repo_ref)
@@ -1670,7 +1674,7 @@ async fn discard_in_a_repository_without_commits_restores_the_staged_version() {
         .expect("discard ok");
 
     assert_eq!(
-        std::fs::read_to_string(tmp.path().join("s.txt")).expect("read back"),
+        text(&tmp.path().join("s.txt")),
         "staged-content\n",
         "restored from the index even with no commits to fall back on"
     );

@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::path::Path;
 
 use aionui_runtime::Builder as CmdBuilder;
@@ -67,6 +68,27 @@ pub async fn execute_hook(
     kind: HookKind,
     extension_name: &str,
 ) -> Result<(), ExtensionError> {
+    execute_hook_with_interpreter(ext_dir, hook_path, kind, extension_name, None).await
+}
+
+/// Execute a lifecycle hook, optionally with an explicit interpreter.
+///
+/// Interpreter precedence:
+/// 1. `interpreter` (manifest `lifecycle.interpreter`), if non-empty;
+/// 2. otherwise dispatch by script extension: `.sh` → `sh`, `.cmd` / `.bat` →
+///    `cmd /C` (Windows), `.ps1` → `powershell -File` (Windows);
+/// 3. otherwise execute the script directly (legacy behaviour).
+///
+/// If a required interpreter cannot be found on PATH the hook fails with
+/// [`ExtensionError::HookFailed`] naming the interpreter and script — it never
+/// silently degrades to success.
+pub async fn execute_hook_with_interpreter(
+    ext_dir: &Path,
+    hook_path: &str,
+    kind: HookKind,
+    extension_name: &str,
+    interpreter: Option<&str>,
+) -> Result<(), ExtensionError> {
     let script = ext_dir.join(hook_path);
 
     if !script.exists() {
@@ -81,16 +103,33 @@ pub async fn execute_hook(
 
     let timeout_secs = kind.timeout_secs();
     let label = kind.label();
+    let (program, args) = resolve_hook_invocation(&script, interpreter).ok_or_else(|| {
+        let name = hook_interpreter_name(&script, interpreter).unwrap_or("");
+        warn!(
+            extension = extension_name,
+            hook = label,
+            interpreter = name,
+            path = %script.display(),
+            "lifecycle hook interpreter not found"
+        );
+        ExtensionError::HookFailed {
+            extension_name: extension_name.to_owned(),
+            hook: label.to_owned(),
+            reason: format!("interpreter `{name}` not found for hook script {}", script.display()),
+        }
+    })?;
 
     info!(
         extension = extension_name,
         hook = label,
         path = %script.display(),
+        program = %program.to_string_lossy(),
         timeout_secs,
         "executing lifecycle hook"
     );
 
-    let mut builder = CmdBuilder::clean_cli(&script);
+    let mut builder = CmdBuilder::clean_cli(&program);
+    builder.args(&args);
     builder.current_dir(ext_dir);
     let child_future = builder.output();
 
@@ -152,6 +191,51 @@ pub async fn execute_hook(
             }
         }
     }
+}
+
+/// Resolve the executable and leading arguments used to invoke `script`.
+///
+/// Public so tests and diagnostics can reproduce the exact invocation without
+/// spawning through [`execute_hook`]. Returns `None` when the selected
+/// interpreter is not available on PATH.
+pub fn resolve_hook_invocation(script: &Path, interpreter: Option<&str>) -> Option<(OsString, Vec<OsString>)> {
+    let script_arg = script.as_os_str().to_os_string();
+
+    if let Some(interpreter) = hook_interpreter_name(script, interpreter) {
+        return Some((resolve_interpreter(interpreter)?, vec![script_arg]));
+    }
+
+    // No interpreter selected: legacy direct execution.
+    Some((script_arg, Vec::new()))
+}
+
+/// The interpreter that will be used for a hook, if any. Explicit manifest
+/// configuration wins; otherwise the script extension decides.
+fn hook_interpreter_name<'a>(script: &'a Path, interpreter: Option<&'a str>) -> Option<&'a str> {
+    if let Some(interpreter) = interpreter.map(str::trim).filter(|value| !value.is_empty()) {
+        return Some(interpreter);
+    }
+    let extension = script
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase());
+    match extension.as_deref() {
+        Some("sh") => Some("sh"),
+        #[cfg(windows)]
+        Some("cmd" | "bat") => Some("cmd"),
+        #[cfg(windows)]
+        Some("ps1") => Some("powershell"),
+        _ => None,
+    }
+}
+
+fn resolve_interpreter(name: &str) -> Option<OsString> {
+    // An explicit path is used as-is if it points at a file; a bare name goes
+    // through the shared PATH resolver (which also honours PATHEXT on Windows).
+    if name.contains('/') || name.contains('\\') {
+        return Path::new(name).is_file().then(|| OsString::from(name));
+    }
+    aionui_runtime::resolve_command_path(name).map(OsString::from)
 }
 
 /// Determine whether the `onInstall` hook should run.
@@ -222,6 +306,7 @@ mod tests {
     #[test]
     fn test_resolve_hook_path_present() {
         let hooks = LifecycleHooks {
+            interpreter: None,
             on_install: Some("scripts/install.sh".into()),
             on_activate: Some("scripts/activate.sh".into()),
             on_deactivate: None,
@@ -242,12 +327,88 @@ mod tests {
     #[test]
     fn test_resolve_hook_path_empty_string() {
         let hooks = LifecycleHooks {
+            interpreter: None,
             on_install: Some(String::new()),
             on_activate: None,
             on_deactivate: None,
             on_uninstall: None,
         };
         assert_eq!(resolve_hook_path(&hooks, HookKind::OnInstall), None);
+    }
+
+    // -----------------------------------------------------------------------
+    // resolve_hook_invocation (interpreter dispatch)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn resolves_sh_scripts_through_the_sh_interpreter() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("hook.sh");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+
+        let (program, args) = resolve_hook_invocation(&script, None).expect("`sh` must be available");
+        let program = program.to_string_lossy().to_ascii_lowercase();
+        assert!(
+            program.ends_with("sh") || program.ends_with("sh.exe"),
+            "program: {program}"
+        );
+        assert_eq!(args, vec![script.as_os_str().to_os_string()]);
+    }
+
+    #[test]
+    fn extensionless_scripts_are_executed_directly() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("hook");
+        std::fs::write(&script, b"").unwrap();
+
+        let (program, args) = resolve_hook_invocation(&script, None).expect("direct execution");
+        assert_eq!(program, script.as_os_str());
+        assert!(args.is_empty());
+    }
+
+    #[test]
+    fn explicit_interpreter_overrides_extension_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("hook.sh");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        let interpreter = std::env::current_exe().unwrap();
+
+        let (program, args) =
+            resolve_hook_invocation(&script, Some(interpreter.to_str().unwrap())).expect("explicit interpreter");
+        assert_eq!(program, interpreter.as_os_str());
+        assert_eq!(args, vec![script.as_os_str().to_os_string()]);
+    }
+
+    #[test]
+    fn missing_interpreter_resolves_to_none() {
+        assert!(
+            resolve_hook_invocation(Path::new("hook.sh"), Some("aionui-no-such-interpreter")).is_none(),
+            "a missing interpreter must not fall back to direct execution"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_interpreter_fails_with_a_clear_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("hook.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+
+        let error = execute_hook_with_interpreter(
+            dir.path(),
+            "hook.sh",
+            HookKind::OnActivate,
+            "test-ext",
+            Some("aionui-no-such-interpreter"),
+        )
+        .await
+        .expect_err("a missing interpreter must fail");
+
+        match error {
+            ExtensionError::HookFailed { reason, .. } => {
+                assert!(reason.contains("aionui-no-such-interpreter"), "{reason}");
+                assert!(reason.contains("hook.sh"), "{reason}");
+            }
+            other => panic!("expected HookFailed, got {other:?}"),
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -323,18 +484,28 @@ mod tests {
             std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
 
-        // Use a very short timeout override via a direct timeout wrapper
+        // Use the real dispatch (`.sh` → `sh`) with a short local timeout: the
+        // hook kinds' built-in timeouts are 30s+, too slow for a unit test.
+        // Stdio is null so the surviving grandchild cannot hold a pipe open
+        // (which would block the runtime's blocking pool at shutdown).
+        let (program, args) =
+            resolve_hook_invocation(&script_path, None).expect("a .sh hook must resolve through the `sh` interpreter");
         let ext_dir = dir.path().to_owned();
-        let result = tokio::time::timeout(
-            std::time::Duration::from_millis(200),
-            Command::new(ext_dir.join("slow.sh"))
-                .current_dir(&ext_dir)
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await;
+        let mut child = Command::new(&program)
+            .args(&args)
+            .current_dir(&ext_dir)
+            .kill_on_drop(true)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn sleeping hook");
 
+        let result = tokio::time::timeout(std::time::Duration::from_millis(200), child.wait()).await;
         assert!(result.is_err(), "should have timed out");
+
+        // Reap the tree so the test does not leave a sleeping process behind.
+        let _ = aionui_runtime::kill_process_tree(&mut child).await;
     }
 
     #[tokio::test]
@@ -342,8 +513,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("cwd_marker.txt");
         let script_path = dir.path().join("check_cwd.sh");
-        // Write cwd to a file so we can verify it
-        std::fs::write(&script_path, "#!/bin/sh\npwd > cwd_marker.txt\n").unwrap();
+        // Write cwd to a file so we can verify it. `pwd -W` emits a Win32 path
+        // under MSYS (Git Bash); plain `pwd` is the Unix fallback. Without it
+        // the emitted `/c/...` path cannot be canonicalized by Windows APIs.
+        std::fs::write(
+            &script_path,
+            "#!/bin/sh\n(pwd -W 2>/dev/null || pwd) > cwd_marker.txt\n",
+        )
+        .unwrap();
 
         #[cfg(unix)]
         {

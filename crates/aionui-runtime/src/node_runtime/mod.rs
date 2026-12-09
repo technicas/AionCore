@@ -468,6 +468,7 @@ mod tests {
         String::from_utf8(buffer.lock().expect("lock").clone()).expect("utf8")
     }
 
+    #[cfg(not(windows))]
     fn write_executable(path: &std::path::Path, body: &str) {
         fs::write(path, body).expect("write executable");
         #[cfg(unix)]
@@ -480,22 +481,53 @@ mod tests {
     }
 
     fn fake_managed_runtime(root: &std::path::Path) -> ResolvedNodeRuntime {
-        let bin = root.join("bin");
-        fs::create_dir_all(&bin).expect("create runtime bin");
-        write_executable(&bin.join("node"), "#!/bin/sh\necho v24.11.0\n");
-        write_executable(&bin.join("npm"), "#!/bin/sh\necho 24.11.0\n");
-        write_executable(&bin.join("npx"), "#!/bin/sh\necho 24.11.0\n");
+        // Managed layout is platform-specific. Windows validation executes the
+        // binaries, so it needs a real PE `node.exe` (copied from PATH) and
+        // `.cmd` version stubs; a `#!/bin/sh` fixture cannot run there.
+        #[cfg(windows)]
+        {
+            fs::create_dir_all(root).expect("create runtime root");
+            let node_source = crate::resolve_command_path("node").unwrap_or_else(|| {
+                panic!(
+                    "test precondition: a real `node` executable must be on PATH \
+                     to build a managed-runtime fixture"
+                )
+            });
+            fs::copy(&node_source, root.join("node.exe")).expect("copy node.exe");
+            fs::write(root.join("npm.cmd"), "@echo off\r\necho 24.11.0\r\n").expect("npm stub");
+            fs::write(root.join("npx.cmd"), "@echo off\r\necho 24.11.0\r\n").expect("npx stub");
 
-        ResolvedNodeRuntime {
-            source: ResolvedNodeSource::Managed,
-            root: root.to_path_buf(),
-            version: semver::Version::new(0, 0, 0),
-            node_path: bin.join("node"),
-            npm_path: bin.join("npm"),
-            npm_args_prefix: vec![],
-            npx_path: bin.join("npx"),
-            npx_args_prefix: vec![],
-            env: vec![],
+            ResolvedNodeRuntime {
+                source: ResolvedNodeSource::Managed,
+                root: root.to_path_buf(),
+                version: semver::Version::new(0, 0, 0),
+                node_path: root.join("node.exe"),
+                npm_path: root.join("npm.cmd"),
+                npm_args_prefix: vec![],
+                npx_path: root.join("npx.cmd"),
+                npx_args_prefix: vec![],
+                env: vec![],
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let bin = root.join("bin");
+            fs::create_dir_all(&bin).expect("create runtime bin");
+            write_executable(&bin.join("node"), "#!/bin/sh\necho v24.11.0\n");
+            write_executable(&bin.join("npm"), "#!/bin/sh\necho 24.11.0\n");
+            write_executable(&bin.join("npx"), "#!/bin/sh\necho 24.11.0\n");
+
+            ResolvedNodeRuntime {
+                source: ResolvedNodeSource::Managed,
+                root: root.to_path_buf(),
+                version: semver::Version::new(0, 0, 0),
+                node_path: bin.join("node"),
+                npm_path: bin.join("npm"),
+                npm_args_prefix: vec![],
+                npx_path: bin.join("npx"),
+                npx_args_prefix: vec![],
+                env: vec![],
+            }
         }
     }
 

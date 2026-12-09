@@ -928,9 +928,17 @@ async fn is_duplicate(cache: &Arc<Mutex<HashMap<String, Instant>>>, event_id: &s
 
 /// Remove expired entries from the dedup cache.
 async fn cleanup_expired_events(cache: &Arc<Mutex<HashMap<String, Instant>>>) {
+    cleanup_expired_events_at(cache, Instant::now()).await
+}
+
+/// Cleanup against an explicit "now" so tests can exercise the retention rule
+/// without fabricating a past instant. `saturating_duration_since` never
+/// panics — a future timestamp (impossible in production) simply counts as
+/// "recent" instead of underflowing.
+async fn cleanup_expired_events_at(cache: &Arc<Mutex<HashMap<String, Instant>>>, now: Instant) {
     let mut map = cache.lock().await;
     let before = map.len();
-    map.retain(|_, instant| instant.elapsed() < LARK_EVENT_DEDUP_TTL);
+    map.retain(|_, instant| now.saturating_duration_since(*instant) < LARK_EVENT_DEDUP_TTL);
     let removed = before - map.len();
     if removed > 0 {
         debug!(removed, remaining = map.len(), "Lark dedup cache cleanup");
@@ -1144,16 +1152,20 @@ mod tests {
     #[tokio::test]
     async fn cleanup_removes_expired_entries() {
         let cache = Arc::new(Mutex::new(HashMap::new()));
+        // Drive the clock forward instead of subtracting 24h from `now`:
+        // Windows `Instant` is measured from boot, so on a freshly booted
+        // machine `Instant::now() - TTL` underflows and panics. Advancing
+        // "now" exercises the same retention rule without that dependency.
+        let base = Instant::now();
+        let now = base + LARK_EVENT_DEDUP_TTL + Duration::from_secs(1);
         {
             let mut map = cache.lock().await;
-            // Insert an entry that is already expired
-            map.insert(
-                "old".into(),
-                Instant::now() - LARK_EVENT_DEDUP_TTL - Duration::from_secs(1),
-            );
-            map.insert("recent".into(), Instant::now());
+            // Inserted at `base`, so it is older than the TTL at `now`.
+            map.insert("old".into(), base);
+            // Only one second short of the TTL at `now` — must be retained.
+            map.insert("recent".into(), base + LARK_EVENT_DEDUP_TTL);
         }
-        cleanup_expired_events(&cache).await;
+        cleanup_expired_events_at(&cache, now).await;
         let map = cache.lock().await;
         assert!(!map.contains_key("old"));
         assert!(map.contains_key("recent"));

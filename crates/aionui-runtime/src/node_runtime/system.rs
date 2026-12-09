@@ -57,16 +57,23 @@ mod tests {
         let node_root = root.path().join("node-a");
         let npm_root = root.path().join("node-b");
 
-        std::fs::create_dir_all(node_root.join("bin")).unwrap();
-        std::fs::create_dir_all(npm_root.join("bin")).unwrap();
-        std::fs::write(node_root.join("bin/node"), b"").unwrap();
-        std::fs::write(node_root.join("bin/npx"), b"").unwrap();
-        std::fs::write(npm_root.join("bin/npm"), b"").unwrap();
+        // The managed layout is platform-specific: Unix keeps the tools under
+        // `bin/`, Windows keeps `node.exe` and the `.cmd` wrappers at the root.
+        let (node_dir, node_file, npm_file, npx_file) = if cfg!(windows) {
+            (node_root.clone(), "node.exe", "npm.cmd", "npx.cmd")
+        } else {
+            (node_root.join("bin"), "node", "npm", "npx")
+        };
+        std::fs::create_dir_all(&node_dir).unwrap();
+        std::fs::create_dir_all(&npm_root).unwrap();
+        std::fs::write(node_dir.join(node_file), b"").unwrap();
+        std::fs::write(node_dir.join(npx_file), b"").unwrap();
+        std::fs::write(npm_root.join(npm_file), b"").unwrap();
 
         let err = validate_same_root(
-            &node_root.join("bin/node"),
-            &npm_root.join("bin/npm"),
-            &node_root.join("bin/npx"),
+            &node_dir.join(node_file),
+            &npm_root.join(npm_file),
+            &node_dir.join(npx_file),
         )
         .unwrap_err();
 

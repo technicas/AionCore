@@ -47,6 +47,9 @@ enum Mode {
 pub struct Builder {
     inner: Command,
     mode: Mode,
+    /// Environment variables explicitly removed from the child. Tracked so the
+    /// `Display` preview can name them without reading any values.
+    removed_env: Vec<OsString>,
 }
 
 /// Force-kill a spawned child and wait for the direct child handle to exit.
@@ -78,11 +81,30 @@ impl std::fmt::Debug for Builder {
 }
 
 /// Renders the configured spawn as a shell-style preview (`cd … && env -u
-/// X K=V <prog> <args>…`) suitable for logs and error messages. Format
-/// comes for free from `std::process::Command`'s `Debug` impl.
+/// X <prog> <args>…`) suitable for logs and error messages.
+///
+/// Implemented explicitly rather than delegating to `std::process::Command`'s
+/// `Debug`, whose format differs by platform (Windows omits the cwd and env
+/// sections). Only the NAMES of removed variables are rendered — explicitly
+/// set environment values may carry credentials and must never be printed.
 impl std::fmt::Display for Builder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(self.inner.as_std(), f)
+        let command = self.inner.as_std();
+        if let Some(dir) = command.get_current_dir() {
+            write!(f, "cd {:?} && ", dir.as_os_str())?;
+        }
+        if !self.removed_env.is_empty() {
+            write!(f, "env")?;
+            for name in &self.removed_env {
+                write!(f, " -u {}", name.to_string_lossy())?;
+            }
+            write!(f, " ")?;
+        }
+        write!(f, "{:?}", command.get_program())?;
+        for arg in command.get_args() {
+            write!(f, " {:?}", arg)?;
+        }
+        Ok(())
     }
 }
 
@@ -102,6 +124,7 @@ impl Builder {
         Self {
             inner,
             mode: Mode::Default,
+            removed_env: stripped_env_names(),
         }
     }
 
@@ -126,6 +149,7 @@ impl Builder {
         Self {
             inner,
             mode: Mode::CleanCli,
+            removed_env: stripped_env_names(),
         }
     }
 
@@ -143,6 +167,7 @@ impl Builder {
         Self {
             inner,
             mode: Mode::Default,
+            removed_env: stripped_env_names(),
         }
     }
 
@@ -185,7 +210,11 @@ impl Builder {
     }
 
     pub fn env_remove<K: AsRef<OsStr>>(&mut self, key: K) -> &mut Self {
-        self.inner.env_remove(key);
+        self.inner.env_remove(&key);
+        let key = key.as_ref();
+        if !self.removed_env.iter().any(|name| name == key) {
+            self.removed_env.push(key.to_os_string());
+        }
         self
     }
 
@@ -280,10 +309,17 @@ fn shell_wrap_windows_script(_program: &OsStr) -> Option<ProgramPlan> {
 }
 
 fn strip_pollution(cmd: &mut Command) {
-    cmd.env_remove("NODE_OPTIONS")
-        .env_remove("NODE_INSPECT")
-        .env_remove("NODE_DEBUG")
-        .env_remove("CLAUDECODE");
+    for name in STRIPPED_ENV {
+        cmd.env_remove(name);
+    }
+}
+
+/// Variables removed from every child (see [`strip_pollution`]).
+const STRIPPED_ENV: [&str; 4] = ["NODE_OPTIONS", "NODE_INSPECT", "NODE_DEBUG", "CLAUDECODE"];
+
+/// The stripped names as a tracked list for [`Builder`]'s preview.
+fn stripped_env_names() -> Vec<OsString> {
+    STRIPPED_ENV.iter().map(OsString::from).collect()
 }
 
 #[cfg(unix)]
@@ -335,15 +371,30 @@ async fn kill_windows_process_tree(pid: u32) -> io::Result<()> {
     let mut cmd = Builder::clean_cli("taskkill");
     cmd.args(["/F", "/T", "/PID", pid_arg.as_str()]);
     let output = cmd.output().await?;
-    if output.status.success() || output.status.code() == Some(128) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if output.status.success() || taskkill_reports_missing_process(output.status.code(), &stderr) {
         return Ok(());
     }
 
     Err(io::Error::other(format!(
-        "taskkill failed for pid {pid} (exit {:?}): {}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stderr)
+        "taskkill failed for pid {pid} (exit {:?}): {stderr}",
+        output.status.code()
     )))
+}
+
+/// Whether a failing `taskkill` actually means "the process is already gone".
+///
+/// Killing is idempotent: a fast-exiting child can be reaped between our wait
+/// and the `taskkill` call, and Windows then exits 128 (or 255 with a
+/// localized "not found" message). Both are success for our caller; any other
+/// failure is still an error.
+#[cfg(windows)]
+fn taskkill_reports_missing_process(code: Option<i32>, stderr: &str) -> bool {
+    if code == Some(128) {
+        return true;
+    }
+    let lower = stderr.to_lowercase();
+    lower.contains("not found") || stderr.contains("没有找到")
 }
 
 /// Resolve `program` through `resolve_command_path` so callers don't have
@@ -366,6 +417,7 @@ fn resolve_program(program: &OsStr) -> OsString {
 mod tests {
     use super::*;
     use crate::ResolvedCommand;
+    #[cfg(unix)]
     use std::time::{Duration, Instant};
 
     #[tokio::test]
@@ -458,7 +510,31 @@ mod tests {
             preview.contains("hello"),
             "preview should include args prefix: {preview}"
         );
-        assert!(preview.contains("NO_COLOR=\"1\"") || preview.contains("NO_COLOR=1"));
+        // Explicitly set environment values are never rendered (they may hold
+        // credentials); only removed-variable names appear.
+        assert!(!preview.contains("NO_COLOR"), "set env must not be rendered: {preview}");
+    }
+
+    #[test]
+    fn preview_never_renders_environment_values() {
+        let mut b = Builder::new("node");
+        b.env("SECRET_TOKEN", "s3cr3t-value")
+            .env_remove("NODE_OPTIONS")
+            .current_dir("/tmp/work");
+
+        let preview = format!("{b}");
+        assert!(
+            !preview.contains("s3cr3t-value"),
+            "environment value leaked into the preview: {preview}"
+        );
+        assert!(
+            !preview.contains("SECRET_TOKEN"),
+            "set env names must not be rendered either: {preview}"
+        );
+        assert!(
+            preview.contains("-u NODE_OPTIONS"),
+            "removed variable names must remain visible: {preview}"
+        );
     }
 
     #[test]
@@ -469,13 +545,16 @@ mod tests {
             .args(["x", "--flag", "with space"]);
 
         let preview = format!("{b}");
-        // Format inherited from std Command Debug: `cd "..." && env -u X K=V "prog" "args"...`
+        // Unified cross-platform format: `cd "..." && env -u X "prog" "args"...`
         assert!(
             preview.starts_with(r#"cd "/tmp/work dir" &&"#),
             "missing cwd prefix: {preview}"
         );
         assert!(preview.contains("env "), "expected env section: {preview}");
-        assert!(preview.contains(r#"FOO="bar baz""#), "FOO missing: {preview}");
+        assert!(
+            !preview.contains("bar baz"),
+            "env value must not be rendered: {preview}"
+        );
         // strip_pollution unsets these
         assert!(
             preview.contains("-u NODE_OPTIONS"),
@@ -609,5 +688,26 @@ mod tests {
             wait_for_pid_exit(child_pid, Duration::from_secs(5)),
             "background child pid={child_pid} should exit after cached group kill",
         );
+    }
+
+    // Killing an already-reaped process is success: fast-exiting scripts race
+    // `taskkill`, which reports 128 or 255 with a localized "not found".
+    #[cfg(windows)]
+    #[test]
+    fn taskkill_missing_process_counts_as_success() {
+        assert!(taskkill_reports_missing_process(Some(128), ""));
+        assert!(taskkill_reports_missing_process(
+            Some(255),
+            "错误: 没有找到进程 \"1234\"。"
+        ));
+        assert!(taskkill_reports_missing_process(
+            Some(255),
+            "ERROR: The process \"1234\" not found."
+        ));
+        assert!(
+            !taskkill_reports_missing_process(Some(255), "Access is denied."),
+            "a real failure must stay an error"
+        );
+        assert!(!taskkill_reports_missing_process(Some(5), ""));
     }
 }

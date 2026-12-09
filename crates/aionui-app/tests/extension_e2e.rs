@@ -1429,8 +1429,11 @@ async fn skill_batch_import_reports_partial_failures_without_rolling_back_succes
         .await
         .unwrap()
         .expect("imported skill row should exist for the importing user");
+    // Compare with forward slashes so the assertion is checkout/platform
+    // independent: Windows stores the same location with backslashes.
+    let stored_path = alpha_row.path.replace('\\', "/");
     assert!(
-        alpha_row.path.contains("/skills/users/"),
+        stored_path.contains("/skills/users/"),
         "import must use user-scoped storage: {}",
         alpha_row.path
     );

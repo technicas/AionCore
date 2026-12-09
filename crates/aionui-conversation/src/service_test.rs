@@ -2036,12 +2036,29 @@ async fn create_rejects_unavailable_workspace_with_trailing_whitespace_in_reques
         "extra": { "workspace": workspace_with_trailing_space }
     }))
     .unwrap();
-    let err = svc.create("user_1", req).await.unwrap_err();
-    assert!(matches!(
-        err,
-        ConversationError::WorkspacePathUnavailable { path }
-            if path == workspace_with_trailing_space
-    ));
+    // Product semantics are "accept when the requested path resolves to an
+    // existing directory" (`validate_workspace_path_availability` uses
+    // `fs::metadata`). Win32 strips trailing spaces from each path component
+    // during lookup, so `...\workspace ` and `...\workspace` name the same
+    // directory there and the request is genuinely available — the sibling
+    // test `create_accepts_existing_workspace_with_trailing_whitespace_in_name`
+    // confirms that a directory whose literal name has a trailing space cannot
+    // even be created distinctly on Windows. On Unix the names differ, so the
+    // trailing-space path does not exist and must be rejected.
+    #[cfg(windows)]
+    {
+        let conv = svc.create("user_1", req).await.unwrap();
+        assert_eq!(conv.extra["workspace"], workspace_with_trailing_space);
+    }
+    #[cfg(not(windows))]
+    {
+        let err = svc.create("user_1", req).await.unwrap_err();
+        assert!(matches!(
+            err,
+            ConversationError::WorkspacePathUnavailable { path }
+                if path == workspace_with_trailing_space
+        ));
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

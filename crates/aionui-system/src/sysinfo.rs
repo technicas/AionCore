@@ -119,7 +119,13 @@ mod tests {
         // We cannot reliably set env in parallel tests, so just verify
         // the default path contains "aionui".
         let dir = resolve_cache_dir();
-        assert!(dir.contains("aionui"), "cache_dir should contain 'aionui': {dir}");
+        // The app directory is branded `AionUi` (capitalised) on Windows and
+        // lowercase elsewhere; the assertion is about the path's identity, not
+        // its casing.
+        assert!(
+            dir.to_ascii_lowercase().contains("aionui"),
+            "cache_dir should contain 'aionui': {dir}"
+        );
     }
 
     #[test]

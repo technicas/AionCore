@@ -222,17 +222,35 @@ async fn persistent_npm_version_failure_still_reports_bundled_resource_invalid()
 async fn managed_runtime_validation_uses_real_commands() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("node-v24.11.0-test");
-    let bin = root.join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
 
-    let node = bin.join("node");
-    std::fs::write(&node, "#!/bin/sh\necho v24.11.0\n").unwrap();
-    #[cfg(unix)]
+    // Node present, npm/npx missing → the error must name npm. The managed
+    // layout is platform-specific: Windows needs a real PE `node.exe` because
+    // the entrypoint checks run against the actual files.
+    #[cfg(windows)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&node).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&node, perms).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let node_source = crate::resolve_command_path("node").unwrap_or_else(|| {
+            panic!(
+                "test precondition: a real `node` executable must be on PATH \
+                 to build a managed-runtime fixture"
+            )
+        });
+        std::fs::copy(&node_source, root.join("node.exe")).unwrap();
+    }
+    #[cfg(not(windows))]
+    {
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+
+        let node = bin.join("node");
+        std::fs::write(&node, "#!/bin/sh\necho v24.11.0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&node).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&node, perms).unwrap();
+        }
     }
 
     let err = validate_managed_runtime(&root, None).await.unwrap_err();
@@ -461,11 +479,21 @@ fn managed_runtime_checksum_verification_detects_mismatch() {
 fn managed_runtime_injects_npm_state_under_runtime_root() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("node-v24.11.0-test");
-    let bin = root.join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    std::fs::write(bin.join("node"), b"").unwrap();
-    std::fs::write(bin.join("npm"), b"").unwrap();
-    std::fs::write(bin.join("npx"), b"").unwrap();
+    // Platform layout: Unix nests the tools under `bin/`; Windows keeps
+    // `node.exe` and the `.cmd` wrappers at the root. Only existence matters
+    // here — this test exercises the injected npm environment, not execution.
+    if cfg!(windows) {
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("node.exe"), b"").unwrap();
+        std::fs::write(root.join("npm.cmd"), b"").unwrap();
+        std::fs::write(root.join("npx.cmd"), b"").unwrap();
+    } else {
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("node"), b"").unwrap();
+        std::fs::write(bin.join("npm"), b"").unwrap();
+        std::fs::write(bin.join("npx"), b"").unwrap();
+    }
 
     let runtime = runtime_from_root(&root, ResolvedNodeSource::Managed).expect("runtime");
     let env: std::collections::HashMap<_, _> = runtime

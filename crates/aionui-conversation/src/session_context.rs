@@ -1263,10 +1263,15 @@ mod tests {
         let root = std::path::Path::new("/w");
         let user = "user_019f8de8-3537-7c73-8d92-3bfde17eb1ee";
         let new_path = expected_auto_workspace_path(root, user, "conv-1", &AgentType::Acp, None);
+        // Compare structurally: `to_string_lossy().contains("/a/b/")` only works
+        // on Unix — Windows separators are `\`. `starts_with` compares path
+        // components, so the assertion holds on both platforms.
+        let expected_prefix = root
+            .join("conversations")
+            .join("users")
+            .join("019f8de8-3537-7c73-8d92-3bfde17eb1ee");
         assert!(
-            new_path
-                .to_string_lossy()
-                .contains("/conversations/users/019f8de8-3537-7c73-8d92-3bfde17eb1ee/"),
+            new_path.starts_with(&expected_prefix),
             "new workspace must be under conversations/users/{{dir}}/: {}",
             new_path.display()
         );

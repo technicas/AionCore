@@ -4,7 +4,7 @@ use std::path::Path;
 use tracing::{debug, warn};
 
 use crate::dependency::{DependencyValidationResult, validate_dependencies};
-use crate::lifecycle::{HookKind, execute_hook, resolve_hook_path};
+use crate::lifecycle::{HookKind, execute_hook_with_interpreter, resolve_hook_path};
 use crate::loader::{ScanPath, filter_by_engine_compatibility, load_all};
 use crate::types::{ExtensionSource, ExtensionState, LoadedExtension};
 
@@ -139,7 +139,15 @@ pub(crate) async fn run_deactivation_hooks(extensions: &[LoadedExtension]) {
         };
 
         let ext_dir = Path::new(&ext.directory);
-        if let Err(e) = execute_hook(ext_dir, hook_path, HookKind::OnDeactivate, &ext.manifest.name).await {
+        if let Err(e) = execute_hook_with_interpreter(
+            ext_dir,
+            hook_path,
+            HookKind::OnDeactivate,
+            &ext.manifest.name,
+            hooks.interpreter.as_deref(),
+        )
+        .await
+        {
             warn!(
                 extension = %ext.manifest.name,
                 error = %e,

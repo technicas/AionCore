@@ -10,7 +10,10 @@ use std::path::PathBuf;
 fn skill_body() -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("assets/builtin-skills/auto-inject/conversation-create/SKILL.md");
-    std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+    let body = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    // Git checks the file out with CRLF on Windows; assert on normalised text so
+    // the front-matter guard is about content, not the local checkout.
+    body.replace("\r\n", "\n")
 }
 
 /// Whitespace-collapsed body, so prose assertions test what the skill SAYS

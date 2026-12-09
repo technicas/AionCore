@@ -330,6 +330,11 @@ pub struct EngineConfig {
 /// Lifecycle hook declarations (paths relative to extension root).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct LifecycleHooks {
+    /// Optional interpreter used for every declared hook. Takes precedence
+    /// over the extension-based dispatch (`.sh` → `sh`, `.cmd`/`.bat` → `cmd
+    /// /C`, `.ps1` → `powershell -File`). A bare name is resolved on PATH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interpreter: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_install: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

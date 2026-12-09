@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use aionui_runtime::Builder as CmdBuilder;
 use aionui_runtime::resolve_command_path;
+use tokio::io::AsyncReadExt;
 
 use crate::adapter::DetectedServer;
 use crate::error::McpError;
@@ -13,6 +14,87 @@ pub const DETECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Timeout for install/remove operations (5 seconds).
 pub const MUTATE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Run a CLI to completion with a hard timeout, capturing stdout/stderr.
+///
+/// `Command::output()` cannot be interrupted: dropping its future leaves the
+/// child (and the blocking wait behind it) alive, so a hung CLI — or a
+/// grandchild that inherited its pipes — keeps the whole process from
+/// shutting down. This spawns explicitly, races the wait against the timeout,
+/// and on timeout kills the process TREE before returning, so both the child
+/// and anything it spawned are reaped and the pipe readers complete.
+async fn run_captured(program: &str, args: &[&str], timeout: Duration) -> Result<std::process::Output, McpError> {
+    let mut builder = CmdBuilder::clean_cli(program);
+    builder.args(args);
+    let mut child = builder
+        .spawn()
+        .map_err(|e| McpError::AgentOperationFailed(format!("`{program}` failed to start: {e}")))?;
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stdout_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stderr_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => {
+            // The child exited, but a grandchild may still hold the inherited
+            // pipe write end, so the reader tasks would never see EOF. Bound
+            // the drain and reap the tree if it does not finish either.
+            let stdout = drain_reader(stdout_task, &mut child).await;
+            let stderr = drain_reader(stderr_task, &mut child).await;
+            Ok(std::process::Output { status, stdout, stderr })
+        }
+        Ok(Err(e)) => {
+            stdout_task.abort();
+            stderr_task.abort();
+            Err(McpError::AgentOperationFailed(format!(
+                "`{program}` failed while waiting: {e}"
+            )))
+        }
+        Err(_) => {
+            // Reap the whole tree so no child keeps an inherited pipe (or a
+            // blocking wait) alive after this future returns.
+            let _ = aionui_runtime::kill_process_tree(&mut child).await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+            stdout_task.abort();
+            stderr_task.abort();
+            Err(McpError::AgentOperationFailed(format!(
+                "`{program} {}` timed out after {}s",
+                args.join(" "),
+                timeout.as_secs()
+            )))
+        }
+    }
+}
+
+/// Bound the wait for a pipe-reader task. After the direct child exits, a
+/// surviving grandchild can still hold the inherited write end, so EOF may
+/// never arrive; the caller must not hang on it.
+async fn drain_reader(mut task: tokio::task::JoinHandle<Vec<u8>>, child: &mut tokio::process::Child) -> Vec<u8> {
+    match tokio::time::timeout(Duration::from_secs(5), &mut task).await {
+        Ok(joined) => joined.unwrap_or_default(),
+        Err(_) => {
+            // Best effort: reap whatever is still attached, then drop the pipe
+            // reader so the descriptor (and the process) is released.
+            let _ = aionui_runtime::kill_process_tree(child).await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), &mut task).await;
+            task.abort();
+            Vec::new()
+        }
+    }
+}
 
 /// Check whether a CLI binary is available on `$PATH`.
 ///
@@ -29,26 +111,7 @@ pub async fn is_cli_installed(name: &str) -> Result<bool, McpError> {
 /// Returns `(stdout, stderr)` on success. Returns an error if the command
 /// fails to start, times out, or exits with a non-zero status.
 pub async fn run_cli(program: &str, args: &[&str], timeout: Duration) -> Result<(String, String), McpError> {
-    let mut builder = CmdBuilder::clean_cli(program);
-    builder.args(args);
-    let result = tokio::time::timeout(timeout, builder.output()).await;
-
-    let output = match result {
-        Ok(Ok(output)) => output,
-        Ok(Err(e)) => {
-            return Err(McpError::AgentOperationFailed(format!(
-                "`{program}` failed to start: {e}"
-            )));
-        }
-        Err(_) => {
-            return Err(McpError::AgentOperationFailed(format!(
-                "`{program} {}` timed out after {}s",
-                args.join(" "),
-                timeout.as_secs()
-            )));
-        }
-    };
-
+    let output = run_captured(program, args, timeout).await?;
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
 
@@ -58,26 +121,7 @@ pub async fn run_cli(program: &str, args: &[&str], timeout: Duration) -> Result<
 
 /// Run a CLI command and require zero exit status.
 pub async fn run_cli_strict(program: &str, args: &[&str], timeout: Duration) -> Result<String, McpError> {
-    let mut builder = CmdBuilder::clean_cli(program);
-    builder.args(args);
-    let result = tokio::time::timeout(timeout, builder.output()).await;
-
-    let output = match result {
-        Ok(Ok(output)) => output,
-        Ok(Err(e)) => {
-            return Err(McpError::AgentOperationFailed(format!(
-                "`{program}` failed to start: {e}"
-            )));
-        }
-        Err(_) => {
-            return Err(McpError::AgentOperationFailed(format!(
-                "`{program} {}` timed out after {}s",
-                args.join(" "),
-                timeout.as_secs()
-            )));
-        }
-    };
-
+    let output = run_captured(program, args, timeout).await?;
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
 
     if !output.status.success() {

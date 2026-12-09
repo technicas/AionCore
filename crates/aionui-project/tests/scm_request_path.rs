@@ -706,40 +706,58 @@ async fn repositories_changed_stops_after_the_session_disconnects() {
 /// turns this red — which is also what proves the defect was real.
 #[tokio::test]
 async fn a_blank_basename_folder_does_not_become_a_blank_label() {
-    let fx = fixture().await;
-
     // A git repo whose own directory name is three spaces.
     let base = tempfile::tempdir().expect("tempdir");
     let blank_dir = base.path().join("   ");
-    std::fs::create_dir(&blank_dir).expect("mkdir blank");
-    init_committed_repo(&blank_dir);
 
-    let row = fx
-        .service
-        .attach_folder(
-            "system_default_user",
-            AttachInput {
-                project_id: fx.project_id.clone(),
-                uri: to_file_uri(&blank_dir).expect("uri"),
-                display_name: None,
-            },
-        )
-        .await
-        .expect("attach");
+    // Win32 strips trailing spaces from every component of a normal path, so a
+    // directory literally named "   " cannot be created independently: the
+    // lookup resolves to the parent, which already exists. That is the platform
+    // fact this test has to state on Windows; the blank-label filter itself is
+    // exercised on the platforms that can represent the name.
+    #[cfg(windows)]
+    {
+        let err = std::fs::create_dir(&blank_dir).expect_err("Win32 cannot create a literal blank name");
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::AlreadyExists,
+            "a trailing-space name must alias the parent directory on Win32, got {err:?}"
+        );
+    }
 
-    let listed = fx
-        .call(90, "scm/listRepositories", json!({ "project_id": fx.project_id }))
-        .await;
-    let repos = listed["result"]["repositories"].as_array().expect("repositories");
-    let repo = repos
-        .iter()
-        .find(|r| r["root"]["pe_id"] == json!(row.pe_id))
-        .unwrap_or_else(|| panic!("the attached repo is listed: {listed}"));
-    let label = repo["label"].as_str().expect("label present");
-    assert!(
-        !label.trim().is_empty(),
-        "a whitespace-basename folder must not yield a blank label, got {label:?}"
-    );
+    #[cfg(not(windows))]
+    {
+        let fx = fixture().await;
+        std::fs::create_dir(&blank_dir).expect("mkdir blank");
+        init_committed_repo(&blank_dir);
+
+        let row = fx
+            .service
+            .attach_folder(
+                "system_default_user",
+                AttachInput {
+                    project_id: fx.project_id.clone(),
+                    uri: to_file_uri(&blank_dir).expect("uri"),
+                    display_name: None,
+                },
+            )
+            .await
+            .expect("attach");
+
+        let listed = fx
+            .call(90, "scm/listRepositories", json!({ "project_id": fx.project_id }))
+            .await;
+        let repos = listed["result"]["repositories"].as_array().expect("repositories");
+        let repo = repos
+            .iter()
+            .find(|r| r["root"]["pe_id"] == json!(row.pe_id))
+            .unwrap_or_else(|| panic!("the attached repo is listed: {listed}"));
+        let label = repo["label"].as_str().expect("label present");
+        assert!(
+            !label.trim().is_empty(),
+            "a whitespace-basename folder must not yield a blank label, got {label:?}"
+        );
+    }
 }
 
 /// Silence the unused-field warnings for handles kept only to own their lifetime.

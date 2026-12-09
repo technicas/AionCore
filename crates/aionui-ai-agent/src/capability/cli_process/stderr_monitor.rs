@@ -77,7 +77,7 @@ pub(super) fn force_kill(pid: u32, process_group_id: Option<u32>) -> Result<(), 
                 debug!(pid, "taskkill /F /T succeeded");
                 Ok(())
             }
-            Ok(output) if taskkill_output_is_missing_process(&output) => {
+            Ok(output) if taskkill_output_is_missing_process(pid, &output) => {
                 debug!(pid, "Process already exited before taskkill");
                 Ok(())
             }
@@ -104,13 +104,41 @@ pub(super) fn force_kill(pid: u32, process_group_id: Option<u32>) -> Result<(), 
 }
 
 #[cfg(windows)]
-fn taskkill_output_is_missing_process(output: &std::process::Output) -> bool {
+fn taskkill_output_is_missing_process(pid: u32, output: &std::process::Output) -> bool {
     if output.status.code() == Some(128) {
         return true;
     }
 
     let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
-    stderr.contains("no running instance") || stderr.contains("not found")
+    if stderr.contains("no running instance") || stderr.contains("not found") {
+        return true;
+    }
+
+    // Localized taskkill writes GBK on Chinese Windows; lossy UTF-8 decoding
+    // cannot match those bytes. Fall back to a locale-independent existence
+    // check: a fast-exiting child can be reaped between our wait and the
+    // taskkill call, and that race must not surface as an error.
+    tasklist_reports_pid(pid) == Some(false)
+}
+
+/// `Some(true)`/`Some(false)` when `tasklist` answered, `None` when the query
+/// itself failed (then the caller keeps its original error).
+#[cfg(windows)]
+fn tasklist_reports_pid(pid: u32) -> Option<bool> {
+    let output = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let pid = pid.to_string();
+    Some(
+        stdout
+            .lines()
+            .any(|line| line.split_whitespace().nth(1) == Some(pid.as_str())),
+    )
 }
 
 #[cfg(test)]

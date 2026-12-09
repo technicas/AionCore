@@ -10,7 +10,7 @@ use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
 use crate::error::ExtensionError;
-use crate::lifecycle::{HookKind, execute_hook, needs_install_hook, resolve_hook_path};
+use crate::lifecycle::{HookKind, execute_hook_with_interpreter, needs_install_hook, resolve_hook_path};
 use crate::loader::{ScanPath, resolve_scan_paths};
 use crate::registry_helpers::{
     build_state_map, load_and_validate, merge_persisted_states, run_deactivation_hooks, to_summary,
@@ -581,7 +581,14 @@ impl ExtensionRegistry {
 
                 if needs_install_hook(&ext.manifest.version, persisted_version)
                     && let Some(hook_path) = resolve_hook_path(hooks, HookKind::OnInstall)
-                    && let Err(e) = execute_hook(ext_dir, hook_path, HookKind::OnInstall, &ext_name).await
+                    && let Err(e) = execute_hook_with_interpreter(
+                        ext_dir,
+                        hook_path,
+                        HookKind::OnInstall,
+                        &ext_name,
+                        hooks.interpreter.as_deref(),
+                    )
+                    .await
                 {
                     warn!(
                         extension = %ext_name,
@@ -592,7 +599,14 @@ impl ExtensionRegistry {
 
                 // Run onActivate
                 if let Some(hook_path) = resolve_hook_path(hooks, HookKind::OnActivate)
-                    && let Err(e) = execute_hook(ext_dir, hook_path, HookKind::OnActivate, &ext_name).await
+                    && let Err(e) = execute_hook_with_interpreter(
+                        ext_dir,
+                        hook_path,
+                        HookKind::OnActivate,
+                        &ext_name,
+                        hooks.interpreter.as_deref(),
+                    )
+                    .await
                 {
                     warn!(
                         extension = %ext_name,

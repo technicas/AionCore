@@ -492,18 +492,25 @@ mod tests {
         // process on the machine, which made this test flaky.
         let dir = tempfile::TempDir::new().unwrap();
         let reg = TerminalRegistry::new("conv-t", Some(dir.path().to_path_buf()));
-        let id = reg.create(params("pwd", &[])).await.unwrap();
+        // On Windows `pwd` resolves to Git's MSYS pwd, which prints `/tmp/...`
+        // for the mapped temp dir, while `canonicalize` returns a `\\?\C:\...`
+        // path — the two forms are not comparable. `cd` with no arguments
+        // prints the native current directory instead.
+        let command = if cfg!(windows) { "cd" } else { "pwd" };
+        let id = reg.create(params(command, &[])).await.unwrap();
         reg.wait_for_exit(&id).await.unwrap();
         // `pwd` prints the resolved path (on macOS temp_dir lives under
-        // /var -> /private/var), so compare against the canonicalized full path
-        // rather than only the trailing directory name.
+        // /var -> /private/var), so compare against the canonicalized full path.
         let canonical = std::fs::canonicalize(dir.path()).unwrap();
-        let expected = canonical.to_str().unwrap();
+        let canonical = canonical.to_string_lossy().into_owned();
+        // `canonicalize` prepends the verbatim `\\?\` prefix on Windows; `cd`
+        // prints the plain drive path.
+        let expected = canonical.strip_prefix(r"\\?\").unwrap_or(&canonical);
         let snap = wait_for_output_contains(&reg, &id, expected).await;
         assert_eq!(
             snap.output.trim(),
             expected,
-            "pwd should report the default cwd; output: {}",
+            "the default cwd should be reported; output: {}",
             snap.output
         );
     }

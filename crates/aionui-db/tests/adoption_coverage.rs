@@ -35,6 +35,14 @@ const GLOBAL_TABLES: &[(&str, &str)] = &[
     // Canonical filesystem-path registry shared by all users by design
     // (project-bind: folders are reused globally by resource_canonical).
     ("folders", "global canonical path registry"),
+    // Channel message-id dedup ledger (migration 045). Keyed by
+    // (platform, message_id) with a received_at_ms for age-based pruning —
+    // it records what the machine's channels have already seen, carries no
+    // user ownership, and adoption must not touch it.
+    (
+        "channel_processed_messages",
+        "channel message-id dedup ledger; not user-owned",
+    ),
 ];
 
 /// Tables whose `user_id` column is NOT a Core-user ownership column — it

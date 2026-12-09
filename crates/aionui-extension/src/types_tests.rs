@@ -277,6 +277,7 @@ fn test_manifest_full_roundtrip() {
         }),
         contributes: Some(ExtContributes::default()),
         lifecycle: Some(LifecycleHooks {
+            interpreter: None,
             on_install: Some("scripts/install.sh".into()),
             on_activate: Some("scripts/activate.sh".into()),
             on_deactivate: None,
@@ -555,4 +556,20 @@ fn test_lifecycle_hooks_partial() {
     let hooks: LifecycleHooks = serde_json::from_value(raw).unwrap();
     assert_eq!(hooks.on_install.as_deref(), Some("scripts/install.sh"));
     assert!(hooks.on_activate.is_none());
+}
+
+#[test]
+fn test_lifecycle_hooks_interpreter_is_parsed() {
+    // `interpreter` is the optional manifest override for hook execution; the
+    // name is identical in camelCase and snake_case, so no normalisation key
+    // is needed, but it must round-trip through serde.
+    let raw = json!({
+        "interpreter": "bash",
+        "on_install": "scripts/install.sh"
+    });
+    let hooks: LifecycleHooks = serde_json::from_value(raw).unwrap();
+    assert_eq!(hooks.interpreter.as_deref(), Some("bash"));
+
+    let json = serde_json::to_value(&hooks).unwrap();
+    assert_eq!(json["interpreter"], json!("bash"));
 }
