@@ -150,6 +150,16 @@ pub fn answers_no_compact(text: &str) -> bool {
     text.lines().any(|line| line.trim() == NO_COMPACT_MARKER)
 }
 
+/// Whether a consultation reply carries a standalone [`COMPACT_MARKER`] line.
+///
+/// BUG-042: the streaming filter is not the only carrier. The model's answer can
+/// arrive only on the terminal `result` frame (or in text the filter never saw
+/// because the turn ended without a trailing newline); the resolver must accept
+/// the same standalone-line rule there.
+pub fn answers_compact_now(text: &str) -> bool {
+    text.lines().any(|line| line.trim() == COMPACT_MARKER)
+}
+
 /// Rounded percentage, or `None` when the window is unknown/zero (a zero window
 /// must never read as "0% — safe").
 pub fn usage_percent(used: u64, window: u64) -> Option<u8> {
@@ -412,6 +422,20 @@ mod tests {
         assert!(!answers_no_compact("NO_COMPACT is not needed"));
         assert!(!answers_no_compact("I would say no_compact"));
         assert!(!answers_no_compact(""));
+    }
+
+    // BUG-042: the marker can reach the resolver on the terminal text (or the
+    // deferred result frame) instead of through the streaming filter, and a
+    // marker that ended the turn without a trailing newline is still standalone.
+    #[test]
+    fn compact_now_requires_a_standalone_line() {
+        assert!(answers_compact_now("[COMPACT_NOW]"));
+        assert!(answers_compact_now("  [COMPACT_NOW]  \n"));
+        assert!(answers_compact_now("Sure.\n[COMPACT_NOW]"));
+        assert!(!answers_compact_now("use [COMPACT_NOW] here"));
+        assert!(!answers_compact_now("[COMPACT_NOW] means compact now"));
+        assert!(!answers_compact_now("NO_COMPACT"));
+        assert!(!answers_compact_now(""));
     }
 
     #[test]

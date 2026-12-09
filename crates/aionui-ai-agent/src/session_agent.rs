@@ -226,18 +226,21 @@ impl SessionRuntime {
     /// (`[COMPACT_NOW]`) or the hard threshold forces it. Never while a
     /// compaction is already outstanding.
     ///
-    /// Returns whether a compaction was scheduled, so the caller can withhold
-    /// the proactive consultation for this terminal (the two must not race).
-    fn compact_on_terminal(&self, model_requested: bool, conversation_id: &str) -> bool {
+    /// The outcome is a three-way value (not a bool) because the caller's
+    /// follow-up differs: only a plain terminal may start a consultation; a
+    /// terminal that was itself consumed as the outstanding compaction's
+    /// terminal must not (the CLI is still busy with `/compact`, so an invisible
+    /// consult would queue behind it — BUG-042).
+    fn compact_on_terminal(&self, model_requested: bool, conversation_id: &str) -> CompactTerminalOutcome {
         let percent = self.last_usage_percent();
         // A terminal that lands while a compaction is outstanding IS that
         // compaction turn's terminal; clear the latch and schedule nothing.
         if self.compact_in_flight.swap(false, Ordering::SeqCst) {
-            return false;
+            return CompactTerminalOutcome::CompactionTerminal;
         }
         let forced = crate::compact_policy::should_force(percent, self.has_compacted.load(Ordering::SeqCst));
         if !model_requested && !forced {
-            return false;
+            return CompactTerminalOutcome::NotScheduled;
         }
         let reason = if model_requested {
             "model_marker"
@@ -252,9 +255,9 @@ impl SessionRuntime {
         );
         if self.compact_tx.send(()).is_ok() {
             self.has_compacted.store(true, Ordering::SeqCst);
-            true
+            CompactTerminalOutcome::Scheduled
         } else {
-            false
+            CompactTerminalOutcome::NotScheduled
         }
     }
 
@@ -291,18 +294,33 @@ impl SessionRuntime {
     /// Resolve the invisible consultation turn when its terminal arrives.
     ///
     /// `requested` is the marker filter's verdict (the model emitted a standalone
-    /// `[COMPACT_NOW]`); `reply`/`is_error` describe the terminal text so a
-    /// standalone `NO_COMPACT` can be recognised. An unclear or missing answer
-    /// is treated exactly like `NO_COMPACT` — the level was already recorded at
+    /// `[COMPACT_NOW]`); `reply`/`is_error` describe the answer text — from the
+    /// terminal, the streamed deltas, or the deferred `result` frame — so a
+    /// standalone `[COMPACT_NOW]` or `NO_COMPACT` can be recognised. `source`
+    /// names the carrier for diagnostics. An unclear or missing answer is
+    /// treated exactly like `NO_COMPACT` — the level was already recorded at
     /// dispatch time, so the model is not asked again until occupancy grows by
     /// the configured step.
-    fn resolve_consult_on_terminal(&self, requested: bool, reply: &str, is_error: bool, conversation_id: &str) -> bool {
+    fn resolve_consult_on_terminal(
+        &self,
+        requested: bool,
+        reply: &str,
+        is_error: bool,
+        source: &'static str,
+        conversation_id: &str,
+    ) -> bool {
+        // BUG-042: a marker that only rode the terminal/delta text is as valid as
+        // one the streaming filter consumed — the filter holds a marker that ends
+        // the turn without a trailing newline.
+        let requested = requested || crate::compact_policy::answers_compact_now(reply);
         // BUG-041 defence: an empty, non-error terminal is not an answer — it is
         // typically the previous turn's delayed result. Keep the consultation in
         // flight so the real answer (or the hard timeout) decides.
         if !requested && !is_error && reply.trim().is_empty() {
             tracing::warn!(
                 conversation_id,
+                source,
+                reply_len = reply.len(),
                 "compact consult: empty terminal ignored; still awaiting the model's answer"
             );
             return false;
@@ -314,6 +332,8 @@ impl SessionRuntime {
             tracing::info!(
                 conversation_id,
                 percent = ?percent,
+                source,
+                reply_len = reply.len(),
                 result = "compact_now",
                 "compact consult: model approved compaction"
             );
@@ -322,6 +342,8 @@ impl SessionRuntime {
             tracing::info!(
                 conversation_id,
                 percent = ?percent,
+                source,
+                reply_len = reply.len(),
                 result = "no_compact",
                 "compact consult: model declined; will re-ask after the next growth step"
             );
@@ -330,6 +352,8 @@ impl SessionRuntime {
                 conversation_id,
                 percent = ?percent,
                 is_error,
+                source,
+                reply_len = reply.len(),
                 result = "no_answer",
                 "compact consult: no clear answer; treating as NO_COMPACT"
             );
@@ -3195,6 +3219,17 @@ fn emit_config_options_snapshot(modes: &[ModeInfo], models: &[ModelInfo], runtim
     }
 }
 
+/// REQ-021/BUG-042: what a turn terminal decided about compaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompactTerminalOutcome {
+    /// Nothing to do (no reading, no marker, or the forced latch already spent).
+    NotScheduled,
+    /// This terminal was consumed as the outstanding compaction turn's terminal.
+    CompactionTerminal,
+    /// This terminal scheduled a `/compact` dispatch.
+    Scheduled,
+}
+
 /// REQ-023/BUG-041: does this terminal belong to the invisible consultation?
 /// `consult_epoch` is the `turn_gen` reported by the dispatch receipt; `0`
 /// means the receipt has not landed yet, so no terminal can be trusted.
@@ -3261,6 +3296,12 @@ fn spawn_event_pump(
         // REQ-021: strips the model's private `[COMPACT_NOW]` token from the text
         // the user sees and records that the turn asked to compact.
         let mut compact_filter = crate::compact_policy::CompactMarkerFilter::new();
+        // BUG-042: the invisible consultation's streamed answer text. The marker
+        // filter only reports a standalone `[COMPACT_NOW]`; the answer can be
+        // `NO_COMPACT` (or any prose), and it must survive the consultation's
+        // frame suppression so the resolver can read it. Reset whenever no
+        // consultation is in flight.
+        let mut consult_reply = String::new();
         // Remembered `tool_use_id` → tool name, learned from each `ToolCall` frame.
         // A tool's lifecycle emits SEVERAL frames sharing one call_id — the initial
         // ToolCall (name known), any codex `ToolOutputDelta` (name absent on the wire),
@@ -3364,6 +3405,9 @@ fn spawn_event_pump(
             // its terminal resolves the consultation instead.
             let consult_turn = runtime.consult_in_flight.load(Ordering::SeqCst);
             let envelope_turn_gen = env.turn_gen;
+            if !consult_turn {
+                consult_reply.clear();
+            }
 
             if env.turn_gen > last_seen_turn_gen {
                 if last_seen_turn_gen > 0 {
@@ -3401,7 +3445,55 @@ fn spawn_event_pump(
             // confused with a duplicate of the old one.
             if terminal_result_seen {
                 match &env.event {
-                    SessionEvent::TurnResult { .. } => {
+                    SessionEvent::TurnResult {
+                        result_text, is_error, ..
+                    } => {
+                        // BUG-042: the invisible consultation's real-time boundary
+                        // terminal carries no `result_text` by design; the CLI then
+                        // emits the `result` frame that DOES carry the answer. That
+                        // boundary already set `terminal_result_seen`, so without
+                        // this branch the only carrier of the answer is swallowed
+                        // here and the consultation can only end in its timeout.
+                        let consult_epoch = runtime.consult_epoch.load(Ordering::SeqCst);
+                        if consult_turn
+                            && runtime.consult_in_flight.load(Ordering::SeqCst)
+                            && consult_terminal_is_current(consult_epoch, envelope_turn_gen)
+                        {
+                            let _ = compact_filter.finish();
+                            let requested = compact_filter.requested;
+                            compact_filter = crate::compact_policy::CompactMarkerFilter::new();
+                            let reply = if result_text.trim().is_empty() {
+                                consult_reply.as_str()
+                            } else {
+                                result_text.as_str()
+                            };
+                            let source = if requested {
+                                "marker"
+                            } else if !result_text.trim().is_empty() {
+                                "result"
+                            } else if !consult_reply.trim().is_empty() {
+                                "delta"
+                            } else {
+                                "none"
+                            };
+                            tracing::info!(
+                                conversation_id,
+                                reply_len = reply.len(),
+                                is_error = *is_error,
+                                source,
+                                "compact consult: resolving on the deferred result frame"
+                            );
+                            if runtime.resolve_consult_on_terminal(
+                                requested,
+                                reply,
+                                *is_error,
+                                source,
+                                &conversation_id,
+                            ) {
+                                consult_reply.clear();
+                            }
+                            continue;
+                        }
                         tracing::info!(
                             conv_id = %conversation_id,
                             "session-pump: swallowing deferred duplicate terminal (turn already settled)"
@@ -3990,6 +4082,12 @@ fn spawn_event_pump(
                         continue;
                     }
                     data.content = cleaned;
+                    // BUG-042: keep the consultation's streamed answer; the pump
+                    // drops the frame below, and the terminal's `result_text` only
+                    // carries the answer on the later `result` frame.
+                    if consult_turn {
+                        consult_reply.push_str(&data.content);
+                    }
                 }
                 // REQ-023: this turn has no user behind it. A permission card or
                 // question would block forever if forwarded, so tell the worker
@@ -4007,8 +4105,12 @@ fn spawn_event_pump(
                 // the terminal has been delivered.
                 let terminal = matches!(ev, AgentStreamEvent::Finish(_) | AgentStreamEvent::Error(_));
                 if terminal {
-                    let requested = compact_filter.requested;
+                    // BUG-042: `finish()` is what decides a marker that ended the
+                    // turn without a trailing newline (the filter holds it until it
+                    // knows the line is over). Read `requested` AFTER it — reading
+                    // first made every `[COMPACT_NOW]`-at-EOF look like prose.
                     let tail = compact_filter.finish();
+                    let requested = compact_filter.requested;
                     compact_filter = crate::compact_policy::CompactMarkerFilter::new();
                     if consult_turn {
                         // BUG-041: a delayed result from the PREVIOUS turn can be
@@ -4027,22 +4129,40 @@ fn spawn_event_pump(
                             );
                             continue;
                         }
-                        // Resolve the invisible consultation: the marker filter has
-                        // already seen the reply text; `result_text` covers the case
-                        // where the answer only rode the terminal (NO_COMPACT).
+                        // Resolve the invisible consultation: `result_text` covers
+                        // the terminal carrier (NO_COMPACT), and the streamed text
+                        // accumulated above covers an answer that only arrived as
+                        // deltas (BUG-042).
                         let (text, is_error) = consult_result
                             .as_ref()
                             .map(|(text, is_error)| (text.as_str(), *is_error))
                             .unwrap_or(("", false));
-                        runtime.resolve_consult_on_terminal(requested, text, is_error, &conversation_id);
+                        let (reply, source) = if requested {
+                            (text, "marker")
+                        } else if !text.trim().is_empty() {
+                            (text, "result")
+                        } else if !consult_reply.trim().is_empty() {
+                            (consult_reply.as_str(), "delta")
+                        } else {
+                            ("", "none")
+                        };
+                        if runtime.resolve_consult_on_terminal(requested, reply, is_error, source, &conversation_id) {
+                            consult_reply.clear();
+                        }
                         continue;
                     }
                     if !tail.is_empty() {
                         let _ = runtime.tx.send(AgentStreamEvent::Text(TextEventData { content: tail }));
                     }
-                    let compact_scheduled = runtime.compact_on_terminal(requested, &conversation_id);
-                    if !compact_scheduled {
-                        runtime.maybe_consult_on_terminal(&conversation_id);
+                    match runtime.compact_on_terminal(requested, &conversation_id) {
+                        CompactTerminalOutcome::NotScheduled => {
+                            runtime.maybe_consult_on_terminal(&conversation_id);
+                        }
+                        // BUG-042: do not start an invisible consultation from a
+                        // terminal the CLI is still busy with (the compaction turn)
+                        // — the prompt would queue behind `/compact` for tens of
+                        // seconds and burn its timeout unseen.
+                        CompactTerminalOutcome::CompactionTerminal | CompactTerminalOutcome::Scheduled => {}
                     }
                 }
                 // REQ-023: nothing from the invisible turn may reach the user,
@@ -7548,23 +7668,34 @@ mod pump_tests {
             None,
         );
 
-        task.runtime.compact_on_terminal(false, "c");
+        assert_eq!(
+            task.runtime.compact_on_terminal(false, "c"),
+            CompactTerminalOutcome::NotScheduled,
+            "no usage + no marker must schedule nothing"
+        );
         assert!(
             !task.runtime.has_compacted.load(Ordering::SeqCst),
             "no usage + no marker must schedule nothing"
         );
 
         *task.runtime.last_usage.lock().unwrap() = Some((75, 100));
-        task.runtime.compact_on_terminal(false, "c");
+        assert_eq!(
+            task.runtime.compact_on_terminal(false, "c"),
+            CompactTerminalOutcome::Scheduled
+        );
         assert!(
             task.runtime.has_compacted.load(Ordering::SeqCst),
             "75% must force a compaction"
         );
 
         // An outstanding compaction absorbs the next terminal and clears the
-        // latch; the marker on THAT turn must not stack a second compaction.
+        // latch; the marker on THAT turn must not stack a second compaction,
+        // and BUG-042: that terminal must not start a consultation either.
         task.runtime.compact_in_flight.store(true, Ordering::SeqCst);
-        task.runtime.compact_on_terminal(true, "c");
+        assert_eq!(
+            task.runtime.compact_on_terminal(true, "c"),
+            CompactTerminalOutcome::CompactionTerminal
+        );
         assert!(
             !task.runtime.compact_in_flight.load(Ordering::SeqCst),
             "the compaction turn's own terminal must clear the latch"
@@ -7590,7 +7721,10 @@ mod pump_tests {
         );
 
         task.runtime.record_usage(80_000, 100_000);
-        task.runtime.compact_on_terminal(false, "c");
+        assert_eq!(
+            task.runtime.compact_on_terminal(false, "c"),
+            CompactTerminalOutcome::Scheduled
+        );
         assert!(task.runtime.has_compacted.load(Ordering::SeqCst), "80% must force once");
 
         // The compaction landed: a much smaller reading re-arms the latch.
@@ -7602,7 +7736,10 @@ mod pump_tests {
 
         // Climbing back to the threshold forces again.
         task.runtime.record_usage(75_000, 100_000);
-        task.runtime.compact_on_terminal(false, "c");
+        assert_eq!(
+            task.runtime.compact_on_terminal(false, "c"),
+            CompactTerminalOutcome::Scheduled
+        );
         assert!(
             task.runtime.has_compacted.load(Ordering::SeqCst),
             "a second climb to 75% must force again"
@@ -7762,16 +7899,29 @@ mod pump_tests {
         task.runtime.last_consult_percent.store(61, Ordering::SeqCst);
         task.runtime.consult_in_flight.store(true, Ordering::SeqCst);
         task.runtime
-            .resolve_consult_on_terminal(false, "I might compact later", false, "c");
+            .resolve_consult_on_terminal(false, "I might compact later", false, "result", "c");
         assert!(!task.runtime.consult_in_flight.load(Ordering::SeqCst));
         assert!(
             !task.runtime.has_compacted.load(Ordering::SeqCst),
             "an unclear answer must not compact"
         );
 
+        // BUG-042: a marker that only rode the terminal/delta text (the streaming
+        // filter never saw it) must resolve exactly like the filter's verdict.
+        task.runtime.consult_in_flight.store(true, Ordering::SeqCst);
+        assert!(
+            task.runtime
+                .resolve_consult_on_terminal(false, "[COMPACT_NOW]", false, "result", "c"),
+            "a standalone marker in the reply is a valid approval"
+        );
+        assert!(
+            task.runtime.has_compacted.load(Ordering::SeqCst),
+            "the reply-carried marker must schedule /compact"
+        );
+
         // A marker routes to the existing compaction dispatch.
         task.runtime.consult_in_flight.store(true, Ordering::SeqCst);
-        task.runtime.resolve_consult_on_terminal(true, "", false, "c");
+        task.runtime.resolve_consult_on_terminal(true, "", false, "marker", "c");
         assert!(
             task.runtime.has_compacted.load(Ordering::SeqCst),
             "the approval marker must schedule /compact"
@@ -7820,7 +7970,7 @@ mod pump_tests {
 
         // Even a terminal with the RIGHT epoch but an empty, non-error reply is
         // not an answer (that is exactly how the old result was mislabelled).
-        let resolved = task.runtime.resolve_consult_on_terminal(false, "", false, "c");
+        let resolved = task.runtime.resolve_consult_on_terminal(false, "", false, "none", "c");
         assert!(!resolved, "an empty terminal must not resolve");
         assert!(
             task.runtime.consult_in_flight.load(Ordering::SeqCst),
@@ -7832,7 +7982,7 @@ mod pump_tests {
         // The real answer resolves normally and clears the epoch.
         let resolved = task
             .runtime
-            .resolve_consult_on_terminal(false, "NO_COMPACT", false, "c");
+            .resolve_consult_on_terminal(false, "NO_COMPACT", false, "delta", "c");
         assert!(resolved);
         assert!(!task.runtime.consult_in_flight.load(Ordering::SeqCst));
         assert_eq!(task.runtime.consult_epoch.load(Ordering::SeqCst), 0);
