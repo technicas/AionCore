@@ -130,11 +130,17 @@ impl OutputSink for BackendOutputSink {
         &self,
         _msg_id: &str,
         _turns: usize,
-        _input_tokens: u64,
-        _output_tokens: u64,
-        _cache_creation_tokens: u64,
-        _cache_read_tokens: u64,
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_creation_tokens: u64,
+        cache_read_tokens: u64,
     ) {
+        // BUG-037: the protocol path's only usage report is this call. Forward it
+        // BEFORE the terminal so the usage indicator sees it on this turn; a
+        // zero report is skipped instead of painting a 0% counter.
+        if let Some(frame) = usage_delta_frame(input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens) {
+            let _ = self.event_tx.send(frame);
+        }
         let _ = self
             .event_tx
             .send(AgentStreamEvent::Finish(FinishEventData { session_id: None }));
@@ -155,6 +161,47 @@ impl OutputSink for BackendOutputSink {
             supersedes_key: None,
         }));
     }
+}
+
+/// BUG-037: build the `AcpContextUsage` frame an aionrs turn's usage maps to.
+///
+/// Shape matches what the session translator emits (the frontend indicator reads
+/// `used`, optional `size`/`cost`, and the `_meta` breakdown line). aionrs only
+/// reports provider totals — no context occupancy/window — so `used` is the
+/// input+output approximation for now (the engine's `input_tokens` already
+/// includes cache buckets; replace with a real context_usage figure once aionrs
+/// exposes one). Returns `None` for a zero report: a 0-value frame would paint
+/// an empty/0% indicator.
+///
+/// REQ-023 does NOT start firing for aionrs with this frame: the consultation
+/// latches its percentage in `SessionAgentTask`'s pump via `record_usage`, and
+/// `AionrsAgentManager` never feeds it (no `SessionEvent::UsageDelta`; the frame
+/// also carries no window, so no percent exists to threshold).
+pub(crate) fn usage_delta_frame(
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_creation_tokens: u64,
+    cache_read_tokens: u64,
+) -> Option<AgentStreamEvent> {
+    let used = input_tokens + output_tokens;
+    if used == 0 {
+        return None;
+    }
+    let mut usage = serde_json::json!({
+        "used": used,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+    });
+    if cache_creation_tokens > 0 || cache_read_tokens > 0 {
+        usage["_meta"] = serde_json::json!({
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "cached_read_tokens": cache_read_tokens,
+            "cached_write_tokens": cache_creation_tokens,
+            "thought_tokens": 0,
+        });
+    }
+    Some(AgentStreamEvent::AcpContextUsage(usage))
 }
 
 #[cfg(test)]
@@ -382,5 +429,66 @@ mod tests {
         sink.emit_stream_end("msg-1", 1, 100, 50, 0, 0);
         sink.emit_error("err");
         sink.emit_info("info");
+    }
+
+    // BUG-037: the protocol path's usage must reach the indicator, and it must
+    // arrive BEFORE the terminal (the relay/pump closes the turn on Finish).
+    #[test]
+    fn emit_stream_end_forwards_usage_before_finish() {
+        let (sink, mut rx) = make_sink();
+        sink.emit_stream_end("msg-1", 2, 100, 50, 0, 0);
+
+        let usage = rx.try_recv().unwrap();
+        match usage {
+            AgentStreamEvent::AcpContextUsage(value) => {
+                assert_eq!(value["used"], 150, "used = input + output (approximation)");
+                assert_eq!(value["input_tokens"], 100);
+                assert_eq!(value["output_tokens"], 50);
+                assert!(value.get("_meta").is_none(), "no cache tokens ⇒ no breakdown line");
+            }
+            other => panic!("Expected AcpContextUsage before Finish, got {other:?}"),
+        }
+        assert!(
+            matches!(rx.try_recv().unwrap(), AgentStreamEvent::Finish(_)),
+            "Finish follows the usage frame"
+        );
+        assert!(rx.try_recv().is_err(), "exactly one terminal");
+    }
+
+    #[test]
+    fn emit_stream_end_maps_cache_tokens_into_the_breakdown() {
+        let (sink, mut rx) = make_sink();
+        sink.emit_stream_end("msg-1", 1, 100, 50, 10, 20);
+        match rx.try_recv().unwrap() {
+            AgentStreamEvent::AcpContextUsage(value) => {
+                assert_eq!(value["used"], 150);
+                assert_eq!(value["_meta"]["cached_read_tokens"], 20);
+                assert_eq!(value["_meta"]["cached_write_tokens"], 10);
+                assert_eq!(value["_meta"]["input_tokens"], 100);
+                assert_eq!(value["_meta"]["output_tokens"], 50);
+                assert_eq!(value["_meta"]["thought_tokens"], 0);
+            }
+            other => panic!("Expected AcpContextUsage, got {other:?}"),
+        }
+    }
+
+    // A zero provider report must not paint a 0% indicator: only the terminal
+    // is emitted.
+    #[test]
+    fn emit_stream_end_skips_zero_usage() {
+        let (sink, mut rx) = make_sink();
+        sink.emit_stream_end("msg-1", 1, 0, 0, 0, 0);
+        assert!(
+            matches!(rx.try_recv().unwrap(), AgentStreamEvent::Finish(_)),
+            "zero usage ⇒ Finish directly, no usage frame"
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn usage_delta_frame_zero_is_none() {
+        assert!(usage_delta_frame(0, 0, 0, 0).is_none());
+        assert!(usage_delta_frame(0, 0, 5, 7).is_none(), "cache-only is still no answer");
+        assert!(usage_delta_frame(1, 0, 0, 0).is_some());
     }
 }

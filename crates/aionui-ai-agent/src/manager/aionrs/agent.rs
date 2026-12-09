@@ -452,10 +452,26 @@ impl IAgentTask for AionrsAgentManager {
         self.runtime.bump_activity();
 
         let send_result = match result {
-            Some(Ok(_)) => {
+            Some(Ok(result)) => {
+                // BUG-037: the engine's AgentResult is the only place an aionrs
+                // turn reports tokens. Forward it BEFORE Finish so the usage
+                // indicator sees it on this turn; a zero report is skipped.
+                // NOTE: this does NOT enable REQ-023 for aionrs — the consult
+                // percentage is latched by SessionAgentTask's pump, which this
+                // manager never runs, and the frame carries no context window.
+                if let Some(frame) = crate::capability::backend_output_sink::usage_delta_frame(
+                    result.usage.input_tokens,
+                    result.usage.output_tokens,
+                    result.usage.cache_creation_tokens,
+                    result.usage.cache_read_tokens,
+                ) {
+                    self.runtime.emit(frame);
+                }
                 info!(
                     conversation_id = %self.runtime.conversation_id(),
                     elapsed_ms,
+                    input_tokens = result.usage.input_tokens,
+                    output_tokens = result.usage.output_tokens,
                     "Aionrs engine.run() completed, emitting Finish"
                 );
                 self.runtime.emit_finish(None);
