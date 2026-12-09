@@ -372,6 +372,10 @@ pub struct ConversationAgentTurnRequest {
     pub persist_user_message: bool,
     pub user_message_hidden: bool,
     pub on_started: Option<ConversationAgentTurnStartedCallback>,
+    /// Who started this turn (BUG-044). Decided by the caller on the server
+    /// side; carried into the stream frames and `turn.completed` so the client
+    /// can tell a teammate-mailbox wake-up from a user turn.
+    pub origin: SendOrigin,
 }
 
 pub type ConversationAgentTurnStartedCallback =
@@ -822,12 +826,13 @@ impl ConversationService {
         RuntimePersistenceCoordinator::new(self.runtime_state())
     }
 
-    pub(crate) fn completion_publisher(&self, user_id: &str) -> RuntimeCompletionPublisher {
+    pub(crate) fn completion_publisher(&self, user_id: &str, origin: SendOrigin) -> RuntimeCompletionPublisher {
         RuntimeCompletionPublisher::new(
             user_id.to_owned(),
             self.conversation_repo.clone(),
             self.broadcaster.clone(),
             self.runtime_persistence(),
+            origin,
         )
     }
 
@@ -953,8 +958,21 @@ impl ConversationService {
     }
 
     pub async fn complete_turn(&self, user_id: &str, conversation_id: &str, turn_id: &str) {
+        self.complete_turn_with_origin(user_id, conversation_id, turn_id, SendOrigin::Rest)
+            .await;
+    }
+
+    /// [`Self::complete_turn`] carrying the turn's origin into `turn.completed`
+    /// (BUG-044).
+    pub async fn complete_turn_with_origin(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        turn_id: &str,
+        origin: SendOrigin,
+    ) {
         let runtime = self.runtime_summary_for(conversation_id).await;
-        self.completion_publisher(user_id)
+        self.completion_publisher(user_id, origin)
             .publish(conversation_id, turn_id, Some(runtime))
             .await;
     }
@@ -965,6 +983,7 @@ impl ConversationService {
         conversation_id: &str,
         turn_id: &str,
         was_deleting: bool,
+        origin: SendOrigin,
     ) {
         if was_deleting {
             debug!(
@@ -974,7 +993,8 @@ impl ConversationService {
             return;
         }
 
-        self.complete_turn(user_id, conversation_id, turn_id).await;
+        self.complete_turn_with_origin(user_id, conversation_id, turn_id, origin)
+            .await;
     }
 }
 
@@ -4039,7 +4059,7 @@ impl ConversationService {
         {
             let mut turn_claim = turn_claim;
             let was_deleting = turn_claim.release();
-            self.complete_released_turn(user_id, conversation_id, &turn_id, was_deleting)
+            self.complete_released_turn(user_id, conversation_id, &turn_id, was_deleting, origin)
                 .await;
             return Ok(self.send_message_response(conversation_id, user_msg_id, turn_id).await);
         }
@@ -4090,7 +4110,7 @@ impl ConversationService {
                 .await;
                 let mut turn_claim = turn_claim;
                 let was_deleting = turn_claim.release();
-                self.complete_released_turn(user_id, conversation_id, &turn_id, was_deleting)
+                self.complete_released_turn(user_id, conversation_id, &turn_id, was_deleting, origin)
                     .await;
                 return Ok(self.send_message_response(conversation_id, user_msg_id, turn_id).await);
             }
@@ -4139,6 +4159,7 @@ impl ConversationService {
                 reason: "Agent turn content must not be empty".into(),
             });
         }
+        let origin = request.origin;
 
         let row = self
             .conversation_repo
@@ -4151,7 +4172,9 @@ impl ConversationService {
         reject_deprecated_runtime_row(&row)?;
 
         let turn_id = Self::mint_turn_id();
-        let turn_claim = self.runtime_state.try_claim_turn(&request.conversation_id, &turn_id)?;
+        let turn_claim = self
+            .runtime_state
+            .try_claim_turn_with_origin(&request.conversation_id, &turn_id, origin)?;
         if request.persist_user_message {
             let user_msg_id = Self::mint_msg_id();
             let user_msg = aionui_db::models::MessageRow {
@@ -4178,8 +4201,14 @@ impl ConversationService {
                 );
                 let mut turn_claim = turn_claim;
                 let was_deleting = turn_claim.release();
-                self.complete_released_turn(&request.user_id, &request.conversation_id, &turn_id, was_deleting)
-                    .await;
+                self.complete_released_turn(
+                    &request.user_id,
+                    &request.conversation_id,
+                    &turn_id,
+                    was_deleting,
+                    origin,
+                )
+                .await;
                 return Err(e.into());
             }
         }
@@ -4206,8 +4235,14 @@ impl ConversationService {
                 .await;
                 let mut turn_claim = turn_claim;
                 let was_deleting = turn_claim.release();
-                self.complete_released_turn(&request.user_id, &request.conversation_id, &turn_id, was_deleting)
-                    .await;
+                self.complete_released_turn(
+                    &request.user_id,
+                    &request.conversation_id,
+                    &turn_id,
+                    was_deleting,
+                    origin,
+                )
+                .await;
                 return Ok(ConversationAgentTurnOutcome {
                     conversation_id: request.conversation_id.clone(),
                     turn_id,
@@ -4234,7 +4269,7 @@ impl ConversationService {
                 stored_workspace,
                 turn_id: turn_id.clone(),
                 turn_claim,
-                origin: SendOrigin::Rest,
+                origin,
             })
             .await;
 
@@ -4288,6 +4323,7 @@ impl ConversationService {
         conversation_id: &str,
         turn_id: &str,
         msg_id: &str,
+        origin: SendOrigin,
     ) {
         self.broadcaster.broadcast(WebSocketMessage::new(
             "message.stream",
@@ -4299,6 +4335,7 @@ impl ConversationService {
                 "type": "finish",
                 "data": {},
                 "hidden": false,
+                "origin": origin.as_wire_str(),
             }),
         ));
     }

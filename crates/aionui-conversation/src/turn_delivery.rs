@@ -29,6 +29,24 @@ pub enum SendOrigin {
     /// An event-triggered turn that no channel relay is watching (cross-session
     /// message, team report). Only these turns use the delivery outlet.
     External,
+    /// A teammate mailbox message woke this turn (BUG-044). It is not a user
+    /// message from the desktop UI, so the client must not raise a desktop
+    /// notification for its completion (or for the team page's own user
+    /// message, which shares this origin by design).
+    TeamMailbox,
+}
+
+impl SendOrigin {
+    /// Stable wire value carried by `message.stream` and `turn.completed`.
+    /// Adding a variant must extend this match so the contract stays explicit.
+    pub fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Rest => "rest",
+            Self::ChannelInbound => "channel_inbound",
+            Self::External => "external",
+            Self::TeamMailbox => "team_mailbox",
+        }
+    }
 }
 
 /// One deliverable piece of a turn's answer. `index` preserves render order;

@@ -10,6 +10,7 @@ use aionui_common::{
 use aionui_conversation::{
     ConversationAgentTurnOutcome, ConversationAgentTurnRequest, ConversationAgentTurnStarted,
     ConversationAgentTurnStartedCallback, ConversationAgentTurnStatus, ConversationError, ConversationService,
+    SendOrigin,
 };
 use aionui_db::models::MessageRow;
 use aionui_db::{ConversationRowUpdate, IConversationRepository};
@@ -770,6 +771,9 @@ impl JobExecutor {
             persist_user_message: true,
             user_message_hidden: true,
             on_started,
+            // Cron turns are scheduled by the user, not a teammate mailbox;
+            // they keep the ordinary notification behavior.
+            origin: SendOrigin::Rest,
         };
 
         match self.conversation_service.run_agent_turn(turn_req).await {

@@ -9,7 +9,7 @@ use aionui_ai_agent::{
 use aionui_api_types::AgentModeResponse;
 use aionui_common::{AgentKillReason, AgentType, Confirmation, ConversationStatus, TimestampMs, now_ms};
 use aionui_conversation::{
-    ConversationAgentTurnRequest, ConversationAgentTurnStatus, ConversationService,
+    ConversationAgentTurnRequest, ConversationAgentTurnStatus, ConversationService, SendOrigin,
     skill_resolver::{ResolvedAgentSkill, SkillResolver},
     stream_relay::StreamRelay,
 };
@@ -394,6 +394,7 @@ async fn run_agent_turn_with_empty_call_id_tool_call_is_not_persisted() {
             persist_user_message: false,
             user_message_hidden: false,
             on_started: None,
+            origin: SendOrigin::Rest,
         })
         .await
         .unwrap();

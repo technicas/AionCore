@@ -120,6 +120,7 @@ impl StreamPersistenceAdapter {
         broadcaster: &Arc<dyn EventBroadcaster>,
         turn_id: &str,
         runtime: Option<ConversationRuntimeSummary>,
+        origin: crate::turn_delivery::SendOrigin,
     ) {
         if let Some(persistence) = &self.persistence {
             RuntimeCompletionPublisher::new(
@@ -127,6 +128,7 @@ impl StreamPersistenceAdapter {
                 self.repo.clone(),
                 broadcaster.clone(),
                 persistence.clone(),
+                origin,
             )
             .publish(&self.conversation_id, turn_id, runtime)
             .await;
@@ -150,6 +152,7 @@ impl StreamPersistenceAdapter {
             "status": "finished",
             "canSendMessage": true,
             "runtime": runtime,
+            "origin": origin.as_wire_str(),
         });
         broadcaster.broadcast(WebSocketMessage::new("turn.completed", payload));
 

@@ -8,6 +8,7 @@ use serde_json::json;
 use tracing::{debug, error};
 
 use crate::runtime_persistence::{RuntimePersistenceCoordinator, RuntimeWriteKind};
+use crate::turn_delivery::SendOrigin;
 
 #[derive(Clone)]
 pub struct RuntimeCompletionPublisher {
@@ -15,6 +16,8 @@ pub struct RuntimeCompletionPublisher {
     repo: Arc<dyn IConversationRepository>,
     broadcaster: Arc<dyn EventBroadcaster>,
     persistence: RuntimePersistenceCoordinator,
+    /// BUG-044: who started the turn; carried into `turn.completed`.
+    origin: SendOrigin,
 }
 
 impl RuntimeCompletionPublisher {
@@ -23,12 +26,14 @@ impl RuntimeCompletionPublisher {
         repo: Arc<dyn IConversationRepository>,
         broadcaster: Arc<dyn EventBroadcaster>,
         persistence: RuntimePersistenceCoordinator,
+        origin: SendOrigin,
     ) -> Self {
         Self {
             user_id,
             repo,
             broadcaster,
             persistence,
+            origin,
         }
     }
 
@@ -88,6 +93,7 @@ impl RuntimeCompletionPublisher {
             "status": "finished",
             "canSendMessage": true,
             "runtime": runtime,
+            "origin": self.origin.as_wire_str(),
         });
         self.broadcaster
             .broadcast(WebSocketMessage::new("turn.completed", payload));

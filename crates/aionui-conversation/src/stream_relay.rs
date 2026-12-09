@@ -589,7 +589,12 @@ impl StreamRelay {
                             }
                             if self.complete_turn && !deleting {
                                 self.adapter
-                                    .complete_conversation(&self.broadcaster, &self.turn_id, None)
+                                    .complete_conversation(
+                                        &self.broadcaster,
+                                        &self.turn_id,
+                                        None,
+                                        self.send_origin,
+                                    )
                                     .await;
                             }
                             break outcome;
@@ -789,7 +794,7 @@ impl StreamRelay {
                     }
                     if self.complete_turn && !deleting {
                         self.adapter
-                            .complete_conversation(&self.broadcaster, &self.turn_id, None)
+                            .complete_conversation(&self.broadcaster, &self.turn_id, None, self.send_origin)
                             .await;
                     }
                     break outcome;
@@ -1087,6 +1092,10 @@ impl StreamRelay {
                 .or_insert_with(|| serde_json::Value::String(self.user_id.clone()));
             obj.entry("turn_id")
                 .or_insert_with(|| serde_json::Value::String(self.turn_id.clone()));
+            // BUG-044: every frame names its turn's origin so the client can
+            // suppress desktop notifications for teammate-mailbox wake-ups.
+            obj.entry("origin")
+                .or_insert_with(|| serde_json::Value::String(self.send_origin.as_wire_str().to_owned()));
             // Fork anchoring parity with persistence: live frames carry the
             // backend turn anchor so the UI can show mid-history fork entries
             // during the session, not only after a history reload.
@@ -2576,12 +2585,57 @@ mod tests {
         assert_eq!(data["turn_id"], "turn-1");
         assert_eq!(data["status"], "finished");
         assert_eq!(data["canSendMessage"], true);
+        assert_eq!(data["origin"], "rest");
 
         let stream_event = ws_events
             .iter()
             .find(|e| e.name == "message.stream")
             .expect("finish should be forwarded as message.stream");
         assert_eq!(stream_event.data["turn_id"], "turn-1");
+        assert_eq!(stream_event.data["origin"], "rest");
+    }
+
+    /// BUG-044: a turn a teammate mailbox woke up must be identifiable from both
+    /// carriers the client sees — the `message.stream` finish frame and
+    /// `turn.completed` — so it does not raise a desktop notification.
+    #[tokio::test]
+    async fn mailbox_turn_stamps_team_mailbox_origin_on_finish_and_turn_completed() {
+        let repo = Arc::new(RecordingRepo::new());
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
+        let (tx, _) = broadcast::channel(64);
+
+        let relay = StreamRelay::new(
+            "conv-1".into(),
+            "asst-1".into(),
+            "turn-1".into(),
+            "user-1".into(),
+            repo.clone(),
+            bus.clone(),
+        )
+        .with_send_origin(crate::turn_delivery::SendOrigin::TeamMailbox);
+
+        let mut ws_rx = bus.subscribe();
+        let rx = tx.subscribe();
+
+        tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+        relay.consume(rx).await;
+
+        let mut ws_events = vec![];
+        while let Ok(evt) = ws_rx.try_recv() {
+            ws_events.push(evt);
+        }
+
+        let turn_event = ws_events
+            .iter()
+            .find(|e| e.name == "turn.completed")
+            .expect("turn.completed must be emitted");
+        assert_eq!(turn_event.data["origin"], "team_mailbox");
+
+        let finish_event = ws_events
+            .iter()
+            .find(|e| e.name == "message.stream" && e.data["type"] == "finish")
+            .expect("finish must be forwarded as message.stream");
+        assert_eq!(finish_event.data["origin"], "team_mailbox");
     }
 
     // ── Tool persistence tests ────────────────────────────────────
@@ -2996,7 +3050,9 @@ mod tests {
         let adapter =
             StreamPersistenceAdapter::new("user-test".into(), "deleted-conv".into(), "msg-1".into(), repo, None);
 
-        adapter.complete_conversation(&bus, "turn-1", None).await;
+        adapter
+            .complete_conversation(&bus, "turn-1", None, crate::turn_delivery::SendOrigin::Rest)
+            .await;
     }
 
     #[tokio::test]
@@ -3418,6 +3474,9 @@ mod tests {
         for origin in [
             crate::turn_delivery::SendOrigin::ChannelInbound,
             crate::turn_delivery::SendOrigin::Rest,
+            // BUG-044: a mailbox wake-up is a UI-facing turn, not a channel
+            // delivery — it must keep the BUG-040 outlet untouched.
+            crate::turn_delivery::SendOrigin::TeamMailbox,
         ] {
             let port = run_relay_with_origin(origin).await;
             assert!(

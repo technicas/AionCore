@@ -8,16 +8,16 @@ use aionui_api_types::{
 use aionui_common::AgentType;
 use aionui_conversation::{
     ConversationAgentTurnRequest, ConversationAgentTurnStarted, ConversationAgentTurnStatus, ConversationError,
-    ConversationService,
+    ConversationService, SendOrigin,
 };
 use aionui_db::models::{AgentMetadataRow, MessageRow};
 use aionui_db::{IAgentMetadataRepository, IConversationRepository};
 use aionui_team::{
     AgentTurnCancellationPort, AgentTurnExecutionError, AgentTurnExecutionPort, AgentTurnOutcome, AgentTurnRequest,
-    AgentTurnStarted, AgentTurnStatus, NativeSlashCommandPort, SlashCatalogSource, SlashCommandRecognition,
-    TeamConversationBindingLookup, TeamConversationCreateRequest, TeamConversationCreateResult,
-    TeamConversationLookupPort, TeamConversationModelFacts, TeamConversationProvisioningPort, TeamError,
-    TeamMcpSnapshotResolution, TeamProjectionMessageStore,
+    AgentTurnSource, AgentTurnStarted, AgentTurnStatus, NativeSlashCommandPort, SlashCatalogSource,
+    SlashCommandRecognition, TeamConversationBindingLookup, TeamConversationCreateRequest,
+    TeamConversationCreateResult, TeamConversationLookupPort, TeamConversationModelFacts,
+    TeamConversationProvisioningPort, TeamError, TeamMcpSnapshotResolution, TeamProjectionMessageStore,
 };
 use async_trait::async_trait;
 use tracing::{debug, info, warn};
@@ -93,6 +93,13 @@ impl AgentTurnExecutionPort for TeamConversationAdapters {
         });
 
         let conversation_id = request.conversation_id.clone();
+        // BUG-044: a mailbox wake-up is not a user turn. Carry that fact into
+        // the stream frames and `turn.completed` so the client does not raise a
+        // desktop notification. The team page's own user message uses the same
+        // origin by design (no split).
+        let origin = match &request.source {
+            AgentTurnSource::Mailbox { .. } => SendOrigin::TeamMailbox,
+        };
         let outcome = loop {
             match self
                 .conversation_service
@@ -106,6 +113,7 @@ impl AgentTurnExecutionPort for TeamConversationAdapters {
                     persist_user_message: false,
                     user_message_hidden: false,
                     on_started: on_started.clone(),
+                    origin,
                 })
                 .await
             {

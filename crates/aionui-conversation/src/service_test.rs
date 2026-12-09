@@ -52,7 +52,7 @@ use tokio::sync::{Notify, broadcast};
 
 use crate::service::ConversationService;
 use crate::skill_resolver::{FixedSkillResolver, ResolvedAgentSkill, SkillResolver};
-use crate::{ConversationAgentTurnRequest, ConversationAgentTurnStatus, ConversationError};
+use crate::{ConversationAgentTurnRequest, ConversationAgentTurnStatus, ConversationError, SendOrigin};
 
 #[path = "service_test/acp_error_recovery_test.rs"]
 mod acp_error_recovery_test;
@@ -4391,6 +4391,7 @@ async fn run_agent_turn_injects_conversation_runtime_context() {
             persist_user_message: true,
             user_message_hidden: true,
             on_started: None,
+            origin: SendOrigin::Rest,
         })
         .await
         .unwrap();
@@ -5011,6 +5012,7 @@ async fn run_agent_turn_applies_required_runtime_mode_after_stream_subscription(
             persist_user_message: true,
             user_message_hidden: true,
             on_started: None,
+            origin: SendOrigin::Rest,
         })
         .await
         .unwrap();
@@ -5978,6 +5980,7 @@ async fn run_agent_turn_returns_error_message_when_agent_build_fails() {
             persist_user_message: true,
             user_message_hidden: true,
             on_started: None,
+            origin: SendOrigin::Rest,
         })
         .await
         .unwrap();
@@ -9377,6 +9380,7 @@ async fn cron_required_runtime_mode_wins_over_resolved_permission_seed() {
             persist_user_message: true,
             user_message_hidden: true,
             on_started: None,
+            origin: SendOrigin::Rest,
         })
         .await
         .unwrap();
@@ -9466,7 +9470,7 @@ async fn cancel_during_the_build_is_recorded_instead_of_dropped() {
 async fn a_turn_cancelled_before_its_agent_exists_tells_the_client_it_ended() {
     let (svc, broadcaster, _repo, _task_mgr) = make_service();
 
-    svc.broadcast_turn_settled_without_relay("user_1", "conv_1", "turn_1", "msg_1");
+    svc.broadcast_turn_settled_without_relay("user_1", "conv_1", "turn_1", "msg_1", SendOrigin::Rest);
 
     let events = broadcaster.take_events();
     let finish = events

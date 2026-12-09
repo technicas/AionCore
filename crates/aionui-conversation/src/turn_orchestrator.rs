@@ -266,6 +266,7 @@ impl ConversationTurnOrchestrator {
                 &input.conv_id,
                 &input.turn_id,
                 &input.msg_id,
+                input.origin,
             );
             return Err(ConversationTurnResult {
                 status: ConversationTurnStatus::Completed,
@@ -651,7 +652,7 @@ impl ConversationTurnOrchestrator {
 
         let was_deleting = turn_claim.release_for_turn(&turn_id);
         self.service
-            .complete_released_turn(&input.user_id, &conv_id, &turn_id, was_deleting)
+            .complete_released_turn(&input.user_id, &conv_id, &turn_id, was_deleting, input.origin)
             .await;
 
         ConversationTurnResult {
