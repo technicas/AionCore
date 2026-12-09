@@ -154,6 +154,11 @@ struct SessionRuntime {
     /// frames (it must not render, persist, or flip status) and resolves it on
     /// the turn's terminal instead of forwarding a Finish.
     consult_in_flight: std::sync::atomic::AtomicBool,
+    /// `turn_gen` returned by the dispatch receipt of the running invisible
+    /// consultation turn (BUG-041). The pump resolves a consultation ONLY for a
+    /// terminal carrying this exact epoch: a delayed result from the previous
+    /// turn must not be mistaken for the model's answer. `0` = no receipt yet.
+    consult_epoch: std::sync::atomic::AtomicU64,
     /// A user message arrived while the current turn was running (mid-turn
     /// steer). Cleared at each new turn and when a terminal is evaluated: a
     /// consultation must not compete with a message the user is already
@@ -291,8 +296,19 @@ impl SessionRuntime {
     /// is treated exactly like `NO_COMPACT` — the level was already recorded at
     /// dispatch time, so the model is not asked again until occupancy grows by
     /// the configured step.
-    fn resolve_consult_on_terminal(&self, requested: bool, reply: &str, is_error: bool, conversation_id: &str) {
+    fn resolve_consult_on_terminal(&self, requested: bool, reply: &str, is_error: bool, conversation_id: &str) -> bool {
+        // BUG-041 defence: an empty, non-error terminal is not an answer — it is
+        // typically the previous turn's delayed result. Keep the consultation in
+        // flight so the real answer (or the hard timeout) decides.
+        if !requested && !is_error && reply.trim().is_empty() {
+            tracing::warn!(
+                conversation_id,
+                "compact consult: empty terminal ignored; still awaiting the model's answer"
+            );
+            return false;
+        }
         self.consult_in_flight.store(false, Ordering::SeqCst);
+        self.consult_epoch.store(0, Ordering::SeqCst);
         let percent = self.last_usage_percent();
         if requested {
             tracing::info!(
@@ -318,6 +334,7 @@ impl SessionRuntime {
                 "compact consult: no clear answer; treating as NO_COMPACT"
             );
         }
+        true
     }
 
     fn set_live_background_tasks(&self, count: usize) {
@@ -712,6 +729,7 @@ impl SessionAgentTask {
             consult: consult_config,
             last_consult_percent: std::sync::atomic::AtomicU8::new(0),
             consult_in_flight: std::sync::atomic::AtomicBool::new(false),
+            consult_epoch: std::sync::atomic::AtomicU64::new(0),
             user_input_during_turn: std::sync::atomic::AtomicBool::new(false),
             consult_tx,
             consult_abort_tx,
@@ -834,15 +852,25 @@ impl SessionAgentTask {
                                 },
                             };
                             match task.backend.dispatch(cmd).await {
-                                Ok(_) => tracing::info!(
-                                    conversation_id = %task.conversation_id,
-                                    percent,
-                                    timeout_secs,
-                                    "compact consult: invisible turn dispatched"
-                                ),
+                                Ok(receipt) => {
+                                    // BUG-041: remember the turn this dispatch
+                                    // opened; only its terminal may resolve the
+                                    // consultation.
+                                    task.runtime
+                                        .consult_epoch
+                                        .store(receipt.turn_gen, Ordering::SeqCst);
+                                    tracing::info!(
+                                        conversation_id = %task.conversation_id,
+                                        percent,
+                                        timeout_secs,
+                                        turn_gen = receipt.turn_gen,
+                                        "compact consult: invisible turn dispatched"
+                                    );
+                                }
                                 Err(error) => {
                                     deadline = None;
                                     task.runtime.consult_in_flight.store(false, Ordering::SeqCst);
+                                    task.runtime.consult_epoch.store(0, Ordering::SeqCst);
                                     tracing::warn!(
                                         conversation_id = %task.conversation_id,
                                         percent,
@@ -860,6 +888,7 @@ impl SessionAgentTask {
                             if !task.runtime.consult_in_flight.swap(false, Ordering::SeqCst) {
                                 continue;
                             }
+                            task.runtime.consult_epoch.store(0, Ordering::SeqCst);
                             tracing::warn!(
                                 conversation_id = %task.conversation_id,
                                 result = "aborted",
@@ -884,6 +913,7 @@ impl SessionAgentTask {
                             if !task.runtime.consult_in_flight.swap(false, Ordering::SeqCst) {
                                 continue;
                             }
+                            task.runtime.consult_epoch.store(0, Ordering::SeqCst);
                             tracing::warn!(
                                 conversation_id = %task.conversation_id,
                                 timeout_secs = task
@@ -3165,6 +3195,13 @@ fn emit_config_options_snapshot(modes: &[ModeInfo], models: &[ModelInfo], runtim
     }
 }
 
+/// REQ-023/BUG-041: does this terminal belong to the invisible consultation?
+/// `consult_epoch` is the `turn_gen` reported by the dispatch receipt; `0`
+/// means the receipt has not landed yet, so no terminal can be trusted.
+fn consult_terminal_is_current(consult_epoch: u64, envelope_turn_gen: u64) -> bool {
+    consult_epoch != 0 && envelope_turn_gen == consult_epoch
+}
+
 fn spawn_event_pump(
     mut events: BoxStream<'static, SessionEnvelope>,
     runtime: Arc<SessionRuntime>,
@@ -3326,6 +3363,7 @@ fn spawn_event_pump(
             // flip status, or forward a Finish. Its frames are dropped below and
             // its terminal resolves the consultation instead.
             let consult_turn = runtime.consult_in_flight.load(Ordering::SeqCst);
+            let envelope_turn_gen = env.turn_gen;
 
             if env.turn_gen > last_seen_turn_gen {
                 if last_seen_turn_gen > 0 {
@@ -3973,6 +4011,22 @@ fn spawn_event_pump(
                     let tail = compact_filter.finish();
                     compact_filter = crate::compact_policy::CompactMarkerFilter::new();
                     if consult_turn {
+                        // BUG-041: a delayed result from the PREVIOUS turn can be
+                        // labelled with the consultation's epoch by the reader, so
+                        // the epoch check alone is not enough — an empty, non-error
+                        // terminal is also refused inside the resolver. Both keep
+                        // the consultation in flight until its real answer or the
+                        // hard timeout.
+                        let consult_epoch = runtime.consult_epoch.load(Ordering::SeqCst);
+                        if !consult_terminal_is_current(consult_epoch, envelope_turn_gen) {
+                            tracing::info!(
+                                conversation_id,
+                                envelope_turn_gen,
+                                consult_epoch,
+                                "compact consult: ignoring a terminal that belongs to another turn"
+                            );
+                            continue;
+                        }
                         // Resolve the invisible consultation: the marker filter has
                         // already seen the reply text; `result_text` covers the case
                         // where the answer only rode the terminal (NO_COMPACT).
@@ -7722,6 +7776,67 @@ mod pump_tests {
             task.runtime.has_compacted.load(Ordering::SeqCst),
             "the approval marker must schedule /compact"
         );
+    }
+
+    // BUG-041: a terminal is trusted only for the turn_gen the dispatch receipt
+    // reported; 0 (receipt not yet landed) is never trusted.
+    #[test]
+    fn consult_ignores_terminals_from_other_turns() {
+        assert!(!consult_terminal_is_current(0, 7), "no receipt yet → untrusted");
+        assert!(
+            !consult_terminal_is_current(7, 6),
+            "the previous turn's delayed result must not answer the consultation"
+        );
+        assert!(consult_terminal_is_current(7, 7));
+    }
+
+    // BUG-041 sequence: the previous turn's delayed (empty) result arrives after
+    // the consultation dispatch. The epoch gate + empty-reply defence must leave
+    // the consultation in flight; only the model's real answer resolves it.
+    #[tokio::test]
+    async fn delayed_previous_terminal_does_not_answer_the_consult() {
+        let backend = Arc::new(RecordingBackend {
+            commands: std::sync::Mutex::new(Vec::new()),
+            blocks: aionui_session::BlockSet::default(),
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-consult-race".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend as Arc<dyn SessionBackend>,
+            None,
+        );
+        task.runtime.record_usage(72_000, 100_000);
+        task.runtime.last_consult_percent.store(72, Ordering::SeqCst);
+        task.runtime.consult_epoch.store(7, Ordering::SeqCst);
+        task.runtime.consult_in_flight.store(true, Ordering::SeqCst);
+
+        // Delayed result from the OLD turn: wrong epoch → ignored by the pump.
+        assert!(!consult_terminal_is_current(
+            task.runtime.consult_epoch.load(Ordering::SeqCst),
+            6
+        ));
+
+        // Even a terminal with the RIGHT epoch but an empty, non-error reply is
+        // not an answer (that is exactly how the old result was mislabelled).
+        let resolved = task.runtime.resolve_consult_on_terminal(false, "", false, "c");
+        assert!(!resolved, "an empty terminal must not resolve");
+        assert!(
+            task.runtime.consult_in_flight.load(Ordering::SeqCst),
+            "the consultation stays in flight awaiting the real answer"
+        );
+        assert_eq!(task.runtime.consult_epoch.load(Ordering::SeqCst), 7);
+        assert!(!task.runtime.has_compacted.load(Ordering::SeqCst));
+
+        // The real answer resolves normally and clears the epoch.
+        let resolved = task
+            .runtime
+            .resolve_consult_on_terminal(false, "NO_COMPACT", false, "c");
+        assert!(resolved);
+        assert!(!task.runtime.consult_in_flight.load(Ordering::SeqCst));
+        assert_eq!(task.runtime.consult_epoch.load(Ordering::SeqCst), 0);
+        assert!(!task.runtime.has_compacted.load(Ordering::SeqCst));
     }
 
     /// Poll until the worker has recorded `expected` Send commands.
