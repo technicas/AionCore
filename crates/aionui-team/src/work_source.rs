@@ -20,6 +20,11 @@ pub(crate) enum WorkSource {
     /// the lead so a stalled teammate cannot go unnoticed. Deliberately does not
     /// resume a paused slot: it is addressed to the lead, not the stalled slot.
     DeliveryFailureNotification,
+    /// REQ-026: a message was re-woken once but its turn still did not start.
+    /// Wakes the lead with the message correlation id so it does not have to
+    /// poll the slot. Mirrors `DeliveryFailureNotification`: lead-addressed,
+    /// background lane, never resumes a paused slot.
+    DeliveryAcceptTimeout,
     IdleNotification,
     InterruptedNotification,
     ShutdownRejected,
@@ -38,6 +43,7 @@ impl WorkSource {
             | Self::TeamMembershipChanged
             | Self::SpawnAttachFailure
             | Self::DeliveryFailureNotification
+            | Self::DeliveryAcceptTimeout
             | Self::IdleNotification
             | Self::InterruptedNotification
             | Self::RecoveryDrain => WorkPriority::Background,
@@ -63,6 +69,7 @@ impl WorkSource {
                 | Self::SpawnWelcome
                 | Self::SpawnAttachFailure
                 | Self::DeliveryFailureNotification
+                | Self::DeliveryAcceptTimeout
                 | Self::InterruptedNotification
                 | Self::ShutdownRejected
                 | Self::RecoveryDrain
@@ -83,6 +90,7 @@ impl fmt::Display for WorkSource {
             Self::TeamMembershipChanged => "team_membership_changed",
             Self::SpawnAttachFailure => "spawn_attach_failure",
             Self::DeliveryFailureNotification => "delivery_failure_notification",
+            Self::DeliveryAcceptTimeout => "delivery_accept_timeout",
             Self::IdleNotification => "idle_notification",
             Self::InterruptedNotification => "interrupted_notification",
             Self::ShutdownRejected => "shutdown_rejected",
@@ -128,6 +136,14 @@ mod tests {
             WorkSource::DeliveryFailureNotification.to_string(),
             "delivery_failure_notification"
         );
+    }
+
+    #[test]
+    fn delivery_accept_timeout_wakes_the_lead_without_resuming_a_paused_slot() {
+        assert_eq!(WorkSource::DeliveryAcceptTimeout.priority(), WorkPriority::Background);
+        assert!(WorkSource::DeliveryAcceptTimeout.requires_mailbox_message());
+        assert!(!WorkSource::DeliveryAcceptTimeout.resumes_paused_slot());
+        assert_eq!(WorkSource::DeliveryAcceptTimeout.to_string(), "delivery_accept_timeout");
     }
 
     #[test]

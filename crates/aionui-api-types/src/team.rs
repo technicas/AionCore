@@ -457,6 +457,14 @@ pub struct TeamChildTurnPayload {
     pub conversation_id: String,
     pub turn_id: String,
     pub status: TeamRunStatus,
+    /// Mailbox rows this turn delivered (REQ-026). Additive and optional so
+    /// older frontends keep working; it is the programmatic correlation id the
+    /// sender uses to know which message was accepted/finished.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub message_ids: Vec<String>,
+    /// Tasks promoted by this turn (REQ-026), same correlation contract.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -476,6 +484,12 @@ pub struct TeamInterruptAgentResponse {
 pub struct TeamSendMessageQueuedResponse {
     pub team_run_id: Option<String>,
     pub target: TeamSlotWorkPayload,
+    /// Mailbox row id of the delivered message (REQ-026 correlation id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    /// Task bound to the delivery, when the caller supplied one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
     /// Only present when `await_started_ms` was supplied: whether the target
     /// entered `Running` within the wait window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1830,11 +1844,18 @@ mod tests {
             active_turn_id: None,
             started_at_ms: None,
             team_run_id: Some("run-1".into()),
+            message_id: None,
+            task_id: None,
             target: active_slot_work(),
         };
         let value = serde_json::to_value(response).unwrap();
 
         assert_eq!(value["team_run_id"], "run-1");
+        assert!(
+            value.get("message_id").is_none(),
+            "absent correlation ids must not serialize as null"
+        );
+        assert!(value.get("task_id").is_none());
         assert_eq!(value["target"]["state"], "running");
         assert_eq!(value["target"]["queued_foreground_count"], 2);
     }

@@ -12,6 +12,12 @@ use crate::work_source::WorkSource;
 /// abandon messages that would now go through.
 pub(crate) const MAX_MESSAGE_DELIVERY_FAILURES: u8 = 3;
 
+/// REQ-026: how long a delivered message may sit unstarted before the session
+/// re-wakes the target slot once. Kept inside the 30–60s window the product
+/// asked for: retry at 45s, escalate to the lead 15s later if still unstarted.
+pub(crate) const MESSAGE_ACCEPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+pub(crate) const MESSAGE_ACCEPT_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// What retiring a batch means for the delivery retry counters of the mailbox
 /// messages it claimed. The only behavioural difference between the terminal
 /// paths (`complete` / `cancel` / `fail`).

@@ -429,6 +429,8 @@ mod tests {
                 conversation_id: "conv-1".into(),
                 turn_id: "turn-1".into(),
                 status: aionui_api_types::TeamRunStatus::Running,
+                message_ids: Vec::new(),
+                task_ids: Vec::new(),
                 reason: None,
                 replacement_message_id: None,
             },

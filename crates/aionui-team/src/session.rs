@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
@@ -66,6 +66,8 @@ pub struct WakeInput {
 pub struct AgentMessageQueueResult {
     pub team_run_id: Option<String>,
     pub target: TeamSlotWorkPayload,
+    /// Mailbox row id of the delivered message (REQ-026 correlation id).
+    pub mailbox_message_id: Option<String>,
 }
 
 /// Result of a `team_read_messages` peek: the unread rows plus the batch that
@@ -140,6 +142,10 @@ pub struct TeamSession {
     /// Reset only by constructing a fresh `TeamSession` during a new restore,
     /// reconnect, or explicit re-ensure lifecycle.
     recovery_scan_completed: AtomicBool,
+    /// REQ-026 acceptance watchdog timings. Consts by default; atomics so
+    /// tests can shrink them instead of sleeping a minute.
+    accept_timeout_ms: AtomicU64,
+    accept_retry_window_ms: AtomicU64,
 }
 
 impl TeamSession {
@@ -252,6 +258,10 @@ impl TeamSession {
             member_runtimes,
             prompt_dump,
             recovery_scan_completed: AtomicBool::new(false),
+            accept_timeout_ms: AtomicU64::new(crate::work_coordinator::MESSAGE_ACCEPT_TIMEOUT.as_millis() as u64),
+            accept_retry_window_ms: AtomicU64::new(
+                crate::work_coordinator::MESSAGE_ACCEPT_RETRY_WINDOW.as_millis() as u64
+            ),
         })
     }
 
@@ -921,11 +931,17 @@ impl TeamSession {
             );
         }
 
-        let commit = self.commit_persisted_enqueue(&lease, mailbox_message.id).await?;
+        let commit = self
+            .commit_persisted_enqueue(&lease, mailbox_message.id.clone())
+            .await?;
         self.event_loops.notify(to_slot_id);
+        // REQ-026: accepted/completed correlation. The watchdog re-wakes once
+        // and then notifies the lead if this message never starts.
+        self.spawn_accept_watchdog(to_slot_id, mailbox_message.id.clone(), task_id.map(str::to_owned));
         Ok(AgentMessageQueueResult {
             team_run_id: commit.team_run_id,
             target: TeamRunManager::slot_payload(&commit.slot),
+            mailbox_message_id: Some(mailbox_message.id),
         })
     }
 
@@ -1227,6 +1243,8 @@ impl TeamSession {
                     conversation_id: agent.conversation_id,
                     turn_id,
                     status: TeamRunStatus::Cancelled,
+                    message_ids: target.batch.mailbox_message_ids.clone(),
+                    task_ids: target.batch.task_ids.clone(),
                     reason: None,
                     replacement_message_id: None,
                 },
@@ -1269,6 +1287,8 @@ impl TeamSession {
                     conversation_id: agent.conversation_id,
                     turn_id,
                     status: TeamRunStatus::Cancelled,
+                    message_ids: batch.mailbox_message_ids.clone(),
+                    task_ids: batch.task_ids.clone(),
                     reason: None,
                     replacement_message_id: None,
                 },
@@ -1310,6 +1330,8 @@ impl TeamSession {
                         conversation_id: agent.conversation_id,
                         turn_id,
                         status: TeamRunStatus::Cancelled,
+                        message_ids: target.batch.mailbox_message_ids.clone(),
+                        task_ids: target.batch.task_ids.clone(),
                         reason: None,
                         replacement_message_id: None,
                     },
@@ -1785,6 +1807,8 @@ impl TeamSession {
                                 conversation_id: target_agent.conversation_id.clone(),
                                 turn_id: turn_id.clone(),
                                 status: TeamRunStatus::Cancelled,
+                                message_ids: batch.mailbox_message_ids.clone(),
+                                task_ids: batch.task_ids.clone(),
                                 reason: metadata.as_ref().and_then(|value| value.reason.clone()),
                                 replacement_message_id: metadata
                                     .as_ref()
@@ -2035,6 +2059,99 @@ impl TeamSession {
         Ok(self
             .work_coordinator
             .observe_messages(slot_id, expected_batch_id, message_ids))
+    }
+
+    /// REQ-026: watch a delivered message until its turn actually starts.
+    ///
+    /// At the deadline the target slot is re-woken once (the same mailbox row —
+    /// a retry, never a duplicate). If the message is still unstarted after the
+    /// retry window, the lead receives a mailbox notification carrying the
+    /// message/task correlation ids, so it never has to poll the slot. When the
+    /// turn starts earlier, `message_awaits_start` is already false and the
+    /// watchdog exits silently.
+    fn spawn_accept_watchdog(&self, target_slot_id: &str, message_id: String, task_id: Option<String>) {
+        let Some(service) = self.service.upgrade() else {
+            // Unit tests without a published service simply skip the watchdog.
+            return;
+        };
+        let team_id = self.team.id.clone();
+        let target_slot_id = target_slot_id.to_owned();
+        let timeout = std::time::Duration::from_millis(self.accept_timeout_ms.load(Ordering::Relaxed).max(1));
+        let retry_window = std::time::Duration::from_millis(self.accept_retry_window_ms.load(Ordering::Relaxed).max(1));
+        tokio::spawn(async move {
+            tokio::time::sleep(timeout).await;
+            let Some(session) = service.get_published_session(&team_id) else {
+                return;
+            };
+            if !session
+                .work_coordinator
+                .message_awaits_start(&target_slot_id, &message_id)
+            {
+                return;
+            }
+            session.event_loops.notify(&target_slot_id);
+            info!(
+                team_id,
+                slot_id = %target_slot_id,
+                message_id,
+                "REQ-026: message not started within the accept window; re-woke the target slot"
+            );
+
+            tokio::time::sleep(retry_window).await;
+            let Some(session) = service.get_published_session(&team_id) else {
+                return;
+            };
+            if !session
+                .work_coordinator
+                .message_awaits_start(&target_slot_id, &message_id)
+            {
+                return;
+            }
+            let waited_secs = timeout.saturating_add(retry_window).as_secs();
+            if let Err(error) = session
+                .notify_leader_accept_timeout(&target_slot_id, &message_id, task_id.as_deref(), waited_secs)
+                .await
+            {
+                warn!(
+                    team_id,
+                    slot_id = %target_slot_id,
+                    message_id,
+                    error = %error,
+                    "REQ-026: failed to notify the lead about an unaccepted message"
+                );
+            }
+        });
+    }
+
+    /// REQ-026: tell the lead that a delivered message still has not started
+    /// after one retry wake. The notice lives in the lead's mailbox (the same
+    /// channel every agent reads) and carries the correlation ids.
+    async fn notify_leader_accept_timeout(
+        &self,
+        stuck_slot_id: &str,
+        message_id: &str,
+        task_id: Option<&str>,
+        waited_secs: u64,
+    ) -> Result<(), TeamError> {
+        let Some(lead_slot_id) = self.scheduler.find_lead_slot_id().await else {
+            return Ok(());
+        };
+        if lead_slot_id == stuck_slot_id {
+            return Ok(());
+        }
+        let content = accept_timeout_notice(stuck_slot_id, message_id, task_id, waited_secs);
+        self.mailbox
+            .write(
+                &self.team.id,
+                &lead_slot_id,
+                stuck_slot_id,
+                MailboxMessageType::Message,
+                &content,
+                Some("Delivery not accepted"),
+            )
+            .await?;
+        self.wake_leader_after_recovery_message(stuck_slot_id, WorkSource::DeliveryAcceptTimeout)
+            .await
     }
 
     /// Tell the lead that a teammate burned through its delivery retries and is
@@ -2438,6 +2555,15 @@ async fn attach_member_runtime_inner(
         "team member runtime attach completed"
     );
     AttachOutcome::Ready
+}
+
+/// REQ-026 notice text for a message that never started. Pure so the
+/// correlation-id contract is unit-testable.
+fn accept_timeout_notice(stuck_slot_id: &str, message_id: &str, task_id: Option<&str>, waited_secs: u64) -> String {
+    let task_suffix = task_id.map(|id| format!(" (task {id})")).unwrap_or_default();
+    format!(
+        "Teammate {stuck_slot_id} has not started processing message {message_id}{task_suffix}          after one wake retry (~{waited_secs}s). The message is still queued and not lost;          the slot may be busy or wedged. Check it (team_members / team_slot_work) before          assigning more work."
+    )
 }
 
 fn sanitize_member_runtime_failure(error: &TeamError) -> MemberRuntimeFailure {
@@ -4506,5 +4632,16 @@ mod tests {
             recorder.names()
         );
         session.stop();
+    }
+    #[test]
+    fn accept_timeout_notice_carries_the_correlation_ids() {
+        let text = accept_timeout_notice("worker-1", "mbox-9", Some("task-7"), 60);
+        assert!(text.contains("worker-1"), "{text}");
+        assert!(text.contains("mbox-9"), "{text}");
+        assert!(text.contains("task-7"), "{text}");
+        assert!(text.contains("60s"), "{text}");
+
+        let unbound = accept_timeout_notice("worker-1", "mbox-9", None, 60);
+        assert!(!unbound.contains("task "), "no task id must not be invented: {unbound}");
     }
 }

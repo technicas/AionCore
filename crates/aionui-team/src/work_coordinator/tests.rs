@@ -131,6 +131,30 @@ fn run_less_batch_lifecycle_publishes_per_slot_work_snapshots() {
     );
 }
 
+// REQ-026: "awaits start" is true from enqueue until `mark_started`, then false —
+// exactly the accepted boundary the send response and the watchdog share.
+#[test]
+fn message_awaits_start_tracks_the_accept_boundary() {
+    let coordinator = coordinator();
+    coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+    enqueue(&coordinator, WorkSource::McpSendMessage, "m-accept");
+
+    assert!(coordinator.message_awaits_start("lead-1", "m-accept"));
+    assert!(!coordinator.message_awaits_start("lead-1", "m-other"));
+
+    let ReconcileDecision::Claim(batch) = coordinator.next("lead-1") else {
+        panic!("message must be claimable");
+    };
+    // Claimed into a batch but not started: the sender is still waiting.
+    assert!(coordinator.message_awaits_start("lead-1", "m-accept"));
+
+    assert_eq!(coordinator.mark_started(&batch, "turn-1"), StartCommitResult::Accepted);
+    assert!(
+        !coordinator.message_awaits_start("lead-1", "m-accept"),
+        "a turn that reached mark_started is accepted"
+    );
+}
+
 #[test]
 fn priority_lanes_claim_foreground_then_control_then_directed_then_background() {
     let coordinator = coordinator();

@@ -2109,6 +2109,12 @@ impl TeamSessionService {
         self.sessions.get(team_id).map(|e| e.session.user_id().to_owned())
     }
 
+    /// REQ-026: the currently published session for a team, used by the
+    /// acceptance watchdog to reach the session's own wake/notify helpers.
+    pub(crate) fn get_published_session(&self, team_id: &str) -> Option<Arc<TeamSession>> {
+        self.sessions.get(team_id).map(|entry| Arc::clone(&entry.session))
+    }
+
     pub(crate) fn capture_published_session(&self, expected: &TeamSession) -> Option<Arc<TeamSession>> {
         self.sessions
             .get(expected.team_id())

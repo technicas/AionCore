@@ -871,7 +871,8 @@ async fn exec_send_message(
         target_results.push(result);
     }
 
-    let mut response = build_send_message_queued_response(target_results).map_err(ToolCallError::from_message)?;
+    let mut response = build_send_message_queued_response(target_results, input.task_id.as_deref())
+        .map_err(ToolCallError::from_message)?;
 
     // Bounded wait for the target to actually enter Running. Broadcast keeps the
     // delivery snapshot (the response reports one target only); a timeout is a
@@ -936,6 +937,7 @@ async fn exec_interrupt_agent(
 
 fn build_send_message_queued_response(
     target_results: Vec<AgentMessageQueueResult>,
+    task_id: Option<&str>,
 ) -> Result<TeamSendMessageQueuedResponse, String> {
     let first = target_results
         .first()
@@ -943,6 +945,8 @@ fn build_send_message_queued_response(
     Ok(TeamSendMessageQueuedResponse {
         team_run_id: first.team_run_id.clone(),
         target: first.target.clone(),
+        message_id: first.mailbox_message_id.clone(),
+        task_id: task_id.map(str::to_owned),
         started: None,
         active_turn_id: None,
         started_at_ms: None,
@@ -1893,23 +1897,27 @@ mod tests {
 
     #[test]
     fn build_send_message_queued_response_serializes_json_contract() {
-        let response = build_send_message_queued_response(vec![AgentMessageQueueResult {
-            team_run_id: Some("run-1".into()),
-            target: TeamSlotWorkPayload {
-                slot_id: "worker-1".into(),
-                role: TeamRunTargetRole::Teammate,
-                state: TeamSlotWorkState::Queued,
-                queued_foreground_count: 0,
-                queued_background_count: 1,
-                active_turn_id: None,
-                active_turn_started_at_ms: None,
-                active_turn_elapsed_ms: None,
-                active_turn_slow: None,
-                active_turn_slow_threshold_ms: None,
-                blocked_reason: None,
+        let response = build_send_message_queued_response(
+            vec![AgentMessageQueueResult {
                 team_run_id: Some("run-1".into()),
-            },
-        }])
+                mailbox_message_id: Some("m-1".into()),
+                target: TeamSlotWorkPayload {
+                    slot_id: "worker-1".into(),
+                    role: TeamRunTargetRole::Teammate,
+                    state: TeamSlotWorkState::Queued,
+                    queued_foreground_count: 0,
+                    queued_background_count: 1,
+                    active_turn_id: None,
+                    active_turn_started_at_ms: None,
+                    active_turn_elapsed_ms: None,
+                    active_turn_slow: None,
+                    active_turn_slow_threshold_ms: None,
+                    blocked_reason: None,
+                    team_run_id: Some("run-1".into()),
+                },
+            }],
+            Some("task-1"),
+        )
         .unwrap();
 
         let text = serde_json::to_string(&response).unwrap();
@@ -1922,6 +1930,10 @@ mod tests {
         // byte-identical.
         assert!(payload.get("started").is_none());
         assert!(payload.get("active_turn_id").is_none());
+        // REQ-026 correlation ids ride the response so the sender can match the
+        // later accepted/completed events to this delivery.
+        assert_eq!(payload["message_id"], "m-1");
+        assert_eq!(payload["task_id"], "task-1");
     }
 
     fn slot_payload(state: TeamSlotWorkState, turn_id: Option<&str>, started_at: Option<i64>) -> TeamSlotWorkPayload {

@@ -1507,6 +1507,19 @@ impl SlotWorkCoordinator {
         }
     }
 
+    /// REQ-026: whether a delivered mailbox message is still waiting for its
+    /// turn to start. True while a bound intent is `Queued` or `Starting`;
+    /// false once the turn reached `mark_started` (Running) or the intent is
+    /// terminal — i.e. exactly the "accepted" boundary the sender waits on.
+    pub(crate) fn message_awaits_start(&self, slot_id: &str, message_id: &str) -> bool {
+        let state = self.lock_state();
+        state.intents.values().any(|intent| {
+            intent.slot_id == slot_id
+                && intent.mailbox_message_id.as_deref() == Some(message_id)
+                && matches!(intent.state, WorkIntentState::Queued | WorkIntentState::Starting { .. })
+        })
+    }
+
     #[cfg(test)]
     pub(super) fn intents_for_slot(&self, slot_id: &str) -> Vec<WorkIntent> {
         let state = self.lock_state();

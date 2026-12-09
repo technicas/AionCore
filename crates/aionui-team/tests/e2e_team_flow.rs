@@ -1681,6 +1681,36 @@ async fn s9_session_send_message_wakes_lead() {
     session.stop();
 }
 
+/// REQ-026: the accepted and completed child-turn events carry the delivered
+/// mailbox message id, so the sender can correlate them without polling.
+#[tokio::test]
+async fn child_turn_events_carry_the_delivered_message_id() {
+    let broadcaster = Arc::new(RecordingBroadcaster::new());
+    let turn_port = Arc::new(RecordingTurnPort {
+        requests: Arc::new(Mutex::new(Vec::new())),
+    });
+    let session =
+        setup_session_with_runtime_ports(turn_port, Arc::new(NoopCancellationPort), broadcaster.clone()).await;
+
+    let ack = session.send_message("hello lead", None).await.unwrap();
+
+    wait_for_event(&broadcaster, "team.childTurnStarted").await;
+    let started = &broadcaster.events_named("team.childTurnStarted")[0];
+    assert_eq!(started.data["message_ids"], json!([ack.message_id]));
+
+    wait_for_event(&broadcaster, "team.childTurnCompleted").await;
+    let completed = &broadcaster.events_named("team.childTurnCompleted")[0];
+    assert_eq!(completed.data["message_ids"], json!([ack.message_id]));
+    assert_eq!(completed.data["status"], "completed");
+    assert!(
+        completed.data.get("task_ids").is_none(),
+        "an unbound message must not invent task ids: {}",
+        completed.data
+    );
+
+    session.stop();
+}
+
 #[tokio::test]
 async fn one_notify_drains_five_intents_after_busy_turn() {
     let (first_started_tx, first_started_rx) = oneshot::channel();
