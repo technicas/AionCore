@@ -308,3 +308,27 @@ async fn cmd_hook_runs_in_a_path_with_spaces() {
     assert!(marker.exists(), "the hook body must actually run");
     assert!(fs::read_to_string(&marker).unwrap().contains("fired"));
 }
+
+/// BUG-039: `powershell <script>` parses the path as a command line and
+/// truncates at the first space. The hook must run as `powershell -File
+/// <script>` even when the extension directory contains a space.
+#[cfg(windows)]
+#[tokio::test]
+async fn ps1_hook_runs_in_a_path_with_spaces() {
+    let base = tempfile::tempdir().unwrap();
+    let ext_dir = base.path().join("ext with space");
+    fs::create_dir_all(&ext_dir).unwrap();
+    fs::write(
+        ext_dir.join("hook.ps1"),
+        "Set-Content -Path 'ps1_marker.txt' -Value 'fired'\n",
+    )
+    .unwrap();
+
+    execute_hook(&ext_dir, "hook.ps1", HookKind::OnActivate, "ps1-ext")
+        .await
+        .expect("the ps1 hook must execute");
+
+    let marker = ext_dir.join("ps1_marker.txt");
+    assert!(marker.exists(), "the hook body must actually run");
+    assert!(fs::read_to_string(&marker).unwrap().contains("fired"));
+}

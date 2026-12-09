@@ -210,6 +210,10 @@ pub fn resolve_hook_invocation(script: &Path, interpreter: Option<&str>) -> Opti
         // `cmd.exe` interpreter.
         if is_command_processor(interpreter) {
             args.push(OsString::from("/C"));
+        } else if is_powershell(interpreter) {
+            // `powershell <script>` parses the path as a command line and
+            // truncates at the first space; `-File <script>` keeps it intact.
+            args.push(OsString::from("-File"));
         }
         args.push(script_arg);
         return Some((program, args));
@@ -219,13 +223,28 @@ pub fn resolve_hook_invocation(script: &Path, interpreter: Option<&str>) -> Opti
     Some((script_arg, Vec::new()))
 }
 
-/// Whether `name` is the Windows command processor (`cmd` / `cmd.exe`).
-fn is_command_processor(name: &str) -> bool {
-    let file_name = Path::new(name)
+/// The interpreter's file name (a bare name is returned unchanged), so
+/// `cmd.exe` / `C:\...\pwsh.exe` comparisons don't depend on the full path.
+fn interpreter_file_name(name: &str) -> &str {
+    Path::new(name)
         .file_name()
         .and_then(|file| file.to_str())
-        .unwrap_or(name);
+        .unwrap_or(name)
+}
+
+/// Whether `name` is the Windows command processor (`cmd` / `cmd.exe`).
+fn is_command_processor(name: &str) -> bool {
+    let file_name = interpreter_file_name(name);
     file_name.eq_ignore_ascii_case("cmd") || file_name.eq_ignore_ascii_case("cmd.exe")
+}
+
+/// Whether `name` is a PowerShell host (`powershell`/`powershell.exe` or the
+/// cross-platform `pwsh`/`pwsh.exe`).
+fn is_powershell(name: &str) -> bool {
+    let file_name = interpreter_file_name(name);
+    ["powershell", "powershell.exe", "pwsh", "pwsh.exe"]
+        .iter()
+        .any(|candidate| file_name.eq_ignore_ascii_case(candidate))
 }
 
 /// The interpreter that will be used for a hook, if any. Explicit manifest
@@ -445,6 +464,49 @@ mod tests {
 
         let (_, args) = resolve_hook_invocation(&script, None).expect("`sh` must be available");
         assert_eq!(args, vec![script.as_os_str().to_os_string()]);
+        assert!(
+            !args.iter().any(|arg| arg == "-File" || arg == "/C"),
+            "sh takes the script path directly: {args:?}"
+        );
+    }
+
+    // `powershell <script>` parses the path as a command line (truncating at a
+    // space); `.ps1` hooks must be passed as `-File <script>`.
+    #[cfg(windows)]
+    #[test]
+    fn ps1_scripts_are_invoked_with_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("hook.ps1");
+        std::fs::write(&script, "exit 0\n").unwrap();
+
+        let (program, args) = resolve_hook_invocation(&script, None).expect("powershell must be on PATH");
+        let program_name = std::path::Path::new(&program)
+            .file_name()
+            .map(|file| file.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        assert!(
+            program_name == "powershell" || program_name == "powershell.exe",
+            "program: {program_name}"
+        );
+        assert_eq!(args, vec![OsString::from("-File"), script.as_os_str().to_os_string()]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn explicit_powershell_interpreter_also_gets_file() {
+        let dir = tempfile::tempdir().unwrap();
+        for interpreter in ["powershell", "powershell.exe"] {
+            let script = dir.path().join("hook.ps1");
+            std::fs::write(&script, "exit 0\n").unwrap();
+
+            let (_, args) = resolve_hook_invocation(&script, Some(interpreter))
+                .unwrap_or_else(|| panic!("{interpreter} must be on PATH"));
+            assert_eq!(
+                args,
+                vec![OsString::from("-File"), script.as_os_str().to_os_string()],
+                "explicit interpreter {interpreter}"
+            );
+        }
     }
 
     #[test]
