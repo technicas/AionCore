@@ -19,6 +19,8 @@ This repository is part of a self-maintained AionUi fork; upstream no longer shi
 4. **Release coupling**: AionUi owns builds and versioning (see its fork versioning document). AionCore changes reach users through AionUi; aionrs changes reach AionCore through a new tag. Do not bump either without the dependent repository needing it.
 5. **Evidence discipline**: command output and file contents are facts; causality and ownership are inferences and must be labeled as such. Cite a file or command before asserting behavior.
 6. **Test cost discipline**: during development, verify only the affected scope (`cargo test -p <crate>`, `cargo clippy -p <crate>`, `cargo fmt --check`). The full workspace suite belongs to the push gate and runs once there; do not run it after every intermediate change. Batch local commits and push at a milestone; run the full gate before pushing and before building a release.
+7. **Gate progress visible**: when running `just push` or any long gate, open a live tracking window as well (PowerShell `Get-Content <log> -Wait -Tail 30`) and put the log path in the first line of the report. Report once whenever the stage changes (migration / lint / fmt / test / push).
+8. **One full gate per machine**: never run a full suite in two repositories at the same time. Concurrent full gates saturate the CPU (observed: 100% and 26 build processes), slow the other gate's tests and cause timeout-type flakes. Serialize gates; wait for the other repository's gate to finish before starting yours.
 
 ## High-Priority Rules
 
