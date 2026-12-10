@@ -89,6 +89,10 @@ pub(crate) enum SlotPhase {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WorkIntentState {
     Queued,
+    /// BUG-046: committed but currently claimed by an in-enqueue steer attempt.
+    /// The intent is removed from the slot queue, so `next()` can never hand it
+    /// to a batch while the steer handshake runs; `abort_steer` restores it.
+    Steering,
     Starting {
         batch_id: String,
         operation_id: u64,

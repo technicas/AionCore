@@ -411,6 +411,8 @@ pub enum TeamSlotBlockedReason {
 pub enum TeamMessageEnqueueStatus {
     Accepted,
     Queued,
+    /// BUG-046: folded into an already-running turn instead of being queued.
+    Steered,
     BlockedRuntimeStarting,
 }
 
@@ -518,6 +520,10 @@ pub struct TeamSendMessageQueuedResponse {
     /// Task bound to the delivery, when the caller supplied one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
+    /// BUG-046: the message was folded into the target's already-running turn
+    /// instead of being queued; `active_turn_id` (when present) names that turn.
+    #[serde(default)]
+    pub steered: bool,
     /// Only present when `await_started_ms` was supplied: whether the target
     /// entered `Running` within the wait window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1874,11 +1880,13 @@ mod tests {
             team_run_id: Some("run-1".into()),
             message_id: None,
             task_id: None,
+            steered: false,
             target: active_slot_work(),
         };
         let value = serde_json::to_value(response).unwrap();
 
         assert_eq!(value["team_run_id"], "run-1");
+        assert_eq!(value["steered"], false, "a normal delivery is not steered");
         assert!(
             value.get("message_id").is_none(),
             "absent correlation ids must not serialize as null"

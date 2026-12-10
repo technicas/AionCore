@@ -311,6 +311,120 @@ impl SlotWorkCoordinator {
         })
     }
 
+    /// BUG-046: claim a just-committed intent for an in-enqueue steer attempt.
+    ///
+    /// The intent leaves the slot queue while the handshake runs, so `next()`
+    /// (which selects from those queues) can never hand it to a batch — the
+    /// steer/batch choice is mutually exclusive. Returns false when the intent
+    /// is no longer a queued owner (cancelled / stale generation).
+    pub(crate) fn begin_steer(&self, intent_id: &str) -> bool {
+        let mut state = self.lock_state();
+        let Some(intent) = state.intents.get(intent_id) else {
+            return false;
+        };
+        if !matches!(intent.state, WorkIntentState::Queued) {
+            return false;
+        }
+        let slot_id = intent.slot_id.clone();
+        if let Some(slot) = state.slots.get_mut(&slot_id) {
+            slot.remove_queued(intent_id);
+        } else {
+            return false;
+        }
+        if let Some(intent) = state.intents.get_mut(intent_id) {
+            intent.state = WorkIntentState::Steering;
+        }
+        let slot_snapshot = Self::slot_snapshot_locked(&state, &slot_id);
+        drop(state);
+        self.publish_slot_work_snapshot(slot_snapshot);
+        true
+    }
+
+    /// BUG-046: the steer attempt was skipped or failed — put the intent back at
+    /// the head of its priority queue so the normal batch path delivers it.
+    pub(crate) fn abort_steer(&self, intent_id: &str) -> bool {
+        let mut state = self.lock_state();
+        let Some(intent) = state.intents.get(intent_id) else {
+            return false;
+        };
+        if !matches!(intent.state, WorkIntentState::Steering) {
+            return false;
+        }
+        let slot_id = intent.slot_id.clone();
+        let priority = intent.priority;
+        let created_at_ms = intent.created_at_ms;
+        if let Some(intent) = state.intents.get_mut(intent_id) {
+            intent.state = WorkIntentState::Queued;
+        }
+        // Restore the FIFO position by creation time: the steer handshake can
+        // take a moment and other messages may have been committed after this
+        // one, so a plain push_front would invert delivery order.
+        let insert_at = state
+            .slots
+            .get(&slot_id)
+            .map(|slot| {
+                let queue = slot.queue(priority);
+                queue
+                    .iter()
+                    .position(|queued| {
+                        state
+                            .intents
+                            .get(queued)
+                            .is_some_and(|other| other.created_at_ms > created_at_ms)
+                    })
+                    .unwrap_or(queue.len())
+            })
+            .unwrap_or(0);
+        let Some(slot) = state.slots.get_mut(&slot_id) else {
+            return false;
+        };
+        slot.queue_mut(priority).insert(insert_at, intent_id.to_owned());
+        let slot_snapshot = Self::slot_snapshot_locked(&state, &slot_id);
+        drop(state);
+        self.publish_slot_work_snapshot(slot_snapshot);
+        true
+    }
+
+    /// BUG-046: the steer was accepted — finish the intent without opening a
+    /// batch. Mirrors the terminal half of [`Self::complete_batch_with_ack`]
+    /// for a single intent: mark it Completed, drop per-message retry state,
+    /// and publish run/slot snapshots.
+    pub(crate) fn complete_steered_intent(&self, intent_id: &str) -> CommitResult {
+        let mut state = self.lock_state();
+        let Some(intent) = state.intents.get(intent_id) else {
+            return CommitResult::StaleOwner;
+        };
+        if !matches!(intent.state, WorkIntentState::Steering) {
+            return CommitResult::StaleOwner;
+        }
+        let slot_id = intent.slot_id.clone();
+        let team_run_id = intent.team_run_id.clone();
+        let mailbox_message_id = intent.mailbox_message_id.clone();
+        if let Some(intent) = state.intents.get_mut(intent_id) {
+            intent.state = WorkIntentState::Completed;
+        }
+        if let Some(slot) = state.slots.get_mut(&slot_id) {
+            slot.remove_queued(intent_id);
+            if let Some(message_id) = mailbox_message_id {
+                slot.delivery_failure_counts.remove(&message_id);
+            }
+        }
+        let slot_snapshot = Self::slot_snapshot_locked(&state, &slot_id);
+        let summaries = Self::run_summaries_locked(&state, team_run_id.iter().cloned());
+        drop(state);
+        self.publish_run_summaries(summaries);
+        self.publish_slot_work_snapshot(slot_snapshot);
+        info!(
+            team_id = %self.team_id,
+            session_generation = %self.session_generation,
+            slot_id,
+            intent_id,
+            team_run_id = team_run_id.as_deref().unwrap_or("background"),
+            "team work intent steered"
+        );
+        CommitResult::Committed
+    }
+
     pub(crate) fn abort_enqueue(&self, lease: &EnqueueLease, classification: &'static str) -> CommitResult {
         let mut state = self.lock_state();
         let Some(record) = state.enqueue_leases.remove(&lease.lease_id) else {

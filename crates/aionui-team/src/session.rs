@@ -16,7 +16,7 @@ use tracing::{info, warn};
 
 use crate::error::TeamError;
 use crate::event_loop::EventLoopRegistry;
-use crate::events::{TEAM_CHILD_TURN_CANCELLED_EVENT, TeamEventEmitter};
+use crate::events::{TEAM_CHILD_TURN_CANCELLED_EVENT, TEAM_CHILD_TURN_STEERED_EVENT, TeamEventEmitter};
 use crate::mailbox::Mailbox;
 use crate::mcp::{TeamMcpServer, TeamMcpStdioConfig};
 use crate::member_runtime::{
@@ -27,8 +27,8 @@ use crate::message_projection::{
     TeamMessageProjection, TeamProjectionMessageStore, TeamProjectionRequest, TeamProjectionSource, teammate_dedupe_key,
 };
 use crate::ports::{
-    AgentTurnCancellationPort, AgentTurnExecutionPort, NativeSlashCommandPort, NoopNativeSlashCommandPort,
-    SlashCommandRecognition,
+    AgentTurnCancellationPort, AgentTurnExecutionPort, AgentTurnRequest, AgentTurnSource, NativeSlashCommandPort,
+    NoopNativeSlashCommandPort, SlashCommandRecognition, SteerTurnOutcome,
 };
 use crate::prompt_dump::{TeamPromptDumpConfig, TeamWakePromptDump, dump_team_wake_prompt};
 use crate::prompts::{build_lead_prompt_for_transport, build_teammate_prompt_for_transport, build_wake_payload};
@@ -68,6 +68,10 @@ pub struct AgentMessageQueueResult {
     pub target: TeamSlotWorkPayload,
     /// Mailbox row id of the delivered message (REQ-026 correlation id).
     pub mailbox_message_id: Option<String>,
+    /// BUG-046: the message was folded into the target's already-running turn
+    /// instead of being queued; `active_turn_id` names that turn.
+    pub steered: bool,
+    pub active_turn_id: Option<String>,
 }
 
 /// Result of a `team_read_messages` peek: the unread rows plus the batch that
@@ -662,6 +666,172 @@ impl TeamSession {
         Ok(())
     }
 
+    /// BUG-046: after a message is committed to a BUSY slot, try to fold it into
+    /// the target conversation's RUNNING turn instead of waiting for the active
+    /// batch to finish.
+    ///
+    /// This runs at ENQUEUE time on purpose (P5-158): the event loop is blocked
+    /// inside the active batch's `run_agent_turn`, so an execution-time check
+    /// would only run after that turn ended and would always see `NoActiveTurn`.
+    /// The intent moves to `Steering` (leaving the slot queue) before the
+    /// handshake, so `next()` can never hand it to a batch; it becomes
+    /// `Completed` on success and returns to `Queued` on any other outcome.
+    ///
+    /// Returns the joined turn id when steered; `None` means the caller keeps
+    /// the normal notify/watchdog path.
+    async fn try_steer_enqueued_message(
+        &self,
+        commit: &EnqueueCommit,
+        to_agent: &TeamAgent,
+        content: &str,
+        files: &[String],
+        mailbox_message_id: &str,
+        task_id: Option<&str>,
+    ) -> Option<String> {
+        let role = target_role_for(to_agent.role);
+        if role != TeamRunTargetRole::Teammate {
+            // v1: the Lead's own conversation keeps the queued delivery.
+            info!(
+                team_id = %self.team.id,
+                slot_id = %to_agent.slot_id,
+                conversation_id = %to_agent.conversation_id,
+                intent_id = %commit.intent_id,
+                reason = "role_not_teammate",
+                "team steer skipped"
+            );
+            return None;
+        }
+        if commit.slot.active_batch.is_none() {
+            info!(
+                team_id = %self.team.id,
+                slot_id = %to_agent.slot_id,
+                conversation_id = %to_agent.conversation_id,
+                intent_id = %commit.intent_id,
+                reason = "no_active_batch",
+                "team steer skipped"
+            );
+            return None;
+        }
+        if !self.work_coordinator.begin_steer(&commit.intent_id) {
+            warn!(
+                team_id = %self.team.id,
+                slot_id = %to_agent.slot_id,
+                intent_id = %commit.intent_id,
+                reason = "intent_not_queued",
+                "team steer skipped"
+            );
+            return None;
+        }
+        let request = AgentTurnRequest {
+            team_run_id: commit.team_run_id.clone(),
+            team_id: self.team.id.clone(),
+            slot_id: to_agent.slot_id.clone(),
+            role: role.clone(),
+            conversation_id: to_agent.conversation_id.clone(),
+            user_id: self.user_id.clone(),
+            content: content.to_owned(),
+            files: files.to_vec(),
+            source: AgentTurnSource::Mailbox {
+                unread_count: 1,
+                unread_message_ids: vec![mailbox_message_id.to_owned()],
+            },
+            on_started: None,
+        };
+        info!(
+            team_id = %self.team.id,
+            slot_id = %to_agent.slot_id,
+            conversation_id = %to_agent.conversation_id,
+            intent_id = %commit.intent_id,
+            team_run_id = commit.team_run_id.as_deref().unwrap_or("background"),
+            "team steer attempted"
+        );
+        match self.turn_port.try_steer_turn(&request).await {
+            Ok(SteerTurnOutcome::Steered { active_turn_id, ack }) => {
+                if self.work_coordinator.complete_steered_intent(&commit.intent_id) != CommitResult::Committed {
+                    // Cancelled/superseded between the steer and the finish; the
+                    // other path owns the row. Do not notify (no queued intent).
+                    warn!(
+                        team_id = %self.team.id,
+                        slot_id = %to_agent.slot_id,
+                        intent_id = %commit.intent_id,
+                        active_turn_id = %active_turn_id,
+                        "team steer finished without owning its intent"
+                    );
+                    return Some(active_turn_id);
+                }
+                let read_ids = [mailbox_message_id.to_owned()];
+                if let Err(error) = self.mailbox.mark_read_batch(&self.team.id, &read_ids).await {
+                    warn!(
+                        team_id = %self.team.id,
+                        slot_id = %to_agent.slot_id,
+                        mailbox_message_id = %mailbox_message_id,
+                        error = %error,
+                        "team steer ack (mark read) failed"
+                    );
+                }
+                if let Some(team_run_id) = commit.team_run_id.as_ref() {
+                    self.team_event_emitter().broadcast_child_turn(
+                        TEAM_CHILD_TURN_STEERED_EVENT,
+                        TeamChildTurnPayload {
+                            team_id: self.team.id.clone(),
+                            team_run_id: team_run_id.clone(),
+                            slot_id: to_agent.slot_id.clone(),
+                            role,
+                            conversation_id: to_agent.conversation_id.clone(),
+                            turn_id: active_turn_id.clone(),
+                            status: TeamRunStatus::Steered,
+                            message_ids: vec![mailbox_message_id.to_owned()],
+                            task_ids: task_id.map(|id| vec![id.to_owned()]).unwrap_or_default(),
+                            reason: None,
+                            replacement_message_id: None,
+                        },
+                    );
+                }
+                info!(
+                    team_id = %self.team.id,
+                    slot_id = %to_agent.slot_id,
+                    conversation_id = %to_agent.conversation_id,
+                    intent_id = %commit.intent_id,
+                    active_turn_id = %active_turn_id,
+                    ack = ?ack,
+                    "team steer committed"
+                );
+                Some(active_turn_id)
+            }
+            Ok(outcome) => {
+                self.work_coordinator.abort_steer(&commit.intent_id);
+                let reason = match outcome {
+                    SteerTurnOutcome::NoActiveTurn => "no_active_turn",
+                    SteerTurnOutcome::Unsupported => "backend_unsupported",
+                    SteerTurnOutcome::RequiresAction => "confirmation_pending",
+                    SteerTurnOutcome::TurnEnded => "turn_ended",
+                    SteerTurnOutcome::Steered { .. } => "unreachable",
+                };
+                info!(
+                    team_id = %self.team.id,
+                    slot_id = %to_agent.slot_id,
+                    conversation_id = %to_agent.conversation_id,
+                    intent_id = %commit.intent_id,
+                    reason,
+                    "team steer skipped"
+                );
+                None
+            }
+            Err(error) => {
+                self.work_coordinator.abort_steer(&commit.intent_id);
+                warn!(
+                    team_id = %self.team.id,
+                    slot_id = %to_agent.slot_id,
+                    conversation_id = %to_agent.conversation_id,
+                    intent_id = %commit.intent_id,
+                    error = %error,
+                    "team steer failed; falling back to the queue"
+                );
+                None
+            }
+        }
+    }
+
     async fn enqueue_user_message(
         &self,
         slot_id: &str,
@@ -674,6 +844,7 @@ impl TeamSession {
         self.ensure_member_runtime_lazy(slot_id, false).await?;
         self.publish_runtime_constraint(slot_id).await?;
         let agent = self.scheduler.get_agent(slot_id).await?;
+        let files = files.unwrap_or_default();
         // Fallback classification when the message is NOT a recognized command:
         // an active team run makes it an intervention, otherwise an ordinary
         // user message (unchanged pre-fix behaviour → zero regression).
@@ -755,7 +926,7 @@ impl TeamSession {
                 MailboxMessageType::Message,
                 content,
                 None,
-                files.as_deref(),
+                Some(files.as_slice()),
             )
             .await
         {
@@ -773,7 +944,7 @@ impl TeamSession {
             slot_id,
             &agent.conversation_id,
             content,
-            files.unwrap_or_default(),
+            files.clone(),
         );
         if let Err(error) = projection.project(request).await {
             warn!(
@@ -788,6 +959,23 @@ impl TeamSession {
         let commit = self
             .commit_persisted_enqueue(&lease, mailbox_message.id.clone())
             .await?;
+        // BUG-046: the target is busy — try to insert this message into the
+        // running turn BEFORE notifying the loop. Capture the run payload first:
+        // a steered intent is completed immediately after the handshake.
+        let run_before_steer = self.team_run_manager.current_payload(&self.work_coordinator.snapshot());
+        if let Some(_active_turn_id) = self
+            .try_steer_enqueued_message(&commit, &agent, content, &files, &mailbox_message.id, None)
+            .await
+        {
+            let run = run_before_steer
+                .or_else(|| self.team_run_manager.current_payload(&self.work_coordinator.snapshot()))
+                .ok_or_else(|| TeamError::InvalidRequest("steered message lost its team run".into()))?;
+            return Ok(TeamRunAckResponse {
+                enqueue_status: TeamMessageEnqueueStatus::Steered,
+                message_id: mailbox_message.id,
+                run,
+            });
+        }
         self.event_loops.notify(slot_id);
         let snapshot = self.work_coordinator.snapshot();
         let run = self
@@ -864,6 +1052,7 @@ impl TeamSession {
     ) -> Result<AgentMessageQueueResult, TeamError> {
         let to_agent = self.scheduler.get_agent(to_slot_id).await?;
         let from_agent = self.scheduler.get_agent(from_slot_id).await?;
+        let files = files.unwrap_or_default();
         // Agent-triggered delivery: lazily wake a dormant teammate. On failure
         // notify the leader so it can re-delegate the work.
         self.ensure_member_runtime_lazy(to_slot_id, true).await?;
@@ -888,7 +1077,7 @@ impl TeamSession {
                 MailboxMessageType::Message,
                 content,
                 None,
-                files.as_deref(),
+                Some(files.as_slice()),
             )
             .await
         {
@@ -912,7 +1101,7 @@ impl TeamSession {
                 sender_conversation_id: Some(from_agent.conversation_id),
             },
             content: content.to_owned(),
-            files: files.unwrap_or_default(),
+            files: files.clone(),
             visibility: crate::visibility::TeamVisibilityPolicy::teammate_message(),
             dedupe_key: Some(teammate_dedupe_key(
                 &self.team.id,
@@ -934,6 +1123,21 @@ impl TeamSession {
         let commit = self
             .commit_persisted_enqueue(&lease, mailbox_message.id.clone())
             .await?;
+        // BUG-046: the target is busy — try to insert this message into the
+        // running turn BEFORE notifying the loop. A steered intent never becomes
+        // a batch, so there is nothing to notify or watch.
+        if let Some(active_turn_id) = self
+            .try_steer_enqueued_message(&commit, &to_agent, content, &files, &mailbox_message.id, task_id)
+            .await
+        {
+            return Ok(AgentMessageQueueResult {
+                team_run_id: commit.team_run_id,
+                target: TeamRunManager::slot_payload(&commit.slot),
+                mailbox_message_id: Some(mailbox_message.id),
+                steered: true,
+                active_turn_id: Some(active_turn_id),
+            });
+        }
         self.event_loops.notify(to_slot_id);
         // REQ-026: accepted/completed correlation. The watchdog re-wakes once
         // and then notifies the lead if this message never starts.
@@ -942,6 +1146,8 @@ impl TeamSession {
             team_run_id: commit.team_run_id,
             target: TeamRunManager::slot_payload(&commit.slot),
             mailbox_message_id: Some(mailbox_message.id),
+            steered: false,
+            active_turn_id: None,
         })
     }
 
@@ -3873,6 +4079,425 @@ mod tests {
         assert!(slot.active_batch.is_none());
         assert_eq!(slot.queued_foreground_count, 1);
         session.stop();
+    }
+
+    /// BUG-046 (P5-159): a turn port for the enqueue-time steer path.
+    ///
+    /// The REAL adapter returns `NoActiveTurn` when the conversation has no
+    /// running turn; the fake mirrors that:
+    /// - `on_started.is_some()` = the event loop's execution-time attempt →
+    ///   always `NoActiveTurn` here (the batch itself has not opened a turn yet);
+    /// - `on_started.is_none()` = the enqueue-time attempt → pops `steer_script`
+    ///   (default `NoActiveTurn`) after an optional gate.
+    ///
+    /// The first `run_agent_turn` blocks until released so a batch can stay live
+    /// while the next message is enqueued.
+    struct SteerTestPort {
+        run_calls: std::sync::atomic::AtomicUsize,
+        steer_calls: std::sync::atomic::AtomicUsize,
+        enqueue_steer_calls: std::sync::atomic::AtomicUsize,
+        steer_script: Mutex<std::collections::VecDeque<crate::ports::SteerTurnOutcome>>,
+        steer_gate: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        run_started_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        run_release_rx: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    }
+
+    impl SteerTestPort {
+        fn new(steer_script: Vec<crate::ports::SteerTurnOutcome>) -> Self {
+            Self {
+                run_calls: std::sync::atomic::AtomicUsize::new(0),
+                steer_calls: std::sync::atomic::AtomicUsize::new(0),
+                enqueue_steer_calls: std::sync::atomic::AtomicUsize::new(0),
+                steer_script: Mutex::new(steer_script.into()),
+                steer_gate: Mutex::new(None),
+                run_started_tx: Mutex::new(None),
+                run_release_rx: Mutex::new(None),
+            }
+        }
+    }
+
+    fn steered_outcome() -> crate::ports::SteerTurnOutcome {
+        crate::ports::SteerTurnOutcome::Steered {
+            active_turn_id: "turn-active".into(),
+            ack: crate::ports::SteerAck::Queued,
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::ports::AgentTurnExecutionPort for SteerTestPort {
+        async fn run_agent_turn(
+            &self,
+            request: crate::ports::AgentTurnRequest,
+        ) -> Result<crate::ports::AgentTurnOutcome, crate::ports::AgentTurnExecutionError> {
+            let call = self.run_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if call == 1 {
+                if let Some(tx) = self.run_started_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let release = self.run_release_rx.lock().unwrap().take();
+                if let Some(rx) = release {
+                    let _ = rx.await;
+                }
+            }
+            Ok(crate::ports::AgentTurnOutcome {
+                conversation_id: request.conversation_id,
+                turn_id: format!("turn-run-{call}"),
+                status: crate::ports::AgentTurnStatus::Completed,
+                runtime: None,
+            })
+        }
+
+        async fn try_steer_turn(
+            &self,
+            request: &crate::ports::AgentTurnRequest,
+        ) -> Result<crate::ports::SteerTurnOutcome, crate::ports::AgentTurnExecutionError> {
+            self.steer_calls.fetch_add(1, Ordering::SeqCst);
+            if request.on_started.is_some() {
+                // Execution-time fallback: no running turn to join in this test.
+                return Ok(crate::ports::SteerTurnOutcome::NoActiveTurn);
+            }
+            self.enqueue_steer_calls.fetch_add(1, Ordering::SeqCst);
+            let gate = self.steer_gate.lock().unwrap().take();
+            if let Some(rx) = gate {
+                let _ = rx.await;
+            }
+            Ok(self
+                .steer_script
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(crate::ports::SteerTurnOutcome::NoActiveTurn))
+        }
+    }
+
+    async fn start_session_with_steer_port(
+        port: Arc<dyn crate::ports::AgentTurnExecutionPort>,
+        broadcaster: Arc<RecordingBroadcaster>,
+    ) -> (Arc<TeamSession>, Arc<MockTeamRepo>) {
+        let repo = Arc::new(MockTeamRepo::new());
+        let repo_dyn: Arc<dyn ITeamRepository> = repo.clone();
+        let broadcaster_dyn: Arc<dyn EventBroadcaster> = broadcaster;
+        let session = TeamSession::start(
+            make_team(),
+            repo_dyn,
+            broadcaster_dyn,
+            backend_path(),
+            empty_task_manager(),
+            port,
+            noop_cancellation_port(),
+            noop_projection_store(),
+            "user-test".into(),
+            Weak::<TeamSessionService>::new(),
+        )
+        .await
+        .unwrap();
+        (Arc::new(session), repo)
+    }
+
+    async fn wait_until(mut check: impl FnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if check() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("condition not met before the deadline");
+    }
+
+    fn message_read(repo: &MockTeamRepo, message_id: &str) -> bool {
+        repo.state
+            .lock()
+            .unwrap()
+            .messages
+            .iter()
+            .any(|m| m.id == message_id && m.read)
+    }
+
+    fn slot_idle(session: &Arc<TeamSession>) -> bool {
+        session
+            .work_coordinator
+            .slot_snapshot("worker-1")
+            .is_some_and(|slot| slot.state == SlotPhase::Idle)
+    }
+
+    /// BUG-046 (P5-159): a message arriving while the target's batch is RUNNING
+    /// must be folded into that turn at enqueue time — not parked until the
+    /// batch ends (the P5-158 root cause).
+    #[tokio::test]
+    async fn enqueue_time_steer_folds_into_the_active_batch_turn() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let port = Arc::new(SteerTestPort::new(vec![steered_outcome()]));
+        *port.run_started_tx.lock().unwrap() = Some(started_tx);
+        *port.run_release_rx.lock().unwrap() = Some(release_rx);
+        let broadcaster = Arc::new(RecordingBroadcaster::new());
+        let (session, repo) = start_session_with_steer_port(port.clone(), broadcaster.clone()).await;
+        register_test_event_loop(&session, "worker-1");
+
+        session.send_message_to_agent("worker-1", "first", None).await.unwrap();
+        started_rx.await.expect("first turn should start");
+
+        let second = session.send_message_to_agent("worker-1", "second", None).await.unwrap();
+        assert_eq!(
+            second.enqueue_status,
+            TeamMessageEnqueueStatus::Steered,
+            "a busy teammate message must be steered at enqueue time"
+        );
+        assert_eq!(port.enqueue_steer_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            message_read(&repo, &second.message_id),
+            "the steered message must be acked (mailbox read)"
+        );
+        let names = broadcaster.names();
+        assert!(
+            names.contains(&"team.childTurnSteered".to_owned()),
+            "expected childTurnSteered, got {names:?}"
+        );
+        assert!(
+            !names.contains(&"team.childTurnCompleted".to_owned()),
+            "the first batch is still running, got {names:?}"
+        );
+        let slot = session.work_coordinator.slot_snapshot("worker-1").unwrap();
+        assert_eq!(
+            slot.queued_foreground_count + slot.queued_background_count,
+            0,
+            "the steered intent must leave the queue"
+        );
+
+        release_tx.send(()).unwrap();
+        wait_until(|| slot_idle(&session)).await;
+        assert_eq!(
+            port.run_calls.load(Ordering::SeqCst),
+            1,
+            "the steered message must never open a second turn"
+        );
+        session.stop();
+    }
+
+    /// BUG-046: the agent→agent (MCP) enqueue path reports the steer too.
+    #[tokio::test]
+    async fn mcp_enqueue_time_steer_reports_steered_and_active_turn() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let port = Arc::new(SteerTestPort::new(vec![steered_outcome()]));
+        *port.run_started_tx.lock().unwrap() = Some(started_tx);
+        *port.run_release_rx.lock().unwrap() = Some(release_rx);
+        let broadcaster = Arc::new(RecordingBroadcaster::new());
+        let (session, _repo) = start_session_with_steer_port(port.clone(), broadcaster).await;
+        register_test_event_loop(&session, "worker-1");
+
+        session.send_message_to_agent("worker-1", "first", None).await.unwrap();
+        started_rx.await.expect("first turn should start");
+
+        let second = session
+            .send_agent_message_from_agent("lead-1", "worker-1", "second", None, None)
+            .await
+            .unwrap();
+        assert!(second.steered, "the MCP delivery result must flag the steer");
+        assert_eq!(second.active_turn_id.as_deref(), Some("turn-active"));
+        release_tx.send(()).unwrap();
+        session.stop();
+    }
+
+    /// BUG-046: a skipped steer (no active turn) returns the intent to the queue
+    /// and the batch path delivers it normally.
+    #[tokio::test]
+    async fn skipped_steer_requeues_and_the_batch_runs() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let port = Arc::new(SteerTestPort::new(vec![]));
+        *port.run_started_tx.lock().unwrap() = Some(started_tx);
+        *port.run_release_rx.lock().unwrap() = Some(release_rx);
+        let broadcaster = Arc::new(RecordingBroadcaster::new());
+        let (session, repo) = start_session_with_steer_port(port.clone(), broadcaster).await;
+        register_test_event_loop(&session, "worker-1");
+
+        session.send_message_to_agent("worker-1", "first", None).await.unwrap();
+        started_rx.await.expect("first turn should start");
+
+        let second = session.send_message_to_agent("worker-1", "second", None).await.unwrap();
+        assert_eq!(
+            second.enqueue_status,
+            TeamMessageEnqueueStatus::Queued,
+            "a skipped steer keeps the normal queued delivery"
+        );
+        assert!(!message_read(&repo, &second.message_id));
+
+        release_tx.send(()).unwrap();
+        wait_until(|| message_read(&repo, &second.message_id)).await;
+        assert_eq!(
+            port.run_calls.load(Ordering::SeqCst),
+            2,
+            "the requeued message must run as its own turn"
+        );
+        session.stop();
+    }
+
+    /// BUG-046: an idle target never attempts an ENQUEUE-time steer (the
+    /// event-loop fallback may still ask; that is the execution-time path).
+    #[tokio::test]
+    async fn idle_target_does_not_attempt_an_enqueue_steer() {
+        let port = Arc::new(SteerTestPort::new(vec![]));
+        let broadcaster = Arc::new(RecordingBroadcaster::new());
+        let (session, _repo) = start_session_with_steer_port(port.clone(), broadcaster).await;
+        register_test_event_loop(&session, "worker-1");
+
+        let ack = session.send_message_to_agent("worker-1", "hello", None).await.unwrap();
+        assert_eq!(ack.enqueue_status, TeamMessageEnqueueStatus::Accepted);
+        wait_until(|| slot_idle(&session)).await;
+        assert_eq!(
+            port.enqueue_steer_calls.load(Ordering::SeqCst),
+            0,
+            "no enqueue-time steer is attempted without an active batch"
+        );
+        assert_eq!(port.run_calls.load(Ordering::SeqCst), 1);
+        session.stop();
+    }
+
+    /// BUG-046 v1: the Lead's own conversation keeps the queued delivery.
+    #[tokio::test]
+    async fn lead_conversation_is_not_steered() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let port = Arc::new(SteerTestPort::new(vec![]));
+        *port.run_started_tx.lock().unwrap() = Some(started_tx);
+        *port.run_release_rx.lock().unwrap() = Some(release_rx);
+        let broadcaster = Arc::new(RecordingBroadcaster::new());
+        let (session, _repo) = start_session_with_steer_port(port.clone(), broadcaster).await;
+        register_test_event_loop(&session, "lead-1");
+
+        session.send_message_to_agent("lead-1", "first", None).await.unwrap();
+        started_rx.await.expect("lead turn should start");
+        let second = session.send_message_to_agent("lead-1", "second", None).await.unwrap();
+        assert_eq!(second.enqueue_status, TeamMessageEnqueueStatus::Queued);
+        assert_eq!(
+            port.enqueue_steer_calls.load(Ordering::SeqCst),
+            0,
+            "the Lead conversation must not steer"
+        );
+        release_tx.send(()).unwrap();
+        session.stop();
+    }
+
+    /// BUG-046 race: the active batch ends WHILE the steer handshake is waiting.
+    /// The intent is `Steering` (out of the queue), so no batch can claim it and
+    /// the eventual steer success must not double-deliver.
+    #[tokio::test]
+    async fn steer_race_with_batch_end_does_not_double_deliver() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
+        let port = Arc::new(SteerTestPort::new(vec![steered_outcome()]));
+        *port.run_started_tx.lock().unwrap() = Some(started_tx);
+        *port.run_release_rx.lock().unwrap() = Some(release_rx);
+        *port.steer_gate.lock().unwrap() = Some(gate_rx);
+        let broadcaster = Arc::new(RecordingBroadcaster::new());
+        let (session, repo) = start_session_with_steer_port(port.clone(), broadcaster).await;
+        register_test_event_loop(&session, "worker-1");
+
+        session.send_message_to_agent("worker-1", "first", None).await.unwrap();
+        started_rx.await.expect("first turn should start");
+
+        let steer_session = session.clone();
+        let steer_task =
+            tokio::spawn(async move { steer_session.send_message_to_agent("worker-1", "second", None).await });
+        wait_until(|| port.enqueue_steer_calls.load(Ordering::SeqCst) == 1).await;
+        // The steer is waiting; end the active batch now.
+        release_tx.send(()).unwrap();
+        wait_until(|| slot_idle(&session)).await;
+        // Let the steer finish: the intent is still Steering, so it completes
+        // without a batch and never double-delivers.
+        gate_tx.send(()).unwrap();
+        let second = steer_task.await.unwrap().unwrap();
+        assert_eq!(second.enqueue_status, TeamMessageEnqueueStatus::Steered);
+        assert!(message_read(&repo, &second.message_id));
+        assert_eq!(
+            port.run_calls.load(Ordering::SeqCst),
+            1,
+            "the race must not open a second turn"
+        );
+        session.stop();
+    }
+
+    /// BUG-046: the steer decision is visible at info — skipped with its reason.
+    #[tokio::test]
+    async fn steer_skip_logs_reason_at_info() {
+        install_steer_log_capture();
+        STEER_LOG_BUF.with(|cell| cell.borrow_mut().clear());
+
+        let port = Arc::new(SteerTestPort::new(vec![]));
+        let broadcaster = Arc::new(RecordingBroadcaster::new());
+        let (session, _repo) = start_session_with_steer_port(port.clone(), broadcaster).await;
+        register_test_event_loop(&session, "worker-1");
+
+        session.send_message_to_agent("worker-1", "idle", None).await.unwrap();
+        wait_until(|| slot_idle(&session)).await;
+
+        let logs = STEER_LOG_BUF.with(|cell| String::from_utf8_lossy(&cell.borrow()).into_owned());
+        assert!(logs.contains("team steer skipped"), "logs: {logs}");
+        assert!(logs.contains(r#"reason="no_active_batch""#), "logs: {logs}");
+        session.stop();
+    }
+
+    /// BUG-046: attempted + committed are info-level, including the ack kind.
+    #[tokio::test]
+    async fn steer_attempt_and_commit_log_at_info() {
+        install_steer_log_capture();
+        STEER_LOG_BUF.with(|cell| cell.borrow_mut().clear());
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let port = Arc::new(SteerTestPort::new(vec![steered_outcome()]));
+        *port.run_started_tx.lock().unwrap() = Some(started_tx);
+        *port.run_release_rx.lock().unwrap() = Some(release_rx);
+        let broadcaster = Arc::new(RecordingBroadcaster::new());
+        let (session, _repo) = start_session_with_steer_port(port.clone(), broadcaster).await;
+        register_test_event_loop(&session, "worker-1");
+
+        session.send_message_to_agent("worker-1", "first", None).await.unwrap();
+        started_rx.await.expect("first turn should start");
+        session.send_message_to_agent("worker-1", "second", None).await.unwrap();
+
+        let logs = STEER_LOG_BUF.with(|cell| String::from_utf8_lossy(&cell.borrow()).into_owned());
+        assert!(logs.contains("team steer attempted"), "logs: {logs}");
+        assert!(logs.contains("team steer committed"), "logs: {logs}");
+        assert!(logs.contains("ack=Queued"), "logs: {logs}");
+        release_tx.send(()).unwrap();
+        session.stop();
+    }
+
+    thread_local! {
+        static STEER_LOG_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    struct SteerThreadLocalWriter;
+    impl std::io::Write for SteerThreadLocalWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            STEER_LOG_BUF.with(|cell| cell.borrow_mut().extend_from_slice(buf));
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SteerThreadLocalWriter {
+        type Writer = SteerThreadLocalWriter;
+        fn make_writer(&'a self) -> Self::Writer {
+            SteerThreadLocalWriter
+        }
+    }
+
+    fn install_steer_log_capture() {
+        static INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        INIT.get_or_init(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(SteerThreadLocalWriter)
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .finish();
+            let _ = tracing::subscriber::set_global_default(subscriber);
+        });
     }
 
     /// BUG-046: a steer-capable batch must be folded into the running turn —

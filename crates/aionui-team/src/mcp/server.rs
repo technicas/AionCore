@@ -947,8 +947,9 @@ fn build_send_message_queued_response(
         target: first.target.clone(),
         message_id: first.mailbox_message_id.clone(),
         task_id: task_id.map(str::to_owned),
+        steered: first.steered,
         started: None,
-        active_turn_id: None,
+        active_turn_id: first.active_turn_id.clone(),
         started_at_ms: None,
     })
 }
@@ -1901,6 +1902,8 @@ mod tests {
             vec![AgentMessageQueueResult {
                 team_run_id: Some("run-1".into()),
                 mailbox_message_id: Some("m-1".into()),
+                steered: false,
+                active_turn_id: None,
                 target: TeamSlotWorkPayload {
                     slot_id: "worker-1".into(),
                     role: TeamRunTargetRole::Teammate,
@@ -1934,6 +1937,25 @@ mod tests {
         // later accepted/completed events to this delivery.
         assert_eq!(payload["message_id"], "m-1");
         assert_eq!(payload["task_id"], "task-1");
+    }
+
+    /// BUG-046: a steered delivery surfaces `steered` + the joined turn so the
+    /// MCP caller can tell "inserted into the running turn" from "queued".
+    #[test]
+    fn build_send_message_queued_response_carries_steered_and_active_turn() {
+        let response = build_send_message_queued_response(
+            vec![AgentMessageQueueResult {
+                team_run_id: Some("run-1".into()),
+                mailbox_message_id: Some("m-1".into()),
+                steered: true,
+                active_turn_id: Some("turn-active".into()),
+                target: slot_payload(TeamSlotWorkState::Running, Some("turn-active"), Some(1)),
+            }],
+            None,
+        )
+        .unwrap();
+        assert!(response.steered);
+        assert_eq!(response.active_turn_id.as_deref(), Some("turn-active"));
     }
 
     fn slot_payload(state: TeamSlotWorkState, turn_id: Option<&str>, started_at: Option<i64>) -> TeamSlotWorkPayload {
