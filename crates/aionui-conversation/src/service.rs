@@ -19,14 +19,14 @@ use aionui_api_types::{
     ASSISTANT_MCP_BINDING_CHANGED_EVENT, ApprovalCheckResponse, AssistantConversationOverridesRequest,
     AssistantMcpBindingChanged, CancelConversationResponse, CloneConversationRequest, ConfirmRequest,
     ConfirmationListResponse, ConversationArtifactKind, ConversationArtifactListResponse, ConversationArtifactResponse,
-    ConversationArtifactStatus, ConversationListResponse, ConversationMcpStatus, ConversationMcpStatusKind,
-    ConversationNameUpdatedPayload, ConversationResponse, ConversationRuntimeSummary, CreateConversationRequest,
-    EnsureConversationRuntimeResponse, ForkCapabilityView, ForkConversationRequest, ListConversationsQuery,
-    ListMessagesQuery, McpRuntimeSnapshot, MessageListResponse, MessageResponse, MessageSearchResponse,
-    PromptCapabilityView, SearchMessagesQuery, SendMessageRequest, SendMessageResponse, SessionMcpServer,
-    SessionMcpTransport, TEAM_MCP_SERVER_NAME, TeamMcpSelection, TeamSessionBinding, UpdateConversationArtifactRequest,
-    UpdateConversationRequest, WebSocketMessage, assistant_avatar_response_value,
-    assistant_avatar_response_value_with_version, assistant_mcp_binding_fingerprint,
+    ConversationArtifactStatus, ConversationAssistantRulesStatusResponse, ConversationListResponse,
+    ConversationMcpStatus, ConversationMcpStatusKind, ConversationNameUpdatedPayload, ConversationResponse,
+    ConversationRuntimeSummary, CreateConversationRequest, EnsureConversationRuntimeResponse, ForkCapabilityView,
+    ForkConversationRequest, ListConversationsQuery, ListMessagesQuery, McpRuntimeSnapshot, MessageListResponse,
+    MessageResponse, MessageSearchResponse, PromptCapabilityView, SearchMessagesQuery, SendMessageRequest,
+    SendMessageResponse, SessionMcpServer, SessionMcpTransport, TEAM_MCP_SERVER_NAME, TeamMcpSelection,
+    TeamSessionBinding, UpdateConversationArtifactRequest, UpdateConversationRequest, WebSocketMessage,
+    assistant_avatar_response_value, assistant_avatar_response_value_with_version, assistant_mcp_binding_fingerprint,
 };
 use aionui_api_types::{ChatFileRef, SessionRef};
 use aionui_common::{
@@ -2028,6 +2028,10 @@ impl ConversationService {
             return Ok(());
         };
 
+        // REQ-030 invariant: `rules_content` comes from this freshly read
+        // snapshot, and the rules listener keeps that snapshot current. Never
+        // substitute a cached/caller-supplied copy here — a stale value would
+        // silently roll the rule text back.
         self.conversation_repo
             .upsert_assistant_snapshot(
                 user_id,
@@ -2225,6 +2229,41 @@ impl ConversationService {
         Ok(())
     }
 
+    /// REQ-030: read-only assistant-rule hot-reload status for one conversation.
+    ///
+    /// Derived from `conversations.extra`; no new table. `pending` is true
+    /// between a rule save and the next successful runtime rebuild, `revision`
+    /// is the latest rule revision, and `applied_at` is the last successful
+    /// rebuild time (absent when none has completed yet).
+    pub async fn assistant_rules_status(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+    ) -> Result<ConversationAssistantRulesStatusResponse, ConversationError> {
+        let row = self
+            .conversation_repo
+            .get(user_id, conversation_id)
+            .await?
+            .ok_or_else(|| ConversationError::NotFound {
+                id: conversation_id.to_owned(),
+            })?;
+        let extra: serde_json::Value = serde_json::from_str(&row.extra)
+            .map_err(|e| ConversationError::internal(format!("Invalid extra JSON: {e}")))?;
+        Ok(ConversationAssistantRulesStatusResponse {
+            pending: extra
+                .get("assistant_rules_pending")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            revision: extra
+                .get("assistant_rules_revision")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+            applied_at: extra
+                .get("assistant_rules_applied_at")
+                .and_then(serde_json::Value::as_i64),
+        })
+    }
+
     /// Get a single conversation by ID.
     ///
     /// Returns `NotFound` if the conversation does not exist or does not
@@ -2236,7 +2275,6 @@ impl ConversationService {
             .get(user_id, id)
             .await?
             .ok_or_else(|| ConversationError::NotFound { id: id.to_owned() })?;
-
         let mut extra: serde_json::Value = serde_json::from_str(&row.extra)
             .map_err(|e| ConversationError::internal(format!("Invalid extra JSON: {e}")))?;
         self.backfill_extra_inplace(user_id, &row.id, &mut extra).await;
@@ -2983,8 +3021,11 @@ impl ConversationService {
         self.conversation_repo.create(&row).await?;
 
         // Assistant snapshot: copy the parent's so rules/skills resolution is
-        // identical in the fork.
+        // identical in the fork. REQ-030: the parent snapshot can predate the
+        // latest rule save; the listener keeps `extra.preset_rules` current, so
+        // the fork takes the newest text instead of the stored snapshot copy.
         if let Some(snapshot) = self.conversation_repo.get_assistant_snapshot(user_id, id).await? {
+            let latest_rules = latest_rules_content_for_fork(&extra, &snapshot.rules_content);
             self.conversation_repo
                 .upsert_assistant_snapshot(
                     user_id,
@@ -2994,7 +3035,7 @@ impl ConversationService {
                         assistant_id: &snapshot.assistant_id,
                         assistant_source: &snapshot.assistant_source,
                         agent_id: &snapshot.agent_id,
-                        rules_content: &snapshot.rules_content,
+                        rules_content: &latest_rules,
                         default_model_mode: &snapshot.default_model_mode,
                         resolved_model_id: snapshot.resolved_model_id.as_deref(),
                         default_permission_mode: &snapshot.default_permission_mode,
@@ -6067,6 +6108,17 @@ fn legacy_cron_trigger_to_artifact(row: MessageRow) -> Result<ConversationArtifa
 /// Merge `patch` into `base` (top-level key overwrite).
 /// Project `session_capabilities.fork` out of a parsed
 /// effective agent capability value. `None` = fork hidden.
+/// REQ-030: a fork must inherit the latest rule text, not the possibly stale
+/// copy stored in the parent snapshot. The rules listener keeps
+/// `extra.preset_rules` current, so prefer it and fall back to the snapshot.
+pub(crate) fn latest_rules_content_for_fork(extra: &serde_json::Value, snapshot_rules: &str) -> String {
+    extra
+        .get("preset_rules")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| snapshot_rules.to_owned())
+}
+
 fn fork_capability_view(capabilities: &serde_json::Value) -> Option<ForkCapabilityView> {
     let fork = capabilities.get("session_capabilities")?.get("fork")?;
     if fork.is_null() {

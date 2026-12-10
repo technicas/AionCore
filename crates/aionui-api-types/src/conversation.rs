@@ -455,6 +455,20 @@ pub struct ConversationAssistantRulesAppliedPayload {
     pub applied_at: TimestampMs,
 }
 
+/// REQ-030: read-only status of the assistant-rule hot reload for one
+/// conversation, served by `GET /api/conversations/{id}/assistant-rules-status`.
+///
+/// Derived from `conversations.extra`; no new table. `pending` is true between
+/// a rule save and the next successful runtime rebuild, `revision` is the
+/// pending/applied rule revision, and `applied_at` is the last successful
+/// rebuild time (absent when no rebuild has completed yet).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConversationAssistantRulesStatusResponse {
+    pub pending: bool,
+    pub revision: u64,
+    pub applied_at: Option<TimestampMs>,
+}
+
 /// Payload of `conversation.assistantRulesRebuildFailed`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConversationAssistantRulesRebuildFailedPayload {
@@ -1264,5 +1278,30 @@ mod tests {
         let value = serde_json::to_value(&failed).unwrap();
         assert_eq!(value["kept"], "previous_rules");
         assert_eq!(value["error"], "build failed");
+    }
+
+    /// REQ-030: the read-only status contract is agreed with the frontend;
+    /// these field names must not change.
+    #[test]
+    fn assistant_rules_status_serializes_the_contract_fields() {
+        let pending = ConversationAssistantRulesStatusResponse {
+            pending: true,
+            revision: 3,
+            applied_at: Some(99),
+        };
+        assert_eq!(
+            serde_json::to_value(&pending).unwrap(),
+            json!({ "pending": true, "revision": 3, "applied_at": 99 })
+        );
+
+        let idle = ConversationAssistantRulesStatusResponse {
+            pending: false,
+            revision: 0,
+            applied_at: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&idle).unwrap(),
+            json!({ "pending": false, "revision": 0, "applied_at": null })
+        );
     }
 }

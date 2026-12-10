@@ -10227,3 +10227,68 @@ mod session_mentions_integration {
         }
     }
 }
+
+// ── REQ-030: assistant-rules status + fork inheritance ─────────────
+
+#[tokio::test]
+async fn assistant_rules_status_reads_pending_revision_and_applied_at() {
+    let (svc, _broadcaster, repo, _task_mgr) = make_service();
+    let conv = insert_conversation_with_type(&repo, "user_1", AgentType::Acp).await;
+    repo.update(
+        "user_1",
+        &conv.id,
+        &ConversationRowUpdate {
+            extra: Some(
+                json!({
+                    "assistant_rules_pending": true,
+                    "assistant_rules_revision": 3,
+                    "assistant_rules_applied_at": 99,
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let status = svc.assistant_rules_status("user_1", &conv.id).await.unwrap();
+    assert!(status.pending);
+    assert_eq!(status.revision, 3);
+    assert_eq!(status.applied_at, Some(99));
+
+    let missing = svc.assistant_rules_status("user_1", "missing").await;
+    assert!(matches!(missing, Err(ConversationError::NotFound { .. })));
+}
+
+#[tokio::test]
+async fn assistant_rules_status_defaults_when_flags_are_absent() {
+    let (svc, _broadcaster, repo, _task_mgr) = make_service();
+    let conv = insert_conversation_with_type(&repo, "user_1", AgentType::Acp).await;
+
+    let status = svc.assistant_rules_status("user_1", &conv.id).await.unwrap();
+    assert!(!status.pending);
+    assert_eq!(status.revision, 0);
+    assert_eq!(status.applied_at, None);
+}
+
+#[test]
+fn fork_rule_content_prefers_the_latest_parent_extra_copy() {
+    let extra = json!({"preset_rules": "latest"});
+    assert_eq!(
+        crate::service::latest_rules_content_for_fork(&extra, "snapshot-old"),
+        "latest"
+    );
+
+    let extra_without = json!({"workspace": "/tmp"});
+    assert_eq!(
+        crate::service::latest_rules_content_for_fork(&extra_without, "snapshot-old"),
+        "snapshot-old"
+    );
+
+    let cleared = json!({"preset_rules": ""});
+    assert_eq!(
+        crate::service::latest_rules_content_for_fork(&cleared, "snapshot-old"),
+        ""
+    );
+}

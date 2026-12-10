@@ -594,6 +594,7 @@ mod tests {
     use crate::types::{CONVERSATION_RUNTIME_CONTEXT_VERSION, SendMessageData};
     use aionui_common::{AgentKillReason, AgentType, ConversationStatus, ProviderWithModel};
     use futures_util::FutureExt;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicI64, Ordering};
     use tokio::sync::broadcast;
 
@@ -1287,13 +1288,125 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct RecordingRulesPort {
+        outcomes: Mutex<Vec<AssistantRulesRebuildOutcome>>,
+    }
+
+    #[async_trait::async_trait]
+    impl AssistantRulesRebuildPort for RecordingRulesPort {
+        async fn on_rules_rebuild(&self, outcome: AssistantRulesRebuildOutcome) {
+            self.outcomes.lock().unwrap().push(outcome);
+        }
+    }
+
+    // REQ-030: a newer assistant-rules revision on the next build triggers the
+    // build-first swap and installs the new runtime.
+    #[tokio::test]
+    async fn assistant_rules_revision_change_rebuilds_and_installs_the_new_runtime() {
+        let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let kills = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let builds_for_factory = Arc::clone(&builds);
+        let kills_for_factory = Arc::clone(&kills);
+        let factory: AgentFactory = Arc::new(move |opts: BuildTaskOptions| {
+            let builds = Arc::clone(&builds_for_factory);
+            let kills = Arc::clone(&kills_for_factory);
+            async move {
+                builds.fetch_add(1, Ordering::SeqCst);
+                Ok(mock_instance(
+                    MockAgent::new(opts.conversation_id(), None).with_kill_counter(kills),
+                ))
+            }
+            .boxed()
+        });
+        let port = Arc::new(RecordingRulesPort::default());
+        let manager = WorkerTaskManagerImpl::new(factory).with_rules_rebuild_port(port.clone());
+
+        manager
+            .get_or_build_task("conv-rules", make_options("conv-rules"))
+            .await
+            .unwrap();
+        let mut options = make_options("conv-rules");
+        options.runtime_capabilities.assistant_rules_revision = Some(2);
+        manager.get_or_build_task("conv-rules", options).await.unwrap();
+
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            2,
+            "the revision change must rebuild once"
+        );
+        assert_eq!(
+            kills.load(Ordering::SeqCst),
+            1,
+            "the old runtime is killed only after the new build succeeds"
+        );
+        let outcomes = port.outcomes.lock().unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert!(outcomes[0].success);
+        assert_eq!(outcomes[0].revision, 2);
+        assert_eq!(outcomes[0].conversation_id, "conv-rules");
+    }
+
+    // REQ-030: a failed rules rebuild keeps the serving runtime and reports the
+    // failure through the port instead of failing the turn.
+    #[tokio::test]
+    async fn assistant_rules_rebuild_failure_keeps_the_old_runtime() {
+        let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let kills = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let builds_for_factory = Arc::clone(&builds);
+        let kills_for_factory = Arc::clone(&kills);
+        let factory: AgentFactory = Arc::new(move |opts: BuildTaskOptions| {
+            let build_no = builds_for_factory.fetch_add(1, Ordering::SeqCst);
+            let kills = Arc::clone(&kills_for_factory);
+            async move {
+                if build_no == 0 {
+                    Ok(mock_instance(
+                        MockAgent::new(opts.conversation_id(), None).with_kill_counter(kills),
+                    ))
+                } else {
+                    Err(AgentError::internal("rules build failed"))
+                }
+            }
+            .boxed()
+        });
+        let port = Arc::new(RecordingRulesPort::default());
+        let manager = WorkerTaskManagerImpl::new(factory).with_rules_rebuild_port(port.clone());
+
+        manager
+            .get_or_build_task("conv-rules-fail", make_options("conv-rules-fail"))
+            .await
+            .unwrap();
+        let mut options = make_options("conv-rules-fail");
+        options.runtime_capabilities.assistant_rules_revision = Some(3);
+        let kept = manager.get_or_build_task("conv-rules-fail", options).await;
+        assert!(
+            kept.is_ok(),
+            "a failed rules rebuild must keep serving the previous runtime"
+        );
+        assert_eq!(builds.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            kills.load(Ordering::SeqCst),
+            0,
+            "the old runtime must not be killed when the new build fails"
+        );
+        let outcomes = port.outcomes.lock().unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert!(!outcomes[0].success);
+        assert_eq!(outcomes[0].revision, 3);
+        assert!(
+            outcomes[0]
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("rules build failed"))
+        );
+    }
+
     fn manager_with_broadcaster(broadcaster: Arc<RecordingRuntimeBroadcaster>) -> WorkerTaskManagerImpl {
         let factory: AgentFactory = Arc::new(|opts: BuildTaskOptions| {
             async move { Ok(mock_instance(MockAgent::new(opts.conversation_id(), None))) }.boxed()
         });
         WorkerTaskManagerImpl::new(factory).with_broadcaster(broadcaster)
     }
-
     // REQ-024: a NEW conversation must not announce "restoring"; only an
     // in-process rebuild after the runtime was reclaimed does.
     #[tokio::test]
