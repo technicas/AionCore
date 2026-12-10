@@ -402,27 +402,32 @@ pub struct ConversationAgentTurnOutcome {
     pub runtime: ConversationRuntimeSummary,
 }
 
-/// BUG-046: how the CLI acknowledged a team steer.
+/// BUG-046: how the CLI acknowledged a team steer. Only a confirmed
+/// `queued` echo is an ack now — an unconfirmed write falls back to the queue
+/// (P5-160: queue integrity outranks an unconfirmed steer).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SteerAckKind {
     /// `command_lifecycle{state:"queued"}` (or a later phase) was echoed: the
     /// CLI accepted the message into its input queue.
     Queued,
-    /// The write succeeded but no lifecycle echo arrived within the bound; the
-    /// team batch is acked anyway (with a warning) so a retry cannot duplicate
-    /// the content.
-    AcceptedUnconfirmed,
 }
 
 /// BUG-046: outcome of trying to fold a team mailbox batch into the
 /// conversation's already-running turn. Only `Steered` means "no new turn".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConversationSteerOutcome {
-    Steered { active_turn_id: String, ack: SteerAckKind },
+    Steered {
+        active_turn_id: String,
+        ack: SteerAckKind,
+    },
     NoActiveTurn,
     Unsupported,
     RequiresAction,
     TurnEnded,
+    /// The steer was written but no lifecycle echo confirmed it within the
+    /// bound (or it was cancelled first). The caller MUST fall back to the
+    /// normal queue; the message must never be treated as delivered.
+    Unconfirmed,
 }
 
 // ── Construction & Dependency Injection ──────────────────────────────
@@ -3662,9 +3667,8 @@ pub(crate) const MIDTURN_STATUS_QUEUED: &str = "pending";
 pub(crate) const MIDTURN_STATUS_RECEIVED: &str = "finish";
 
 /// BUG-046: how long a team steer waits for the CLI's `queued` lifecycle echo
-/// before acknowledging the batch as `AcceptedUnconfirmed`. Kept short: the
-/// echo is immediate in the live probe (≪1s), and waiting longer would hold the
-/// team event loop while the message is already in the CLI's input queue.
+/// before falling back to the normal queue. Kept short: the echo is immediate in
+/// the live probe (≪1s), and an unconfirmed steer must not hold the team path.
 const STEER_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Outcome of a mid-turn delivery attempt (B5).
@@ -3903,9 +3907,9 @@ impl ConversationService {
     /// The team layer has already projected the message into the conversation
     /// (a deterministic bubble id), so this only dispatches the steer — no user
     /// row, no `Start`, no new turn id. It then waits for the CLI's lifecycle
-    /// echo: `queued` (or any later phase) acknowledges the team batch; silence
-    /// for [`STEER_ACK_TIMEOUT`] degrades to `AcceptedUnconfirmed` so a retry
-    /// cannot steer the same content twice.
+    /// echo: `queued` (or a later phase) acknowledges the team batch; silence
+    /// for [`STEER_ACK_TIMEOUT`] (or a cancel/closed receipt channel) returns
+    /// `Unconfirmed` so the caller restores the normal queue path.
     pub async fn try_steer_team_turn(
         &self,
         conversation_id: &str,
@@ -3971,7 +3975,7 @@ impl ConversationService {
                 "team steer dispatch failed: {error}"
             )));
         }
-        let ack = match tokio::time::timeout(timeout, receipt.recv()).await {
+        match tokio::time::timeout(timeout, receipt.recv()).await {
             Ok(Some(phase)) => {
                 info!(
                     conversation_id,
@@ -3981,21 +3985,16 @@ impl ConversationService {
                     route = "team_steer",
                     "team steer lifecycle echo received"
                 );
-                match phase {
+                if matches!(phase, MessageLifecyclePhase::Cancelled) {
                     // A cancel before consumption means the content never
-                    // reached the model. v1 still acks (with a warning): the
-                    // alternative is a duplicate re-steer, and the drop signal
-                    // is surfaced separately.
-                    MessageLifecyclePhase::Cancelled => {
-                        warn!(
-                            conversation_id,
-                            active_turn_id = %active_turn_id,
-                            msg_id = %client_msg_id,
-                            "team steer cancelled before consumption; acking as unconfirmed"
-                        );
-                        SteerAckKind::AcceptedUnconfirmed
-                    }
-                    _ => SteerAckKind::Queued,
+                    // reached the model: fall back to the queue.
+                    warn!(
+                        conversation_id,
+                        active_turn_id = %active_turn_id,
+                        msg_id = %client_msg_id,
+                        "team steer cancelled before consumption; falling back to the queue"
+                    );
+                    return Ok(ConversationSteerOutcome::Unconfirmed);
                 }
             }
             Ok(None) => {
@@ -4003,9 +4002,9 @@ impl ConversationService {
                     conversation_id,
                     active_turn_id = %active_turn_id,
                     msg_id = %client_msg_id,
-                    "team steer receipt channel closed; acking as unconfirmed"
+                    "team steer receipt channel closed; falling back to the queue"
                 );
-                SteerAckKind::AcceptedUnconfirmed
+                return Ok(ConversationSteerOutcome::Unconfirmed);
             }
             Err(_) => {
                 warn!(
@@ -4013,12 +4012,15 @@ impl ConversationService {
                     active_turn_id = %active_turn_id,
                     msg_id = %client_msg_id,
                     timeout_ms = timeout.as_millis() as u64,
-                    "team steer lifecycle echo timeout; acking as unconfirmed"
+                    "team steer lifecycle echo timeout; falling back to the queue"
                 );
-                SteerAckKind::AcceptedUnconfirmed
+                return Ok(ConversationSteerOutcome::Unconfirmed);
             }
-        };
-        Ok(ConversationSteerOutcome::Steered { active_turn_id, ack })
+        }
+        Ok(ConversationSteerOutcome::Steered {
+            active_turn_id,
+            ack: SteerAckKind::Queued,
+        })
     }
     /// Send a user message to the conversation.
     ///

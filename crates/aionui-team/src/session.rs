@@ -74,6 +74,23 @@ pub struct AgentMessageQueueResult {
     pub active_turn_id: Option<String>,
 }
 
+/// BUG-046: cancels an in-flight steer claim if the delivery future is dropped
+/// (client disconnect / task abort) before the intent is settled. A `Steering`
+/// intent must never be orphaned outside the queue.
+struct SteerAbortGuard {
+    coordinator: Arc<SlotWorkCoordinator>,
+    intent_id: String,
+    armed: bool,
+}
+
+impl Drop for SteerAbortGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.coordinator.abort_steer(&self.intent_id);
+        }
+    }
+}
+
 /// Result of a `team_read_messages` peek: the unread rows plus the batch that
 /// owned the slot's turn at read time. `batch_id` is `None` when no turn was
 /// active (for example a CLI-driven read outside a turn), in which case nothing
@@ -722,6 +739,13 @@ impl TeamSession {
             );
             return None;
         }
+        // If this future is dropped mid-handshake the intent must return to the
+        // queue instead of staying `Steering` forever.
+        let mut steer_guard = SteerAbortGuard {
+            coordinator: Arc::clone(&self.work_coordinator),
+            intent_id: commit.intent_id.clone(),
+            armed: true,
+        };
         let request = AgentTurnRequest {
             team_run_id: commit.team_run_id.clone(),
             team_id: self.team.id.clone(),
@@ -747,6 +771,7 @@ impl TeamSession {
         );
         match self.turn_port.try_steer_turn(&request).await {
             Ok(SteerTurnOutcome::Steered { active_turn_id, ack }) => {
+                steer_guard.armed = false;
                 if self.work_coordinator.complete_steered_intent(&commit.intent_id) != CommitResult::Committed {
                     // Cancelled/superseded between the steer and the finish; the
                     // other path owns the row. Do not notify (no queued intent).
@@ -799,12 +824,13 @@ impl TeamSession {
                 Some(active_turn_id)
             }
             Ok(outcome) => {
-                self.work_coordinator.abort_steer(&commit.intent_id);
+                // The guard restores the intent to its FIFO position on return.
                 let reason = match outcome {
                     SteerTurnOutcome::NoActiveTurn => "no_active_turn",
                     SteerTurnOutcome::Unsupported => "backend_unsupported",
                     SteerTurnOutcome::RequiresAction => "confirmation_pending",
                     SteerTurnOutcome::TurnEnded => "turn_ended",
+                    SteerTurnOutcome::Unconfirmed => "unconfirmed",
                     SteerTurnOutcome::Steered { .. } => "unreachable",
                 };
                 info!(
@@ -818,7 +844,7 @@ impl TeamSession {
                 None
             }
             Err(error) => {
-                self.work_coordinator.abort_steer(&commit.intent_id);
+                // The guard restores the intent to its FIFO position on return.
                 warn!(
                     team_id = %self.team.id,
                     slot_id = %to_agent.slot_id,
@@ -4330,6 +4356,163 @@ mod tests {
             port.run_calls.load(Ordering::SeqCst),
             2,
             "the requeued message must run as its own turn"
+        );
+        session.stop();
+    }
+
+    fn unconfirmed_outcome() -> crate::ports::SteerTurnOutcome {
+        crate::ports::SteerTurnOutcome::Unconfirmed
+    }
+
+    /// BUG-046 (P5-160 addendum): an UNCONFIRMED steer must return the intent to
+    /// the queue — never be treated as delivered — and the batch path then
+    /// processes it exactly once.
+    #[tokio::test]
+    async fn unconfirmed_steer_requeues_and_the_batch_runs() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let port = Arc::new(SteerTestPort::new(vec![unconfirmed_outcome()]));
+        *port.run_started_tx.lock().unwrap() = Some(started_tx);
+        *port.run_release_rx.lock().unwrap() = Some(release_rx);
+        let broadcaster = Arc::new(RecordingBroadcaster::new());
+        let (session, repo) = start_session_with_steer_port(port.clone(), broadcaster).await;
+        register_test_event_loop(&session, "worker-1");
+
+        session.send_message_to_agent("worker-1", "first", None).await.unwrap();
+        started_rx.await.expect("first turn should start");
+
+        let second = session.send_message_to_agent("worker-1", "second", None).await.unwrap();
+        assert_eq!(
+            second.enqueue_status,
+            TeamMessageEnqueueStatus::Queued,
+            "an unconfirmed steer must fall back to the queue"
+        );
+        assert!(!message_read(&repo, &second.message_id));
+        let slot = session.work_coordinator.slot_snapshot("worker-1").unwrap();
+        assert_eq!(
+            slot.queued_foreground_count + slot.queued_background_count,
+            1,
+            "the intent must be back in the queue"
+        );
+
+        release_tx.send(()).unwrap();
+        wait_until(|| message_read(&repo, &second.message_id)).await;
+        assert_eq!(
+            port.run_calls.load(Ordering::SeqCst),
+            2,
+            "the requeued message must run exactly once"
+        );
+        session.stop();
+    }
+
+    /// BUG-046 (P5-160 addendum): dropping the delivery future mid-handshake
+    /// must not orphan the intent in `Steering` — it returns to the queue and is
+    /// still delivered exactly once.
+    #[tokio::test]
+    async fn cancelled_steer_requeues_the_intent_and_delivers_once() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
+        let port = Arc::new(SteerTestPort::new(vec![steered_outcome()]));
+        *port.run_started_tx.lock().unwrap() = Some(started_tx);
+        *port.run_release_rx.lock().unwrap() = Some(release_rx);
+        *port.steer_gate.lock().unwrap() = Some(gate_rx);
+        let broadcaster = Arc::new(RecordingBroadcaster::new());
+        let (session, repo) = start_session_with_steer_port(port.clone(), broadcaster).await;
+        register_test_event_loop(&session, "worker-1");
+
+        session.send_message_to_agent("worker-1", "first", None).await.unwrap();
+        started_rx.await.expect("first turn should start");
+
+        let steer_session = session.clone();
+        let steer_task =
+            tokio::spawn(async move { steer_session.send_message_to_agent("worker-1", "second", None).await });
+        wait_until(|| port.enqueue_steer_calls.load(Ordering::SeqCst) == 1).await;
+        steer_task.abort();
+        let _ = steer_task.await;
+        drop(gate_tx);
+
+        // The guard must put the intent back into the queue.
+        wait_until(|| {
+            session
+                .work_coordinator
+                .slot_snapshot("worker-1")
+                .is_some_and(|slot| slot.queued_foreground_count + slot.queued_background_count == 1)
+        })
+        .await;
+        let second_id = repo
+            .state
+            .lock()
+            .unwrap()
+            .messages
+            .iter()
+            .find(|m| !m.read && m.content.contains("second"))
+            .map(|m| m.id.clone())
+            .expect("the aborted steer's mailbox row must stay unread");
+
+        release_tx.send(()).unwrap();
+        wait_until(|| message_read(&repo, &second_id)).await;
+        assert_eq!(
+            port.run_calls.load(Ordering::SeqCst),
+            2,
+            "the requeued message must run exactly once"
+        );
+        session.stop();
+    }
+
+    /// BUG-046 (P5-160 addendum): a batch of mixed outcomes — some steered, one
+    /// queued — must process every message exactly once, preserving the queue.
+    #[tokio::test]
+    async fn mixed_steer_and_queue_messages_are_each_processed_once() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let port = Arc::new(SteerTestPort::new(vec![
+            steered_outcome(),
+            crate::ports::SteerTurnOutcome::NoActiveTurn,
+            steered_outcome(),
+        ]));
+        *port.run_started_tx.lock().unwrap() = Some(started_tx);
+        *port.run_release_rx.lock().unwrap() = Some(release_rx);
+        let broadcaster = Arc::new(RecordingBroadcaster::new());
+        let (session, repo) = start_session_with_steer_port(port.clone(), broadcaster).await;
+        register_test_event_loop(&session, "worker-1");
+
+        session.send_message_to_agent("worker-1", "first", None).await.unwrap();
+        started_rx.await.expect("first turn should start");
+
+        let a = session
+            .send_message_to_agent("worker-1", "A-steer", None)
+            .await
+            .unwrap();
+        assert_eq!(a.enqueue_status, TeamMessageEnqueueStatus::Steered);
+        let b = session
+            .send_agent_message_from_agent("lead-1", "worker-1", "B-queue", None, None)
+            .await
+            .unwrap();
+        assert!(!b.steered, "the middle message must fall back to the queue");
+        let c = session
+            .send_message_to_agent("worker-1", "C-steer", None)
+            .await
+            .unwrap();
+        assert_eq!(c.enqueue_status, TeamMessageEnqueueStatus::Steered);
+
+        assert!(message_read(&repo, &a.message_id));
+        assert!(!message_read(&repo, &b.mailbox_message_id.clone().unwrap()));
+        assert!(message_read(&repo, &c.message_id));
+        let slot = session.work_coordinator.slot_snapshot("worker-1").unwrap();
+        assert_eq!(
+            slot.queued_foreground_count + slot.queued_background_count,
+            1,
+            "only B stays queued"
+        );
+        assert_eq!(port.enqueue_steer_calls.load(Ordering::SeqCst), 3);
+
+        release_tx.send(()).unwrap();
+        wait_until(|| message_read(&repo, &b.mailbox_message_id.clone().unwrap())).await;
+        assert_eq!(
+            port.run_calls.load(Ordering::SeqCst),
+            2,
+            "only the queued message opens a second turn (steered ones never do)"
         );
         session.stop();
     }

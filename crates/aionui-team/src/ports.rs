@@ -247,10 +247,6 @@ pub enum SteerAck {
     /// message into its input queue. The team layer marks the mailbox row read
     /// on this signal.
     Queued,
-    /// The stdin write succeeded but no lifecycle echo arrived within the
-    /// bound. The batch is still acked (with a warning) so a retry cannot
-    /// steer the same content twice.
-    AcceptedUnconfirmed,
 }
 
 /// BUG-046: the result of trying to fold a mailbox batch into the
@@ -271,6 +267,9 @@ pub enum SteerTurnOutcome {
     RequiresAction,
     /// The backend rejected the steer because the turn ended mid-race.
     TurnEnded,
+    /// The steer was written but never confirmed by a lifecycle echo (or was
+    /// cancelled first). The caller MUST restore the normal queue path.
+    Unconfirmed,
 }
 
 #[async_trait]

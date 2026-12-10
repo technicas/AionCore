@@ -175,13 +175,13 @@ impl AgentTurnExecutionPort for TeamConversationAdapters {
                 active_turn_id,
                 ack: match ack {
                     SteerAckKind::Queued => SteerAck::Queued,
-                    SteerAckKind::AcceptedUnconfirmed => SteerAck::AcceptedUnconfirmed,
                 },
             },
             ConversationSteerOutcome::NoActiveTurn => SteerTurnOutcome::NoActiveTurn,
             ConversationSteerOutcome::Unsupported => SteerTurnOutcome::Unsupported,
             ConversationSteerOutcome::RequiresAction => SteerTurnOutcome::RequiresAction,
             ConversationSteerOutcome::TurnEnded => SteerTurnOutcome::TurnEnded,
+            ConversationSteerOutcome::Unconfirmed => SteerTurnOutcome::Unconfirmed,
         })
     }
 }

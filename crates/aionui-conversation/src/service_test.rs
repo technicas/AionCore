@@ -4421,13 +4421,11 @@ async fn try_steer_team_turn_times_out_to_unconfirmed() {
         )
         .await
         .unwrap();
-    assert!(matches!(
+    assert_eq!(
         outcome,
-        ConversationSteerOutcome::Steered {
-            ack: SteerAckKind::AcceptedUnconfirmed,
-            ..
-        }
-    ));
+        ConversationSteerOutcome::Unconfirmed,
+        "an unconfirmed steer must fall back to the normal queue"
+    );
     assert_eq!(agent.delivered.lock().unwrap().len(), 1);
 }
 
