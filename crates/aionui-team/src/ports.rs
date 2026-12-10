@@ -240,9 +240,49 @@ pub enum AgentTurnExecutionError {
     Failed { reason: String },
 }
 
+/// BUG-046: how the backend acknowledged a steered message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SteerAck {
+    /// The CLI echoed `command_lifecycle{state:"queued"}` — it accepted the
+    /// message into its input queue. The team layer marks the mailbox row read
+    /// on this signal.
+    Queued,
+    /// The stdin write succeeded but no lifecycle echo arrived within the
+    /// bound. The batch is still acked (with a warning) so a retry cannot
+    /// steer the same content twice.
+    AcceptedUnconfirmed,
+}
+
+/// BUG-046: the result of trying to fold a mailbox batch into the
+/// conversation's ACTIVE turn. Only `Steered` tells the caller "do not open a
+/// turn"; every other variant falls back to `run_agent_turn`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SteerTurnOutcome {
+    Steered {
+        active_turn_id: String,
+        ack: SteerAck,
+    },
+    /// No turn is running right now (or the live task vanished).
+    NoActiveTurn,
+    /// The target backend has no mid-turn delivery (ACP / aionrs).
+    Unsupported,
+    /// A permission/question card is pending — steering would bypass the
+    /// required answer channel.
+    RequiresAction,
+    /// The backend rejected the steer because the turn ended mid-race.
+    TurnEnded,
+}
+
 #[async_trait]
 pub trait AgentTurnExecutionPort: Send + Sync {
     async fn run_agent_turn(&self, request: AgentTurnRequest) -> Result<AgentTurnOutcome, AgentTurnExecutionError>;
+
+    /// BUG-046: try to deliver the request's content into the conversation's
+    /// already-running turn instead of opening a new one. Default: unsupported
+    /// (a port must opt in explicitly).
+    async fn try_steer_turn(&self, _request: &AgentTurnRequest) -> Result<SteerTurnOutcome, AgentTurnExecutionError> {
+        Ok(SteerTurnOutcome::Unsupported)
+    }
 }
 
 #[async_trait]

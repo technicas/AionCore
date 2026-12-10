@@ -178,6 +178,18 @@ impl BackgroundStreamWatcher {
             // release by a frame, and missing it would leave claude's
             // follow-up turn unclaimed. Only Session instances emit these.
             if let AgentStreamEvent::MessageLifecycle(data) = &ev {
+                // BUG-046: resolve a waiting team steer (its ack hinges on the
+                // CLI's `queued` echo) and keep a telemetry line for
+                // started/completed. Runs before the active-turn gate below, so
+                // a steer into the live turn is observed too.
+                self.runtime_state
+                    .notify_steer_receipt(&self.conversation_id, &data.client_msg_id, data.phase);
+                info!(
+                    conversation_id = %self.conversation_id,
+                    client_msg_id = %data.client_msg_id,
+                    phase = ?data.phase,
+                    "message lifecycle echo"
+                );
                 // B5 receipt badge (Task 4): any consumption/terminal echo means
                 // the agent TOOK the message — flip its persisted status from
                 // "pending" (待接收) to "finish" (已接收) and broadcast

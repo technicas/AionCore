@@ -36,6 +36,10 @@ pub const TEAM_RUN_FAILED_EVENT: &str = "team.runFailed";
 pub const TEAM_CHILD_TURN_STARTED_EVENT: &str = "team.childTurnStarted";
 pub const TEAM_CHILD_TURN_COMPLETED_EVENT: &str = "team.childTurnCompleted";
 pub const TEAM_CHILD_TURN_CANCELLED_EVENT: &str = "team.childTurnCancelled";
+/// BUG-046: the batch was steered into a conversation turn that was already
+/// running. Emitted instead of `childTurnCompleted`; `turn_id` names the
+/// active turn it joined.
+pub const TEAM_CHILD_TURN_STEERED_EVENT: &str = "team.childTurnSteered";
 pub const TEAM_SLOT_WORK_CHANGED_EVENT: &str = "team.slotWorkChanged";
 
 pub struct TeamEventEmitter {

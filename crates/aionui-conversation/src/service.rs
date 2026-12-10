@@ -402,6 +402,29 @@ pub struct ConversationAgentTurnOutcome {
     pub runtime: ConversationRuntimeSummary,
 }
 
+/// BUG-046: how the CLI acknowledged a team steer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SteerAckKind {
+    /// `command_lifecycle{state:"queued"}` (or a later phase) was echoed: the
+    /// CLI accepted the message into its input queue.
+    Queued,
+    /// The write succeeded but no lifecycle echo arrived within the bound; the
+    /// team batch is acked anyway (with a warning) so a retry cannot duplicate
+    /// the content.
+    AcceptedUnconfirmed,
+}
+
+/// BUG-046: outcome of trying to fold a team mailbox batch into the
+/// conversation's already-running turn. Only `Steered` means "no new turn".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConversationSteerOutcome {
+    Steered { active_turn_id: String, ack: SteerAckKind },
+    NoActiveTurn,
+    Unsupported,
+    RequiresAction,
+    TurnEnded,
+}
+
 // ── Construction & Dependency Injection ──────────────────────────────
 
 impl ConversationService {
@@ -3633,9 +3656,16 @@ impl ConversationService {
 /// and the stale-runtime startup cleanup only touches `position='left'` rows —
 /// a pending USER (right) row is never swept.
 pub(crate) const MIDTURN_STATUS_QUEUED: &str = "pending";
+
 /// The terminal user-message status (已接收) — same value ordinary user
 /// messages are persisted with, so downstream consumers need no new case.
 pub(crate) const MIDTURN_STATUS_RECEIVED: &str = "finish";
+
+/// BUG-046: how long a team steer waits for the CLI's `queued` lifecycle echo
+/// before acknowledging the batch as `AcceptedUnconfirmed`. Kept short: the
+/// echo is immediate in the live probe (≪1s), and waiting longer would hold the
+/// team event loop while the message is already in the CLI's input queue.
+const STEER_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Outcome of a mid-turn delivery attempt (B5).
 enum MidturnOutcome {
@@ -3867,6 +3897,128 @@ impl ConversationService {
                 ))
             }
         }
+    }
+    /// BUG-046: fold a team mailbox batch into the conversation's RUNNING turn.
+    ///
+    /// The team layer has already projected the message into the conversation
+    /// (a deterministic bubble id), so this only dispatches the steer — no user
+    /// row, no `Start`, no new turn id. It then waits for the CLI's lifecycle
+    /// echo: `queued` (or any later phase) acknowledges the team batch; silence
+    /// for [`STEER_ACK_TIMEOUT`] degrades to `AcceptedUnconfirmed` so a retry
+    /// cannot steer the same content twice.
+    pub async fn try_steer_team_turn(
+        &self,
+        conversation_id: &str,
+        content: String,
+        files: Vec<String>,
+        client_msg_id: String,
+    ) -> Result<ConversationSteerOutcome, ConversationError> {
+        self.try_steer_team_turn_with_timeout(conversation_id, content, files, client_msg_id, STEER_ACK_TIMEOUT)
+            .await
+    }
+
+    /// Timeout-injectable core of [`Self::try_steer_team_turn`] (tests use a
+    /// short bound instead of sleeping out the production one).
+    pub(crate) async fn try_steer_team_turn_with_timeout(
+        &self,
+        conversation_id: &str,
+        content: String,
+        files: Vec<String>,
+        client_msg_id: String,
+        timeout: std::time::Duration,
+    ) -> Result<ConversationSteerOutcome, ConversationError> {
+        use aionui_ai_agent::protocol::events::MessageLifecyclePhase;
+
+        let Some(active_turn_id) = self.runtime_state.active_turn_id_for(conversation_id) else {
+            return Ok(ConversationSteerOutcome::NoActiveTurn);
+        };
+        let Some(agent) = self.task_manager.get_task(conversation_id) else {
+            return Ok(ConversationSteerOutcome::NoActiveTurn);
+        };
+        if !agent.supports_midturn_delivery() {
+            return Ok(ConversationSteerOutcome::Unsupported);
+        }
+        if !agent.get_confirmations().is_empty() {
+            info!(
+                conversation_id,
+                active_turn_id = %active_turn_id,
+                "team steer refused: a confirmation is pending"
+            );
+            return Ok(ConversationSteerOutcome::RequiresAction);
+        }
+        // Register BEFORE the write: the CLI may echo `queued` immediately.
+        let mut receipt = self
+            .runtime_state
+            .register_steer_receipt(conversation_id, &client_msg_id);
+        let data = aionui_ai_agent::types::SendMessageData {
+            content,
+            msg_id: client_msg_id.clone(),
+            turn_id: Some(active_turn_id.clone()),
+            files,
+            inject_skills: Vec::new(),
+        };
+        if let Err(error) = agent.deliver_midturn(data).await {
+            if steer_rejection_is_turn_ended(&error) {
+                info!(
+                    conversation_id,
+                    active_turn_id = %active_turn_id,
+                    msg_id = %client_msg_id,
+                    "team steer rejected (turn ended); falling back to a new turn"
+                );
+                return Ok(ConversationSteerOutcome::TurnEnded);
+            }
+            return Err(ConversationError::internal(format!(
+                "team steer dispatch failed: {error}"
+            )));
+        }
+        let ack = match tokio::time::timeout(timeout, receipt.recv()).await {
+            Ok(Some(phase)) => {
+                info!(
+                    conversation_id,
+                    active_turn_id = %active_turn_id,
+                    msg_id = %client_msg_id,
+                    phase = ?phase,
+                    route = "team_steer",
+                    "team steer lifecycle echo received"
+                );
+                match phase {
+                    // A cancel before consumption means the content never
+                    // reached the model. v1 still acks (with a warning): the
+                    // alternative is a duplicate re-steer, and the drop signal
+                    // is surfaced separately.
+                    MessageLifecyclePhase::Cancelled => {
+                        warn!(
+                            conversation_id,
+                            active_turn_id = %active_turn_id,
+                            msg_id = %client_msg_id,
+                            "team steer cancelled before consumption; acking as unconfirmed"
+                        );
+                        SteerAckKind::AcceptedUnconfirmed
+                    }
+                    _ => SteerAckKind::Queued,
+                }
+            }
+            Ok(None) => {
+                warn!(
+                    conversation_id,
+                    active_turn_id = %active_turn_id,
+                    msg_id = %client_msg_id,
+                    "team steer receipt channel closed; acking as unconfirmed"
+                );
+                SteerAckKind::AcceptedUnconfirmed
+            }
+            Err(_) => {
+                warn!(
+                    conversation_id,
+                    active_turn_id = %active_turn_id,
+                    msg_id = %client_msg_id,
+                    timeout_ms = timeout.as_millis() as u64,
+                    "team steer lifecycle echo timeout; acking as unconfirmed"
+                );
+                SteerAckKind::AcceptedUnconfirmed
+            }
+        };
+        Ok(ConversationSteerOutcome::Steered { active_turn_id, ack })
     }
     /// Send a user message to the conversation.
     ///

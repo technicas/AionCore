@@ -3875,6 +3875,88 @@ mod tests {
         session.stop();
     }
 
+    /// BUG-046: a steer-capable batch must be folded into the running turn —
+    /// mailbox acked, `childTurnSteered` emitted, no `childTurnCompleted`, and
+    /// the slot returns Idle without ever opening a turn.
+    #[tokio::test]
+    async fn steered_batch_is_acked_and_emits_steered_child_turn() {
+        struct SteeringTurnPort;
+        #[async_trait::async_trait]
+        impl crate::ports::AgentTurnExecutionPort for SteeringTurnPort {
+            async fn run_agent_turn(
+                &self,
+                _request: crate::ports::AgentTurnRequest,
+            ) -> Result<crate::ports::AgentTurnOutcome, crate::ports::AgentTurnExecutionError> {
+                panic!("a steered batch must not open a turn");
+            }
+            async fn try_steer_turn(
+                &self,
+                _request: &crate::ports::AgentTurnRequest,
+            ) -> Result<crate::ports::SteerTurnOutcome, crate::ports::AgentTurnExecutionError> {
+                Ok(crate::ports::SteerTurnOutcome::Steered {
+                    active_turn_id: "turn-active".into(),
+                    ack: crate::ports::SteerAck::Queued,
+                })
+            }
+        }
+
+        let repo = Arc::new(MockTeamRepo::new());
+        let repo_dyn: Arc<dyn ITeamRepository> = repo.clone();
+        let broadcaster = Arc::new(RecordingBroadcaster::new());
+        let broadcaster_dyn: Arc<dyn EventBroadcaster> = broadcaster.clone();
+        let session = TeamSession::start(
+            make_team(),
+            repo_dyn,
+            broadcaster_dyn,
+            backend_path(),
+            empty_task_manager(),
+            Arc::new(SteeringTurnPort),
+            noop_cancellation_port(),
+            noop_projection_store(),
+            "user-test".into(),
+            Weak::<TeamSessionService>::new(),
+        )
+        .await
+        .unwrap();
+        let session = Arc::new(session);
+        register_test_event_loop(&session, "worker-1");
+
+        let ack = session
+            .send_message_to_agent("worker-1", "steer me", None)
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut read = false;
+        while tokio::time::Instant::now() < deadline {
+            read = repo
+                .state
+                .lock()
+                .unwrap()
+                .messages
+                .iter()
+                .any(|m| m.id == ack.message_id && m.read);
+            if read {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(read, "the steered batch must mark its mailbox message read");
+
+        let names = broadcaster.names();
+        assert!(
+            names.contains(&"team.childTurnSteered".to_owned()),
+            "expected childTurnSteered, got {names:?}"
+        );
+        assert!(
+            !names.contains(&"team.childTurnCompleted".to_owned()),
+            "a steered batch must not report a completed turn, got {names:?}"
+        );
+        let slot = session.work_coordinator.slot_snapshot("worker-1").unwrap();
+        assert_eq!(slot.state, SlotPhase::Idle);
+        assert!(slot.active_batch.is_none());
+        session.stop();
+    }
+
     #[tokio::test]
     async fn shutdown_turn_is_reported_running_inside_a_system_run() {
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();

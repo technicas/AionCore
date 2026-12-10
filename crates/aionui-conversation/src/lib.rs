@@ -42,7 +42,8 @@ pub use runtime_routes::{ConversationRuntimeRouterState, conversation_runtime_ro
 pub use service::is_temp_session_workspace;
 pub use service::{
     ConversationAgentTurnOutcome, ConversationAgentTurnRequest, ConversationAgentTurnStarted,
-    ConversationAgentTurnStartedCallback, ConversationAgentTurnStatus, ConversationService,
+    ConversationAgentTurnStartedCallback, ConversationAgentTurnStatus, ConversationService, ConversationSteerOutcome,
+    SteerAckKind,
 };
 pub use state::ConversationRouterState;
 pub use turn_delivery::{ExternalTurnDeliveryPort, SendOrigin, TurnOutputDelivery, TurnOutputSegment};

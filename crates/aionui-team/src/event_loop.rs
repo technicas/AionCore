@@ -9,11 +9,14 @@ use tracing::{debug, info, warn};
 
 use aionui_api_types::{TeamChildTurnPayload, TeamRunStatus};
 
-use crate::events::{TEAM_CHILD_TURN_CANCELLED_EVENT, TEAM_CHILD_TURN_COMPLETED_EVENT, TEAM_CHILD_TURN_STARTED_EVENT};
+use crate::events::{
+    TEAM_CHILD_TURN_CANCELLED_EVENT, TEAM_CHILD_TURN_COMPLETED_EVENT, TEAM_CHILD_TURN_STARTED_EVENT,
+    TEAM_CHILD_TURN_STEERED_EVENT,
+};
 use crate::mailbox::Mailbox;
 use crate::ports::{
     AgentTurnExecutionError, AgentTurnExecutionPort, AgentTurnRequest, AgentTurnSource, AgentTurnStarted,
-    AgentTurnStartedCallback,
+    AgentTurnStartedCallback, SteerTurnOutcome,
 };
 use crate::scheduler::TeammateManager;
 use crate::session::{PrepareBatchResult, TeamSession, WakeInput};
@@ -306,6 +309,81 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
         },
         on_started: Some(on_started),
     };
+
+    // BUG-046: if the target conversation already has a running turn, fold this
+    // batch into it instead of opening a new one. Only `Steered` short-circuits;
+    // every other outcome (no active turn / unsupported backend / pending card /
+    // turn-ended race) falls through to the normal turn path below.
+    match ctx.turn_port.try_steer_turn(&request).await {
+        Ok(SteerTurnOutcome::Steered { active_turn_id, ack }) => {
+            let completion = ctx.session.work_coordinator().complete_batch_with_ack(&batch);
+            let committed = completion.commit_result == CommitResult::Committed;
+            if committed {
+                mark_message_ids_read(ctx, &batch, &completion.ack_message_ids).await;
+            } else {
+                // An interrupt replaced this batch while the steer was in
+                // flight: the messages were already cancelled/acked by the
+                // interrupt path, so a steered child-turn event would lie.
+                warn!(
+                    team_id = %ctx.team_id,
+                    slot_id = %ctx.slot_id,
+                    batch_id = %batch.batch_id,
+                    active_turn_id = %active_turn_id,
+                    "steered batch lost ownership before ack; skipping child-turn event"
+                );
+            }
+            if committed {
+                let emitter = ctx.session.team_event_emitter();
+                for team_run_id in &batch.team_run_ids {
+                    emitter.broadcast_child_turn(
+                        TEAM_CHILD_TURN_STEERED_EVENT,
+                        TeamChildTurnPayload {
+                            team_id: ctx.team_id.clone(),
+                            team_run_id: team_run_id.clone(),
+                            slot_id: ctx.slot_id.clone(),
+                            role: target_role_for(input.agent_role),
+                            conversation_id: request.conversation_id.clone(),
+                            turn_id: active_turn_id.clone(),
+                            status: TeamRunStatus::Steered,
+                            message_ids: batch.mailbox_message_ids.clone(),
+                            task_ids: batch.task_ids.clone(),
+                            reason: None,
+                            replacement_message_id: None,
+                        },
+                    );
+                }
+            }
+            let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Idle).await;
+            info!(
+                team_id = %ctx.team_id,
+                slot_id = %ctx.slot_id,
+                batch_id = %batch.batch_id,
+                active_turn_id = %active_turn_id,
+                ack = ?ack,
+                message_count = batch.mailbox_message_ids.len(),
+                "team mailbox batch steered into the active turn"
+            );
+            finalize_scheduler_turn(ctx).await;
+            return ExecuteResult::ContinueDraining;
+        }
+        Ok(_) => {
+            debug!(
+                team_id = %ctx.team_id,
+                slot_id = %ctx.slot_id,
+                batch_id = %batch.batch_id,
+                "team batch has no steerable active turn; opening a normal turn"
+            );
+        }
+        Err(error) => {
+            warn!(
+                team_id = %ctx.team_id,
+                slot_id = %ctx.slot_id,
+                batch_id = %batch.batch_id,
+                error = %error,
+                "team steer attempt failed; falling back to a normal turn"
+            );
+        }
+    }
 
     let outcome = match ctx.turn_port.run_agent_turn(request).await {
         Ok(outcome) => outcome,

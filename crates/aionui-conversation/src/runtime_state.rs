@@ -3,6 +3,7 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
+use aionui_ai_agent::protocol::events::MessageLifecyclePhase;
 use aionui_api_types::{ConversationRuntimeStateKind, ConversationRuntimeSummary};
 use aionui_common::ConversationStatus;
 use tokio::sync::Notify;
@@ -34,6 +35,11 @@ struct ConversationRuntimeState {
     /// One entry per pair, overwritten as turns advance, so it cannot grow with
     /// time. See [`ConversationRuntimeStateService::should_log_once_for_turn`].
     logged_once_per_turn: HashMap<(OncePerTurn, String), String>,
+    /// BUG-046: waiters for the CLI lifecycle echo of a steered message,
+    /// keyed by (conversation_id, client_msg_id). A retried steer replaces its
+    /// previous (timed-out) waiter; the receiver is dropped by the steer caller
+    /// once it resolves or times out.
+    steer_receipts: HashMap<(String, String), tokio::sync::mpsc::UnboundedSender<MessageLifecyclePhase>>,
     shutting_down: bool,
 }
 
@@ -195,6 +201,37 @@ impl ConversationRuntimeStateService {
             .lock()
             .ok()
             .and_then(|state| state.active_turns.get(conversation_id).cloned())
+    }
+
+    /// BUG-046: register a waiter for the CLI `command_lifecycle` echo of a
+    /// steered client message id. The receiver yields every reported phase; the
+    /// steer caller resolves on the first (`queued` acks the team batch).
+    pub fn register_steer_receipt(
+        &self,
+        conversation_id: &str,
+        client_msg_id: &str,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<MessageLifecyclePhase> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        if let Ok(mut state) = self.state.lock() {
+            // A retried steer supersedes the previous (timed-out) waiter; its
+            // receiver has already been dropped by the caller.
+            state
+                .steer_receipts
+                .insert((conversation_id.to_owned(), client_msg_id.to_owned()), tx);
+        }
+        rx
+    }
+
+    /// Deliver one lifecycle phase to the steer waiting on that correlation id,
+    /// if any. A closed receiver removes the entry so the map cannot accumulate.
+    pub fn notify_steer_receipt(&self, conversation_id: &str, client_msg_id: &str, phase: MessageLifecyclePhase) {
+        let Ok(mut state) = self.state.lock() else { return };
+        let key = (conversation_id.to_owned(), client_msg_id.to_owned());
+        if let Some(tx) = state.steer_receipts.get(&key)
+            && tx.send(phase).is_err()
+        {
+            state.steer_receipts.remove(&key);
+        }
     }
 
     /// Who started the conversation's active turn (BUG-040). `None` when no
@@ -447,6 +484,9 @@ impl ConversationRuntimeStateService {
                 state
                     .logged_once_per_turn
                     .retain(|(_, conversation), _| conversation != conversation_id);
+                state
+                    .steer_receipts
+                    .retain(|(conversation, _), _| conversation != conversation_id);
                 if had_active_turn || had_deleting || had_cancelling || had_restarting {
                     info!(
                         conversation_id,
@@ -1076,5 +1116,39 @@ mod tests {
             !state.should_log_once_for_turn(OncePerTurn::ClaimRejected, "conv-2", "turn-1"),
             "conv-2 still remembers"
         );
+    }
+
+    /// BUG-046: lifecycle phases reach the steer waiting on that correlation id;
+    /// other ids are untouched, and a dropped receiver prunes the entry so the
+    /// map cannot accumulate timed-out steers.
+    #[test]
+    fn steer_receipt_registry_routes_phases_and_prunes_closed_waiters() {
+        let state = ConversationRuntimeStateService::default();
+        let mut rx = state.register_steer_receipt("c1", "m1");
+
+        state.notify_steer_receipt("c1", "m1", MessageLifecyclePhase::Queued);
+        assert_eq!(rx.try_recv().unwrap(), MessageLifecyclePhase::Queued);
+
+        state.notify_steer_receipt("c1", "other", MessageLifecyclePhase::Started);
+        assert!(
+            rx.try_recv().is_err(),
+            "a different correlation id must not resolve this waiter"
+        );
+
+        drop(rx);
+        state.notify_steer_receipt("c1", "m1", MessageLifecyclePhase::Completed);
+        assert!(
+            !state
+                .state
+                .lock()
+                .unwrap()
+                .steer_receipts
+                .contains_key(&("c1".into(), "m1".into())),
+            "a closed receiver is pruned"
+        );
+
+        let mut rx2 = state.register_steer_receipt("c1", "m1");
+        state.notify_steer_receipt("c1", "m1", MessageLifecyclePhase::Completed);
+        assert_eq!(rx2.try_recv().unwrap(), MessageLifecyclePhase::Completed);
     }
 }

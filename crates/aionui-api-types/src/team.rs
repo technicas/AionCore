@@ -341,6 +341,11 @@ pub enum TeamRunStatus {
     Completed,
     Cancelled,
     Failed,
+    /// BUG-046: a mailbox batch was folded into an ALREADY-RUNNING turn
+    /// (`team.childTurnSteered`). Not a terminal run status — the steered turn
+    /// keeps running under its own owner; this only tells the UI the message
+    /// was inserted instead of queued.
+    Steered,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

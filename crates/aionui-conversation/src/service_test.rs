@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use aionui_ai_agent::agent_task::{AgentInstance, IAgentTask, IMockAgent};
 use aionui_ai_agent::protocol::events::tool_call::{ToolCallEventData, ToolCallStatus};
-use aionui_ai_agent::protocol::events::{AgentStreamEvent, ErrorEventData, FinishEventData, TextEventData};
+use aionui_ai_agent::protocol::events::{
+    AgentStreamEvent, ErrorEventData, FinishEventData, MessageLifecyclePhase, TextEventData,
+};
 use aionui_ai_agent::types::{
     AIONUI_BASE_URL_ENV, AIONUI_HELPER_BIN_ENV, AIONUI_RUNTIME_TOKEN_ENV, BuildTaskOptions,
     CONVERSATION_RUNTIME_CONTEXT_VERSION, SendMessageData,
@@ -52,7 +54,10 @@ use tokio::sync::{Notify, broadcast};
 
 use crate::service::ConversationService;
 use crate::skill_resolver::{FixedSkillResolver, ResolvedAgentSkill, SkillResolver};
-use crate::{ConversationAgentTurnRequest, ConversationAgentTurnStatus, ConversationError, SendOrigin};
+use crate::{
+    ConversationAgentTurnRequest, ConversationAgentTurnStatus, ConversationError, ConversationSteerOutcome, SendOrigin,
+    SteerAckKind,
+};
 
 #[path = "service_test/acp_error_recovery_test.rs"]
 mod acp_error_recovery_test;
@@ -4056,6 +4061,8 @@ struct MidturnMockAgent {
     /// Pending permission confirmations (spec §4.6 gate): while non-empty the
     /// mid-turn routing branch must fall through to the 409 claim path.
     confirmations: Mutex<Vec<Confirmation>>,
+    /// BUG-046: false models an ACP-like backend with no steer support.
+    supports_midturn: bool,
 }
 
 impl MidturnMockAgent {
@@ -4068,6 +4075,15 @@ impl MidturnMockAgent {
             scripted_error: Mutex::new(None),
             held_claim: Mutex::new(None),
             confirmations: Mutex::new(Vec::new()),
+            supports_midturn: true,
+        }
+    }
+
+    /// BUG-046: a backend that cannot steer (ACP / aionrs).
+    fn unsupported(conversation_id: &str) -> Self {
+        Self {
+            supports_midturn: false,
+            ..Self::new(conversation_id)
         }
     }
 }
@@ -4093,7 +4109,7 @@ impl IAgentTask for MidturnMockAgent {
         self.event_tx.subscribe()
     }
     fn supports_midturn_delivery(&self) -> bool {
-        true
+        self.supports_midturn
     }
     async fn send_message(&self, _data: SendMessageData) -> Result<(), AgentSendError> {
         // Emit finish so a fallback-opened normal turn's relay completes.
@@ -4305,6 +4321,223 @@ fn steer_rejection_classifier_matches_only_the_turn_ended_text() {
     assert!(!crate::service::steer_rejection_is_turn_ended(&other));
     let unrelated = AgentSendError::from_agent_error(AgentError::bad_gateway("boom"));
     assert!(!crate::service::steer_rejection_is_turn_ended(&unrelated));
+}
+
+/// BUG-046: this path reads `self.task_manager` (unlike `send_message`, which
+/// takes one as a parameter), so the test must control the service's own.
+fn make_service_with_owned_task_manager() -> (
+    ConversationService,
+    Arc<MockBroadcaster>,
+    Arc<MockRepo>,
+    Arc<MockTaskManager>,
+) {
+    let repo = Arc::new(MockRepo::new());
+    let broadcaster = Arc::new(MockBroadcaster::new());
+    let agent_metadata_repo: Arc<dyn IAgentMetadataRepository> = Arc::new(StubAgentMetadataRepo);
+    let task_mgr = Arc::new(MockTaskManager::new());
+    let svc = ConversationService::new(
+        std::env::temp_dir(),
+        broadcaster.clone(),
+        Arc::new(FixedSkillResolver { names: vec![] }),
+        task_mgr.clone(),
+        repo.clone(),
+        agent_metadata_repo,
+        Arc::new(StubAcpSessionRepo::default()),
+    );
+    (svc, broadcaster, repo, task_mgr)
+}
+
+/// BUG-046: a team batch folds into the RUNNING turn, and the CLI's `queued`
+/// echo is the ack signal the team layer waits for.
+#[tokio::test]
+async fn try_steer_team_turn_acks_queued_on_lifecycle_echo() {
+    let (svc, _broadcaster, repo, task_mgr) = make_service_with_owned_task_manager();
+    let conv = svc.create("user_1", make_create_req()).await.unwrap();
+    let _claim = svc
+        .runtime_state()
+        .try_claim_turn(&conv.id, "turn_active")
+        .expect("claim the active turn");
+    let agent = Arc::new(MidturnMockAgent::new(&conv.id));
+    task_mgr.insert_agent(&conv.id, AgentInstance::Mock(agent.clone()));
+
+    let state = svc.runtime_state();
+    let conv_id = conv.id.clone();
+    let client_msg_id = "team-steer-echo".to_owned();
+    let echo_id = client_msg_id.clone();
+    let echo = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        state.notify_steer_receipt(&conv_id, &echo_id, MessageLifecyclePhase::Queued);
+    });
+
+    let outcome = svc
+        .try_steer_team_turn_with_timeout(&conv.id, "hello".into(), vec![], client_msg_id, Duration::from_secs(2))
+        .await
+        .unwrap();
+    echo.await.unwrap();
+
+    match outcome {
+        ConversationSteerOutcome::Steered { active_turn_id, ack } => {
+            assert_eq!(active_turn_id, "turn_active");
+            assert_eq!(ack, SteerAckKind::Queued);
+        }
+        other => panic!("expected Steered, got {other:?}"),
+    }
+    let delivered = agent.delivered.lock().unwrap().clone();
+    assert_eq!(delivered.len(), 1, "steered exactly once");
+    assert_eq!(delivered[0].msg_id, "team-steer-echo");
+    assert_eq!(delivered[0].turn_id.as_deref(), Some("turn_active"));
+    assert_eq!(delivered[0].content, "hello");
+    assert!(
+        repo.messages.lock().unwrap().is_empty(),
+        "the team steer must not persist a conversation row (the team layer projected it)"
+    );
+    // No claim was stolen: the steer rides the existing turn.
+    assert_eq!(
+        svc.runtime_state().active_turn_id_for(&conv.id).as_deref(),
+        Some("turn_active")
+    );
+}
+
+/// BUG-046: no lifecycle echo within the bound → ack anyway (with a warning),
+/// so a retry cannot steer the same content twice.
+#[tokio::test]
+async fn try_steer_team_turn_times_out_to_unconfirmed() {
+    let (svc, _broadcaster, _repo, task_mgr) = make_service_with_owned_task_manager();
+    let conv = svc.create("user_1", make_create_req()).await.unwrap();
+    let _claim = svc
+        .runtime_state()
+        .try_claim_turn(&conv.id, "turn_active")
+        .expect("claim the active turn");
+    let agent = Arc::new(MidturnMockAgent::new(&conv.id));
+    task_mgr.insert_agent(&conv.id, AgentInstance::Mock(agent.clone()));
+
+    let outcome = svc
+        .try_steer_team_turn_with_timeout(
+            &conv.id,
+            "hello".into(),
+            vec![],
+            "team-steer-timeout".into(),
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        ConversationSteerOutcome::Steered {
+            ack: SteerAckKind::AcceptedUnconfirmed,
+            ..
+        }
+    ));
+    assert_eq!(agent.delivered.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn try_steer_team_turn_without_active_turn_is_not_steered() {
+    let (svc, _broadcaster, _repo, task_mgr) = make_service_with_owned_task_manager();
+    let conv = svc.create("user_1", make_create_req()).await.unwrap();
+    let agent = Arc::new(MidturnMockAgent::new(&conv.id));
+    task_mgr.insert_agent(&conv.id, AgentInstance::Mock(agent.clone()));
+
+    let outcome = svc
+        .try_steer_team_turn_with_timeout(
+            &conv.id,
+            "hello".into(),
+            vec![],
+            "team-steer-no-turn".into(),
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome, ConversationSteerOutcome::NoActiveTurn);
+    assert!(agent.delivered.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn try_steer_team_turn_unsupported_backend_is_not_steered() {
+    let (svc, _broadcaster, _repo, task_mgr) = make_service_with_owned_task_manager();
+    let conv = svc.create("user_1", make_create_req()).await.unwrap();
+    let _claim = svc
+        .runtime_state()
+        .try_claim_turn(&conv.id, "turn_active")
+        .expect("claim the active turn");
+    let agent = Arc::new(MidturnMockAgent::unsupported(&conv.id));
+    task_mgr.insert_agent(&conv.id, AgentInstance::Mock(agent.clone()));
+
+    let outcome = svc
+        .try_steer_team_turn_with_timeout(
+            &conv.id,
+            "hello".into(),
+            vec![],
+            "team-steer-unsupported".into(),
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome, ConversationSteerOutcome::Unsupported);
+    assert!(agent.delivered.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn try_steer_team_turn_with_pending_confirmation_requires_action() {
+    let (svc, _broadcaster, _repo, task_mgr) = make_service_with_owned_task_manager();
+    let conv = svc.create("user_1", make_create_req()).await.unwrap();
+    let _claim = svc
+        .runtime_state()
+        .try_claim_turn(&conv.id, "turn_active")
+        .expect("claim the active turn");
+    let agent = Arc::new(MidturnMockAgent::new(&conv.id));
+    *agent.confirmations.lock().unwrap() = vec![Confirmation {
+        id: "c1".into(),
+        call_id: "call-1".into(),
+        title: Some("Allow file edit".into()),
+        action: Some("edit_file".into()),
+        description: "Edit main.rs".into(),
+        command_type: Some("bash".into()),
+        questions: None,
+        options: vec![],
+    }];
+    task_mgr.insert_agent(&conv.id, AgentInstance::Mock(agent.clone()));
+
+    let outcome = svc
+        .try_steer_team_turn_with_timeout(
+            &conv.id,
+            "hello".into(),
+            vec![],
+            "team-steer-confirm".into(),
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome, ConversationSteerOutcome::RequiresAction);
+    assert!(agent.delivered.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn try_steer_team_turn_turn_ended_error_is_reported() {
+    let (svc, _broadcaster, _repo, task_mgr) = make_service_with_owned_task_manager();
+    let conv = svc.create("user_1", make_create_req()).await.unwrap();
+    let _claim = svc
+        .runtime_state()
+        .try_claim_turn(&conv.id, "turn_active")
+        .expect("claim the active turn");
+    let agent = Arc::new(MidturnMockAgent::new(&conv.id));
+    *agent.scripted_error.lock().unwrap() = Some(AgentSendError::from_agent_error(AgentError::bad_gateway(
+        "backend transport error: no active turn to steer",
+    )));
+    task_mgr.insert_agent(&conv.id, AgentInstance::Mock(agent.clone()));
+
+    let outcome = svc
+        .try_steer_team_turn_with_timeout(
+            &conv.id,
+            "hello".into(),
+            vec![],
+            "team-steer-ended".into(),
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome, ConversationSteerOutcome::TurnEnded);
+    assert!(agent.delivered.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

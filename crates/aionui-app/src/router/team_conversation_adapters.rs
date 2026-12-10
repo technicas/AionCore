@@ -3,19 +3,19 @@ use std::sync::Arc;
 use aionui_ai_agent::IWorkerTaskManager;
 use aionui_api_types::{
     AssistantConversationRequest, CreateConversationRequest, GetConfigOptionsResponse, McpRuntimeSnapshot,
-    SetConfigOptionRequest, SetConfigOptionResponse, TeamMcpSelection,
+    SetConfigOptionRequest, SetConfigOptionResponse, TeamMcpSelection, TeamRunTargetRole,
 };
 use aionui_common::AgentType;
 use aionui_conversation::{
     ConversationAgentTurnRequest, ConversationAgentTurnStarted, ConversationAgentTurnStatus, ConversationError,
-    ConversationService, SendOrigin,
+    ConversationService, ConversationSteerOutcome, SendOrigin, SteerAckKind,
 };
 use aionui_db::models::{AgentMetadataRow, MessageRow};
 use aionui_db::{IAgentMetadataRepository, IConversationRepository};
 use aionui_team::{
     AgentTurnCancellationPort, AgentTurnExecutionError, AgentTurnExecutionPort, AgentTurnOutcome, AgentTurnRequest,
     AgentTurnSource, AgentTurnStarted, AgentTurnStatus, NativeSlashCommandPort, SlashCatalogSource,
-    SlashCommandRecognition, TeamConversationBindingLookup, TeamConversationCreateRequest,
+    SlashCommandRecognition, SteerAck, SteerTurnOutcome, TeamConversationBindingLookup, TeamConversationCreateRequest,
     TeamConversationCreateResult, TeamConversationLookupPort, TeamConversationModelFacts,
     TeamConversationProvisioningPort, TeamError, TeamMcpSnapshotResolution, TeamProjectionMessageStore,
 };
@@ -149,6 +149,63 @@ impl AgentTurnExecutionPort for TeamConversationAdapters {
             },
             runtime: Some(outcome.runtime),
         })
+    }
+
+    /// BUG-046: fold a mailbox batch into the teammate conversation's running
+    /// turn. v1 is teammate-only — the Lead's own conversation keeps the queued
+    /// delivery because its turns interleave user work.
+    async fn try_steer_turn(&self, request: &AgentTurnRequest) -> Result<SteerTurnOutcome, AgentTurnExecutionError> {
+        if request.role != TeamRunTargetRole::Teammate {
+            return Ok(SteerTurnOutcome::Unsupported);
+        }
+        let AgentTurnSource::Mailbox { unread_message_ids, .. } = &request.source;
+        let client_msg_id = steer_client_msg_id(&request.conversation_id, unread_message_ids);
+        let outcome = self
+            .conversation_service
+            .try_steer_team_turn(
+                &request.conversation_id,
+                request.content.clone(),
+                request.files.clone(),
+                client_msg_id,
+            )
+            .await
+            .map_err(map_conversation_turn_error)?;
+        Ok(match outcome {
+            ConversationSteerOutcome::Steered { active_turn_id, ack } => SteerTurnOutcome::Steered {
+                active_turn_id,
+                ack: match ack {
+                    SteerAckKind::Queued => SteerAck::Queued,
+                    SteerAckKind::AcceptedUnconfirmed => SteerAck::AcceptedUnconfirmed,
+                },
+            },
+            ConversationSteerOutcome::NoActiveTurn => SteerTurnOutcome::NoActiveTurn,
+            ConversationSteerOutcome::Unsupported => SteerTurnOutcome::Unsupported,
+            ConversationSteerOutcome::RequiresAction => SteerTurnOutcome::RequiresAction,
+            ConversationSteerOutcome::TurnEnded => SteerTurnOutcome::TurnEnded,
+        })
+    }
+}
+
+/// BUG-046: deterministic correlation id for a steered mailbox batch.
+///
+/// Same conversation + same mailbox ids always produce the same id, so a retried
+/// attempt, the CLI's `command_lifecycle` echo and the receipt waiter all agree.
+/// FNV-1a is used deliberately: `std`'s `DefaultHasher` makes no cross-release
+/// stability promise.
+fn steer_client_msg_id(conversation_id: &str, mailbox_message_ids: &[String]) -> String {
+    let mut ids: Vec<&str> = mailbox_message_ids.iter().map(String::as_str).collect();
+    ids.sort_unstable();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv1a_feed(&mut hash, conversation_id.as_bytes());
+    fnv1a_feed(&mut hash, &[0]);
+    fnv1a_feed(&mut hash, ids.join("\n").as_bytes());
+    format!("team-steer-{hash:016x}")
+}
+
+fn fnv1a_feed(hash: &mut u64, bytes: &[u8]) {
+    for byte in bytes {
+        *hash ^= u64::from(*byte);
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
 }
 
@@ -874,5 +931,19 @@ mod tests {
                 conversation_id: ref id
             } if id == "conv-1"
         ));
+    }
+
+    /// BUG-046: the steer correlation id must be stable across retries and
+    /// independent of mailbox-id order, or a retried batch would look like a
+    /// different message to the CLI echo and the receipt waiter.
+    #[test]
+    fn steer_client_msg_id_is_stable_and_order_independent() {
+        let a = steer_client_msg_id("conv-1", &["m1".to_owned(), "m2".to_owned()]);
+        let b = steer_client_msg_id("conv-1", &["m2".to_owned(), "m1".to_owned()]);
+        let c = steer_client_msg_id("conv-2", &["m1".to_owned(), "m2".to_owned()]);
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert!(a.starts_with("team-steer-"), "got {a}");
+        assert_eq!(a.len(), "team-steer-".len() + 16);
     }
 }
