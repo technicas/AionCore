@@ -173,8 +173,10 @@ pub struct StreamRelay {
     complete_turn: bool,
     defer_clean_terminal_errors: bool,
     superseding_tips: SupersedingTipTotals,
-    /// BUG-040: who started this turn. Only [`SendOrigin::External`] turns hand
-    /// their final answer to the channel delivery outlet.
+    /// Who started this turn. Every origin except [`SendOrigin::ChannelInbound`]
+    /// hands its final answer to the channel delivery outlet (BUG-047); an
+    /// inbound channel turn is streamed by its own relay and must not be
+    /// delivered twice.
     send_origin: crate::turn_delivery::SendOrigin,
     /// BUG-040: channel-side delivery outlet (absent when no channel module is
     /// wired).
@@ -256,7 +258,7 @@ impl StreamRelay {
         self
     }
 
-    /// BUG-040: mark who started this turn. Only `External` turns reach the
+    /// Mark who started this turn. All origins except `ChannelInbound` reach the
     /// delivery outlet; inbound channel turns keep their own relay.
     pub fn with_send_origin(mut self, origin: crate::turn_delivery::SendOrigin) -> Self {
         self.send_origin = origin;
@@ -939,12 +941,13 @@ impl StreamRelay {
             self.send_system_responses(&processed.system_responses);
             outcome.system_responses = processed.system_responses;
 
-            // BUG-040: an externally triggered turn (cross-session report,
-            // team-originated delivery) has no channel relay watching it. Hand
-            // its final answer to the channel outlet so the IM side sees it.
-            // Inbound channel turns keep their own relay; UI turns belong to
-            // the app — neither reaches this branch.
-            if self.send_origin == crate::turn_delivery::SendOrigin::External
+            // BUG-040/BUG-047: a turn that no channel relay is watching (REST /
+            // desktop UI, cross-session report, team-originated delivery, or a
+            // CLI-initiated orphan turn) has its final answer handed to the
+            // channel outlet so a channel-bound conversation reaches the IM
+            // side. Inbound channel turns keep their own relay; the outlet
+            // refuses them, so excluding them here is the first of two guards.
+            if self.send_origin != crate::turn_delivery::SendOrigin::ChannelInbound
                 && matches!(outcome.terminal, RelayTerminal::Finish)
                 && !final_text.is_empty()
                 && let Some(port) = self.turn_delivery.as_ref()
@@ -3470,19 +3473,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn inbound_and_rest_turns_never_reach_the_channel_port() {
+    async fn every_non_inbound_origin_reaches_the_channel_port() {
+        // BUG-047: a channel-bound conversation must deliver answers no matter
+        // who started the turn — REST/desktop, cross-session, or a team
+        // mailbox wake-up. Only an inbound channel turn (which has its own
+        // relay) stays out.
         for origin in [
-            crate::turn_delivery::SendOrigin::ChannelInbound,
             crate::turn_delivery::SendOrigin::Rest,
-            // BUG-044: a mailbox wake-up is a UI-facing turn, not a channel
-            // delivery — it must keep the BUG-040 outlet untouched.
+            crate::turn_delivery::SendOrigin::External,
             crate::turn_delivery::SendOrigin::TeamMailbox,
         ] {
             let port = run_relay_with_origin(origin).await;
-            assert!(
-                port.deliveries.lock().unwrap().is_empty(),
-                "{origin:?} turns are delivered by their own path, not the outlet"
-            );
+            let deliveries = port.deliveries.lock().unwrap();
+            assert_eq!(deliveries.len(), 1, "{origin:?} turn → exactly one delivery");
+            assert_eq!(deliveries[0].origin, origin);
         }
+    }
+
+    #[tokio::test]
+    async fn inbound_channel_turn_never_reaches_the_channel_port() {
+        let port = run_relay_with_origin(crate::turn_delivery::SendOrigin::ChannelInbound).await;
+        assert!(
+            port.deliveries.lock().unwrap().is_empty(),
+            "an inbound channel turn is streamed by its own relay, never the outlet"
+        );
     }
 }

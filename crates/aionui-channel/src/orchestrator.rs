@@ -225,16 +225,16 @@ async fn handle_dispatched(
         warn!(error = %e, "failed to bind conversation to session");
     }
 
-    // BUG-040: a mid-turn interjection into an EXTERNAL turn must not spawn a
-    // relay — the turn-completion outlet delivers that turn's answer, so a
-    // relay here would send the same answer twice. An inbound turn already has
-    // its relay (the registry refuses a second below); a UI-origin turn has no
-    // outlet delivery, so the channel user's interjection still needs a relay.
+    // BUG-040/BUG-047: a mid-turn interjection merged into a turn that the
+    // turn-completion outlet delivers must not spawn a relay — both paths would
+    // send the same answer. Since BUG-047 every origin except an inbound
+    // channel turn is handed to the outlet, so only ChannelInbound keeps a
+    // relay here.
     if !should_spawn_relay(send_result.delivered_midturn, send_result.active_turn_origin) {
         info!(
             conversation_id = %send_result.conversation_id,
             chat_id = %chat_id,
-            "mid-turn delivery into an external turn; the turn-completion outlet owns delivery"
+            "mid-turn delivery into an outlet-delivered turn; the turn-completion outlet owns delivery"
         );
         return;
     }
@@ -275,11 +275,12 @@ async fn handle_dispatched(
 
 /// Whether this dispatch may start a channel relay.
 ///
-/// `false` exactly when a channel user's message merged into an externally
-/// triggered turn: that turn's answer is delivered by the turn-completion
-/// outlet, and a relay would deliver it a second time.
+/// `false` exactly when a channel user's message merged into a turn that the
+/// turn-completion outlet delivers (every origin except an inbound channel
+/// turn, BUG-047): a relay would deliver that answer a second time. An
+/// inbound turn keeps its relay; an unknown origin keeps today's behaviour.
 fn should_spawn_relay(delivered_midturn: bool, active_turn_origin: Option<SendOrigin>) -> bool {
-    !(delivered_midturn && active_turn_origin == Some(SendOrigin::External))
+    !(delivered_midturn && active_turn_origin.is_some_and(|origin| origin != SendOrigin::ChannelInbound))
 }
 
 /// Forward a tool confirmation callback to the active agent.
@@ -294,23 +295,21 @@ fn handle_confirm(call_id: &str, value: &str) {
 mod tests {
     use super::{SendOrigin, should_spawn_relay};
 
-    // BUG-040 double-delivery regression: a channel user's mid-turn message
-    // merged into an externally triggered turn must NOT start a relay — that
-    // turn's answer is delivered by the turn-completion outlet, and a relay
-    // would send it a second time.
+    // BUG-040/BUG-047 double-delivery regression: a channel user's mid-turn
+    // message merged into a turn the turn-completion outlet delivers must NOT
+    // start a relay — that turn's answer is already sent by the outlet, and a
+    // relay would send it a second time.
     #[test]
-    fn external_midturn_delivery_does_not_spawn_a_relay() {
-        assert!(
-            !should_spawn_relay(true, Some(SendOrigin::External)),
-            "external turn + mid-turn interjection: outlet owns delivery, no relay"
-        );
+    fn midturn_delivery_into_an_outlet_turn_does_not_spawn_a_relay() {
+        for origin in [SendOrigin::External, SendOrigin::Rest, SendOrigin::TeamMailbox] {
+            assert!(
+                !should_spawn_relay(true, Some(origin)),
+                "{origin:?} turn + mid-turn interjection: outlet owns delivery, no relay"
+            );
+        }
         assert!(
             should_spawn_relay(true, Some(SendOrigin::ChannelInbound)),
             "an inbound turn keeps its relay (the registry refuses a duplicate)"
-        );
-        assert!(
-            should_spawn_relay(true, Some(SendOrigin::Rest)),
-            "a channel user interjecting into a UI turn still needs a relay — the outlet skips Rest"
         );
         assert!(
             should_spawn_relay(false, Some(SendOrigin::External)),

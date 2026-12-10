@@ -1,16 +1,17 @@
-//! External turn-completion delivery (BUG-040).
+//! External turn-completion delivery (BUG-040, widened by BUG-047).
 //!
-//! A channel conversation gets its answers through the channel layer's
+//! A channel conversation gets an inbound answer through the channel layer's
 //! `ChannelStreamRelay`, which is only spawned for an INBOUND channel message
-//! (see `aionui-channel::orchestrator`). Turns triggered by any other event —
-//! cross-session messages, for example — run through the per-turn relay in this
-//! crate and previously stopped at the local DB/WebSocket: the channel never
-//! saw them.
+//! (see `aionui-channel::orchestrator`). Every other turn — a desktop/REST
+//! message, a cross-session message, a team mailbox wake-up, or a CLI-initiated
+//! orphan turn — runs through a per-turn relay or the background watcher and
+//! previously stopped at the local DB/WebSocket: the channel never saw it.
 //!
-//! This module defines the composition seam: the per-turn relay hands the
-//! finalised answer to a [`ExternalTurnDeliveryPort`] when (and only when) the
-//! turn was triggered by an external event. The implementation lives in the
-//! channel layer, so this crate never depends on channel plugins or HTTP.
+//! This module defines the composition seam: those relays hand the finalised
+//! answer to a [`ExternalTurnDeliveryPort`] unless the turn was triggered by an
+//! inbound channel message (which has its own relay). The implementation lives
+//! in the channel layer, so this crate never depends on channel plugins or
+//! HTTP, and it re-checks the conversation's channel binding before sending.
 
 use async_trait::async_trait;
 
@@ -27,7 +28,8 @@ pub enum SendOrigin {
     /// must stay out of the way.
     ChannelInbound,
     /// An event-triggered turn that no channel relay is watching (cross-session
-    /// message, team report). Only these turns use the delivery outlet.
+    /// message, team report). Like every non-inbound origin it uses the
+    /// delivery outlet (BUG-047).
     External,
     /// A teammate mailbox message woke this turn (BUG-044). It is not a user
     /// message from the desktop UI, so the client must not raise a desktop

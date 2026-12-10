@@ -75,6 +75,10 @@ pub(crate) struct BackgroundStreamWatcher {
     /// Expiry for a pending `MessageLifecycle{Started}` (see
     /// [`PENDING_STARTED_TTL`]); injectable so tests can use a short bound.
     pub pending_started_ttl: std::time::Duration,
+    /// BUG-047: channel outlet for CLI-initiated turns. A conversation bound to
+    /// an IM chat receives these turns through no other path, so the orphan
+    /// relay must hand its final answer to the same outlet as a per-turn relay.
+    pub turn_delivery: Option<Arc<dyn crate::turn_delivery::ExternalTurnDeliveryPort>>,
 }
 
 impl BackgroundStreamWatcher {
@@ -517,7 +521,8 @@ impl BackgroundStreamWatcher {
             self.broadcaster.clone(),
         )
         .with_runtime_state(Arc::clone(&self.runtime_state))
-        .with_persistence(self.persistence.clone());
+        .with_persistence(self.persistence.clone())
+        .with_turn_delivery(self.turn_delivery.clone());
 
         let (feed_tx, feed_rx) = broadcast::channel::<AgentStreamEvent>(256);
         let mut relay_task = tokio::spawn(relay.consume(feed_rx));
@@ -641,6 +646,14 @@ mod tests {
     }
 
     async fn rig_with_opts(title_only: bool, pending_started_ttl: std::time::Duration) -> Rig {
+        rig_with_delivery(title_only, pending_started_ttl, None).await
+    }
+
+    async fn rig_with_delivery(
+        title_only: bool,
+        pending_started_ttl: std::time::Duration,
+        turn_delivery: Option<Arc<dyn crate::turn_delivery::ExternalTurnDeliveryPort>>,
+    ) -> Rig {
         let db = init_database_memory().await.unwrap();
         let user_repo = SqliteUserRepository::new(db.pool().clone());
         let user = user_repo.create_user("user-1", "hash").await.unwrap();
@@ -677,6 +690,7 @@ mod tests {
             runtime_state: Arc::clone(&runtime_state),
             title_only,
             pending_started_ttl,
+            turn_delivery,
         };
         let handle = tokio::spawn(watcher.run(tx.subscribe()));
         Rig {
@@ -830,6 +844,50 @@ mod tests {
         }
         assert!(saw_content, "the report streams to the live view");
         assert!(saw_completed, "the orphan turn is book-kept like a real turn");
+    }
+
+    /// BUG-047: a CLI-initiated turn on a channel-bound conversation is watched
+    /// by no channel relay, so the orphan relay must hand its final answer to
+    /// the delivery outlet — otherwise the IM chat never learns a background
+    /// task finished.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cli_initiated_turn_is_handed_to_the_channel_outlet() {
+        #[derive(Default)]
+        struct RecordingPort {
+            deliveries: std::sync::Mutex<Vec<crate::turn_delivery::TurnOutputDelivery>>,
+        }
+        #[async_trait::async_trait]
+        impl crate::turn_delivery::ExternalTurnDeliveryPort for RecordingPort {
+            async fn deliver_turn_output(&self, delivery: crate::turn_delivery::TurnOutputDelivery) {
+                self.deliveries.lock().unwrap().push(delivery);
+            }
+        }
+
+        let port = Arc::new(RecordingPort::default());
+        let rig = rig_with_delivery(false, PENDING_STARTED_TTL, Some(port.clone())).await;
+        rig.tx
+            .send(AgentStreamEvent::Text(TextEventData {
+                content: "BG_DONE — the sleep finished.".into(),
+            }))
+            .unwrap();
+        rig.tx
+            .send(AgentStreamEvent::Finish(FinishEventData::default()))
+            .unwrap();
+
+        for _ in 0..80 {
+            if !port.deliveries.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let deliveries = port.deliveries.lock().unwrap();
+        assert_eq!(deliveries.len(), 1, "one orphan turn → one channel delivery");
+        assert_eq!(deliveries[0].segments.len(), 1);
+        assert!(
+            deliveries[0].segments[0].text.contains("BG_DONE"),
+            "delivered: {:?}",
+            deliveries[0].segments[0].text
+        );
     }
 
     /// A `settle_only` frame updates an EXISTING row and forwards; for an

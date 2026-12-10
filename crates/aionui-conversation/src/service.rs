@@ -774,6 +774,7 @@ impl ConversationService {
             runtime_state: Arc::clone(&self.runtime_state),
             title_only,
             pending_started_ttl: crate::background_stream::PENDING_STARTED_TTL,
+            turn_delivery: self.turn_delivery_port(),
         };
         let rx = agent.subscribe();
         let join = tokio::spawn(watcher.run(rx));
@@ -4046,9 +4047,10 @@ impl ConversationService {
     /// The origin is decided by the CALLER (server-side), never read from the
     /// request body: a REST client must not be able to declare its message
     /// "external" and push its answer into a channel. Channel inbound traffic
-    /// passes [`SendOrigin::ChannelInbound`] (its relay streams the reply);
-    /// cross-session delivery passes [`SendOrigin::External`] so the
-    /// turn-completion outlet delivers the answer.
+    /// passes [`SendOrigin::ChannelInbound`] (its relay streams the reply).
+    /// BUG-047: every other origin — REST, cross-session, team mailbox — is
+    /// handed to the turn-completion outlet, which delivers it only when the
+    /// conversation is channel-bound.
     pub async fn send_message_with_origin(
         &self,
         user_id: &str,

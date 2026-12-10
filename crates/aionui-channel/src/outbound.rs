@@ -185,15 +185,16 @@ impl ChannelTurnDelivery {
 #[async_trait]
 impl ExternalTurnDeliveryPort for ChannelTurnDelivery {
     async fn deliver_turn_output(&self, delivery: TurnOutputDelivery) {
-        // Double insurance (BUG-040): only externally triggered turns may be
-        // delivered here. The relay already gates on the origin; asserting it
-        // again means a future caller cannot bypass the rule by mistake.
-        if delivery.origin != SendOrigin::External {
+        // Double insurance (BUG-040/BUG-047): an INBOUND channel turn is
+        // streamed by its own relay; sending it here too would duplicate the
+        // answer in the chat. Every other origin (REST/desktop, external,
+        // team mailbox, CLI-initiated orphan) reaches the bound chat here.
+        if delivery.origin == SendOrigin::ChannelInbound {
             warn!(
                 conversation_id = %delivery.conversation_id,
                 turn_id = %delivery.turn_id,
                 origin = ?delivery.origin,
-                "non-external turn reached the channel delivery port; dropping"
+                "inbound channel turn reached the channel delivery port; dropping"
             );
             return;
         }
@@ -452,10 +453,11 @@ mod tests {
         assert_eq!(sends[0].text.as_deref(), Some("report body"));
     }
 
-    // BUG-040 double insurance: the port itself refuses a non-external origin,
-    // even if a future caller bypassed the relay gate.
+    // BUG-047 double insurance: the port itself refuses an INBOUND channel
+    // turn, even if a future caller bypassed the relay gate — its own relay
+    // already streams that answer.
     #[tokio::test]
-    async fn non_external_delivery_is_dropped_by_the_port() {
+    async fn inbound_channel_delivery_is_dropped_by_the_port() {
         let (repo, user_id) = repo_with_conversation("conv-report", Some("lark"), Some("oc_1"), "{}").await;
         let sender = Arc::new(MessageRecorder::new());
         let port = ChannelTurnDelivery::new(
@@ -463,12 +465,53 @@ mod tests {
             sender.clone() as Arc<dyn ChannelSender>,
             OutboundRegistry::default(),
         );
-        let mut non_external = delivery(&user_id, "conv-report");
-        non_external.origin = SendOrigin::ChannelInbound;
-        port.deliver_turn_output(non_external).await;
+        let mut inbound = delivery(&user_id, "conv-report");
+        inbound.origin = SendOrigin::ChannelInbound;
+        port.deliver_turn_output(inbound).await;
         assert!(
             sender.take_sends().is_empty(),
-            "only origin=External may be delivered by this port"
+            "an inbound channel turn is delivered by its relay, never this port"
+        );
+    }
+
+    // BUG-047: a desktop (REST) turn on a channel-bound conversation now
+    // reaches the IM chat — that is the point of the fix, and the binding
+    // check above is what keeps it confined to bound conversations.
+    #[tokio::test]
+    async fn rest_turn_on_bound_conversation_delivers_once() {
+        let (repo, user_id) = repo_with_conversation("conv-report", Some("lark"), Some("oc_1"), "{}").await;
+        let sender = Arc::new(MessageRecorder::new());
+        let port = ChannelTurnDelivery::new(
+            repo,
+            sender.clone() as Arc<dyn ChannelSender>,
+            OutboundRegistry::default(),
+        );
+        let mut rest = delivery(&user_id, "conv-report");
+        rest.origin = SendOrigin::Rest;
+        port.deliver_turn_output(rest).await;
+        let sends = sender.take_sends();
+        assert_eq!(sends.len(), 1, "one REST turn → one channel message");
+        assert_eq!(sends[0].text.as_deref(), Some("report body"));
+    }
+
+    // BUG-047 hard requirement: a REST turn on an unbound conversation still
+    // delivers nothing — the binding check, not the origin gate, is the
+    // security boundary.
+    #[tokio::test]
+    async fn rest_turn_on_unbound_conversation_delivers_nothing() {
+        let (repo, user_id) = repo_with_conversation("conv-team", Some("aionui"), None, "{}").await;
+        let sender = Arc::new(MessageRecorder::new());
+        let port = ChannelTurnDelivery::new(
+            repo,
+            sender.clone() as Arc<dyn ChannelSender>,
+            OutboundRegistry::default(),
+        );
+        let mut rest = delivery(&user_id, "conv-team");
+        rest.origin = SendOrigin::Rest;
+        port.deliver_turn_output(rest).await;
+        assert!(
+            sender.take_sends().is_empty(),
+            "an unbound conversation must never reach a channel"
         );
     }
 
