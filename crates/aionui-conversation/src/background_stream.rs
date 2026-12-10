@@ -26,7 +26,8 @@
 use std::sync::Arc;
 
 use aionui_ai_agent::protocol::events::MessageLifecyclePhase;
-use aionui_ai_agent::protocol::events::{AgentStreamEvent, WorkflowProgressData};
+use aionui_ai_agent::protocol::events::{AgentStreamEvent, TipsEventData, WorkflowProgressData};
+use aionui_common::constants::CODE_COMPACTION_COMPLETED;
 use aionui_common::{ErrorChain, normalize_keys_to_snake_case};
 use aionui_db::IConversationRepository;
 use aionui_realtime::EventBroadcaster;
@@ -272,6 +273,17 @@ impl BackgroundStreamWatcher {
                 // i.e. no relay exists any more. Forward it like a config frame so
                 // the composer can show the grey hint; never persist it.
                 AgentStreamEvent::ReplySuggestion(_) => self.forward_out_of_turn_frame(&ev),
+                // BUG-045: the `/compact` worker dispatches outside the
+                // orchestrator, so no per-turn relay exists when the CLI reports
+                // the completed compaction. Persist a tip so the user learns the
+                // context was rewritten and that the usage indicator refreshes on
+                // the next turn. An ordinary stray tip still falls through to `_`
+                // — a tip never fabricates an orphan turn (see
+                // `is_orphan_turn_content`).
+                AgentStreamEvent::Tips(tip) if tip.code.as_deref() == Some(CODE_COMPACTION_COMPLETED) => {
+                    self.persist_out_of_turn_tip(tip).await;
+                    self.forward_out_of_turn_frame(&ev);
+                }
                 ev_ref if Self::is_orphan_turn_content(ev_ref) => {
                     // A serving turn's first frame follows its Started within
                     // seconds (spec §6.1); anything armed longer than the TTL
@@ -437,6 +449,23 @@ impl BackgroundStreamWatcher {
         ));
     }
 
+    /// Persist a between-turns tip (BUG-045 compaction notice). The relay's
+    /// persistence adapter owns in-turn tips; with no relay alive this transient
+    /// adapter is the same writer, so the row survives a reload exactly like a
+    /// relay-persisted tip. The write gate still applies (a deleting conversation
+    /// drops it).
+    async fn persist_out_of_turn_tip(&self, tip: &TipsEventData) {
+        StreamPersistenceAdapter::new(
+            self.user_id.clone(),
+            self.conversation_id.clone(),
+            String::new(),
+            Arc::clone(&self.repo),
+            Some(self.persistence.clone()),
+        )
+        .persist_tip(tip)
+        .await;
+    }
+
     /// Run a CLI-initiated turn through a REGULAR relay so it gets everything a
     /// user turn gets: WS forwarding, text segments, persistence, and the
     /// `turn.completed` bookkeeping (the relay's default `complete_turn`).
@@ -574,7 +603,7 @@ mod tests {
     use aionui_ai_agent::protocol::events::tool_call::{
         ToolCallEventData, ToolCallStatus, ToolGroupEntry, ToolGroupStatus,
     };
-    use aionui_ai_agent::protocol::events::{FinishEventData, MessageLifecycleData, TextEventData};
+    use aionui_ai_agent::protocol::events::{FinishEventData, MessageLifecycleData, TextEventData, TipType};
     use aionui_common::now_ms;
     use aionui_db::models::ConversationRow;
     use aionui_db::{
@@ -1482,5 +1511,73 @@ mod tests {
         }
         let msg = forwarded.expect("an out-of-turn acp_mode_info must be forwarded to the frontend");
         assert_eq!(msg.data["data"]["current_mode_id"], "plan");
+    }
+
+    /// BUG-045: the `/compact` worker dispatches outside the orchestrator, so the
+    /// completed-compaction notice arrives with no turn relay. It must reach the
+    /// user ANYWAY — persisted (survives reload) and forwarded (live).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn between_turns_compaction_tip_is_persisted_and_forwarded() {
+        let rig = rig().await;
+        let mut ws = rig.bus.subscribe();
+        rig.tx
+            .send(AgentStreamEvent::Tips(TipsEventData {
+                content: "Context compacted. The usage indicator refreshes on the next turn.".into(),
+                tip_type: TipType::Info,
+                code: Some(CODE_COMPACTION_COMPLETED.into()),
+                params: None,
+                supersedes_key: None,
+            }))
+            .unwrap();
+
+        let row = eventually(async || rows_of_type(&rig, "tips").await.into_iter().next())
+            .await
+            .expect("the compaction tip must be persisted");
+        assert!(
+            row.content.contains(CODE_COMPACTION_COMPLETED),
+            "stored tip keeps its code: {}",
+            row.content
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut forwarded: Option<aionui_api_types::WebSocketMessage<serde_json::Value>> = None;
+        while std::time::Instant::now() < deadline && forwarded.is_none() {
+            while let Ok(msg) = ws.try_recv() {
+                if msg.name == "message.stream" && msg.data["type"] == "tips" {
+                    forwarded = Some(msg);
+                    break;
+                }
+            }
+            if forwarded.is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+        let msg = forwarded.expect("the compaction tip must be forwarded to the frontend");
+        assert_eq!(msg.data["data"]["code"], CODE_COMPACTION_COMPLETED);
+    }
+
+    /// The guard must stay narrow: an ordinary stray tip between turns is still
+    /// dropped — it is how a duplicate-terminal ACP_EMPTY_TURN bubble once
+    /// fabricated a whole orphan turn.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stray_out_of_turn_tip_is_still_ignored() {
+        let rig = rig().await;
+        let mut ws = rig.bus.subscribe();
+        rig.tx
+            .send(AgentStreamEvent::Tips(TipsEventData {
+                content: String::new(),
+                tip_type: TipType::Info,
+                code: Some("ACP_EMPTY_TURN".into()),
+                params: None,
+                supersedes_key: None,
+            }))
+            .unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        assert!(
+            rows_of_type(&rig, "tips").await.is_empty(),
+            "a stray tip must not be persisted"
+        );
+        assert!(ws.try_recv().is_err(), "a stray tip must not be broadcast out-of-turn");
     }
 }

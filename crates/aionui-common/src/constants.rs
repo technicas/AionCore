@@ -17,6 +17,15 @@ pub const AIONUI_SESSIONS_END_MARKER: &str = "[[/AION_SESSIONS]]";
 pub const AIONUI_SESSION_MESSAGE_MARKER: &str = "[[AION_SESSION_MESSAGE]]";
 pub const AIONUI_SESSION_MESSAGE_END_MARKER: &str = "[[/AION_SESSION_MESSAGE]]";
 
+/// Notice code for a completed context compaction (BUG-045).
+///
+/// A compaction rewrites the context, but the CLI reports no non-zero usage for
+/// it — the usage indicator holds the pre-compaction figure until the next real
+/// turn. The claude adapter emits this notice on `compact_boundary` so the
+/// conversation layer can surface a tip while no turn relay owns the stream;
+/// the frontend may translate it by code.
+pub const CODE_COMPACTION_COMPLETED: &str = "COMPACTION_COMPLETED";
+
 // --- WebSocket ---
 
 pub const HEARTBEAT_INTERVAL_MS: u64 = 30_000;

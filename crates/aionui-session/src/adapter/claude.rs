@@ -388,7 +388,21 @@ impl ClaudeAdapter {
                 // carries the system prompt and tools — the next turn measured
                 // 23_779, ~20k higher. Different baselines.
                 self.last_call_tokens = None;
-                vec![SessionEvent::Heartbeat]
+                // BUG-045: the compaction turn reports no non-zero usage, so the
+                // indicator keeps the pre-compaction figure until the next real
+                // turn. Tell the conversation layer so it can surface a tip while
+                // no turn relay is alive; the heartbeat still marks liveness.
+                vec![
+                    SessionEvent::Notice {
+                        level: crate::event::NoticeLevel::Info,
+                        message: "Context compacted. The usage indicator refreshes on the next turn.".to_owned(),
+                        localized: Some(crate::event::LocalizedText::new(
+                            aionui_common::constants::CODE_COMPACTION_COMPLETED,
+                        )),
+                        supersedes_key: None,
+                    },
+                    SessionEvent::Heartbeat,
+                ]
             }
             // network backoff + the no-chunk compaction window both = liveness.
             "api_retry" | "compacting" => vec![SessionEvent::Heartbeat],
@@ -3243,12 +3257,23 @@ mod tests {
         // init → no state signal (empty).
         assert!(sys("init").is_empty(), "init carries no signal");
 
-        // network backoff + compaction window → Heartbeat (liveness).
-        for subtype in ["api_retry", "compact_boundary", "compacting"] {
+        // network backoff + the no-chunk compaction window → Heartbeat (liveness).
+        for subtype in ["api_retry", "compacting"] {
             assert!(
                 matches!(sys(subtype).as_slice(), [SessionEvent::Heartbeat]),
                 "`{subtype}` must normalize to a single Heartbeat"
             );
+        }
+
+        // BUG-045: a completed compaction carries no non-zero usage, so it also
+        // emits the notice the conversation layer surfaces out-of-turn.
+        match sys("compact_boundary").as_slice() {
+            [SessionEvent::Notice { localized, .. }, SessionEvent::Heartbeat] => assert_eq!(
+                localized.as_ref().map(|l| l.code.as_str()),
+                Some(aionui_common::constants::CODE_COMPACTION_COMPLETED),
+                "compact_boundary must carry the compaction-completed code"
+            ),
+            other => panic!("expected Notice + Heartbeat for compact_boundary, got {other:?}"),
         }
 
         // unknown subtype → opaque AdapterSpecific tagged `system/<subtype>` (never lost,
