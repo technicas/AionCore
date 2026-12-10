@@ -148,6 +148,7 @@ impl AgentTurnExecutionPort for TeamConversationAdapters {
                 ConversationAgentTurnStatus::Failed => AgentTurnStatus::Failed,
             },
             runtime: Some(outcome.runtime),
+            saw_tool_or_side_effect: outcome.saw_tool_or_side_effect,
         })
     }
 

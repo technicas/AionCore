@@ -25,6 +25,10 @@ pub(crate) enum WorkSource {
     /// poll the slot. Mirrors `DeliveryFailureNotification`: lead-addressed,
     /// background lane, never resumes a paused slot.
     DeliveryAcceptTimeout,
+    /// BUG-048: a task-assigned notice's turn finished without executing the
+    /// task (replied only, or the single retry was already spent). Wakes the
+    /// lead with the message/task correlation ids for manual confirmation.
+    TaskExecutionNotAccepted,
     IdleNotification,
     InterruptedNotification,
     ShutdownRejected,
@@ -44,6 +48,7 @@ impl WorkSource {
             | Self::SpawnAttachFailure
             | Self::DeliveryFailureNotification
             | Self::DeliveryAcceptTimeout
+            | Self::TaskExecutionNotAccepted
             | Self::IdleNotification
             | Self::InterruptedNotification
             | Self::RecoveryDrain => WorkPriority::Background,
@@ -70,6 +75,7 @@ impl WorkSource {
                 | Self::SpawnAttachFailure
                 | Self::DeliveryFailureNotification
                 | Self::DeliveryAcceptTimeout
+                | Self::TaskExecutionNotAccepted
                 | Self::InterruptedNotification
                 | Self::ShutdownRejected
                 | Self::RecoveryDrain
@@ -91,6 +97,7 @@ impl fmt::Display for WorkSource {
             Self::SpawnAttachFailure => "spawn_attach_failure",
             Self::DeliveryFailureNotification => "delivery_failure_notification",
             Self::DeliveryAcceptTimeout => "delivery_accept_timeout",
+            Self::TaskExecutionNotAccepted => "task_execution_not_accepted",
             Self::IdleNotification => "idle_notification",
             Self::InterruptedNotification => "interrupted_notification",
             Self::ShutdownRejected => "shutdown_rejected",

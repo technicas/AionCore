@@ -1224,8 +1224,10 @@ async fn maybe_notify_task_owner(
     };
 
     let notice = format_task_assignment_notice(task);
+    // BUG-048: bind the notice to its task so the coordinator promotes it on
+    // turn start and the execution check can correlate the reply with a task.
     match service
-        .send_agent_message_from_agent(team_id, from_slot_id, owner, &notice, None, None)
+        .send_agent_message_from_agent(team_id, from_slot_id, owner, &notice, None, Some(&task.id))
         .await
     {
         Ok(_) => info!(

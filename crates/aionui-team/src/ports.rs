@@ -230,6 +230,9 @@ pub struct AgentTurnOutcome {
     pub turn_id: String,
     pub status: AgentTurnStatus,
     pub runtime: Option<ConversationRuntimeSummary>,
+    /// BUG-048: whether the turn invoked a tool or raised a permission/ask.
+    /// False means the model replied without doing any observable work.
+    pub saw_tool_or_side_effect: bool,
 }
 
 #[derive(Debug, thiserror::Error)]

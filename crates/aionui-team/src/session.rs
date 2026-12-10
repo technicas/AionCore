@@ -1,6 +1,7 @@
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 use aionui_ai_agent::IWorkerTaskManager;
@@ -37,7 +38,7 @@ use crate::scheduler::{TeammateManager, normalize_name};
 use crate::service::TeamSessionService;
 use crate::task_board::TaskBoard;
 use crate::team_run::{TeamRunManager, target_role_for};
-use crate::types::{MailboxMessage, MailboxMessageType, Team, TeamAgent, TeammateRole, TeammateStatus};
+use crate::types::{MailboxMessage, MailboxMessageType, TaskStatus, Team, TeamAgent, TeammateRole, TeammateStatus};
 use crate::work_coordinator::{
     CausalBinding, CommitResult, EnqueueCommit, EnqueueDisposition, EnqueueLease, EnqueueRequest,
     MAX_MESSAGE_DELIVERY_FAILURES, ObserveMessagesResult, ReconcileDecision, RuntimeConstraint, SlotWorkCoordinator,
@@ -167,6 +168,17 @@ pub struct TeamSession {
     /// tests can shrink them instead of sleeping a minute.
     accept_timeout_ms: AtomicU64,
     accept_retry_window_ms: AtomicU64,
+    /// BUG-048: `updated_at` of a task immediately after its bound message
+    /// promoted it to `in_progress`. At turn completion an unchanged value means
+    /// the model never updated the task; this baseline is recorded at promotion
+    /// time because comparing against the turn-start timestamp is ambiguous
+    /// (promotion itself bumps `updated_at`).
+    task_promoted_updated_at: Mutex<HashMap<String, TimestampMs>>,
+    /// BUG-048: task ids whose single execution retry has already been used.
+    task_execution_retried: Mutex<HashSet<String>>,
+    /// BUG-048: enforce the execution check. On by default; an incident can
+    /// disable it without a code revert (tests use the same switch).
+    task_execution_enforced: AtomicBool,
 }
 
 impl TeamSession {
@@ -283,6 +295,9 @@ impl TeamSession {
             accept_retry_window_ms: AtomicU64::new(
                 crate::work_coordinator::MESSAGE_ACCEPT_RETRY_WINDOW.as_millis() as u64
             ),
+            task_promoted_updated_at: Mutex::new(HashMap::new()),
+            task_execution_retried: Mutex::new(HashSet::new()),
+            task_execution_enforced: AtomicBool::new(true),
         })
     }
 
@@ -2442,6 +2457,13 @@ impl TeamSession {
                 .await
             {
                 Ok(Some(task)) => {
+                    // BUG-048: this is the "before execution" baseline. Read it
+                    // now, not from the turn-start timestamp — the promotion
+                    // itself bumps `updated_at`, so only a later change proves
+                    // the model touched the task.
+                    if let Ok(mut baselines) = self.task_promoted_updated_at.lock() {
+                        baselines.insert(task.id.clone(), task.updated_at);
+                    }
                     info!(
                         team_id = %self.team.id,
                         task_id = %task.id,
@@ -2471,6 +2493,188 @@ impl TeamSession {
     pub fn task_board(&self) -> &Arc<TaskBoard> {
         &self.task_board
     }
+
+    /// BUG-048: inspect a completed turn against the task-assigned notices it
+    /// carried. Only a notice whose bound task stayed un-updated and whose turn
+    /// produced no tool side effect qualifies for the single re-delivery; every
+    /// ambiguous case escalates to the lead instead.
+    pub(crate) async fn task_execution_verdicts(
+        &self,
+        batch: &crate::work_coordinator::WorkBatch,
+        saw_tool_or_side_effect: bool,
+    ) -> Vec<TaskExecutionVerdict> {
+        if !self.task_execution_enforced.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        if batch.task_ids.is_empty() || batch.mailbox_message_ids.is_empty() {
+            return Vec::new();
+        }
+        let messages = match self
+            .mailbox
+            .peek_unread_by_ids(&self.team.id, &batch.slot_id, &batch.mailbox_message_ids)
+            .await
+        {
+            Ok(messages) => messages,
+            Err(error) => {
+                warn!(
+                    team_id = %self.team.id,
+                    slot_id = %batch.slot_id,
+                    error = %error,
+                    "BUG-048: cannot read the batch's messages for the execution check"
+                );
+                return Vec::new();
+            }
+        };
+
+        let mut verdicts = Vec::new();
+        for message in messages {
+            let Some(task_id) = parse_task_assignment_notice(&message.content) else {
+                continue;
+            };
+            if !batch.task_ids.iter().any(|id| id == &task_id) {
+                continue;
+            }
+            let task = match self.task_board.get_task(&self.team.id, &task_id).await {
+                Ok(Some(task)) => task,
+                Ok(None) => continue,
+                Err(error) => {
+                    warn!(
+                        team_id = %self.team.id,
+                        task_id,
+                        error = %error,
+                        "BUG-048: cannot load the task for the execution check"
+                    );
+                    continue;
+                }
+            };
+            if !matches!(task.status, TaskStatus::Pending | TaskStatus::InProgress) {
+                continue;
+            }
+            // P3: compare against the updated_at recorded right after the bound
+            // message promoted the task. Falling back to the message timestamp
+            // covers a notice that never got promoted (e.g. a legacy row).
+            let baseline = self
+                .task_promoted_updated_at
+                .lock()
+                .ok()
+                .and_then(|baselines| baselines.get(&task_id).copied())
+                .unwrap_or(message.created_at);
+            if task.updated_at > baseline {
+                continue;
+            }
+            let already_retried = self
+                .task_execution_retried
+                .lock()
+                .map(|retried| retried.contains(&task_id))
+                .unwrap_or(false);
+
+            if saw_tool_or_side_effect {
+                // A tool ran but the task was never updated: likely a legitimate
+                // read-only reply, so never re-deliver — only tell the lead.
+                verdicts.push(TaskExecutionVerdict::Escalate {
+                    message_id: message.id,
+                    task_id,
+                    reason: "side_effect_without_task_update",
+                });
+            } else if already_retried {
+                verdicts.push(TaskExecutionVerdict::Escalate {
+                    message_id: message.id,
+                    task_id,
+                    reason: "retry_exhausted",
+                });
+            } else {
+                verdicts.push(TaskExecutionVerdict::Retry {
+                    message_id: message.id,
+                    task_id,
+                });
+            }
+        }
+        verdicts
+    }
+
+    /// BUG-048: consume the single execution retry for a task.
+    pub(crate) fn mark_task_execution_retried(&self, task_id: &str) {
+        if let Ok(mut retried) = self.task_execution_retried.lock() {
+            retried.insert(task_id.to_owned());
+        }
+    }
+
+    /// BUG-048: runtime switch for the execution check (default: enforced).
+    /// Reserved for incident rollback and tests; production keeps it on.
+    #[allow(dead_code)]
+    pub(crate) fn set_task_execution_enforced(&self, enforced: bool) {
+        self.task_execution_enforced.store(enforced, Ordering::Relaxed);
+    }
+
+    /// BUG-048: tell the lead a task-assigned notice finished without the task
+    /// being executed and no automatic retry remains.
+    pub(crate) async fn notify_leader_task_not_executed(
+        &self,
+        slot_id: &str,
+        message_id: &str,
+        task_id: &str,
+        reason: &str,
+    ) -> Result<(), TeamError> {
+        let Some(lead_slot_id) = self.scheduler.find_lead_slot_id().await else {
+            return Ok(());
+        };
+        if lead_slot_id == slot_id {
+            return Ok(());
+        }
+        let content = format!(
+            "Teammate {slot_id} finished its turn for task-assigned notice {message_id} without executing task \
+             {task_id} ({reason}). It replied without updating the task, and no automatic retry remains. Check the \
+             task and re-assign or re-send the notice if the work is still needed."
+        );
+        self.mailbox
+            .write(
+                &self.team.id,
+                &lead_slot_id,
+                slot_id,
+                MailboxMessageType::Message,
+                &content,
+                Some("Task not executed"),
+            )
+            .await?;
+        self.wake_leader_after_recovery_message(slot_id, WorkSource::TaskExecutionNotAccepted)
+            .await
+    }
+}
+
+/// BUG-048: what a completed turn implies for one task-assigned notice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TaskExecutionVerdict {
+    /// Re-deliver the same mailbox row once (the turn returned no tool side
+    /// effect and the task was never updated).
+    Retry { message_id: String, task_id: String },
+    /// Never re-deliver; notify the lead for manual confirmation.
+    Escalate {
+        message_id: String,
+        task_id: String,
+        reason: &'static str,
+    },
+}
+
+/// BUG-048: the stable prefix written by `format_task_assignment_notice` in the
+/// MCP server. Kept here as the single parse point; the writer must stay in sync.
+const TASK_ASSIGNMENT_NOTICE_PREFIX: &str = "📋 Task assigned to you (#";
+
+/// BUG-048: extract the task id from a task-assigned notice, if this is one.
+pub(crate) fn parse_task_assignment_notice(content: &str) -> Option<String> {
+    let rest = content.trim_start().strip_prefix(TASK_ASSIGNMENT_NOTICE_PREFIX)?;
+    let end = rest.find(')')?;
+    let id = rest[..end].trim();
+    (!id.is_empty()).then(|| id.to_owned())
+}
+
+/// BUG-048: drop the messages that are about to be re-delivered from the ack
+/// set, so the next drain can claim them again.
+pub(crate) fn ack_ids_excluding(ack_ids: &[String], excluded: &HashSet<&str>) -> Vec<String> {
+    ack_ids
+        .iter()
+        .filter(|id| !excluded.contains(id.as_str()))
+        .cloned()
+        .collect()
 }
 
 pub(crate) fn spawn_attach_agent_process_bg(
@@ -2906,6 +3110,7 @@ mod tests {
                 turn_id: "turn-background".into(),
                 status: crate::ports::AgentTurnStatus::Completed,
                 runtime: None,
+                saw_tool_or_side_effect: false,
             })
         }
     }
@@ -2958,6 +3163,7 @@ mod tests {
                 turn_id: "turn-test".into(),
                 status: crate::ports::AgentTurnStatus::Completed,
                 runtime: None,
+                saw_tool_or_side_effect: false,
             })
         }
     }
@@ -4170,6 +4376,7 @@ mod tests {
                 turn_id: format!("turn-run-{call}"),
                 status: crate::ports::AgentTurnStatus::Completed,
                 runtime: None,
+                saw_tool_or_side_effect: false,
             })
         }
 
@@ -5533,5 +5740,375 @@ mod tests {
 
         let unbound = accept_timeout_notice("worker-1", "mbox-9", None, 60);
         assert!(!unbound.contains("task "), "no task id must not be invented: {unbound}");
+    }
+
+    // -- BUG-048: task-notice execution acceptance ---------------------------
+
+    fn execution_batch(slot_id: &str, message_id: &str, task_id: &str) -> crate::work_coordinator::WorkBatch {
+        crate::work_coordinator::WorkBatch {
+            batch_id: "batch-exec".into(),
+            session_generation: "gen".into(),
+            slot_id: slot_id.into(),
+            intent_ids: Vec::new(),
+            mailbox_message_ids: vec![message_id.into()],
+            observed_message_ids: Vec::new(),
+            highest_priority: crate::work_coordinator::WorkPriority::Directed,
+            team_run_ids: Vec::new(),
+            task_ids: vec![task_id.into()],
+            operation_id: 0,
+            is_command: false,
+        }
+    }
+
+    /// Create a task, write its assigned notice, simulate the promotion that a
+    /// bound message performs on turn start, and record the post-promotion
+    /// `updated_at` — the baseline the execution check compares against.
+    async fn task_notice_fixture(session: &TeamSession) -> (crate::types::TeamTask, MailboxMessage) {
+        let task = session
+            .task_board
+            .create_task("t1", "Do the work", None, Some("worker-1"), &[])
+            .await
+            .unwrap();
+        let notice_text = format!("📋 Task assigned to you (#{}): Do the work", task.id);
+        let message = session
+            .mailbox
+            .write(
+                "t1",
+                "worker-1",
+                "lead-1",
+                MailboxMessageType::Message,
+                &notice_text,
+                None,
+            )
+            .await
+            .unwrap();
+        let promoted = session
+            .task_board
+            .start_task_if_pending("t1", &task.id, aionui_common::now_ms())
+            .await
+            .unwrap()
+            .expect("pending task must be promoted");
+        session
+            .task_promoted_updated_at
+            .lock()
+            .unwrap()
+            .insert(task.id.clone(), promoted.updated_at);
+        (promoted, message)
+    }
+
+    #[tokio::test]
+    async fn notice_reply_without_execution_is_retried_once_then_escalated() {
+        let (session, _repo) = start_session_with(empty_task_manager()).await;
+        let (task, message) = task_notice_fixture(&session).await;
+        let batch = execution_batch("worker-1", &message.id, &task.id);
+
+        assert_eq!(
+            session.task_execution_verdicts(&batch, false).await,
+            vec![TaskExecutionVerdict::Retry {
+                message_id: message.id.clone(),
+                task_id: task.id.clone(),
+            }],
+            "a text-only reply must be re-delivered once"
+        );
+
+        session.mark_task_execution_retried(&task.id);
+        assert!(
+            matches!(
+                session.task_execution_verdicts(&batch, false).await.as_slice(),
+                [TaskExecutionVerdict::Escalate {
+                    reason: "retry_exhausted",
+                    ..
+                }]
+            ),
+            "the second text-only reply must escalate, never loop"
+        );
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn notice_with_tool_side_effect_escalates_without_retry() {
+        let (session, _repo) = start_session_with(empty_task_manager()).await;
+        let (task, message) = task_notice_fixture(&session).await;
+        let batch = execution_batch("worker-1", &message.id, &task.id);
+
+        let verdicts = session.task_execution_verdicts(&batch, true).await;
+        assert!(
+            matches!(
+                verdicts.as_slice(),
+                [TaskExecutionVerdict::Escalate {
+                    reason: "side_effect_without_task_update",
+                    ..
+                }]
+            ),
+            "a read-only tool turn is a legitimate reply: escalate, never re-deliver"
+        );
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn notice_task_updated_during_turn_is_not_flagged() {
+        let (session, _repo) = start_session_with(empty_task_manager()).await;
+        let (task, message) = task_notice_fixture(&session).await;
+        let batch = execution_batch("worker-1", &message.id, &task.id);
+
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        session
+            .task_board
+            .update_task(
+                "t1",
+                &task.id,
+                &crate::task_board::TaskUpdate {
+                    description: Some("worked on it".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            session.task_execution_verdicts(&batch, false).await.is_empty(),
+            "a model that updated the task executed it, even with no tool side effect"
+        );
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn non_notice_message_is_never_flagged() {
+        let (session, _repo) = start_session_with(empty_task_manager()).await;
+        let (task, _notice) = task_notice_fixture(&session).await;
+        let ordinary = session
+            .mailbox
+            .write(
+                "t1",
+                "worker-1",
+                "lead-1",
+                MailboxMessageType::Message,
+                "ordinary",
+                None,
+            )
+            .await
+            .unwrap();
+        let batch = execution_batch("worker-1", &ordinary.id, &task.id);
+
+        assert!(
+            session.task_execution_verdicts(&batch, false).await.is_empty(),
+            "only a task-assigned notice may trigger the execution check"
+        );
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn completed_task_is_not_flagged() {
+        let (session, _repo) = start_session_with(empty_task_manager()).await;
+        let (task, message) = task_notice_fixture(&session).await;
+        let batch = execution_batch("worker-1", &message.id, &task.id);
+
+        session
+            .task_board
+            .update_task(
+                "t1",
+                &task.id,
+                &crate::task_board::TaskUpdate {
+                    status: Some(TaskStatus::Completed),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            session.task_execution_verdicts(&batch, false).await.is_empty(),
+            "a completed task was executed"
+        );
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn task_assignment_notice_roundtrips_and_keeps_its_binding() {
+        let text = "📋 Task assigned to you (#task-42): subject";
+        assert_eq!(parse_task_assignment_notice(text).as_deref(), Some("task-42"));
+        assert!(parse_task_assignment_notice("ordinary message").is_none());
+
+        let (session, _repo) = start_session_with(empty_task_manager()).await;
+        let lease = session
+            .work_coordinator
+            .acquire_enqueue_binding_task(
+                EnqueueRequest {
+                    slot_id: "worker-1".into(),
+                    role: TeamRunTargetRole::Teammate,
+                    source: crate::work_source::WorkSource::McpSendMessage,
+                    binding: CausalBinding::InheritRunningBatch {
+                        caller_slot_id: "lead-1".into(),
+                    },
+                },
+                Some("task-42".into()),
+            )
+            .unwrap();
+        assert_eq!(
+            lease.task_id.as_deref(),
+            Some("task-42"),
+            "the notice's task id must reach the work intent"
+        );
+        session.stop();
+    }
+
+    #[test]
+    fn ack_ids_exclude_messages_that_are_being_re_delivered() {
+        let ack = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
+        let excluded: HashSet<&str> = HashSet::from(["b"]);
+        assert_eq!(ack_ids_excluding(&ack, &excluded), vec!["a".to_owned(), "c".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn execution_check_switch_disables_the_verdict() {
+        let (session, _repo) = start_session_with(empty_task_manager()).await;
+        let (task, message) = task_notice_fixture(&session).await;
+        let batch = execution_batch("worker-1", &message.id, &task.id);
+
+        session.set_task_execution_enforced(false);
+        assert!(
+            session.task_execution_verdicts(&batch, false).await.is_empty(),
+            "the rollback switch must disable the execution check entirely"
+        );
+        session.set_task_execution_enforced(true);
+        assert!(
+            !session.task_execution_verdicts(&batch, false).await.is_empty(),
+            "re-enabling the switch restores the check"
+        );
+        session.stop();
+    }
+
+    /// End-to-end (crate-internal): mailbox notice → event loop → text-only
+    /// turn → one re-delivery of the same row → retry exhausted → escalate +
+    /// ack. Uses the real event loop and coordinator; only the agent turn is a
+    /// recording fake.
+    struct RecordingTurnPort {
+        requests: Mutex<Vec<crate::ports::AgentTurnRequest>>,
+    }
+
+    impl Default for RecordingTurnPort {
+        fn default() -> Self {
+            Self {
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::ports::AgentTurnExecutionPort for RecordingTurnPort {
+        async fn run_agent_turn(
+            &self,
+            request: crate::ports::AgentTurnRequest,
+        ) -> Result<crate::ports::AgentTurnOutcome, crate::ports::AgentTurnExecutionError> {
+            let turn_index = {
+                let mut requests = self.requests.lock().unwrap();
+                requests.push(request.clone());
+                requests.len()
+            };
+            let turn_id = format!("turn-e2e-{turn_index}");
+            if let Some(on_started) = request.on_started.as_ref() {
+                on_started(crate::ports::AgentTurnStarted {
+                    team_run_id: request.team_run_id.clone(),
+                    slot_id: request.slot_id.clone(),
+                    role: request.role.clone(),
+                    conversation_id: request.conversation_id.clone(),
+                    turn_id: turn_id.clone(),
+                })
+                .await;
+            }
+            // BUG-048 scenario: the model replied without calling any tool and
+            // never updated the task.
+            Ok(crate::ports::AgentTurnOutcome {
+                conversation_id: request.conversation_id,
+                turn_id,
+                status: crate::ports::AgentTurnStatus::Completed,
+                runtime: None,
+                saw_tool_or_side_effect: false,
+            })
+        }
+    }
+
+    async fn start_session_with_recording_turn_port() -> (Arc<TeamSession>, Arc<RecordingTurnPort>) {
+        let repo = Arc::new(MockTeamRepo::new());
+        let repo_dyn: Arc<dyn ITeamRepository> = repo.clone();
+        let broadcaster: Arc<dyn EventBroadcaster> = Arc::new(NullBroadcaster);
+        let port = Arc::new(RecordingTurnPort::default());
+        let session = TeamSession::start(
+            make_team(),
+            repo_dyn,
+            broadcaster,
+            backend_path(),
+            empty_task_manager(),
+            port.clone(),
+            noop_cancellation_port(),
+            noop_projection_store(),
+            "user-test".into(),
+            Weak::<TeamSessionService>::new(),
+        )
+        .await
+        .unwrap();
+        (Arc::new(session), port)
+    }
+
+    #[tokio::test]
+    async fn e2e_text_only_task_notice_is_redelivered_once_then_escalated() {
+        let (session, port) = start_session_with_recording_turn_port().await;
+        let task = session
+            .task_board
+            .create_task("t1", "Do the work", None, Some("worker-1"), &[])
+            .await
+            .unwrap();
+        let notice = format!("📋 Task assigned to you (#{}): Do the work", task.id);
+        session
+            .send_agent_message_from_agent("lead-1", "worker-1", &notice, None, Some(&task.id))
+            .await
+            .unwrap();
+        register_test_event_loop(&session, "worker-1");
+        session.event_loops().notify("worker-1");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let worker_turns = port
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|request| request.slot_id == "worker-1")
+                .count();
+            if worker_turns >= 2 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a text-only reply must be re-delivered once"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // Bounded: give the drain a moment to prove it does not loop a third time.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        {
+            let requests = port.requests.lock().unwrap();
+            let worker_turns: Vec<_> = requests
+                .iter()
+                .filter(|request| request.slot_id == "worker-1")
+                .collect();
+            assert_eq!(worker_turns.len(), 2, "exactly one retry, never a loop");
+            let delivered_ids = |request: &&crate::ports::AgentTurnRequest| match &request.source {
+                crate::ports::AgentTurnSource::Mailbox { unread_message_ids, .. } => unread_message_ids.clone(),
+            };
+            assert_eq!(
+                delivered_ids(&worker_turns[0]),
+                delivered_ids(&worker_turns[1]),
+                "the retry must deliver the same mailbox row"
+            );
+        }
+
+        // After the retry is exhausted the row is acknowledged, not left unread.
+        assert!(
+            session.mailbox.peek_unread("t1", "worker-1").await.unwrap().is_empty(),
+            "the escalated notice must finally be acknowledged"
+        );
+        session.stop();
     }
 }

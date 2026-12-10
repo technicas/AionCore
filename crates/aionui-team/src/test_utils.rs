@@ -1697,6 +1697,7 @@ pub(crate) mod workspace_harness {
                 turn_id: "turn-test".into(),
                 status: AgentTurnStatus::Completed,
                 runtime: None,
+                saw_tool_or_side_effect: false,
             })
         }
     }

@@ -291,6 +291,7 @@ impl AgentTurnExecutionPort for NoopTurnPort {
             turn_id: "turn-test".into(),
             status: AgentTurnStatus::Completed,
             runtime: None,
+            saw_tool_or_side_effect: false,
         })
     }
 }
@@ -319,6 +320,7 @@ impl AgentTurnExecutionPort for RecordingTurnPort {
             turn_id: "turn-recorded".into(),
             status: AgentTurnStatus::Completed,
             runtime: None,
+            saw_tool_or_side_effect: false,
         })
     }
 }

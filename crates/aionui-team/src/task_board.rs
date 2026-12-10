@@ -180,6 +180,15 @@ impl TaskBoard {
         Ok(tasks)
     }
 
+    /// Load one task of this team. Returns `None` when it does not exist (or
+    /// belongs to another team).
+    pub async fn get_task(&self, team_id: &str, task_id: &str) -> Result<Option<TeamTask>, TeamError> {
+        let Some(row) = self.repo.find_task_by_id(&self.user_id, team_id, task_id).await? else {
+            return Ok(None);
+        };
+        TeamTask::from_row(&row).map(Some).map_err(TeamError::Json)
+    }
+
     async fn check_unblocks(
         &self,
         team_id: &str,

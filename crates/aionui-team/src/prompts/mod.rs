@@ -141,6 +141,26 @@ pub fn build_wake_payload(
 
     payload.push_str(&wake_summary::render_task_board_summary(agent, tasks, current_slot_ids));
 
+    // BUG-048: when this wake carries a task-assigned notice, state the
+    // execution contract explicitly. The board summary lists the task, but a
+    // model can still reply "on it" and end the turn; the team layer verifies
+    // execution afterwards and re-delivers once if nothing happened.
+    if unread_messages
+        .iter()
+        .any(|msg| crate::session::parse_task_assignment_notice(&msg.content).is_some())
+    {
+        payload.push_str(
+            "## Task Execution Contract\n\n\
+             A task assigned to you is listed above. Before anything else:\n\
+             1. Call `team_task_update` with `status: \"in_progress\"` for that task.\n\
+             2. Do the work.\n\
+             3. Call `team_task_update` with `status: \"completed\"` when done (leave it \
+             `in_progress` only if genuinely blocked).\n\n\
+             A turn that only replies with text is treated as NOT executed and will be \
+             re-delivered once.\n\n",
+        );
+    }
+
     payload.push_str(&format!(
         "You are **{}** (role: {}). Proceed with your work.\n",
         agent.name, agent.role,
@@ -467,5 +487,31 @@ mod tests {
         let task = make_task("short", "Short ID Task", TaskStatus::Pending);
         let payload = build_wake_payload(&agent, &[task], &[], &roster(&["lead-1", "worker-1"]));
         assert!(payload.contains("short…"));
+    }
+
+    // BUG-048: a wake carrying a task-assigned notice must state the execution
+    // contract; an ordinary mailbox message must not add that section.
+    #[test]
+    fn wake_payload_states_the_execution_contract_for_a_task_notice() {
+        let agent = make_teammate("worker-1", "Worker");
+        let message = make_message(
+            "lead-1",
+            "📋 Task assigned to you (#task-9): Do the work",
+            MailboxMessageType::Message,
+        );
+        let payload = build_wake_payload(&agent, &[], &[message], &roster(&["worker-1"]));
+
+        assert!(payload.contains("## Task Execution Contract"), "{payload}");
+        assert!(payload.contains("team_task_update"), "{payload}");
+        assert!(payload.contains("NOT executed"), "{payload}");
+    }
+
+    #[test]
+    fn wake_payload_omits_the_execution_contract_for_an_ordinary_message() {
+        let agent = make_teammate("worker-1", "Worker");
+        let message = make_message("lead-1", "just a status update", MailboxMessageType::Message);
+        let payload = build_wake_payload(&agent, &[], &[message], &roster(&["worker-1"]));
+
+        assert!(!payload.contains("## Task Execution Contract"), "{payload}");
     }
 }

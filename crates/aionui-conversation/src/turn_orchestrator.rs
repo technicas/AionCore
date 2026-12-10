@@ -57,6 +57,10 @@ pub(crate) enum ConversationTurnStatus {
 pub(crate) struct ConversationTurnResult {
     pub status: ConversationTurnStatus,
     pub error_message: Option<String>,
+    /// BUG-048: whether this turn invoked a tool (or raised a permission/ask).
+    /// The team layer uses it to tell "the model only replied" from "the model
+    /// actually executed the task".
+    pub saw_tool_or_side_effect: bool,
 }
 
 pub(crate) struct ConversationTurnOrchestrator {
@@ -177,6 +181,7 @@ impl ConversationTurnOrchestrator {
                 return Err(ConversationTurnResult {
                     status: ConversationTurnStatus::Failed,
                     error_message: Some(failure_message),
+                    saw_tool_or_side_effect: false,
                 });
             }
         };
@@ -213,6 +218,7 @@ impl ConversationTurnOrchestrator {
             return Err(ConversationTurnResult {
                 status: ConversationTurnStatus::Failed,
                 error_message: Some(failure_message),
+                saw_tool_or_side_effect: false,
             });
         }
 
@@ -271,6 +277,7 @@ impl ConversationTurnOrchestrator {
             return Err(ConversationTurnResult {
                 status: ConversationTurnStatus::Completed,
                 error_message: None,
+                saw_tool_or_side_effect: false,
             });
         }
 
@@ -369,6 +376,7 @@ impl ConversationTurnOrchestrator {
                         return Err(ConversationTurnResult {
                             status: ConversationTurnStatus::Failed,
                             error_message: Some(failure_message),
+                            saw_tool_or_side_effect: false,
                         });
                     }
                 }
@@ -485,6 +493,8 @@ impl ConversationTurnOrchestrator {
         let mut replay_started_at = None;
         let mut final_error_message;
         let mut auth_failure = false;
+        // BUG-048: carried out of the loop for the team-layer execution check.
+        let mut saw_tool_or_side_effect = false;
 
         info!(conversation_id = %conv_id, turn_id = %turn_id, "conversation turn orchestrator started");
 
@@ -533,6 +543,7 @@ impl ConversationTurnOrchestrator {
                         "conversation turn auto replay completed"
                     );
                 }
+                saw_tool_or_side_effect = attempt_result.summary.saw_tool_or_side_effect;
                 break false;
             }
             final_error_message = turn_attempt_error_message(&attempt_result.summary);
@@ -622,6 +633,7 @@ impl ConversationTurnOrchestrator {
                                 .await;
                         }
                     }
+                    saw_tool_or_side_effect = attempt_result.summary.saw_tool_or_side_effect;
                     break true;
                 }
             }
@@ -662,6 +674,7 @@ impl ConversationTurnOrchestrator {
                 ConversationTurnStatus::Completed
             },
             error_message: if final_failed { final_error_message } else { None },
+            saw_tool_or_side_effect,
         }
     }
 }

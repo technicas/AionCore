@@ -93,6 +93,7 @@ impl AgentTurnExecutionPort for RecordingTurnPort {
             turn_id,
             status: AgentTurnStatus::Completed,
             runtime: None,
+            saw_tool_or_side_effect: false,
         })
     }
 }
@@ -158,6 +159,7 @@ impl AgentTurnExecutionPort for ErrorBeforeStartTurnPort {
             turn_id,
             status: AgentTurnStatus::Completed,
             runtime: None,
+            saw_tool_or_side_effect: false,
         })
     }
 }
@@ -222,6 +224,7 @@ impl AgentTurnExecutionPort for StartedThenFailedTurnPort {
                 AgentTurnStatus::Completed
             },
             runtime: None,
+            saw_tool_or_side_effect: false,
         })
     }
 }
@@ -284,6 +287,7 @@ impl AgentTurnExecutionPort for HoldFirstRunningTurnPort {
             turn_id,
             status: AgentTurnStatus::Completed,
             runtime: None,
+            saw_tool_or_side_effect: false,
         })
     }
 }
@@ -322,6 +326,7 @@ impl AgentTurnExecutionPort for BlockingStartTurnPort {
             turn_id: "turn-late-start".into(),
             status: AgentTurnStatus::Completed,
             runtime: None,
+            saw_tool_or_side_effect: false,
         })
     }
 }

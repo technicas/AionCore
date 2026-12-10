@@ -400,6 +400,9 @@ pub struct ConversationAgentTurnOutcome {
     pub status: ConversationAgentTurnStatus,
     pub error_message: Option<String>,
     pub runtime: ConversationRuntimeSummary,
+    /// BUG-048: whether the turn invoked a tool or raised a permission/ask.
+    /// Carried to the team layer so it can tell "replied only" from "executed".
+    pub saw_tool_or_side_effect: bool,
 }
 
 /// BUG-046: how the CLI acknowledged a team steer. Only a confirmed
@@ -4405,6 +4408,7 @@ impl ConversationService {
                     status: ConversationAgentTurnStatus::Failed,
                     error_message: Some(send_error_display_message(&send_error)),
                     runtime: self.runtime_summary_for(&request.conversation_id).await,
+                    saw_tool_or_side_effect: false,
                 });
             }
         };
@@ -4438,6 +4442,7 @@ impl ConversationService {
                 ConversationTurnStatus::Failed => ConversationAgentTurnStatus::Failed,
             },
             error_message: result.error_message,
+            saw_tool_or_side_effect: result.saw_tool_or_side_effect,
         })
     }
 

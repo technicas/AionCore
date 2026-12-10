@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -19,7 +20,7 @@ use crate::ports::{
     AgentTurnStartedCallback, SteerTurnOutcome,
 };
 use crate::scheduler::TeammateManager;
-use crate::session::{PrepareBatchResult, TeamSession, WakeInput};
+use crate::session::{PrepareBatchResult, TaskExecutionVerdict, TeamSession, WakeInput};
 use crate::team_run::target_role_for;
 use crate::types::TeammateStatus;
 use crate::work_coordinator::{BatchFailureResult, CommitResult, StartCommitResult, WorkBatch};
@@ -431,9 +432,64 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
         let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Idle).await;
         (None, batch.team_run_ids.clone())
     } else if outcome.status.is_success() {
+        // BUG-048: a task-assigned notice must not be acknowledged just because
+        // the turn started and finished. If the model only replied, re-deliver
+        // the same mailbox row once; if it used tools but never updated the task
+        // (a legitimate read-only reply), or the retry is already spent, leave
+        // the decision to the lead.
+        let verdicts = ctx
+            .session
+            .task_execution_verdicts(&batch, outcome.saw_tool_or_side_effect)
+            .await;
+        let retry_message_ids: HashSet<&str> = verdicts
+            .iter()
+            .filter_map(|verdict| match verdict {
+                TaskExecutionVerdict::Retry { message_id, .. } => Some(message_id.as_str()),
+                TaskExecutionVerdict::Escalate { .. } => None,
+            })
+            .collect();
+
         let completion = ctx.session.work_coordinator().complete_batch_with_ack(&batch);
         if completion.commit_result == CommitResult::Committed {
-            mark_message_ids_read(ctx, &batch, &completion.ack_message_ids).await;
+            let ack_ids = crate::session::ack_ids_excluding(&completion.ack_message_ids, &retry_message_ids);
+            mark_message_ids_read(ctx, &batch, &ack_ids).await;
+
+            for verdict in &verdicts {
+                match verdict {
+                    TaskExecutionVerdict::Retry { message_id, task_id } => {
+                        ctx.session.mark_task_execution_retried(task_id);
+                        ctx.registry.notify(&ctx.slot_id);
+                        info!(
+                            team_id = %ctx.team_id,
+                            slot_id = %ctx.slot_id,
+                            batch_id = %batch.batch_id,
+                            message_id,
+                            task_id,
+                            "BUG-048: task notice replied without execution; re-delivering once"
+                        );
+                    }
+                    TaskExecutionVerdict::Escalate {
+                        message_id,
+                        task_id,
+                        reason,
+                    } => {
+                        if let Err(error) = ctx
+                            .session
+                            .notify_leader_task_not_executed(&ctx.slot_id, message_id, task_id, reason)
+                            .await
+                        {
+                            warn!(
+                                team_id = %ctx.team_id,
+                                slot_id = %ctx.slot_id,
+                                message_id,
+                                task_id,
+                                error = %error,
+                                "BUG-048: failed to notify the lead about an unexecuted task"
+                            );
+                        }
+                    }
+                }
+            }
         }
         (
             (completion.commit_result == CommitResult::Committed).then_some(TeamRunStatus::Completed),
