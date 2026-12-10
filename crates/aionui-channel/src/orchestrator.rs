@@ -227,9 +227,8 @@ async fn handle_dispatched(
 
     // BUG-040/BUG-047: a mid-turn interjection merged into a turn that the
     // turn-completion outlet delivers must not spawn a relay — both paths would
-    // send the same answer. Since BUG-047 every origin except an inbound
-    // channel turn is handed to the outlet, so only ChannelInbound keeps a
-    // relay here.
+    // send the same answer. Since BUG-047 the outlet owns Rest and External
+    // turns; an inbound turn and a team-mailbox turn keep their relay here.
     if !should_spawn_relay(send_result.delivered_midturn, send_result.active_turn_origin) {
         info!(
             conversation_id = %send_result.conversation_id,
@@ -276,11 +275,13 @@ async fn handle_dispatched(
 /// Whether this dispatch may start a channel relay.
 ///
 /// `false` exactly when a channel user's message merged into a turn that the
-/// turn-completion outlet delivers (every origin except an inbound channel
-/// turn, BUG-047): a relay would deliver that answer a second time. An
-/// inbound turn keeps its relay; an unknown origin keeps today's behaviour.
+/// turn-completion outlet delivers (Rest or External, BUG-047): a relay would
+/// deliver that answer a second time. An inbound turn keeps its relay, and a
+/// team-mailbox turn is not outlet-delivered, so both still spawn; an unknown
+/// origin keeps today's behaviour.
 fn should_spawn_relay(delivered_midturn: bool, active_turn_origin: Option<SendOrigin>) -> bool {
-    !(delivered_midturn && active_turn_origin.is_some_and(|origin| origin != SendOrigin::ChannelInbound))
+    !(delivered_midturn
+        && active_turn_origin.is_some_and(|origin| matches!(origin, SendOrigin::Rest | SendOrigin::External)))
 }
 
 /// Forward a tool confirmation callback to the active agent.
@@ -301,7 +302,7 @@ mod tests {
     // relay would send it a second time.
     #[test]
     fn midturn_delivery_into_an_outlet_turn_does_not_spawn_a_relay() {
-        for origin in [SendOrigin::External, SendOrigin::Rest, SendOrigin::TeamMailbox] {
+        for origin in [SendOrigin::External, SendOrigin::Rest] {
             assert!(
                 !should_spawn_relay(true, Some(origin)),
                 "{origin:?} turn + mid-turn interjection: outlet owns delivery, no relay"
@@ -310,6 +311,10 @@ mod tests {
         assert!(
             should_spawn_relay(true, Some(SendOrigin::ChannelInbound)),
             "an inbound turn keeps its relay (the registry refuses a duplicate)"
+        );
+        assert!(
+            should_spawn_relay(true, Some(SendOrigin::TeamMailbox)),
+            "a team-mailbox turn is not outlet-delivered, so its relay must still spawn"
         );
         assert!(
             should_spawn_relay(false, Some(SendOrigin::External)),

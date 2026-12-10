@@ -185,16 +185,16 @@ impl ChannelTurnDelivery {
 #[async_trait]
 impl ExternalTurnDeliveryPort for ChannelTurnDelivery {
     async fn deliver_turn_output(&self, delivery: TurnOutputDelivery) {
-        // Double insurance (BUG-040/BUG-047): an INBOUND channel turn is
-        // streamed by its own relay; sending it here too would duplicate the
-        // answer in the chat. Every other origin (REST/desktop, external,
-        // team mailbox, CLI-initiated orphan) reaches the bound chat here.
-        if delivery.origin == SendOrigin::ChannelInbound {
+        // Double insurance (BUG-040/BUG-047): only REST/desktop and external
+        // turns are deliverable to a chat. An INBOUND channel turn is streamed
+        // by its own relay (sending it here would duplicate the answer), and a
+        // team-mailbox wake-up stays internal to the team.
+        if !matches!(delivery.origin, SendOrigin::Rest | SendOrigin::External) {
             warn!(
                 conversation_id = %delivery.conversation_id,
                 turn_id = %delivery.turn_id,
                 origin = ?delivery.origin,
-                "inbound channel turn reached the channel delivery port; dropping"
+                "origin not deliverable to a channel chat; dropping"
             );
             return;
         }
@@ -471,6 +471,26 @@ mod tests {
         assert!(
             sender.take_sends().is_empty(),
             "an inbound channel turn is delivered by its relay, never this port"
+        );
+    }
+
+    // A team-mailbox wake-up is internal team traffic: it must not leak into a
+    // chat even when the conversation happens to be channel-bound.
+    #[tokio::test]
+    async fn team_mailbox_delivery_is_dropped_by_the_port() {
+        let (repo, user_id) = repo_with_conversation("conv-report", Some("lark"), Some("oc_1"), "{}").await;
+        let sender = Arc::new(MessageRecorder::new());
+        let port = ChannelTurnDelivery::new(
+            repo,
+            sender.clone() as Arc<dyn ChannelSender>,
+            OutboundRegistry::default(),
+        );
+        let mut mailbox = delivery(&user_id, "conv-report");
+        mailbox.origin = SendOrigin::TeamMailbox;
+        port.deliver_turn_output(mailbox).await;
+        assert!(
+            sender.take_sends().is_empty(),
+            "a team-mailbox turn must stay inside the team"
         );
     }
 

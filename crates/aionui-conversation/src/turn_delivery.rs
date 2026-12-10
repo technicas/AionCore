@@ -2,16 +2,18 @@
 //!
 //! A channel conversation gets an inbound answer through the channel layer's
 //! `ChannelStreamRelay`, which is only spawned for an INBOUND channel message
-//! (see `aionui-channel::orchestrator`). Every other turn — a desktop/REST
-//! message, a cross-session message, a team mailbox wake-up, or a CLI-initiated
-//! orphan turn — runs through a per-turn relay or the background watcher and
-//! previously stopped at the local DB/WebSocket: the channel never saw it.
+//! (see `aionui-channel::orchestrator`). Every other turn that may reach a chat
+//! — a desktop/REST message, a cross-session message, or a CLI-initiated orphan
+//! turn (which defaults to REST) — runs through a per-turn relay or the
+//! background watcher and previously stopped at the local DB/WebSocket: the
+//! channel never saw it. A team-mailbox wake-up is deliberately excluded: it is
+//! internal team traffic.
 //!
 //! This module defines the composition seam: those relays hand the finalised
-//! answer to a [`ExternalTurnDeliveryPort`] unless the turn was triggered by an
-//! inbound channel message (which has its own relay). The implementation lives
-//! in the channel layer, so this crate never depends on channel plugins or
-//! HTTP, and it re-checks the conversation's channel binding before sending.
+//! answer to a [`ExternalTurnDeliveryPort`] for REST/external turns only. The
+//! implementation lives in the channel layer, so this crate never depends on
+//! channel plugins or HTTP, and it re-checks the conversation's channel binding
+//! before sending.
 
 use async_trait::async_trait;
 
@@ -28,8 +30,7 @@ pub enum SendOrigin {
     /// must stay out of the way.
     ChannelInbound,
     /// An event-triggered turn that no channel relay is watching (cross-session
-    /// message, team report). Like every non-inbound origin it uses the
-    /// delivery outlet (BUG-047).
+    /// message, team report). Like REST it uses the delivery outlet (BUG-047).
     External,
     /// A teammate mailbox message woke this turn (BUG-044). It is not a user
     /// message from the desktop UI, so the client must not raise a desktop

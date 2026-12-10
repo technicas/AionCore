@@ -173,10 +173,9 @@ pub struct StreamRelay {
     complete_turn: bool,
     defer_clean_terminal_errors: bool,
     superseding_tips: SupersedingTipTotals,
-    /// Who started this turn. Every origin except [`SendOrigin::ChannelInbound`]
-    /// hands its final answer to the channel delivery outlet (BUG-047); an
-    /// inbound channel turn is streamed by its own relay and must not be
-    /// delivered twice.
+    /// Who started this turn. REST and external origins hand their final answer
+    /// to the channel delivery outlet (BUG-047); an inbound channel turn is
+    /// streamed by its own relay, and a team-mailbox turn stays inside the team.
     send_origin: crate::turn_delivery::SendOrigin,
     /// BUG-040: channel-side delivery outlet (absent when no channel module is
     /// wired).
@@ -258,8 +257,9 @@ impl StreamRelay {
         self
     }
 
-    /// Mark who started this turn. All origins except `ChannelInbound` reach the
-    /// delivery outlet; inbound channel turns keep their own relay.
+    /// Mark who started this turn. `Rest` and `External` reach the delivery
+    /// outlet; an inbound channel turn keeps its own relay, and a team-mailbox
+    /// turn stays inside the team.
     pub fn with_send_origin(mut self, origin: crate::turn_delivery::SendOrigin) -> Self {
         self.send_origin = origin;
         self
@@ -942,13 +942,16 @@ impl StreamRelay {
             outcome.system_responses = processed.system_responses;
 
             // BUG-040/BUG-047: a turn that no channel relay is watching (REST /
-            // desktop UI, cross-session report, team-originated delivery, or a
-            // CLI-initiated orphan turn) has its final answer handed to the
-            // channel outlet so a channel-bound conversation reaches the IM
-            // side. Inbound channel turns keep their own relay; the outlet
-            // refuses them, so excluding them here is the first of two guards.
-            if self.send_origin != crate::turn_delivery::SendOrigin::ChannelInbound
-                && matches!(outcome.terminal, RelayTerminal::Finish)
+            // desktop UI, cross-session report, or a CLI-initiated orphan turn,
+            // which defaults to Rest) has its final answer handed to the channel
+            // outlet so a channel-bound conversation reaches the IM side. Inbound
+            // channel turns keep their own relay, and a team-mailbox wake-up
+            // stays internal to the team — neither may reach a chat. The outlet
+            // repeats this filter as a second guard.
+            if matches!(
+                self.send_origin,
+                crate::turn_delivery::SendOrigin::Rest | crate::turn_delivery::SendOrigin::External
+            ) && matches!(outcome.terminal, RelayTerminal::Finish)
                 && !final_text.is_empty()
                 && let Some(port) = self.turn_delivery.as_ref()
             {
@@ -3473,21 +3476,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn every_non_inbound_origin_reaches_the_channel_port() {
-        // BUG-047: a channel-bound conversation must deliver answers no matter
-        // who started the turn — REST/desktop, cross-session, or a team
-        // mailbox wake-up. Only an inbound channel turn (which has its own
-        // relay) stays out.
+    async fn rest_and_external_origins_reach_the_channel_port() {
+        // BUG-047: a channel-bound conversation must deliver answers started by
+        // the desktop (REST) or by an external caller, including a
+        // CLI-initiated orphan turn, which defaults to Rest.
         for origin in [
             crate::turn_delivery::SendOrigin::Rest,
             crate::turn_delivery::SendOrigin::External,
-            crate::turn_delivery::SendOrigin::TeamMailbox,
         ] {
             let port = run_relay_with_origin(origin).await;
             let deliveries = port.deliveries.lock().unwrap();
             assert_eq!(deliveries.len(), 1, "{origin:?} turn → exactly one delivery");
             assert_eq!(deliveries[0].origin, origin);
         }
+    }
+
+    #[tokio::test]
+    async fn team_mailbox_turn_never_reaches_the_channel_port() {
+        // A team-mailbox wake-up is internal team traffic: it must not leak to
+        // an IM chat even when the conversation is channel-bound.
+        let port = run_relay_with_origin(crate::turn_delivery::SendOrigin::TeamMailbox).await;
+        assert!(
+            port.deliveries.lock().unwrap().is_empty(),
+            "a team-mailbox turn must stay inside the team"
+        );
     }
 
     #[tokio::test]

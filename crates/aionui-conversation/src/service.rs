@@ -4048,9 +4048,9 @@ impl ConversationService {
     /// request body: a REST client must not be able to declare its message
     /// "external" and push its answer into a channel. Channel inbound traffic
     /// passes [`SendOrigin::ChannelInbound`] (its relay streams the reply).
-    /// BUG-047: every other origin — REST, cross-session, team mailbox — is
-    /// handed to the turn-completion outlet, which delivers it only when the
-    /// conversation is channel-bound.
+    /// BUG-047: REST and external origins are handed to the turn-completion
+    /// outlet, which delivers them only when the conversation is channel-bound;
+    /// a team-mailbox turn stays internal to the team.
     pub async fn send_message_with_origin(
         &self,
         user_id: &str,
