@@ -852,6 +852,25 @@ impl AssistantService {
         AssistantSource::User
     }
 
+    /// Whether the rule/skill surface of this assistant is system-owned.
+    ///
+    /// The generated assistants (`bare:<agent>`, and any definition whose source
+    /// is `generated`) are RECONCILED from the agent catalog at startup: their
+    /// files under the user data dir are runtime artifacts, not user-owned
+    /// configuration. Writing them used to slip past the builtin read-only guard
+    /// and permanently inject a rule into every session of the underlying CLI,
+    /// which is exactly what suppressed REQ-009 suggestions.
+    ///
+    /// Reads stay allowed (the editor still displays the current content and a
+    /// backup can be taken); only writes/deletes are refused.
+    async fn generated_surface_is_read_only(&self, user_id: &str, id: &str) -> bool {
+        id.starts_with("bare:")
+            || matches!(
+                self.classify_source_for_user(user_id, id).await,
+                AssistantSource::Generated
+            )
+    }
+
     // -----------------------------------------------------------------------
     // List / Get
     // -----------------------------------------------------------------------
@@ -1950,8 +1969,8 @@ impl AssistantService {
         read_first_assistant_md(&legacy_rules_dir, id)
     }
 
-    /// Write an assistant rule file. User-authored and generated assistants
-    /// keep editable configuration in the local profile; built-ins reject.
+    /// Write an assistant rule file. Only user-authored assistants keep
+    /// editable configuration; built-ins AND generated assistants reject.
     pub async fn write_rule(&self, id: &str, locale: Option<&str>, content: &str) -> Result<(), AssistantError> {
         self.write_rule_for_user(DEFAULT_USER_ID, id, locale, content).await
     }
@@ -1964,6 +1983,11 @@ impl AssistantService {
         locale: Option<&str>,
         content: &str,
     ) -> Result<(), AssistantError> {
+        if self.generated_surface_is_read_only(user_id, id).await {
+            return Err(AssistantError::BadRequest(
+                "Cannot write rule for a generated assistant".into(),
+            ));
+        }
         match self.classify_source_for_user(user_id, id).await {
             AssistantSource::Builtin => Err(AssistantError::BadRequest(
                 "Cannot write rule for built-in assistant".into(),
@@ -1987,6 +2011,11 @@ impl AssistantService {
 
     /// Delete all locale versions of an assistant rule for the current owner.
     pub async fn delete_rule_for_user(&self, user_id: &str, id: &str) -> Result<bool, AssistantError> {
+        if self.generated_surface_is_read_only(user_id, id).await {
+            return Err(AssistantError::BadRequest(
+                "Cannot delete rule for a generated assistant".into(),
+            ));
+        }
         match self.classify_source_for_user(user_id, id).await {
             AssistantSource::Builtin => Err(AssistantError::BadRequest(
                 "Cannot delete rule for built-in assistant".into(),
@@ -2030,6 +2059,11 @@ impl AssistantService {
         locale: Option<&str>,
         content: &str,
     ) -> Result<(), AssistantError> {
+        if self.generated_surface_is_read_only(user_id, id).await {
+            return Err(AssistantError::BadRequest(
+                "Cannot write skill for a generated assistant".into(),
+            ));
+        }
         match self.classify_source_for_user(user_id, id).await {
             AssistantSource::Builtin => Err(AssistantError::BadRequest(
                 "Cannot write skill for built-in assistant".into(),
@@ -2051,6 +2085,11 @@ impl AssistantService {
     }
 
     pub async fn delete_skill_for_user(&self, user_id: &str, id: &str) -> Result<bool, AssistantError> {
+        if self.generated_surface_is_read_only(user_id, id).await {
+            return Err(AssistantError::BadRequest(
+                "Cannot delete skill for a generated assistant".into(),
+            ));
+        }
         match self.classify_source_for_user(user_id, id).await {
             AssistantSource::Builtin => Err(AssistantError::BadRequest(
                 "Cannot delete skill for built-in assistant".into(),
@@ -6537,7 +6576,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn write_rule_generated_then_read_returns_same() {
+    async fn write_rule_generated_rejects_and_writes_no_file() {
+        // REQ-009: a generated assistant's rule file is a runtime artifact of
+        // the agent catalog. Writing it injected a permanent system prompt into
+        // every session of the underlying CLI.
         let fx = fixture_with_options(FixtureOpts {
             agent_rows: vec![mk_agent_row(
                 "agent-claude",
@@ -6547,33 +6589,27 @@ mod tests {
             ..Default::default()
         })
         .await;
-        fx.service
+        let err = fx
+            .service
             .write_rule("bare:agent-claude", Some("en-US"), "rule body")
             .await
-            .unwrap();
-        let content = fx.service.read_rule("bare:agent-claude", Some("en-US")).await.unwrap();
-        assert_eq!(content, "rule body");
-        assert!(
-            fx._tmp
-                .path()
-                .join("assistant-rules/users/system_default_user/bare%3Aagent-claude.en-US.md")
-                .is_file()
-        );
+            .unwrap_err();
+        assert!(matches!(err, AssistantError::BadRequest(_)), "{err:?}");
         assert!(
             !fx._tmp
                 .path()
-                .join("assistant-rules/bare:agent-claude.en-US.md")
-                .exists()
+                .join("assistant-rules/users/system_default_user/bare%3Aagent-claude.en-US.md")
+                .exists(),
+            "a rejected write must not create the rule file"
         );
-
-        let definition = fx
-            .definition_repo
-            .get_by_assistant_id("bare:agent-claude")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(definition.rule_resource_type, "user_file");
-        assert_eq!(definition.rule_resource_ref.as_deref(), Some("bare:agent-claude"));
+        assert!(
+            fx.service
+                .read_rule("bare:agent-claude", Some("en-US"))
+                .await
+                .unwrap()
+                .is_empty(),
+            "reads stay allowed and see no rule"
+        );
     }
 
     #[test]
@@ -6638,7 +6674,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_rule_generated_removes_local_rule() {
+    async fn delete_rule_generated_rejects_and_keeps_existing_file() {
         let fx = fixture_with_options(FixtureOpts {
             agent_rows: vec![mk_agent_row(
                 "agent-claude",
@@ -6648,17 +6684,26 @@ mod tests {
             ..Default::default()
         })
         .await;
-        fx.service
-            .write_rule("bare:agent-claude", Some("en-US"), "rule body")
-            .await
-            .unwrap();
-        assert!(fx.service.delete_rule("bare:agent-claude").await.unwrap());
-        let content = fx.service.read_rule("bare:agent-claude", Some("en-US")).await.unwrap();
-        assert!(content.is_empty());
+        // Seed a legacy file directly: reads must keep working (the editor shows
+        // it, a backup can be taken) even though delete is refused.
+        let path = fx
+            ._tmp
+            .path()
+            .join("assistant-rules/users/system_default_user/bare%3Aagent-claude.en-US.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "legacy rule").unwrap();
+
+        assert_eq!(
+            fx.service.read_rule("bare:agent-claude", Some("en-US")).await.unwrap(),
+            "legacy rule"
+        );
+        let err = fx.service.delete_rule("bare:agent-claude").await.unwrap_err();
+        assert!(matches!(err, AssistantError::BadRequest(_)), "{err:?}");
+        assert!(path.is_file(), "a rejected delete must not remove the file");
     }
 
     #[tokio::test]
-    async fn write_skill_generated_then_read_returns_same() {
+    async fn write_skill_generated_rejects() {
         let fx = fixture_with_options(FixtureOpts {
             agent_rows: vec![mk_agent_row(
                 "agent-claude",
@@ -6668,16 +6713,23 @@ mod tests {
             ..Default::default()
         })
         .await;
-        fx.service
+        let err = fx
+            .service
             .write_skill("bare:agent-claude", Some("en-US"), "skill body")
             .await
-            .unwrap();
-        let content = fx.service.read_skill("bare:agent-claude", Some("en-US")).await.unwrap();
-        assert_eq!(content, "skill body");
+            .unwrap_err();
+        assert!(matches!(err, AssistantError::BadRequest(_)), "{err:?}");
+        assert!(
+            fx.service
+                .read_skill("bare:agent-claude", Some("en-US"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
-    async fn delete_skill_generated_removes_local_skill() {
+    async fn delete_skill_generated_rejects() {
         let fx = fixture_with_options(FixtureOpts {
             agent_rows: vec![mk_agent_row(
                 "agent-claude",
@@ -6687,13 +6739,91 @@ mod tests {
             ..Default::default()
         })
         .await;
+        let err = fx.service.delete_skill("bare:agent-claude").await.unwrap_err();
+        assert!(matches!(err, AssistantError::BadRequest(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn definition_backed_generated_assistant_rejects_rule_and_skill_writes() {
+        // Not every generated assistant is `bare:*` — an explicit definition row
+        // with source=generated must hit the same guard.
+        let fx = fixture().await;
+        insert_generated_definition(&fx, "asstdef-generated-x", "asst-generated-x", "agent-x").await;
+
+        let rule_err = fx
+            .service
+            .write_rule_for_user("system_default_user", "asst-generated-x", None, "body")
+            .await
+            .unwrap_err();
+        assert!(matches!(rule_err, AssistantError::BadRequest(_)), "{rule_err:?}");
+        let rule_delete_err = fx
+            .service
+            .delete_rule_for_user("system_default_user", "asst-generated-x")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(rule_delete_err, AssistantError::BadRequest(_)),
+            "{rule_delete_err:?}"
+        );
+        let skill_err = fx
+            .service
+            .write_skill_for_user("system_default_user", "asst-generated-x", None, "body")
+            .await
+            .unwrap_err();
+        assert!(matches!(skill_err, AssistantError::BadRequest(_)), "{skill_err:?}");
+        let skill_delete_err = fx
+            .service
+            .delete_skill_for_user("system_default_user", "asst-generated-x")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(skill_delete_err, AssistantError::BadRequest(_)),
+            "{skill_delete_err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn user_assistant_rule_and_skill_stay_writable_and_deletable() {
+        let fx = fixture().await;
         fx.service
-            .write_skill("bare:agent-claude", Some("en-US"), "skill body")
+            .create(CreateAssistantRequest {
+                id: Some("u1".into()),
+                name: "A".into(),
+                ..req_default()
+            })
             .await
             .unwrap();
-        assert!(fx.service.delete_skill("bare:agent-claude").await.unwrap());
-        let content = fx.service.read_skill("bare:agent-claude", Some("en-US")).await.unwrap();
-        assert!(content.is_empty());
+
+        fx.service.write_rule("u1", Some("en-US"), "rule body").await.unwrap();
+        fx.service.write_skill("u1", Some("en-US"), "skill body").await.unwrap();
+        assert_eq!(fx.service.read_rule("u1", Some("en-US")).await.unwrap(), "rule body");
+        assert_eq!(fx.service.read_skill("u1", Some("en-US")).await.unwrap(), "skill body");
+
+        assert!(fx.service.delete_rule("u1").await.unwrap());
+        assert!(fx.service.delete_skill("u1").await.unwrap());
+        assert!(fx.service.read_rule("u1", Some("en-US")).await.unwrap().is_empty());
+        assert!(fx.service.read_skill("u1", Some("en-US")).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn builtin_skill_and_rule_deletes_reject() {
+        let fx = fixture_with_builtins(vec![mk_builtin("builtin-office", "Office")]).await;
+        let rule_err = fx.service.delete_rule("builtin-office").await.unwrap_err();
+        assert!(matches!(rule_err, AssistantError::BadRequest(_)), "{rule_err:?}");
+        let skill_write_err = fx
+            .service
+            .write_skill("builtin-office", Some("en-US"), "x")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(skill_write_err, AssistantError::BadRequest(_)),
+            "{skill_write_err:?}"
+        );
+        let skill_delete_err = fx.service.delete_skill("builtin-office").await.unwrap_err();
+        assert!(
+            matches!(skill_delete_err, AssistantError::BadRequest(_)),
+            "{skill_delete_err:?}"
+        );
     }
 
     #[tokio::test]
