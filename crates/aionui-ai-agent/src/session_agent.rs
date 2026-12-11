@@ -4286,6 +4286,36 @@ fn spawn_event_pump(
                 // REQ-023: nothing from the invisible turn may reach the user,
                 // the persistence layer, or the relay.
                 if consult_turn {
+                    if matches!(ev, AgentStreamEvent::ReplySuggestion(_)) {
+                        // REQ-009 bisect point 3/3: a suggestion that arrives
+                        // while the invisible consult turn owns the stream is
+                        // dropped here, by design of the consult suppression.
+                        tracing::info!(
+                            conversation_id,
+                            envelope_turn_gen,
+                            consult_epoch = consult_epoch_now,
+                            "reply suggestion dropped: consult turn"
+                        );
+                    }
+                    continue;
+                }
+                if matches!(ev, AgentStreamEvent::ReplySuggestion(_)) {
+                    // REQ-009 bisect point 2/3: hand-off from pump to the
+                    // broadcast stream (the watcher/relay consumers).
+                    match runtime.tx.send(ev) {
+                        Ok(receivers) => tracing::info!(
+                            conversation_id,
+                            envelope_turn_gen,
+                            receivers,
+                            "reply suggestion sent to stream"
+                        ),
+                        Err(_) => tracing::info!(
+                            conversation_id,
+                            envelope_turn_gen,
+                            receivers = runtime.tx.receiver_count(),
+                            "reply suggestion send failed: no receivers"
+                        ),
+                    }
                     continue;
                 }
                 // A send error only means no live subscribers — harmless.
@@ -5444,13 +5474,23 @@ fn translate_event(event: SessionEvent, conversation_id: &str, terminal_result_s
             suggestion,
             session_id,
             written_at,
-        } => vec![AgentStreamEvent::ReplySuggestion(
-            crate::protocol::events::ReplySuggestionEventData {
-                suggestion,
-                session_id,
-                written_at,
-            },
-        )],
+        } => {
+            // REQ-009 bisect point 1/3: the adapter parsed a `prompt_suggestion`
+            // frame into an engine event. No suggestion text is logged.
+            tracing::info!(
+                conversation_id,
+                suggestion_len = suggestion.len(),
+                session_id = session_id.as_deref().unwrap_or("none"),
+                "reply suggestion projected"
+            );
+            vec![AgentStreamEvent::ReplySuggestion(
+                crate::protocol::events::ReplySuggestionEventData {
+                    suggestion,
+                    session_id,
+                    written_at,
+                },
+            )]
+        }
         // Events with no origin-side counterpart (or purely internal) are dropped.
         // Cancel folds into the Finish emitted by the resulting terminal; Heartbeat,
         // PromptAccepted, Snapshot, Lagged, item lifecycle, subagent/rewound/etc. are

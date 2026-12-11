@@ -272,7 +272,16 @@ impl BackgroundStreamWatcher {
                 continue;
             }
             // While a user turn is active its own relay owns the stream.
-            if self.runtime_state.active_turn_id_for(&self.conversation_id).is_some() {
+            if let Some(active_turn_id) = self.runtime_state.active_turn_id_for(&self.conversation_id) {
+                // REQ-009 bisect: a late `prompt_suggestion` arriving before the
+                // turn claim is released would be dropped here permanently.
+                if matches!(ev, AgentStreamEvent::ReplySuggestion(_)) {
+                    info!(
+                        conversation_id = %self.conversation_id,
+                        active_turn_id = %active_turn_id,
+                        "reply suggestion skipped: turn still active"
+                    );
+                }
                 continue;
             }
             match &ev {
@@ -288,7 +297,13 @@ impl BackgroundStreamWatcher {
                 // REQ-009: the CLI emits this 0.6–1.6 s AFTER the turn's terminal,
                 // i.e. no relay exists any more. Forward it like a config frame so
                 // the composer can show the grey hint; never persist it.
-                AgentStreamEvent::ReplySuggestion(_) => self.forward_out_of_turn_frame(&ev),
+                AgentStreamEvent::ReplySuggestion(_) => {
+                    self.forward_out_of_turn_frame(&ev);
+                    info!(
+                        conversation_id = %self.conversation_id,
+                        "reply suggestion forwarded out of turn"
+                    );
+                }
                 // BUG-045: the `/compact` worker dispatches outside the
                 // orchestrator, so no per-turn relay exists when the CLI reports
                 // the completed compaction. Persist a tip so the user learns the
