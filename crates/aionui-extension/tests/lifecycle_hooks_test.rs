@@ -309,6 +309,26 @@ async fn cmd_hook_runs_in_a_path_with_spaces() {
     assert!(fs::read_to_string(&marker).unwrap().contains("fired"));
 }
 
+/// A `.bat` hook must take the same `cmd /C` path as `.cmd`: the argument
+/// vector is identical, so only a real execution proves the batch body ran
+/// and the quoted space-containing path survived `cmd`'s command line.
+#[cfg(windows)]
+#[tokio::test]
+async fn bat_hook_runs_in_a_path_with_spaces() {
+    let base = tempfile::tempdir().unwrap();
+    let ext_dir = base.path().join("ext with space");
+    fs::create_dir_all(&ext_dir).unwrap();
+    fs::write(ext_dir.join("hook.bat"), "@echo off\r\necho fired>bat_marker.txt\r\n").unwrap();
+
+    execute_hook(&ext_dir, "hook.bat", HookKind::OnActivate, "bat-ext")
+        .await
+        .expect("the bat hook must execute");
+
+    let marker = ext_dir.join("bat_marker.txt");
+    assert!(marker.exists(), "the hook body must actually run");
+    assert!(fs::read_to_string(&marker).unwrap().contains("fired"));
+}
+
 /// BUG-039: `powershell <script>` parses the path as a command line and
 /// truncates at the first space. The hook must run as `powershell -File
 /// <script>` even when the extension directory contains a space.
