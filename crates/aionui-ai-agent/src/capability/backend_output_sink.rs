@@ -138,7 +138,14 @@ impl OutputSink for BackendOutputSink {
         // BUG-037: the protocol path's only usage report is this call. Forward it
         // BEFORE the terminal so the usage indicator sees it on this turn; a
         // zero report is skipped instead of painting a 0% counter.
-        if let Some(frame) = usage_delta_frame(input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens) {
+        if let Some(frame) = usage_delta_frame(
+            0,
+            None,
+            input_tokens,
+            output_tokens,
+            cache_creation_tokens,
+            cache_read_tokens,
+        ) {
             let _ = self.event_tx.send(frame);
         }
         let _ = self
@@ -166,24 +173,37 @@ impl OutputSink for BackendOutputSink {
 /// BUG-037: build the `AcpContextUsage` frame an aionrs turn's usage maps to.
 ///
 /// Shape matches what the session translator emits (the frontend indicator reads
-/// `used`, optional `size`/`cost`, and the `_meta` breakdown line). aionrs only
-/// reports provider totals — no context occupancy/window — so `used` is the
-/// input+output approximation for now (the engine's `input_tokens` already
-/// includes cache buckets; replace with a real context_usage figure once aionrs
-/// exposes one). Returns `None` for a zero report: a 0-value frame would paint
-/// an empty/0% indicator.
+/// `used`, optional `size`/`cost`, and the `_meta` breakdown line).
+///
+/// `used` is the engine's *current context occupancy* (`context_usage`), not a
+/// cumulative token total: a cumulative figure never drops, so a compaction
+/// would leave the indicator pinned to the pre-compact value (BUG-052). When
+/// the caller has no context status (the protocol-sink path), fall back to the
+/// per-turn input+output approximation.
+///
+/// A frame is emitted whenever there is anything to show: non-zero occupancy
+/// (even when this turn reported zero provider tokens — the compact command
+/// case, where only the refreshed estimate exists) or non-zero turn deltas.
+/// All-zero with no context status returns `None` so a 0-value frame never
+/// paints an empty indicator.
 ///
 /// REQ-023 does NOT start firing for aionrs with this frame: the consultation
 /// latches its percentage in `SessionAgentTask`'s pump via `record_usage`, and
-/// `AionrsAgentManager` never feeds it (no `SessionEvent::UsageDelta`; the frame
-/// also carries no window, so no percent exists to threshold).
+/// `AionrsAgentManager` never feeds it (it emits `AgentStreamEvent` directly,
+/// with no `SessionEvent::UsageDelta`).
 pub(crate) fn usage_delta_frame(
+    context_usage: u64,
+    context_window: Option<u64>,
     input_tokens: u64,
     output_tokens: u64,
     cache_creation_tokens: u64,
     cache_read_tokens: u64,
 ) -> Option<AgentStreamEvent> {
-    let used = input_tokens + output_tokens;
+    let used = if context_usage > 0 {
+        context_usage
+    } else {
+        input_tokens.saturating_add(output_tokens)
+    };
     if used == 0 {
         return None;
     }
@@ -192,6 +212,9 @@ pub(crate) fn usage_delta_frame(
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
     });
+    if let Some(window) = context_window.filter(|window| *window > 0) {
+        usage["size"] = serde_json::json!(window);
+    }
     if cache_creation_tokens > 0 || cache_read_tokens > 0 {
         usage["_meta"] = serde_json::json!({
             "input_tokens": input_tokens,
@@ -493,8 +516,48 @@ mod tests {
 
     #[test]
     fn usage_delta_frame_zero_is_none() {
-        assert!(usage_delta_frame(0, 0, 0, 0).is_none());
-        assert!(usage_delta_frame(0, 0, 5, 7).is_none(), "cache-only is still no answer");
-        assert!(usage_delta_frame(1, 0, 0, 0).is_some());
+        assert!(usage_delta_frame(0, None, 0, 0, 0, 0).is_none());
+        assert!(
+            usage_delta_frame(0, Some(200_000), 0, 0, 5, 7).is_none(),
+            "cache-only with no occupancy is still nothing to show"
+        );
+        assert!(usage_delta_frame(0, None, 1, 0, 0, 0).is_some());
+    }
+
+    fn usage_json(frame: AgentStreamEvent) -> serde_json::Value {
+        match frame {
+            AgentStreamEvent::AcpContextUsage(value) => value,
+            other => panic!("expected AcpContextUsage, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn usage_delta_frame_reports_context_occupancy_not_cumulative_tokens() {
+        // The compact command returns zero provider tokens; only the refreshed
+        // estimate exists. It must still produce a frame, and `used` must be
+        // that occupancy — a smaller estimate after compaction simply shows the
+        // lower number instead of being suppressed.
+        let before = usage_json(usage_delta_frame(12_000, Some(200_000), 0, 0, 0, 0).expect("occupancy > 0 must emit"));
+        let after =
+            usage_json(usage_delta_frame(3_000, Some(200_000), 0, 0, 0, 0).expect("a post-compact estimate must emit"));
+        assert_eq!(before["used"], 12_000);
+        assert_eq!(after["used"], 3_000, "used must follow the estimate down");
+        assert_eq!(after["size"], 200_000);
+    }
+
+    #[test]
+    fn usage_delta_frame_without_window_still_reports_used() {
+        let frame = usage_json(usage_delta_frame(1_500, None, 0, 0, 0, 0).expect("occupancy emits"));
+        assert_eq!(frame["used"], 1_500);
+        assert!(
+            frame.get("size").is_none(),
+            "no window means no percentage, not a dropped frame"
+        );
+    }
+
+    #[test]
+    fn usage_delta_frame_falls_back_to_turn_tokens_without_context_status() {
+        let frame = usage_json(usage_delta_frame(0, None, 40, 2, 0, 0).expect("turn tokens emit"));
+        assert_eq!(frame["used"], 42);
     }
 }

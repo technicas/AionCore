@@ -453,13 +453,22 @@ impl IAgentTask for AionrsAgentManager {
 
         let send_result = match result {
             Some(Ok(result)) => {
-                // BUG-037: the engine's AgentResult is the only place an aionrs
-                // turn reports tokens. Forward it BEFORE Finish so the usage
-                // indicator sees it on this turn; a zero report is skipped.
-                // NOTE: this does NOT enable REQ-023 for aionrs — the consult
-                // percentage is latched by SessionAgentTask's pump, which this
-                // manager never runs, and the frame carries no context window.
+                // BUG-052: report the engine's *current context occupancy*, not
+                // `AgentResult.usage` (which is the session-cumulative total and
+                // never drops after a compaction). `context_status()` is the
+                // engine's own estimate, refreshed by `/compact`; its window
+                // also gives the indicator a percentage.
+                let status = engine.context_status();
+                // BUG-037: emit BEFORE Finish so the usage indicator sees it on
+                // this turn. The frame is still emitted when this turn reported
+                // zero provider tokens (the compact command), as long as an
+                // occupancy estimate exists.
+                // REQ-023 remains unreachable for aionrs: its percent is latched
+                // in SessionAgentTask's pump via `record_usage`, which this
+                // manager never runs.
                 if let Some(frame) = crate::capability::backend_output_sink::usage_delta_frame(
+                    status.context_usage,
+                    Some(status.context_window),
                     result.usage.input_tokens,
                     result.usage.output_tokens,
                     result.usage.cache_creation_tokens,
@@ -470,6 +479,8 @@ impl IAgentTask for AionrsAgentManager {
                 info!(
                     conversation_id = %self.runtime.conversation_id(),
                     elapsed_ms,
+                    context_usage = status.context_usage,
+                    context_window = status.context_window,
                     input_tokens = result.usage.input_tokens,
                     output_tokens = result.usage.output_tokens,
                     "Aionrs engine.run() completed, emitting Finish"
