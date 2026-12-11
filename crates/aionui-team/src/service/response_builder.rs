@@ -1,10 +1,23 @@
+use std::collections::HashMap;
+
+use crate::types::TeammateStatus;
+
 use super::*;
 
 impl TeamSessionService {
     pub(super) async fn build_team_response(&self, user_id: &str, team: &Team) -> Result<TeamResponse, TeamError> {
+        let live_statuses = self.live_member_statuses(&team.id).await;
         let mut agents = Vec::with_capacity(team.agents.len());
         for agent in &team.agents {
-            agents.push(self.build_agent_response(user_id, &team.id, agent).await?);
+            let mut response = self.build_agent_response(user_id, &team.id, agent).await?;
+            // The persisted roster never carries a status, and status-change
+            // events are not replayed to clients that subscribe later. Overlay
+            // the scheduler's live state so a snapshot taken mid-work reports
+            // the member as working instead of falling back to "unknown".
+            if let Some(status) = live_statuses.get(agent.slot_id.as_str()) {
+                response.status = Some(status.to_string());
+            }
+            agents.push(response);
         }
 
         Ok(TeamResponse {
@@ -16,6 +29,24 @@ impl TeamSessionService {
             created_at: team.created_at,
             updated_at: team.updated_at,
         })
+    }
+
+    /// Live per-slot scheduler status, if this team has a running session.
+    ///
+    /// Same source as the MCP `team_members` tool (`scheduler.list_agents()`),
+    /// so REST snapshots and tool output agree. No session means no runtime,
+    /// which is not an error — the caller keeps `status = None`.
+    async fn live_member_statuses(&self, team_id: &str) -> HashMap<String, TeammateStatus> {
+        let Some(session) = self.sessions.get(team_id).map(|entry| Arc::clone(&entry.session)) else {
+            return HashMap::new();
+        };
+        session
+            .scheduler()
+            .list_agents()
+            .await
+            .into_iter()
+            .filter_map(|agent| agent.status.map(|status| (agent.slot_id, status)))
+            .collect()
     }
 
     pub(super) async fn build_agent_response(

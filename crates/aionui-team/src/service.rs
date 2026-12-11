@@ -3285,7 +3285,7 @@ mod tests {
         setup_with_factory_metadata_team_repo_conversation_repo_broadcaster_and_task_manager,
         single_agent_team_request,
     };
-    use crate::types::MailboxMessageType;
+    use crate::types::{MailboxMessageType, TeammateStatus};
     use crate::work_coordinator::{CausalBinding, EnqueueRequest, ReconcileDecision, RuntimeConstraint};
     use crate::work_source::WorkSource;
     use crate::{TeamError, TeamSession};
@@ -4012,6 +4012,56 @@ mod tests {
             model_error,
             TeamError::MemberRuntimeStarting { ref slot_id, .. } if slot_id == &worker.slot_id
         ));
+    }
+
+    #[tokio::test]
+    async fn get_team_reports_live_scheduler_status_for_each_member() {
+        let (svc, _repo, _task_manager, _conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+        let created = svc
+            .create_team("user-test", two_agent_team_request("Live Status"))
+            .await
+            .unwrap();
+        let lead = created.assistants.iter().find(|agent| agent.role == "lead").unwrap();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .unwrap();
+
+        svc.ensure_session("user-test", &created.id).await.unwrap();
+        let session = Arc::clone(&svc.sessions.get(&created.id).unwrap().session);
+        session
+            .scheduler()
+            .set_status(&worker.slot_id, TeammateStatus::Working)
+            .await
+            .unwrap();
+
+        let refreshed = svc.get_team("user-test", &created.id).await.unwrap();
+        let status_of = |slot_id: &str| {
+            refreshed
+                .assistants
+                .iter()
+                .find(|agent| agent.slot_id == slot_id)
+                .and_then(|agent| agent.status.clone())
+        };
+        assert_eq!(status_of(&worker.slot_id), Some("working".to_owned()));
+        assert_eq!(status_of(&lead.slot_id), Some("idle".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn get_team_without_runtime_session_succeeds_without_status() {
+        let (svc, _repo, _task_manager, _conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+        let created = svc
+            .create_team("user-test", two_agent_team_request("No Runtime Status"))
+            .await
+            .unwrap();
+
+        // No scheduler means no live state. The read must still succeed and
+        // leave status absent rather than failing the whole request.
+        assert!(!svc.sessions.contains_key(&created.id));
+        let snapshot = svc.get_team("user-test", &created.id).await.unwrap();
+        assert!(!snapshot.assistants.is_empty());
+        assert!(snapshot.assistants.iter().all(|agent| agent.status.is_none()));
     }
 
     #[tokio::test]

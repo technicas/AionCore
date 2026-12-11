@@ -73,6 +73,15 @@ impl TeamEventEmitter {
             slot_id: slot_id.to_owned(),
             status: status.to_string(),
         };
+        // Production runs at info; without this line the only trace of a status
+        // broadcast was the debug log in the scheduler, so a stale status dot
+        // could not be audited against what was actually sent.
+        info!(
+            team_id = %self.team_id,
+            slot_id = %slot_id,
+            status = %status,
+            "team.agentStatusChanged"
+        );
         let event = WebSocketMessage::new(TEAM_AGENT_STATUS_CHANGED_EVENT, self.scoped_payload(payload));
         self.broadcaster.broadcast(event);
     }
