@@ -15,8 +15,9 @@
 //! [`ExternalTurnDeliveryPort`]: it resolves whether a conversation is bound to
 //! a channel and, if so, delivers the finished turn to that chat.
 
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aionui_conversation::turn_delivery::{ExternalTurnDeliveryPort, SendOrigin, TurnOutputDelivery, TurnOutputSegment};
 use aionui_db::IConversationRepository;
@@ -31,6 +32,57 @@ use crate::types::{OutgoingMessageType, PluginType, UnifiedOutgoingMessage};
 
 /// One retry before a failed segment is logged and skipped.
 const SEGMENT_RETRY_DELAY: Duration = Duration::from_millis(300);
+
+/// Suppression window for an identical segment already delivered to the same
+/// chat by the same turn. Covers "send succeeded but the response was lost,
+/// then the caller retried": the retry lands here and is dropped instead of
+/// double-posting to the group. Deliberately short — a user can legitimately
+/// ask for the same text twice, and a new turn always gets a fresh key.
+const SEGMENT_DEDUP_WINDOW: Duration = Duration::from_secs(2);
+
+/// Entries above this count trigger an opportunistic sweep of expired keys so
+/// a long-lived service does not accumulate one timestamp per delivered
+/// segment forever.
+const SEGMENT_DEDUP_SWEEP_THRESHOLD: usize = 1024;
+
+/// Short-window idempotency for the external-turn send path.
+///
+/// Keyed by `(owner, chat, turn, text-hash)`: the same text from a *different*
+/// turn, or a different text from the same turn, is always delivered.
+#[derive(Clone, Default)]
+pub struct SegmentDeduper {
+    recent: Arc<DashMap<String, Instant>>,
+}
+
+impl SegmentDeduper {
+    fn key(owner_user_id: &str, chat_id: &str, turn_id: &str, text_hash: u64) -> String {
+        format!("{owner_user_id}\u{1f}{chat_id}\u{1f}{turn_id}\u{1f}{text_hash:016x}")
+    }
+
+    /// Whether this exact segment was delivered within the dedup window.
+    pub fn is_duplicate(&self, owner_user_id: &str, chat_id: &str, turn_id: &str, text_hash: u64) -> bool {
+        let key = Self::key(owner_user_id, chat_id, turn_id, text_hash);
+        match self.recent.get(&key) {
+            Some(at) => at.elapsed() < SEGMENT_DEDUP_WINDOW,
+            None => false,
+        }
+    }
+
+    /// Record a successful delivery. Expired entries are swept opportunistically.
+    pub fn record(&self, owner_user_id: &str, chat_id: &str, turn_id: &str, text_hash: u64) {
+        if self.recent.len() > SEGMENT_DEDUP_SWEEP_THRESHOLD {
+            self.recent.retain(|_, at| at.elapsed() < SEGMENT_DEDUP_WINDOW);
+        }
+        self.recent
+            .insert(Self::key(owner_user_id, chat_id, turn_id, text_hash), Instant::now());
+    }
+}
+
+fn text_hash(text: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
 
 /// Per-`(owner, plugin, chat)` delivery lock shared by the inbound relay and the
 /// external-turn outlet.
@@ -111,52 +163,95 @@ fn segment_message(text: String) -> UnifiedOutgoingMessage {
     }
 }
 
+/// Where a turn's output is delivered, plus the idempotency state shared by
+/// every delivery through this path.
+pub struct DeliveryTarget<'a> {
+    pub deduper: &'a SegmentDeduper,
+    pub owner_user_id: &'a str,
+    pub platform: PluginType,
+    pub plugin_id: &'a str,
+    pub chat_id: &'a str,
+    pub turn_id: &'a str,
+}
+
 /// Send one turn's segments to a chat, in order.
 ///
 /// One retry per segment for transient provider errors; a segment that still
-/// fails is warned and skipped so the remaining segments are not lost.
+/// fails is warned and skipped so the remaining segments are not lost. A
+/// segment already delivered by this turn within [`SEGMENT_DEDUP_WINDOW`] is
+/// skipped with an info log (idempotency for ambiguous retries); the retry
+/// path itself is unchanged because a send is only recorded once it succeeds.
 pub async fn deliver_segments(
     sender: &dyn ChannelSender,
-    owner_user_id: &str,
-    platform: PluginType,
-    plugin_id: &str,
-    chat_id: &str,
+    target: &DeliveryTarget<'_>,
     segments: &[TurnOutputSegment],
 ) -> Result<(), ChannelError> {
+    let deduper = target.deduper;
+    let owner_user_id = target.owner_user_id;
+    let platform = target.platform;
+    let plugin_id = target.plugin_id;
+    let chat_id = target.chat_id;
+    let turn_id = target.turn_id;
     let mut last_error: Option<ChannelError> = None;
     for segment in segments {
         let formatted = format_text_for_platform(&segment.text, platform);
         if formatted.trim().is_empty() {
             continue;
         }
-        if let Err(first) = sender
+        let text_hash = text_hash(&formatted);
+        if deduper.is_duplicate(owner_user_id, chat_id, turn_id, text_hash) {
+            info!(
+                plugin_id,
+                chat_id,
+                turn_id,
+                segment_index = segment.index,
+                "duplicate channel segment suppressed within dedup window"
+            );
+            continue;
+        }
+        let send_result = match sender
             .send_message(owner_user_id, plugin_id, chat_id, segment_message(formatted.clone()))
             .await
         {
-            warn!(
-                plugin_id,
-                chat_id,
-                segment_index = segment.index,
-                error = %first,
-                "channel segment send failed; retrying once"
-            );
-            tokio::time::sleep(SEGMENT_RETRY_DELAY).await;
-            match sender
-                .send_message(owner_user_id, plugin_id, chat_id, segment_message(formatted))
-                .await
-            {
-                Ok(_) => {}
-                Err(second) => {
-                    warn!(
-                        plugin_id,
-                        chat_id,
-                        segment_index = segment.index,
-                        error = %second,
-                        "channel segment send failed after retry; skipping segment"
-                    );
-                    last_error = Some(second);
+            Ok(message_id) => Some(message_id),
+            Err(first) => {
+                warn!(
+                    plugin_id,
+                    chat_id,
+                    segment_index = segment.index,
+                    error = %first,
+                    "channel segment send failed; retrying once"
+                );
+                tokio::time::sleep(SEGMENT_RETRY_DELAY).await;
+                match sender
+                    .send_message(owner_user_id, plugin_id, chat_id, segment_message(formatted))
+                    .await
+                {
+                    Ok(message_id) => Some(message_id),
+                    Err(second) => {
+                        warn!(
+                            plugin_id,
+                            chat_id,
+                            segment_index = segment.index,
+                            error = %second,
+                            "channel segment send failed after retry; skipping segment"
+                        );
+                        last_error = Some(second);
+                        None
+                    }
                 }
             }
+        };
+        if let Some(message_id) = send_result {
+            deduper.record(owner_user_id, chat_id, turn_id, text_hash);
+            info!(
+                plugin_id,
+                chat_id,
+                turn_id,
+                segment_index = segment.index,
+                message_id = %message_id,
+                "channel segment delivered"
+            );
         }
     }
     match last_error {
@@ -170,6 +265,10 @@ pub struct ChannelTurnDelivery {
     repo: Arc<dyn IConversationRepository>,
     sender: Arc<dyn ChannelSender>,
     registry: OutboundRegistry,
+    /// Idempotency for this delivery path. Shared across turns so an ambiguous
+    /// retry of the same turn is suppressed; the per-turn key keeps new turns
+    /// unaffected.
+    deduper: SegmentDeduper,
 }
 
 impl ChannelTurnDelivery {
@@ -178,7 +277,12 @@ impl ChannelTurnDelivery {
         sender: Arc<dyn ChannelSender>,
         registry: OutboundRegistry,
     ) -> Self {
-        Self { repo, sender, registry }
+        Self {
+            repo,
+            sender,
+            registry,
+            deduper: SegmentDeduper::default(),
+        }
     }
 }
 
@@ -245,16 +349,15 @@ impl ExternalTurnDeliveryPort for ChannelTurnDelivery {
             );
             return;
         };
-        match deliver_segments(
-            self.sender.as_ref(),
-            &delivery.user_id,
+        let target = DeliveryTarget {
+            deduper: &self.deduper,
+            owner_user_id: &delivery.user_id,
             platform,
-            &plugin_id,
-            &chat_id,
-            &delivery.segments,
-        )
-        .await
-        {
+            plugin_id: &plugin_id,
+            chat_id: &chat_id,
+            turn_id: &delivery.turn_id,
+        };
+        match deliver_segments(self.sender.as_ref(), &target, &delivery.segments).await {
             Ok(()) => info!(
                 conversation_id = %delivery.conversation_id,
                 turn_id = %delivery.turn_id,
@@ -328,15 +431,24 @@ mod tests {
         assert!(channel_binding(Some("unknown"), Some("oc_1")).is_none());
     }
 
+    fn target<'a>(deduper: &'a SegmentDeduper, turn_id: &'a str) -> DeliveryTarget<'a> {
+        DeliveryTarget {
+            deduper,
+            owner_user_id: "user-1",
+            platform: PluginType::Lark,
+            plugin_id: "lark",
+            chat_id: "oc_1",
+            turn_id,
+        }
+    }
+
     #[tokio::test]
     async fn deliver_segments_sends_each_segment_in_order_without_buttons() {
         let sender = Arc::new(MessageRecorder::new());
+        let deduper = SegmentDeduper::default();
         deliver_segments(
             sender.as_ref(),
-            "user-1",
-            PluginType::Lark,
-            "lark",
-            "oc_1",
+            &target(&deduper, "turn-1"),
             &[segment(0, "first"), segment(1, "second")],
         )
         .await
@@ -347,6 +459,119 @@ mod tests {
         assert_eq!(sends[1].text.as_deref(), Some("second"));
         assert!(sends[0].buttons.is_none(), "external turns carry no action buttons");
         assert!(sends[1].buttons.is_none());
+    }
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Sends the first `failures` attempts as transient errors, then succeeds.
+    struct FlakySender {
+        attempts: AtomicUsize,
+        failures: usize,
+    }
+
+    impl FlakySender {
+        fn new(failures: usize) -> Self {
+            Self {
+                attempts: AtomicUsize::new(0),
+                failures,
+            }
+        }
+
+        fn attempts(&self) -> usize {
+            self.attempts.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl ChannelSender for FlakySender {
+        async fn send_message(
+            &self,
+            _owner_user_id: &str,
+            _plugin_id: &str,
+            _chat_id: &str,
+            _message: UnifiedOutgoingMessage,
+        ) -> Result<String, ChannelError> {
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            if attempt <= self.failures {
+                Err(ChannelError::MessageSendFailed("transient failure".into()))
+            } else {
+                Ok(format!("msg-{attempt}"))
+            }
+        }
+
+        async fn edit_message(
+            &self,
+            _owner_user_id: &str,
+            _plugin_id: &str,
+            _chat_id: &str,
+            _message_id: &str,
+            _message: UnifiedOutgoingMessage,
+        ) -> Result<(), ChannelError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn identical_segment_from_the_same_turn_is_sent_once() {
+        let sender = Arc::new(MessageRecorder::new());
+        let deduper = SegmentDeduper::default();
+        let segments = [segment(0, "same body")];
+        for _ in 0..2 {
+            deliver_segments(sender.as_ref(), &target(&deduper, "turn-1"), &segments)
+                .await
+                .expect("delivery succeeds");
+        }
+        assert_eq!(
+            sender.take_sends().len(),
+            1,
+            "the same turn must not post identical text twice"
+        );
+    }
+
+    #[tokio::test]
+    async fn different_segments_from_the_same_turn_are_all_sent() {
+        let sender = Arc::new(MessageRecorder::new());
+        let deduper = SegmentDeduper::default();
+        deliver_segments(sender.as_ref(), &target(&deduper, "turn-1"), &[segment(0, "body A")])
+            .await
+            .unwrap();
+        deliver_segments(sender.as_ref(), &target(&deduper, "turn-1"), &[segment(0, "body B")])
+            .await
+            .unwrap();
+        assert_eq!(sender.take_sends().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn identical_text_from_a_different_turn_is_sent() {
+        let sender = Arc::new(MessageRecorder::new());
+        let deduper = SegmentDeduper::default();
+        for turn_id in ["turn-1", "turn-2"] {
+            deliver_segments(sender.as_ref(), &target(&deduper, turn_id), &[segment(0, "same body")])
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            sender.take_sends().len(),
+            2,
+            "a new turn asking for the same text must still be delivered"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_segment_is_retried_exactly_once() {
+        let sender = Arc::new(FlakySender::new(1));
+        let deduper = SegmentDeduper::default();
+        deliver_segments(sender.as_ref(), &target(&deduper, "turn-1"), &[segment(0, "retry me")])
+            .await
+            .expect("the single retry succeeds");
+        assert_eq!(sender.attempts(), 2, "one initial attempt plus one retry");
+
+        // The successful retry is recorded, so an ambiguous outer retry of the
+        // same turn is suppressed instead of posting a second copy.
+        deliver_segments(sender.as_ref(), &target(&deduper, "turn-1"), &[segment(0, "retry me")])
+            .await
+            .unwrap();
+        assert_eq!(sender.attempts(), 2, "the recovered segment must not be re-sent");
     }
 
     async fn repo_with_conversation(

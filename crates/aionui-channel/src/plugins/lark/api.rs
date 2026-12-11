@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use reqwest::Client;
 use tokio::sync::RwLock;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::error::ChannelError;
 
@@ -229,7 +229,6 @@ impl LarkApi {
         let url = format!("{}/im/v1/messages?receive_id_type=chat_id", self.domain.open_api_base());
 
         debug!(chat_id, "Sending Lark card message");
-
         let body = SendCardRequest {
             receive_id: chat_id.to_string(),
             msg_type: "interactive".into(),
@@ -255,8 +254,13 @@ impl LarkApi {
             )));
         }
 
-        resp.data
-            .ok_or_else(|| ChannelError::MessageSendFailed("Lark send card returned no data".into()))
+        let data = resp
+            .data
+            .ok_or_else(|| ChannelError::MessageSendFailed("Lark send card returned no data".into()))?;
+        // Info, not debug: production runs at info, and a duplicate push is
+        // reconciled by message_id. Never log the card body (user content).
+        info!(chat_id, message_id = %data.message_id, "Lark card message sent");
+        Ok(data)
     }
 
     /// Update (patch) an existing interactive card message.
