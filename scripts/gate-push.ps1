@@ -145,14 +145,20 @@ if (-not $NoWindow -and $isWindowsHost -and -not $windowVisible) {
 $env:AIONUI_GATE_WRAPPER = '1'
 $exitCode = 1
 try {
-    & just push @forward 2>&1 | Tee-Object -FilePath $log -Append
+    # Redirect straight to the log instead of piping through Tee-Object. On
+    # Windows, a native command that leaves a grandchild holding stdout keeps a
+    # PowerShell pipeline open after `just` exits (observed: the gate finished
+    # and pushed, then hung before GATE_DONE). A file redirect has no pipe EOF
+    # to wait on.
+    & just push @forward 2>&1 >> $log
     $exitCode = $LASTEXITCODE
 } catch {
-    Write-GateLog "ERROR: $($_.Exception.Message)"
+    Add-Content -LiteralPath $log -Value "ERROR: $($_.Exception.Message)" -Encoding utf8
     $exitCode = 1
 }
 Set-Content -LiteralPath "$log.exit" -Value $exitCode -Encoding ascii
-Write-GateLog "GATE_DONE exit=$exitCode"
+Add-Content -LiteralPath $log -Value "GATE_DONE exit=$exitCode" -Encoding utf8
+Get-Content -LiteralPath $log -Tail 20 | Write-Host
 Write-Host "gate log: $log"
 Write-Host "GATE_DONE exit=$exitCode"
 exit $exitCode
