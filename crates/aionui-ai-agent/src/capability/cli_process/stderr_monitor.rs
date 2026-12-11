@@ -144,6 +144,8 @@ fn tasklist_reports_pid(pid: u32) -> Option<bool> {
 #[cfg(test)]
 mod force_kill_tests {
     use super::force_kill;
+    #[cfg(windows)]
+    use super::taskkill_output_is_missing_process;
     #[cfg(unix)]
     use std::os::unix::process::CommandExt;
     use std::process::Command;
@@ -209,6 +211,66 @@ mod force_kill_tests {
         // unix `kill` non-zero exit and Windows `taskkill` rc=128 are mapped to
         // Ok in `force_kill`, so this should not produce an error.
         force_kill(pid, Some(pid)).expect("force_kill on dead pid must not error");
+    }
+
+    /// Windows-only: rc=128 is classified as "process already gone" without
+    /// inspecting stderr, so the behaviour holds on any system locale.
+    #[cfg(windows)]
+    #[test]
+    fn taskkill_rc_128_is_missing_process_without_stderr() {
+        use std::os::windows::process::ExitStatusExt;
+        let output = std::process::Output {
+            status: std::process::ExitStatus::from_raw(128),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+        assert!(
+            taskkill_output_is_missing_process(999_996, &output),
+            "taskkill rc=128 must mean 'already exited' regardless of output text"
+        );
+    }
+
+    /// Windows-only: a localized taskkill message that the lossy UTF-8 decode
+    /// cannot match must still classify as "missing" through the existence
+    /// check, not through the text.
+    #[cfg(windows)]
+    #[test]
+    fn taskkill_localized_not_found_text_falls_back_to_tasklist() {
+        use std::os::windows::process::ExitStatusExt;
+        let mut child = Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .spawn()
+            .expect("spawn cmd stub");
+        let pid = child.id();
+        let _ = child.wait();
+
+        let output = std::process::Output {
+            status: std::process::ExitStatus::from_raw(1),
+            stdout: Vec::new(),
+            stderr: "错误: 没有找到进程 \"cmd\"。".as_bytes().to_vec(),
+        };
+        assert!(
+            taskkill_output_is_missing_process(pid, &output),
+            "localized not-found text must be classified by process existence, not text"
+        );
+    }
+
+    /// Windows-only: an unexpected taskkill failure on a live pid must not be
+    /// swallowed as "already exited".
+    #[cfg(windows)]
+    #[test]
+    fn taskkill_unexpected_failure_on_live_pid_is_not_missing_process() {
+        use std::os::windows::process::ExitStatusExt;
+        let live_pid = std::process::id();
+        let output = std::process::Output {
+            status: std::process::ExitStatus::from_raw(1),
+            stdout: Vec::new(),
+            stderr: b"ERROR: Access is denied.".to_vec(),
+        };
+        assert!(
+            !taskkill_output_is_missing_process(live_pid, &output),
+            "a live pid with an unexpected failure must surface as an error"
+        );
     }
 
     #[cfg(unix)]
