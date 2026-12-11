@@ -225,3 +225,21 @@ debug = "line-tables-only"
 split-debuginfo = "unpacked"
 incremental = false
 
+# bcrypt is pure computation, and the cost-12 key schedule actually lives in
+# `blowfish` — optimizing only `bcrypt` changes nothing. Build both at O3 for
+# test/dev so every e2e login does not cost seconds. Security parameters (cost
+# factor) are unchanged; release already builds dependencies at full
+# optimization.
+[profile.test.package.bcrypt]
+opt-level = 3
+
+[profile.dev.package.bcrypt]
+opt-level = 3
+
+[profile.test.package.blowfish]
+opt-level = 3
+
+[profile.dev.package.blowfish]
+opt-level = 3
+
+
