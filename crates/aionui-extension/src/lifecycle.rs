@@ -213,6 +213,14 @@ pub fn resolve_hook_invocation(script: &Path, interpreter: Option<&str>) -> Opti
         } else if is_powershell(interpreter) {
             // `powershell <script>` parses the path as a command line and
             // truncates at the first space; `-File <script>` keeps it intact.
+            //
+            // Deliberately no `-NoProfile` / `-ExecutionPolicy Bypass` here:
+            // an explicit interpreter may be `pwsh`, which this crate also
+            // accepts on non-Windows hosts where `-ExecutionPolicy` is an
+            // unknown parameter, and policy bypass is not needed to fix the
+            // truncation. Keep the argv minimal and platform-portable; the
+            // script path is passed as one argv element, never concatenated
+            // into a command string.
             args.push(OsString::from("-File"));
         }
         args.push(script_arg);
