@@ -187,6 +187,15 @@ struct SessionRuntime {
     /// not fire `Cancel{Turn}` while this is true — it would kill the user's
     /// live turn.
     user_send_active: std::sync::atomic::AtomicBool,
+    /// REQ-009 P5-221: assistant rules to prepend to the WIRE content of the
+    /// first user message. Never persisted and never broadcast — only the
+    /// content handed to the CLI carries the block. `None` = feature off or no
+    /// rules for this conversation.
+    wire_rules: std::sync::Mutex<Option<String>>,
+    /// Those rules were already placed in the current backend history.
+    wire_rules_injected: std::sync::atomic::AtomicBool,
+    /// A compaction rewrote the history: re-inject before the next user turn.
+    wire_rules_reinject_pending: std::sync::atomic::AtomicBool,
 }
 
 /// BUG-043: clears `user_send_active` on every exit path of `send_message`
@@ -210,6 +219,38 @@ struct CapsFallback {
 }
 
 impl SessionRuntime {
+    /// Install the assistant rules for the wire-only first-message injection.
+    /// Empty text is dropped so the feature is a no-op without rules.
+    fn set_wire_rules(&self, rules: Option<String>) {
+        let rules = rules.filter(|text| !text.trim().is_empty());
+        if let Ok(mut slot) = self.wire_rules.lock() {
+            *slot = rules;
+        }
+    }
+
+    /// The rules to prepend to this user turn, if any. Read-only: the caller
+    /// commits with [`Self::commit_wire_rules`] only after the dispatch is
+    /// accepted, so a failed send does not lose the injection.
+    fn pending_wire_rules(&self) -> Option<String> {
+        let rules = self.wire_rules.lock().ok()?.clone()?;
+        let reinject = self.wire_rules_reinject_pending.load(Ordering::SeqCst);
+        if self.wire_rules_injected.load(Ordering::SeqCst) && !reinject {
+            return None;
+        }
+        Some(rules)
+    }
+
+    fn commit_wire_rules(&self) {
+        self.wire_rules_injected.store(true, Ordering::SeqCst);
+        self.wire_rules_reinject_pending.store(false, Ordering::SeqCst);
+    }
+
+    /// The backend history no longer carries the injected block (compaction
+    /// rewrote it): the next user turn injects once more.
+    fn mark_wire_rules_stale(&self) {
+        self.wire_rules_reinject_pending.store(true, Ordering::SeqCst);
+    }
+
     fn touch(&self) {
         self.last_activity_ms.store(now_ms(), Ordering::Relaxed);
     }
@@ -789,6 +830,9 @@ impl SessionAgentTask {
             consult_timeout_secs: std::sync::atomic::AtomicU64::new(consult_config.timeout_secs),
             consult_preempted: std::sync::atomic::AtomicBool::new(false),
             user_send_active: std::sync::atomic::AtomicBool::new(false),
+            wire_rules: std::sync::Mutex::new(None),
+            wire_rules_injected: std::sync::atomic::AtomicBool::new(false),
+            wire_rules_reinject_pending: std::sync::atomic::AtomicBool::new(false),
         });
         // Subscribe to the backend's event stream HERE (sync), then hand ONLY the
         // stream to the pump — never a backend Arc (see `spawn_event_pump` for why
@@ -1112,12 +1156,21 @@ impl SessionAgentTask {
         );
     }
 
-    async fn build_prompt_blocks(&self, data: &SendMessageData) -> Vec<ContentBlock> {
+    async fn build_prompt_blocks(&self, data: &SendMessageData, wire_prefix: Option<&str>) -> Vec<ContentBlock> {
         let partition = crate::media::partition_media(&data.content, &data.files, self.prompt_media_caps());
         let link_media_paths = self.backend.capabilities().prompt_blocks.resource;
         let mut content: Vec<ContentBlock> = Vec::new();
         if !partition.content.is_empty() {
-            content.push(ContentBlock::Text(partition.content));
+            // REQ-009 P5-221: the assistant-rules block rides the WIRE content
+            // only (first user message / first after a compaction). The caller
+            // persists/broadcasts the original text, never this prefix.
+            let text = match wire_prefix {
+                Some(prefix) => {
+                    crate::capability::first_message_injector::wrap_with_rules_block(&partition.content, prefix)
+                }
+                None => partition.content,
+            };
+            content.push(ContentBlock::Text(text));
         }
         for path in partition.path_files {
             // File paths ride as resource links; the claude/codex adapters resolve
@@ -1197,7 +1250,7 @@ impl SessionAgentTask {
         // A restart can make mid-turn delivery the FIRST post-boot turn; without
         // the persisted snapshot it would start with no usage reading (REQ-021).
         self.seed_usage_from_persisted().await;
-        let content = self.build_prompt_blocks(&data).await;
+        let content = self.build_prompt_blocks(&data, None).await;
         self.dump_session_cli_final_input(&content, Some(data.msg_id.as_str()));
         let cmd = Command::Steer {
             content,
@@ -1946,7 +1999,16 @@ impl IAgentTask for SessionAgentTask {
         // missing from the FIRST message of every session. Seed from the
         // persisted runtime snapshot instead.
         self.seed_usage_from_persisted().await;
-        let content = self.build_prompt_blocks(&data).await;
+        // REQ-009 P5-221: assistant rules ride the first user message (and the
+        // first after a compaction) as a WIRE-ONLY prefix. A slash command is a
+        // control input — never prefix it. The persisted/WS/channel copy of the
+        // message is written above this layer and keeps the original text.
+        let wire_rules = if data.content.trim_start().starts_with('/') {
+            None
+        } else {
+            self.runtime.pending_wire_rules()
+        };
+        let content = self.build_prompt_blocks(&data, wire_rules.as_deref()).await;
         // DEV (`--dump-prompts`): borrow the final blocks BEFORE they move into
         // Command::Send. No-op / best-effort — never affects the dispatch.
         self.dump_session_cli_final_input(&content, Some(data.msg_id.as_str()));
@@ -1971,7 +2033,17 @@ impl IAgentTask for SessionAgentTask {
         }));
         self.runtime.set_status(ConversationStatus::Running);
         match self.backend.dispatch(cmd).await {
-            Ok(_receipt) => Ok(()),
+            Ok(_receipt) => {
+                if let Some(rules) = wire_rules {
+                    self.runtime.commit_wire_rules();
+                    tracing::info!(
+                        conversation_id = %self.conversation_id,
+                        rules_len = rules.len(),
+                        "injected assistant rules into the first user message (wire-only)"
+                    );
+                }
+                Ok(())
+            }
             // Dead resume anchor surfaced at DISPATCH time (codex rejected the
             // thread/resume → bound-thread poison, ELECTRON-3Q0): the stored anchor
             // can never resume again — clear it NOW so the auto-replay (and any
@@ -2535,10 +2607,25 @@ pub async fn build_session_instance(
     }
 
     // GAP #4 — preset_context + skills carried into the init surface.
+    //
+    // REQ-009 P5-221: with the first-message injection switch on, claude keeps
+    // this text OUT of the argv surface (a long --append-system-prompt is what
+    // suppresses the CLI's prompt_suggestion frames) and the task prepends it
+    // to the first user message instead. Every other backend, and claude with
+    // the switch off, keeps the existing init surface unchanged.
+    let wire_rules = wire_rules_for_backend(
+        backend_label,
+        aionui_common::feature_flags::assistant_rules_first_message_enabled(),
+        config.preset_context.as_deref(),
+    );
     let init = SessionInit {
         mcp_servers,
         skills: config.skills.clone(),
-        preset_context: config.preset_context.clone(),
+        preset_context: if wire_rules.is_some() {
+            None
+        } else {
+            config.preset_context.clone()
+        },
         // Layer 1. `Some` only for a protocol vendor (codex): the backend has to
         // send the skills root itself. An argv vendor (claude) gets its flags
         // through `extra_args` below instead.
@@ -2781,7 +2868,28 @@ pub async fn build_session_instance(
         // already stopped listening — the claude case (usage rides `result`).
         Some(broadcaster),
     );
+    if wire_rules.is_some() {
+        tracing::info!(
+            conversation_id = %task.conversation_id,
+            "assistant rules switched to wire-only first-message injection"
+        );
+        task.runtime.set_wire_rules(wire_rules);
+    }
     Ok(Some(crate::agent_task::AgentInstance::Session(task)))
+}
+
+/// REQ-009 P5-221: the rules to carry as a wire-only first-message prefix.
+///
+/// Only claude takes this path (argv vendor whose --append-system-prompt
+/// suppresses prompt suggestions). The switch must be on and the text non-empty;
+/// every other backend keeps the init/argv surface.
+fn wire_rules_for_backend(backend_label: &str, switch_enabled: bool, preset_context: Option<&str>) -> Option<String> {
+    if backend_label != "claude" || !switch_enabled {
+        return None;
+    }
+    preset_context
+        .map(str::to_owned)
+        .filter(|rules| !rules.trim().is_empty())
 }
 
 fn resolve_session_cli_program(
@@ -4280,8 +4388,23 @@ fn spawn_event_pump(
                         // terminal the CLI is still busy with (the compaction turn)
                         // — the prompt would queue behind `/compact` for tens of
                         // seconds and burn its timeout unseen.
-                        CompactTerminalOutcome::CompactionTerminal | CompactTerminalOutcome::Scheduled => {}
+                        CompactTerminalOutcome::CompactionTerminal => {
+                            // REQ-009 P5-221: history was just rewritten.
+                            runtime.mark_wire_rules_stale();
+                        }
+                        CompactTerminalOutcome::Scheduled => {}
                     }
+                }
+                // REQ-009 P5-221: a compaction rewrote the history, which may
+                // have summarised the injected rules away — re-inject once on
+                // the next user turn. The claude adapter emits this tip for
+                // both manual and automatic compaction.
+                if matches!(
+                    &ev,
+                    AgentStreamEvent::Tips(tip)
+                        if tip.code.as_deref() == Some(aionui_common::constants::CODE_COMPACTION_COMPLETED)
+                ) {
+                    runtime.mark_wire_rules_stale();
                 }
                 // REQ-023: nothing from the invisible turn may reach the user,
                 // the persistence layer, or the relay.
@@ -7806,6 +7929,172 @@ mod pump_tests {
                 ..Capabilities::default()
             }
         }
+    }
+
+    #[test]
+    fn wire_rules_are_claude_only_and_switch_gated() {
+        assert_eq!(
+            wire_rules_for_backend("claude", true, Some("rules")),
+            Some("rules".to_owned())
+        );
+        assert_eq!(
+            wire_rules_for_backend("claude", false, Some("rules")),
+            None,
+            "switch off keeps the argv --append-system-prompt path"
+        );
+        assert_eq!(
+            wire_rules_for_backend("codex", true, Some("rules")),
+            None,
+            "codex is not migrated by this change"
+        );
+        assert_eq!(wire_rules_for_backend("claude", true, Some("   ")), None);
+        assert_eq!(wire_rules_for_backend("claude", true, None), None);
+    }
+
+    // ── REQ-009 P5-221: wire-only assistant-rules injection ────────
+
+    fn rule_send(content: &str, msg_id: &str) -> SendMessageData {
+        SendMessageData {
+            content: content.into(),
+            msg_id: msg_id.into(),
+            turn_id: Some("turn-1".into()),
+            files: Vec::new(),
+            inject_skills: Vec::new(),
+        }
+    }
+
+    fn sent_text(commands: &[Command]) -> String {
+        commands
+            .iter()
+            .rev()
+            .find_map(|command| match command {
+                Command::Send { content, .. } => content.iter().find_map(|block| match block {
+                    ContentBlock::Text(text) => Some(text.clone()),
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn assistant_rules_ride_only_the_wire_content_of_the_first_send() {
+        let backend = Arc::new(RecordingBackend {
+            commands: std::sync::Mutex::new(Vec::new()),
+            blocks: aionui_session::BlockSet::default(),
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-rules".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend.clone() as Arc<dyn SessionBackend>,
+            None,
+        );
+        task.runtime.set_wire_rules(Some("keep answers short".into()));
+        let mut rx = task.runtime.tx.subscribe();
+
+        IAgentTask::send_message(&*task, rule_send("hello", "m1"))
+            .await
+            .unwrap();
+        let first = sent_text(&backend.commands.lock().unwrap());
+        assert!(first.contains("[Assistant Rules]"), "wire content: {first}");
+        assert!(first.contains("keep answers short"));
+        assert!(first.ends_with("hello"), "user text must follow the block: {first}");
+
+        // Second turn: already injected, no prefix.
+        IAgentTask::send_message(&*task, rule_send("again", "m2"))
+            .await
+            .unwrap();
+        let second = sent_text(&backend.commands.lock().unwrap());
+        assert_eq!(second, "again", "only the first send carries the block");
+
+        // Wire-only: nothing broadcast to the app/relay contains the block or
+        // the rules text (the user message is persisted above this layer).
+        while let Ok(event) = rx.try_recv() {
+            let json = serde_json::to_string(&event).unwrap();
+            assert!(!json.contains("keep answers short"), "broadcast leaked rules: {json}");
+            assert!(!json.contains("[Assistant Rules]"), "broadcast leaked block: {json}");
+        }
+    }
+
+    #[tokio::test]
+    async fn assistant_rules_are_not_prepended_to_a_slash_command() {
+        let backend = Arc::new(RecordingBackend {
+            commands: std::sync::Mutex::new(Vec::new()),
+            blocks: aionui_session::BlockSet::default(),
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-rules-slash".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend.clone() as Arc<dyn SessionBackend>,
+            None,
+        );
+        task.runtime.set_wire_rules(Some("keep answers short".into()));
+
+        IAgentTask::send_message(&*task, rule_send("/compact", "m1"))
+            .await
+            .unwrap();
+        assert_eq!(
+            sent_text(&backend.commands.lock().unwrap()),
+            "/compact",
+            "a control input never gets the rules block"
+        );
+
+        // The switch was not consumed by the slash command: the next real
+        // message still receives the block.
+        IAgentTask::send_message(&*task, rule_send("real question", "m2"))
+            .await
+            .unwrap();
+        let text = sent_text(&backend.commands.lock().unwrap());
+        assert!(text.contains("[Assistant Rules]") && text.ends_with("real question"));
+    }
+
+    #[tokio::test]
+    async fn a_compaction_makes_the_next_user_turn_reinject_the_rules() {
+        let backend = Arc::new(RecordingBackend {
+            commands: std::sync::Mutex::new(Vec::new()),
+            blocks: aionui_session::BlockSet::default(),
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-rules-compact".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend.clone() as Arc<dyn SessionBackend>,
+            None,
+        );
+        task.runtime.set_wire_rules(Some("keep answers short".into()));
+
+        IAgentTask::send_message(&*task, rule_send("first", "m1"))
+            .await
+            .unwrap();
+        IAgentTask::send_message(&*task, rule_send("second", "m2"))
+            .await
+            .unwrap();
+        assert_eq!(sent_text(&backend.commands.lock().unwrap()), "second");
+
+        task.runtime.mark_wire_rules_stale();
+        IAgentTask::send_message(&*task, rule_send("third", "m3"))
+            .await
+            .unwrap();
+        let text = sent_text(&backend.commands.lock().unwrap());
+        assert!(
+            text.contains("[Assistant Rules]"),
+            "post-compaction turn re-injects: {text}"
+        );
+        assert!(text.ends_with("third"));
+
+        IAgentTask::send_message(&*task, rule_send("fourth", "m4"))
+            .await
+            .unwrap();
+        assert_eq!(
+            sent_text(&backend.commands.lock().unwrap()),
+            "fourth",
+            "re-injection happens exactly once"
+        );
     }
 
     // REQ-021: terminal-time decision — no usage/marker schedules nothing, 75%

@@ -79,6 +79,18 @@ pub async fn compose_injected_prefix(manager: &Arc<AcpSkillManager>, config: Inj
     }
 }
 
+/// The LIGHT `[Assistant Rules]` block, shared by every first-message path so
+/// the wire shape cannot drift between ACP and the claude direct-CLI session.
+pub fn wrap_with_rules_block(content: &str, preset_context: &str) -> String {
+    format!(
+        "[Assistant Rules]
+{preset_context}
+[/Assistant Rules]
+
+{content}"
+    )
+}
+
 fn is_light_mode(mode: &SkillDeliveryMode) -> bool {
     matches!(mode, SkillDeliveryMode::Argv | SkillDeliveryMode::Protocol)
 }

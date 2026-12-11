@@ -21,6 +21,19 @@ pub fn channel_segmented_delivery_enabled() -> bool {
     }
 }
 
+/// Whether claude sessions carry assistant rules as a prefix on the first user
+/// message (`REQ-009`) instead of `--append-system-prompt`.
+///
+/// Off by default: the argv injection is the shipped behaviour, and the
+/// first-message path is opt-in for real-machine validation. Enable with
+/// `AIONUI_ASSISTANT_RULES_FIRST_MESSAGE=1` (true/yes/on accepted).
+pub fn assistant_rules_first_message_enabled() -> bool {
+    match std::env::var("AIONUI_ASSISTANT_RULES_FIRST_MESSAGE") {
+        Ok(value) => matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"),
+        Err(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// The parser is exercised directly: mutating process env in tests races
