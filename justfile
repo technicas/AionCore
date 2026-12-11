@@ -9,6 +9,7 @@ migration_check_test_script := if os_family() == "windows" { "powershell.exe -No
 auto_commit_script := if os_family() == "windows" { "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/just/auto-commit-fixes.ps1" } else { "bash scripts/just/auto-commit-fixes.sh" }
 update_aionrs_script := if os_family() == "windows" { "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/just/update-aionrs.ps1" } else { "bash scripts/just/update-aionrs.sh" }
 cat_config_script := if os_family() == "windows" { "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/just/cat-config.ps1" } else { "bash scripts/just/cat-config.sh" }
+gate_guard := if os_family() == "windows" { "& ./scripts/gate-guard.ps1; exit $LASTEXITCODE" } else { "true" }
 
 default:
     @just --list
@@ -77,6 +78,7 @@ run-release *ARGS:
 
 # Pre-push gate: migration check, format, lint, auto-commit fixes, test, then push
 push *ARGS:
+    @{{gate_guard}}
     @echo "==> [1/6] migration-check"
     @just migration-check
     @echo "==> [2/6] lint-fix"
