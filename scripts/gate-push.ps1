@@ -21,11 +21,40 @@ param(
     [switch]$NoWindow,
     [int]$Tail = 40,
     [string]$JustArgs = '',
+    [switch]$CheckToolchain,
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$Rest
 )
 
+# A bare `pwsh -NoProfile` does not inherit the agent shell's PATH, so cargo may
+# be missing even though the fork keeps a self-contained toolchain. Probe the
+# fork root (repo/../..) and wire RUSTUP_HOME/CARGO_HOME/PATH when found.
+function Ensure-ForkToolchain {
+    $forkRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+        $rustHome = Join-Path $forkRoot '.tools\rust'
+        $cargoExe = Join-Path $rustHome 'bin\cargo.exe'
+        if (Test-Path $cargoExe) {
+            $env:RUSTUP_HOME = $rustHome
+            $env:CARGO_HOME = $rustHome
+            $env:PATH = (Join-Path $rustHome 'bin') + [IO.Path]::PathSeparator + $env:PATH
+            Write-Host "using fork rust toolchain: $rustHome"
+        } else {
+            Write-Warning "cargo not found on PATH and no fork toolchain at $rustHome; the gate may fail"
+        }
+    }
+}
+
 $ErrorActionPreference = 'Stop'
+
+Ensure-ForkToolchain
+if ($CheckToolchain) {
+    foreach ($name in 'cargo', 'rustc', 'node', 'bun', 'just') {
+        $cmd = Get-Command $name -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($cmd) { Write-Host "$name=$($cmd.Source)" } else { Write-Host "$name=<missing>" }
+    }
+    exit 0
+}
 
 $repo = Split-Path -Leaf (Split-Path -Parent $PSScriptRoot)
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
