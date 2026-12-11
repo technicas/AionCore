@@ -2,6 +2,7 @@
 
 //! Shared primitives: error types, enums, ID generation, crypto, timestamps, and pagination.
 pub mod constants;
+pub mod feature_flags;
 pub mod user_paths;
 
 mod backend_capabilities;

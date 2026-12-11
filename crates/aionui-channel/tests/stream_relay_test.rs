@@ -276,3 +276,182 @@ async fn relay_handles_channel_closed() {
     assert!(!edits.is_empty());
     assert!(edits.last().unwrap().text.as_deref().unwrap().contains("partial"));
 }
+
+// ── REQ-028: segmented inbound delivery ──────────────────────────
+
+use aionui_channel::error::ChannelError;
+use aionui_channel::stream_relay::ChannelSender;
+use aionui_channel::types::UnifiedOutgoingMessage;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Records every send with the id it returned, so a test can prove that a new
+/// segment lands on a *new* message instead of editing the closed card.
+struct IdRecorder {
+    sends: Mutex<Vec<(String, String)>>,
+    edits: Mutex<Vec<(String, String)>>,
+    next_id: AtomicUsize,
+}
+
+impl IdRecorder {
+    fn new() -> Self {
+        Self {
+            sends: Mutex::new(Vec::new()),
+            edits: Mutex::new(Vec::new()),
+            next_id: AtomicUsize::new(0),
+        }
+    }
+
+    fn sends(&self) -> Vec<(String, String)> {
+        self.sends.lock().unwrap().clone()
+    }
+
+    fn edits(&self) -> Vec<(String, String)> {
+        self.edits.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl ChannelSender for IdRecorder {
+    async fn send_message(
+        &self,
+        _owner_user_id: &str,
+        _plugin_id: &str,
+        _chat_id: &str,
+        message: UnifiedOutgoingMessage,
+    ) -> Result<String, ChannelError> {
+        let id = format!("m{}", self.next_id.fetch_add(1, Ordering::SeqCst) + 1);
+        self.sends
+            .lock()
+            .unwrap()
+            .push((id.clone(), message.text.unwrap_or_default()));
+        Ok(id)
+    }
+
+    async fn edit_message(
+        &self,
+        _owner_user_id: &str,
+        _plugin_id: &str,
+        _chat_id: &str,
+        message_id: &str,
+        message: UnifiedOutgoingMessage,
+    ) -> Result<(), ChannelError> {
+        self.edits
+            .lock()
+            .unwrap()
+            .push((message_id.to_owned(), message.text.unwrap_or_default()));
+        Ok(())
+    }
+}
+
+fn config(platform: PluginType) -> RelayConfig {
+    RelayConfig {
+        owner_user_id: "system_default_user".to_owned(),
+        platform,
+        plugin_id: platform.to_string(),
+        chat_id: "chat_1".into(),
+        throttle_ms: 10,
+    }
+}
+
+fn text(content: &str) -> AgentStreamEvent {
+    AgentStreamEvent::Text(TextEventData {
+        content: content.into(),
+    })
+}
+
+fn finish() -> AgentStreamEvent {
+    AgentStreamEvent::Finish(FinishEventData { session_id: None })
+}
+
+#[tokio::test]
+async fn editable_relay_opens_a_new_message_for_each_segment() {
+    let (event_tx, _) = broadcast::channel::<AgentStreamEvent>(64);
+    let recorder = Arc::new(IdRecorder::new());
+    let relay = ChannelStreamRelay::new(config(PluginType::Telegram), recorder.clone()).with_segmented_delivery(true);
+    let rx = event_tx.subscribe();
+
+    for event in [text("alpha"), AgentStreamEvent::SegmentBreak, text("beta"), finish()] {
+        event_tx.send(event).unwrap();
+    }
+    relay.run(rx).await;
+
+    let sends = recorder.sends();
+    assert_eq!(
+        sends.len(),
+        2,
+        "placeholder + one new card for the second segment: {sends:?}"
+    );
+    assert!(sends[0].1.contains("Thinking"));
+    assert_eq!(sends[1].1, "beta");
+    assert_ne!(sends[0].0, sends[1].0, "the new segment must get a new message id");
+
+    let edits = recorder.edits();
+    assert!(
+        edits.iter().any(|(id, text)| id == &sends[0].0 && text == "alpha"),
+        "the first card must be closed with the first segment: {edits:?}"
+    );
+    assert_eq!(
+        edits.last().unwrap().0,
+        sends[1].0,
+        "the final edit must target the new card"
+    );
+    assert_eq!(edits.last().unwrap().1, "beta");
+}
+
+#[tokio::test]
+async fn editable_relay_ignores_segment_break_when_the_switch_is_off() {
+    let (event_tx, _) = broadcast::channel::<AgentStreamEvent>(64);
+    let recorder = Arc::new(IdRecorder::new());
+    let relay = ChannelStreamRelay::new(config(PluginType::Telegram), recorder.clone()).with_segmented_delivery(false);
+    let rx = event_tx.subscribe();
+
+    for event in [text("alpha"), AgentStreamEvent::SegmentBreak, text("beta"), finish()] {
+        event_tx.send(event).unwrap();
+    }
+    relay.run(rx).await;
+
+    let sends = recorder.sends();
+    assert_eq!(sends.len(), 1, "switch off: only the thinking card exists: {sends:?}");
+    let edits = recorder.edits();
+    assert_eq!(
+        edits.last().unwrap().1,
+        "alphabeta",
+        "switch off must keep one message for the whole turn"
+    );
+}
+
+#[tokio::test]
+async fn weixin_relay_flushes_once_per_segment() {
+    let (event_tx, _) = broadcast::channel::<AgentStreamEvent>(64);
+    let recorder = Arc::new(IdRecorder::new());
+    let relay = ChannelStreamRelay::new(config(PluginType::Weixin), recorder.clone()).with_segmented_delivery(true);
+    let rx = event_tx.subscribe();
+
+    for event in [text("alpha"), AgentStreamEvent::SegmentBreak, text("beta"), finish()] {
+        event_tx.send(event).unwrap();
+    }
+    relay.run(rx).await;
+
+    let sends = recorder.sends();
+    assert_eq!(sends.len(), 2, "WeChat sends each segment separately: {sends:?}");
+    assert_eq!(sends[0].1, "alpha");
+    assert_eq!(sends[1].1, "beta");
+}
+
+#[tokio::test]
+async fn weixin_relay_ignores_segment_break_when_the_switch_is_off() {
+    let (event_tx, _) = broadcast::channel::<AgentStreamEvent>(64);
+    let recorder = Arc::new(IdRecorder::new());
+    let relay = ChannelStreamRelay::new(config(PluginType::Weixin), recorder.clone()).with_segmented_delivery(false);
+    let rx = event_tx.subscribe();
+
+    for event in [text("alpha"), AgentStreamEvent::SegmentBreak, text("beta"), finish()] {
+        event_tx.send(event).unwrap();
+    }
+    relay.run(rx).await;
+
+    let sends = recorder.sends();
+    assert_eq!(sends.len(), 1, "switch off: one final send: {sends:?}");
+    assert_eq!(sends[0].1, "alphabeta");
+}

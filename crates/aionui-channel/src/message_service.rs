@@ -239,6 +239,10 @@ impl ChannelMessageService {
                 name: data.name.clone(),
                 status: format!("{:?}", data.status),
             }),
+            // BUG boundary the inbound relay renders as a new message (REQ-028).
+            // The app opened a fresh text bubble here, so the IM side must too;
+            // relays only act on it when segmented delivery is enabled.
+            AgentStreamEvent::SegmentBreak => Some(StreamAction::SegmentBreak),
             // Events that don't produce user-facing messages
             AgentStreamEvent::Start(_)
             | AgentStreamEvent::Tips(_)
@@ -267,7 +271,6 @@ impl ChannelMessageService {
             | AgentStreamEvent::RequestTrace(_)
             | AgentStreamEvent::SlashCommandsUpdated(_)
             | AgentStreamEvent::SessionAssigned(_)
-            | AgentStreamEvent::SegmentBreak
             | AgentStreamEvent::BackendTurnBound(_)
             // A workflow progress refresh is a live re-render of a card in the
             // web UI; an IM transcript has no card to update, and streaming one
@@ -409,6 +412,9 @@ pub enum StreamAction {
     Thinking(String),
     /// Tool call status update.
     ToolCall { name: String, status: String },
+    /// Intra-turn soft boundary: the next batch of text belongs to a new IM
+    /// message (REQ-028). Relays ignore it when segmented delivery is off.
+    SegmentBreak,
 }
 
 /// Maps a PluginType to the corresponding ConversationSource.
@@ -615,6 +621,14 @@ mod tests {
             }
             _ => panic!("Expected ToolCall"),
         }
+    }
+
+    #[test]
+    fn segment_break_maps_to_a_segment_break_action() {
+        // REQ-028: the boundary must reach the relay instead of being dropped;
+        // relays themselves decide whether to honour it (switch off = ignore).
+        let action = ChannelMessageService::process_stream_event(&AgentStreamEvent::SegmentBreak);
+        assert!(matches!(action, Some(StreamAction::SegmentBreak)));
     }
 
     #[test]

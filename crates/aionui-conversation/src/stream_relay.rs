@@ -154,6 +154,72 @@ impl RelayTerminal {
     }
 }
 
+/// Build the channel-delivery segments for a finished turn (REQ-028).
+///
+/// `segment_texts` are the texts of the app text bubbles, in close order.
+/// The turn collapses to one segment with `final_text` — which is what the app
+/// shows — when segmented delivery is off, the middleware rewrote the turn, or
+/// the bubbles no longer concatenate to the turn text (an event path opened a
+/// bubble we failed to capture). Extra bubbles beyond the cap are merged into
+/// the last segment instead of being dropped.
+fn build_channel_segments(
+    segmented_delivery: bool,
+    rewrite_segments: bool,
+    segment_texts: &[String],
+    full_text: &str,
+    final_text: &str,
+) -> Vec<crate::turn_delivery::TurnOutputSegment> {
+    let single = || {
+        vec![crate::turn_delivery::TurnOutputSegment {
+            index: 0,
+            text: final_text.to_owned(),
+        }]
+    };
+    if !segmented_delivery || rewrite_segments || segment_texts.len() <= 1 {
+        return single();
+    }
+
+    let concatenated: String = segment_texts.concat();
+    if concatenated != full_text {
+        warn!(
+            bubbles = segment_texts.len(),
+            concat_len = concatenated.len(),
+            full_len = full_text.len(),
+            "channel segment texts do not cover the turn text; falling back to a single segment"
+        );
+        return single();
+    }
+
+    let mut texts: Vec<String> = segment_texts
+        .iter()
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+        .collect();
+    if texts.is_empty() {
+        return single();
+    }
+
+    let max = aionui_common::feature_flags::CHANNEL_MAX_DELIVERY_SEGMENTS;
+    if texts.len() > max {
+        let tail = texts.split_off(max - 1);
+        warn!(
+            segments = texts.len() + tail.len(),
+            cap = max,
+            "channel delivery exceeded the segment cap; merging trailing bubbles"
+        );
+        texts.push(tail.join("\n\n"));
+    }
+
+    texts
+        .into_iter()
+        .enumerate()
+        .map(|(index, text)| crate::turn_delivery::TurnOutputSegment {
+            index: index as u32,
+            text,
+        })
+        .collect()
+}
+
 /// Relays agent stream events to WebSocket and persists messages.
 ///
 /// This struct is created for each `send_message` call and runs as a
@@ -180,6 +246,10 @@ pub struct StreamRelay {
     /// BUG-040: channel-side delivery outlet (absent when no channel module is
     /// wired).
     turn_delivery: Option<Arc<dyn crate::turn_delivery::ExternalTurnDeliveryPort>>,
+    /// REQ-028: deliver one IM message per app text bubble. Off by default
+    /// (`AIONUI_CHANNEL_SEGMENTED_DELIVERY`); when off the outlet always gets a
+    /// single segment, identical to the pre-REQ-028 behaviour.
+    segmented_delivery: bool,
 }
 
 impl StreamRelay {
@@ -215,6 +285,7 @@ impl StreamRelay {
             superseding_tips: SupersedingTipTotals::default(),
             send_origin: crate::turn_delivery::SendOrigin::Rest,
             turn_delivery: None,
+            segmented_delivery: aionui_common::feature_flags::channel_segmented_delivery_enabled(),
         }
     }
 
@@ -270,6 +341,13 @@ impl StreamRelay {
         self
     }
 
+    /// Override the REQ-028 segmented-delivery switch (tests; production reads
+    /// the environment in [`StreamRelay::new`]).
+    pub fn with_segmented_delivery(mut self, enabled: bool) -> Self {
+        self.segmented_delivery = enabled;
+        self
+    }
+
     /// Run the relay loop. Consumes `self` and runs until the agent stream ends.
     #[tracing::instrument(
         skip_all,
@@ -318,6 +396,9 @@ impl StreamRelay {
 
         let mut full_text_buffer = String::new();
         let mut text_segments: Vec<PersistedTextSegment> = Vec::new();
+        // REQ-028: text of each closed bubble, parallel to `text_segments`.
+        // Only used to build channel delivery segments; never persisted.
+        let mut segment_texts: Vec<String> = Vec::new();
         let mut active_text: Option<TextSegmentState> = None;
         let mut active_thinking: Option<ThinkingSegmentState> = None;
         let mut used_primary_segment_msg_id = false;
@@ -400,7 +481,7 @@ impl StreamRelay {
                             // text starts a fresh bubble, but do NOT terminate the relay and
                             // do NOT forward this event to the WebSocket.
                             self.complete_active_thinking(&mut active_thinking).await;
-                            self.close_active_text_segment(&mut active_text, &mut text_segments, "finish")
+                            self.close_active_text_segment(&mut active_text, &mut text_segments, &mut segment_texts, "finish")
                                 .await;
                         }
                         AgentStreamEvent::AcpDialectSignal(_) => {
@@ -443,7 +524,7 @@ impl StreamRelay {
                                 continue;
                             }
 
-                            self.close_active_text_segment(&mut active_text, &mut text_segments, "finish")
+                            self.close_active_text_segment(&mut active_text, &mut text_segments, &mut segment_texts, "finish")
                                 .await;
                             if !first_visible_output_logged && !data.content.is_empty() {
                                 first_visible_output_logged = true;
@@ -564,6 +645,7 @@ impl StreamRelay {
                                 self.close_active_text_segment(
                                     &mut active_text,
                                     &mut text_segments,
+                                    &mut segment_texts,
                                     if matches!(event, AgentStreamEvent::Error(_)) {
                                         "error"
                                     } else {
@@ -583,7 +665,7 @@ impl StreamRelay {
                                     attempt: attempt.clone(),
                                 }
                             } else {
-                                self.finalize(&full_text_buffer, &text_segments, &event, terminal).await
+                                self.finalize(&full_text_buffer, &text_segments, &segment_texts, &event, terminal).await
                             };
                             outcome.attempt = attempt.clone();
                             if !full_text_buffer.is_empty() {
@@ -604,7 +686,7 @@ impl StreamRelay {
                         AgentStreamEvent::ToolCall(data) => {
                             attempt.saw_tool_or_side_effect = true;
                             self.complete_active_thinking(&mut active_thinking).await;
-                            self.close_active_text_segment(&mut active_text, &mut text_segments, "finish")
+                            self.close_active_text_segment(&mut active_text, &mut text_segments, &mut segment_texts, "finish")
                                 .await;
                             self.forward_to_websocket(&event);
                             self.adapter.persist_tool_call(data).await;
@@ -612,7 +694,7 @@ impl StreamRelay {
                         AgentStreamEvent::AcpToolCall(data) => {
                             attempt.saw_tool_or_side_effect = true;
                             self.complete_active_thinking(&mut active_thinking).await;
-                            self.close_active_text_segment(&mut active_text, &mut text_segments, "finish")
+                            self.close_active_text_segment(&mut active_text, &mut text_segments, &mut segment_texts, "finish")
                                 .await;
                             self.forward_to_websocket(&event);
                             self.adapter.persist_acp_tool_call(data).await;
@@ -620,7 +702,7 @@ impl StreamRelay {
                         AgentStreamEvent::ToolGroup(entries) => {
                             attempt.saw_tool_or_side_effect = true;
                             self.complete_active_thinking(&mut active_thinking).await;
-                            self.close_active_text_segment(&mut active_text, &mut text_segments, "finish")
+                            self.close_active_text_segment(&mut active_text, &mut text_segments, &mut segment_texts, "finish")
                                 .await;
                             self.forward_to_websocket(&event);
                             self.adapter.persist_tool_group(entries).await;
@@ -771,8 +853,13 @@ impl StreamRelay {
                         debug!("Skipping channel-closed DB finalization because conversation is deleting");
                     } else {
                         self.complete_active_thinking(&mut active_thinking).await;
-                        self.close_active_text_segment(&mut active_text, &mut text_segments, "finish")
-                            .await;
+                        self.close_active_text_segment(
+                            &mut active_text,
+                            &mut text_segments,
+                            &mut segment_texts,
+                            "finish",
+                        )
+                        .await;
                     }
                     // Channel closed without finish/error — still finalize
                     let mut outcome = if deleting {
@@ -785,6 +872,7 @@ impl StreamRelay {
                         self.finalize(
                             &full_text_buffer,
                             &text_segments,
+                            &segment_texts,
                             &AgentStreamEvent::Finish(aionui_ai_agent::protocol::events::FinishEventData::default()),
                             RelayTerminal::ChannelClosed,
                         )
@@ -911,6 +999,7 @@ impl StreamRelay {
         &self,
         text: &str,
         text_segments: &[PersistedTextSegment],
+        segment_texts: &[String],
         event: &AgentStreamEvent,
         terminal: RelayTerminal,
     ) -> RelayOutcome {
@@ -961,10 +1050,13 @@ impl StreamRelay {
                     turn_id: self.turn_id.clone(),
                     msg_id: self.msg_id.clone(),
                     origin: self.send_origin,
-                    segments: vec![crate::turn_delivery::TurnOutputSegment {
-                        index: 0,
-                        text: final_text.clone(),
-                    }],
+                    segments: build_channel_segments(
+                        self.segmented_delivery,
+                        rewrite_segments,
+                        segment_texts,
+                        text,
+                        &final_text,
+                    ),
                 };
                 let port = Arc::clone(port);
                 // Fire-and-forget: a slow IM API must never hold the turn's
@@ -995,13 +1087,21 @@ impl StreamRelay {
         &self,
         active_text: &mut Option<TextSegmentState>,
         text_segments: &mut Vec<PersistedTextSegment>,
+        segment_texts: &mut Vec<String>,
         status: &str,
     ) {
         let Some(text_segment) = active_text.take() else {
             return;
         };
+        let buffer = text_segment.buffer.clone();
         if let Some(segment) = self.adapter.finalize_text_segment(text_segment, status).await {
             text_segments.push(segment);
+            // REQ-028: one delivered segment per persisted bubble. Keep the
+            // raw buffer so `finalize` can verify that the concatenation still
+            // equals the turn text before it trusts the split.
+            if !buffer.trim().is_empty() {
+                segment_texts.push(buffer);
+            }
         }
     }
 
@@ -3035,9 +3135,10 @@ mod tests {
             flush_counter: 0,
         });
         let mut text_segments = Vec::new();
+        let mut segment_texts = Vec::new();
 
         relay
-            .close_active_text_segment(&mut active_text, &mut text_segments, "finish")
+            .close_active_text_segment(&mut active_text, &mut text_segments, &mut segment_texts, "finish")
             .await;
 
         assert!(active_text.is_none());
@@ -3110,6 +3211,7 @@ mod tests {
         let outcome = relay
             .finalize(
                 "partial answer",
+                &[],
                 &[],
                 &AgentStreamEvent::Finish(FinishEventData::default()),
                 RelayTerminal::Finish,
@@ -3500,6 +3602,160 @@ mod tests {
             port.deliveries.lock().unwrap().is_empty(),
             "a team-mailbox turn must stay inside the team"
         );
+    }
+
+    // ── REQ-028: segmented channel delivery ────────────────────────
+
+    fn text_event(content: &str) -> AgentStreamEvent {
+        AgentStreamEvent::Text(TextEventData {
+            content: content.into(),
+        })
+    }
+
+    fn tool_call_event() -> AgentStreamEvent {
+        use aionui_ai_agent::protocol::events::tool_call::{ToolCallEventData, ToolCallStatus};
+        AgentStreamEvent::ToolCall(ToolCallEventData {
+            call_id: "call-1".into(),
+            name: "read_file".into(),
+            args: serde_json::Value::Null,
+            status: ToolCallStatus::Running,
+            description: None,
+            parent_call_id: None,
+            input: None,
+            output: None,
+        })
+    }
+
+    async fn run_relay_with_events(segmented: bool, events: Vec<AgentStreamEvent>) -> Arc<RecordingDeliveryPort> {
+        let repo = Arc::new(RecordingRepo::new());
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
+        let port = Arc::new(RecordingDeliveryPort::default());
+        let (tx, rx) = broadcast::channel(16);
+        let relay = StreamRelay::new(
+            "conv-1".into(),
+            "msg-1".into(),
+            "turn-1".into(),
+            "user-1".into(),
+            repo,
+            bus,
+        )
+        .with_send_origin(crate::turn_delivery::SendOrigin::External)
+        .with_turn_delivery(Some(port.clone()))
+        .with_segmented_delivery(segmented);
+        for event in events {
+            tx.send(event).unwrap();
+        }
+        drop(tx);
+        relay.consume(rx).await;
+        for _ in 0..40 {
+            if !port.deliveries.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        port
+    }
+
+    #[tokio::test]
+    async fn segmented_delivery_sends_one_channel_segment_per_app_bubble() {
+        let port = run_relay_with_events(
+            true,
+            vec![
+                text_event("first bubble"),
+                tool_call_event(),
+                text_event("second bubble"),
+                AgentStreamEvent::Finish(FinishEventData::default()),
+            ],
+        )
+        .await;
+        let deliveries = port.deliveries.lock().unwrap();
+        assert_eq!(deliveries.len(), 1);
+        let segments = &deliveries[0].segments;
+        assert_eq!(segments.len(), 2, "text→tool→text must become two IM messages");
+        assert_eq!(segments[0].index, 0);
+        assert_eq!(segments[0].text, "first bubble");
+        assert_eq!(segments[1].index, 1);
+        assert_eq!(segments[1].text, "second bubble");
+    }
+
+    #[tokio::test]
+    async fn segmented_delivery_off_collapses_the_turn_to_one_segment() {
+        let port = run_relay_with_events(
+            false,
+            vec![
+                text_event("first bubble"),
+                tool_call_event(),
+                text_event("second bubble"),
+                AgentStreamEvent::Finish(FinishEventData::default()),
+            ],
+        )
+        .await;
+        let deliveries = port.deliveries.lock().unwrap();
+        assert_eq!(deliveries.len(), 1);
+        let segments = &deliveries[0].segments;
+        assert_eq!(segments.len(), 1, "switch off keeps the pre-REQ-028 behaviour");
+        assert_eq!(segments[0].text, "first bubblesecond bubble");
+    }
+
+    #[test]
+    fn channel_segments_skip_empty_bubbles() {
+        let bubbles = vec!["  ".to_owned(), "alpha".to_owned(), String::new(), "beta".to_owned()];
+        let segments = build_channel_segments(true, false, &bubbles, "  alphabeta", "alphabeta");
+        // concat is "  alphabeta" == full_text, so the split is trusted; empty
+        // bubbles produce no IM message and indices stay contiguous.
+        assert_eq!(segments.len(), 2);
+        assert_eq!(
+            segments[0],
+            crate::turn_delivery::TurnOutputSegment {
+                index: 0,
+                text: "alpha".into()
+            }
+        );
+        assert_eq!(
+            segments[1],
+            crate::turn_delivery::TurnOutputSegment {
+                index: 1,
+                text: "beta".into()
+            }
+        );
+    }
+
+    #[test]
+    fn channel_segments_fall_back_to_one_when_the_middleware_rewrote_the_turn() {
+        let bubbles = vec!["first".to_owned(), "second".to_owned()];
+        let segments = build_channel_segments(true, true, &bubbles, "firstsecond", "rewritten");
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].text, "rewritten");
+    }
+
+    #[test]
+    fn channel_segments_fall_back_when_bubbles_do_not_cover_the_turn() {
+        let bubbles = vec!["first".to_owned()];
+        let segments = build_channel_segments(true, false, &bubbles, "firstsecond", "firstsecond");
+        assert_eq!(
+            segments.len(),
+            1,
+            "one captured bubble for two bubbles' text is untrusted"
+        );
+        assert_eq!(segments[0].text, "firstsecond");
+    }
+
+    #[test]
+    fn channel_segments_merge_trailing_bubbles_past_the_cap() {
+        let bubbles: Vec<String> = (0..10).map(|index| format!("b{index}")).collect();
+        let full: String = bubbles.concat();
+        let segments = build_channel_segments(true, false, &bubbles, &full, &full);
+        let cap = aionui_common::feature_flags::CHANNEL_MAX_DELIVERY_SEGMENTS;
+        assert_eq!(segments.len(), cap);
+        assert_eq!(
+            segments.last().unwrap().text,
+            "b7
+
+b8
+
+b9"
+        );
+        assert!(segments.windows(2).all(|pair| pair[1].index == pair[0].index + 1));
     }
 
     #[tokio::test]

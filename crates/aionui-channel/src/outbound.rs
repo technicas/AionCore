@@ -55,13 +55,23 @@ pub struct SegmentDeduper {
 }
 
 impl SegmentDeduper {
-    fn key(owner_user_id: &str, chat_id: &str, turn_id: &str, text_hash: u64) -> String {
-        format!("{owner_user_id}\u{1f}{chat_id}\u{1f}{turn_id}\u{1f}{text_hash:016x}")
+    fn key(owner_user_id: &str, chat_id: &str, turn_id: &str, segment_index: u32, text_hash: u64) -> String {
+        // `segment_index` is part of the key: two bubbles of one turn may hold
+        // identical text and must both be delivered, while a replay of the same
+        // bubble keeps its index and is still suppressed.
+        format!("{owner_user_id}\u{1f}{chat_id}\u{1f}{turn_id}\u{1f}{segment_index}\u{1f}{text_hash:016x}")
     }
 
     /// Whether this exact segment was delivered within the dedup window.
-    pub fn is_duplicate(&self, owner_user_id: &str, chat_id: &str, turn_id: &str, text_hash: u64) -> bool {
-        let key = Self::key(owner_user_id, chat_id, turn_id, text_hash);
+    pub fn is_duplicate(
+        &self,
+        owner_user_id: &str,
+        chat_id: &str,
+        turn_id: &str,
+        segment_index: u32,
+        text_hash: u64,
+    ) -> bool {
+        let key = Self::key(owner_user_id, chat_id, turn_id, segment_index, text_hash);
         match self.recent.get(&key) {
             Some(at) => at.elapsed() < SEGMENT_DEDUP_WINDOW,
             None => false,
@@ -69,12 +79,14 @@ impl SegmentDeduper {
     }
 
     /// Record a successful delivery. Expired entries are swept opportunistically.
-    pub fn record(&self, owner_user_id: &str, chat_id: &str, turn_id: &str, text_hash: u64) {
+    pub fn record(&self, owner_user_id: &str, chat_id: &str, turn_id: &str, segment_index: u32, text_hash: u64) {
         if self.recent.len() > SEGMENT_DEDUP_SWEEP_THRESHOLD {
             self.recent.retain(|_, at| at.elapsed() < SEGMENT_DEDUP_WINDOW);
         }
-        self.recent
-            .insert(Self::key(owner_user_id, chat_id, turn_id, text_hash), Instant::now());
+        self.recent.insert(
+            Self::key(owner_user_id, chat_id, turn_id, segment_index, text_hash),
+            Instant::now(),
+        );
     }
 }
 
@@ -199,7 +211,7 @@ pub async fn deliver_segments(
             continue;
         }
         let text_hash = text_hash(&formatted);
-        if deduper.is_duplicate(owner_user_id, chat_id, turn_id, text_hash) {
+        if deduper.is_duplicate(owner_user_id, chat_id, turn_id, segment.index, text_hash) {
             info!(
                 plugin_id,
                 chat_id,
@@ -243,7 +255,7 @@ pub async fn deliver_segments(
             }
         };
         if let Some(message_id) = send_result {
-            deduper.record(owner_user_id, chat_id, turn_id, text_hash);
+            deduper.record(owner_user_id, chat_id, turn_id, segment.index, text_hash);
             info!(
                 plugin_id,
                 chat_id,
@@ -511,6 +523,78 @@ mod tests {
         }
     }
 
+    /// Fails the given 1-based call numbers; records the text of successful calls.
+    struct PlannedSender {
+        calls: AtomicUsize,
+        sends: std::sync::Mutex<Vec<String>>,
+        failing_calls: Vec<usize>,
+    }
+
+    impl PlannedSender {
+        fn new(failing_calls: Vec<usize>) -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                sends: std::sync::Mutex::new(Vec::new()),
+                failing_calls,
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+
+        fn sent_texts(&self) -> Vec<String> {
+            self.sends.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl ChannelSender for PlannedSender {
+        async fn send_message(
+            &self,
+            _owner_user_id: &str,
+            _plugin_id: &str,
+            _chat_id: &str,
+            message: UnifiedOutgoingMessage,
+        ) -> Result<String, ChannelError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.failing_calls.contains(&call) {
+                Err(ChannelError::MessageSendFailed("planned failure".into()))
+            } else {
+                self.sends.lock().unwrap().push(message.text.unwrap_or_default());
+                Ok(format!("msg-{call}"))
+            }
+        }
+
+        async fn edit_message(
+            &self,
+            _owner_user_id: &str,
+            _plugin_id: &str,
+            _chat_id: &str,
+            _message_id: &str,
+            _message: UnifiedOutgoingMessage,
+        ) -> Result<(), ChannelError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_middle_segment_is_retried_once_then_skipped() {
+        // Calls: seg0 ok, seg1 fail, seg1 retry fail, seg2 ok.
+        let sender = Arc::new(PlannedSender::new(vec![2, 3]));
+        let deduper = SegmentDeduper::default();
+        let result = deliver_segments(
+            sender.as_ref(),
+            &target(&deduper, "turn-1"),
+            &[segment(0, "alpha"), segment(1, "beta"), segment(2, "gamma")],
+        )
+        .await;
+
+        assert!(result.is_err(), "the skipped segment must be reported");
+        assert_eq!(sender.sent_texts(), vec!["alpha".to_owned(), "gamma".to_owned()]);
+        assert_eq!(sender.calls(), 4, "one retry for the failed segment only");
+    }
+
     #[tokio::test]
     async fn identical_segment_from_the_same_turn_is_sent_once() {
         let sender = Arc::new(MessageRecorder::new());
@@ -525,6 +609,43 @@ mod tests {
             sender.take_sends().len(),
             1,
             "the same turn must not post identical text twice"
+        );
+    }
+
+    #[tokio::test]
+    async fn identical_text_at_different_segment_indexes_is_sent_twice() {
+        let sender = Arc::new(MessageRecorder::new());
+        let deduper = SegmentDeduper::default();
+        deliver_segments(
+            sender.as_ref(),
+            &target(&deduper, "turn-1"),
+            &[segment(0, "same body"), segment(1, "same body")],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            sender.take_sends().len(),
+            2,
+            "two bubbles of one turn may share text; each index is its own message"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_replay_after_the_window_is_delivered_again() {
+        let sender = Arc::new(MessageRecorder::new());
+        let deduper = SegmentDeduper::default();
+        let segments = [segment(0, "same body")];
+        deliver_segments(sender.as_ref(), &target(&deduper, "turn-1"), &segments)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(2100)).await;
+        deliver_segments(sender.as_ref(), &target(&deduper, "turn-1"), &segments)
+            .await
+            .unwrap();
+        assert_eq!(
+            sender.take_sends().len(),
+            2,
+            "the suppression window is short by design; later deliveries go through"
         );
     }
 
