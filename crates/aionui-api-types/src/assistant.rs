@@ -395,6 +395,18 @@ pub struct ImportError {
     pub error: String,
 }
 
+/// A staged avatar upload returned by `POST /api/assistant-avatars`.
+///
+/// `url` is a same-origin relative path that can be rendered immediately and is
+/// accepted later by the assistant create/update `avatar` field.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StagedAvatarUploadResponse {
+    pub upload_id: String,
+    pub url: String,
+    /// Unix milliseconds after which the staging file is no longer served.
+    pub expires_at: i64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

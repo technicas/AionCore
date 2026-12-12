@@ -72,8 +72,8 @@ pub use assistant::{
     AssistantEngineResponse, AssistantMcpBindingChanged, AssistantPreferencesResponse, AssistantProfileResponse,
     AssistantPromptsResponse, AssistantResponse, AssistantRulesResponse, AssistantSource, AssistantStateResponse,
     CreateAssistantRequest, ImportAssistantsRequest, ImportAssistantsResult, ImportError, SetAssistantStateRequest,
-    UpdateAssistantRequest, assistant_avatar_response_value, assistant_avatar_response_value_with_version,
-    is_local_avatar_value,
+    StagedAvatarUploadResponse, UpdateAssistantRequest, assistant_avatar_response_value,
+    assistant_avatar_response_value_with_version, is_local_avatar_value,
 };
 pub use auth::{
     AuthStatusResponse, ChangePasswordRequest, EnsureExternalSessionRequest, EnsureExternalSessionResponse,

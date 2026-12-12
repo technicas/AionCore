@@ -39,6 +39,14 @@ const BOOTSTRAP_RETRY_MAX_ATTEMPTS: u32 = 5;
 const BOOTSTRAP_RETRY_BACKOFF_MS: [u64; 4] = [50, 100, 200, 400];
 const DEFAULT_USER_ID: &str = "system_default_user";
 
+/// Maximum decoded size of one staged avatar upload (2 MiB).
+pub(crate) const AVATAR_UPLOAD_MAX_BYTES: usize = 2 * 1024 * 1024;
+/// How long a staged avatar upload stays servable before it expires.
+pub(crate) const AVATAR_UPLOAD_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+/// Same-origin route that serves a staged upload and is accepted by the
+/// assistant `avatar` field on save.
+const STAGED_AVATAR_URL_PREFIX: &str = "/api/assistant-avatars/";
+
 /// Whether an assistant error is transient SQLite busy/locked contention. Repos
 /// convert `DbError` into `AssistantError::Internal(other.to_string())`, so the
 /// service can only classify by text — reusing the same markers as
@@ -2173,6 +2181,129 @@ impl AssistantService {
         self.user_avatars_dir().join("users").join(dir)
     }
 
+    /// `<user_data_dir>/assistant-avatar-uploads/users/<user>/...`: staging for
+    /// uploads that have not been attached to an assistant yet (#4265).
+    fn user_avatar_uploads_dir_for_user(&self, user_id: &str) -> PathBuf {
+        let dir = aionui_common::user_dir_name(user_id).unwrap_or_else(|_| user_id.to_owned());
+        self.user_data_dir
+            .join("assistant-avatar-uploads")
+            .join("users")
+            .join(dir)
+    }
+
+    /// Validate and stage one avatar upload, returning the same-origin URL the
+    /// frontend can render and later submit as the assistant `avatar` value.
+    ///
+    /// The format is decided from the bytes (magic numbers), never from a
+    /// client-supplied filename or content type; the payload itself is not
+    /// logged.
+    pub(crate) fn stage_avatar_upload(
+        &self,
+        user_id: &str,
+        bytes: &[u8],
+    ) -> Result<aionui_api_types::StagedAvatarUploadResponse, AssistantError> {
+        if bytes.len() > AVATAR_UPLOAD_MAX_BYTES {
+            return Err(AssistantError::PayloadTooLarge(format!(
+                "avatar image is {} bytes; the maximum is {} bytes (2 MiB)",
+                bytes.len(),
+                AVATAR_UPLOAD_MAX_BYTES
+            )));
+        }
+        let (extension, mime) = avatar_extension_from_magic(bytes).ok_or_else(|| {
+            AssistantError::UnsupportedMediaType("assistant avatar must be a PNG, JPEG, WebP, or GIF image".to_string())
+        })?;
+
+        let upload_id = uuid::Uuid::now_v7().to_string();
+        let dir = self.user_avatar_uploads_dir_for_user(user_id);
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| AssistantError::Internal(format!("create avatar upload directory: {e}")))?;
+        let path = dir.join(format!("{upload_id}.{extension}"));
+        std::fs::write(&path, bytes)
+            .map_err(|e| AssistantError::Internal(format!("write staged avatar '{}': {e}", path.display())))?;
+
+        let expires_at = now_ms() + AVATAR_UPLOAD_TTL_MS;
+        info!(
+            user_id,
+            upload_id = %upload_id,
+            mime,
+            bytes = bytes.len(),
+            "staged an assistant avatar upload"
+        );
+        Ok(aionui_api_types::StagedAvatarUploadResponse {
+            upload_id: upload_id.clone(),
+            url: format!("{STAGED_AVATAR_URL_PREFIX}{upload_id}"),
+            expires_at,
+        })
+    }
+
+    /// Serve a staged upload. The path is user-scoped, so another user's id is
+    /// indistinguishable from a missing one (404).
+    pub(crate) fn read_staged_avatar(
+        &self,
+        user_id: &str,
+        upload_id: &str,
+    ) -> Result<(Vec<u8>, &'static str), AssistantError> {
+        let (bytes, extension) = self.read_staged_avatar_bytes(user_id, upload_id)?;
+        Ok((bytes, avatar_mime_for_extension(extension)))
+    }
+
+    fn read_staged_avatar_bytes(
+        &self,
+        user_id: &str,
+        upload_id: &str,
+    ) -> Result<(Vec<u8>, &'static str), AssistantError> {
+        let (path, extension) = self.staged_avatar_path(user_id, upload_id)?;
+        if staged_avatar_is_expired(&path) {
+            if let Err(e) = std::fs::remove_file(&path) {
+                debug!(path = %path.display(), error = %e, "could not remove an expired staged avatar");
+            }
+            return Err(staged_avatar_not_found());
+        }
+        let bytes = std::fs::read(&path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => staged_avatar_not_found(),
+            _ => AssistantError::Internal(format!("read staged avatar '{}': {e}", path.display())),
+        })?;
+        Ok((bytes, extension))
+    }
+
+    pub(crate) fn delete_staged_avatar(&self, user_id: &str, upload_id: &str) -> Result<(), AssistantError> {
+        let (path, _) = self.staged_avatar_path(user_id, upload_id)?;
+        std::fs::remove_file(&path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => staged_avatar_not_found(),
+            _ => AssistantError::Internal(format!("delete staged avatar '{}': {e}", path.display())),
+        })
+    }
+
+    /// Read a staged upload for attachment and remove the staging copy.
+    fn take_staged_avatar(&self, user_id: &str, upload_id: &str) -> Result<(Vec<u8>, &'static str), AssistantError> {
+        let (bytes, extension) = self.read_staged_avatar_bytes(user_id, upload_id)?;
+        let (path, _) = self.staged_avatar_path(user_id, upload_id)?;
+        if let Err(e) = std::fs::remove_file(&path) {
+            warn!(path = %path.display(), error = %e, "attached staged avatar but could not remove the staging file");
+        }
+        Ok((bytes, extension))
+    }
+
+    fn staged_avatar_path(&self, user_id: &str, upload_id: &str) -> Result<(PathBuf, &'static str), AssistantError> {
+        let upload_id = upload_id.trim();
+        // The id is a UUID and also becomes a filename, so allow only its
+        // characters before touching the filesystem.
+        let valid = !upload_id.is_empty()
+            && upload_id.len() <= 64
+            && upload_id.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+        if !valid {
+            return Err(staged_avatar_not_found());
+        }
+        let dir = self.user_avatar_uploads_dir_for_user(user_id);
+        for extension in ["png", "jpg", "webp", "gif"] {
+            let path = dir.join(format!("{upload_id}.{extension}"));
+            if path.is_file() {
+                return Ok((path, extension));
+            }
+        }
+        Err(staged_avatar_not_found())
+    }
+
     fn normalize_legacy_user_avatar_input(
         &self,
         user_id: &str,
@@ -2282,6 +2413,16 @@ impl AssistantService {
         if !looks_like_avatar_asset(value) {
             remove_assistant_avatar_files(&self.user_avatars_dir_for_user(user_id), id);
             return Ok(Some(value.to_string()));
+        }
+
+        // #4265: a staged upload URL (from POST /api/assistant-avatars) becomes a
+        // managed avatar. Handled before the generic asset/route branches so the
+        // staging route is never mistaken for a local path.
+        if let Some(upload_id) = parse_staged_avatar_url(value) {
+            let (bytes, extension) = self.take_staged_avatar(user_id, upload_id)?;
+            return self
+                .persist_user_avatar_bytes(user_id, id, &bytes, Some(extension))
+                .map(Some);
         }
 
         if let Some(source_assistant_id) = parse_assistant_avatar_route(value) {
@@ -2823,6 +2964,55 @@ fn is_supported_avatar_extension(extension: &str) -> bool {
 fn is_unsupported_direct_avatar_reference(value: &str) -> bool {
     let value = value.trim().to_ascii_lowercase();
     value.starts_with("http://") || value.starts_with("https://") || value.starts_with("data:")
+}
+
+fn staged_avatar_not_found() -> AssistantError {
+    AssistantError::NotFound("avatar upload not found".to_string())
+}
+
+/// The staged-upload id from a same-origin `/api/assistant-avatars/{id}` URL.
+fn parse_staged_avatar_url(value: &str) -> Option<&str> {
+    let rest = value.trim().strip_prefix(STAGED_AVATAR_URL_PREFIX)?;
+    let upload_id = rest.trim_end_matches('/');
+    (!upload_id.is_empty() && !upload_id.contains('/')).then_some(upload_id)
+}
+
+/// Image format from the bytes alone. Clients' filenames and Content-Type are
+/// not trusted, so this is the only source of truth for the extension/mime.
+fn avatar_extension_from_magic(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some(("png", "image/png"));
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some(("jpg", "image/jpeg"));
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some(("gif", "image/gif"));
+    }
+    // WebP is a RIFF container: "RIFF" <u32 size> "WEBP".
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(("webp", "image/webp"));
+    }
+    None
+}
+
+fn avatar_mime_for_extension(extension: &str) -> &'static str {
+    match extension {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        _ => "application/octet-stream",
+    }
+}
+
+/// A staged upload older than the advertised TTL is no longer servable.
+fn staged_avatar_is_expired(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age.as_millis() as i64 > AVATAR_UPLOAD_TTL_MS)
 }
 
 fn parse_assistant_avatar_route(value: &str) -> Option<String> {
@@ -5480,6 +5670,95 @@ mod tests {
             .unwrap();
         assert_eq!(definition.avatar_type, "user_asset");
         assert_eq!(definition.avatar_value.as_deref(), Some("custom-uploaded-avatar.png"));
+    }
+
+    fn png_avatar_bytes(len: usize) -> Vec<u8> {
+        let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        bytes.resize(len.max(8), 0);
+        bytes
+    }
+
+    // #4265: the dedicated staging endpoint serves previews and feeds the
+    // assistant avatar field. The staging bucket is user-scoped, the format
+    // comes from the bytes, and the saved avatar replaces the staging copy.
+    #[tokio::test]
+    async fn staged_avatar_upload_is_served_and_bucketed_by_user() {
+        let fx = fixture().await;
+        let bytes = png_avatar_bytes(64);
+        let staged = fx.service.stage_avatar_upload("user-a", &bytes).unwrap();
+        assert_eq!(staged.url, format!("/api/assistant-avatars/{}", staged.upload_id));
+
+        let (served, mime) = fx.service.read_staged_avatar("user-a", &staged.upload_id).unwrap();
+        assert_eq!(served, bytes);
+        assert_eq!(mime, "image/png");
+        assert!(
+            matches!(
+                fx.service.read_staged_avatar("user-b", &staged.upload_id),
+                Err(AssistantError::NotFound(_))
+            ),
+            "another user's upload id must be a 404, not a read"
+        );
+    }
+
+    #[tokio::test]
+    async fn staged_avatar_upload_rejects_more_than_two_mib() {
+        let fx = fixture().await;
+        let err = fx
+            .service
+            .stage_avatar_upload("user-a", &png_avatar_bytes(AVATAR_UPLOAD_MAX_BYTES + 1))
+            .unwrap_err();
+        assert!(matches!(err, AssistantError::PayloadTooLarge(_)), "{err}");
+        assert!(
+            fx.service
+                .stage_avatar_upload("user-a", &png_avatar_bytes(AVATAR_UPLOAD_MAX_BYTES))
+                .is_ok(),
+            "exactly 2 MiB is allowed"
+        );
+    }
+
+    #[tokio::test]
+    async fn staged_avatar_upload_rejects_non_image_bytes() {
+        let fx = fixture().await;
+        let err = fx
+            .service
+            .stage_avatar_upload("user-a", b"this is not an image")
+            .unwrap_err();
+        assert!(matches!(err, AssistantError::UnsupportedMediaType(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn saving_a_staged_avatar_moves_it_and_removes_the_stage() {
+        let fx = fixture().await;
+        let staged = fx
+            .service
+            .stage_avatar_upload("system_default_user", &png_avatar_bytes(32))
+            .unwrap();
+
+        fx.service
+            .create(CreateAssistantRequest {
+                id: Some("staged-avatar".into()),
+                name: "Staged Avatar".into(),
+                avatar: Some(staged.url.clone()),
+                ..req_default()
+            })
+            .await
+            .unwrap();
+
+        let managed = fx
+            ._tmp
+            .path()
+            .join("assistant-avatars")
+            .join("users")
+            .join("system_default_user")
+            .join("staged-avatar.png");
+        assert!(managed.is_file(), "the upload must become the managed avatar");
+        assert!(
+            matches!(
+                fx.service.read_staged_avatar("system_default_user", &staged.upload_id),
+                Err(AssistantError::NotFound(_))
+            ),
+            "the staging copy must be gone after it is attached"
+        );
     }
 
     #[tokio::test]

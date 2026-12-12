@@ -9,6 +9,16 @@ pub enum AssistantError {
     #[error("Bad request: {0}")]
     BadRequest(String),
 
+    /// Uploaded avatar exceeds the size cap. Its own variant so the HTTP
+    /// boundary can answer 413 instead of folding it into 400.
+    #[error("Payload too large: {0}")]
+    PayloadTooLarge(String),
+
+    /// Uploaded avatar bytes are not one of the accepted image formats. Its own
+    /// variant so the HTTP boundary can answer 415.
+    #[error("Unsupported media type: {0}")]
+    UnsupportedMediaType(String),
+
     #[error("Forbidden: {0}")]
     Forbidden(String),
 
