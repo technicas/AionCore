@@ -41,7 +41,7 @@ use aionui_db::{
     AgentBindingResolution, ConversationFilters, ConversationRowUpdate, CreateAcpSessionParams, IAcpSessionRepository,
     IAgentMetadataRepository, IAssistantDefinitionRepository, IAssistantOverlayRepository,
     IAssistantPreferenceRepository, IConversationRepository, IMcpServerRepository, IProviderRepository,
-    MessagePageCursor, MessagePageDirection, MessagePageParams, SaveRuntimeStateParams,
+    MessagePageCursor, MessagePageDirection, MessagePageParams, SaveRuntimeStateParams, SearchMessagesParams,
     UpsertConversationAssistantSnapshotParams, resolve_agent_binding_from_rows,
 };
 use aionui_extension::AssistantRuleDispatcher;
@@ -3524,23 +3524,52 @@ impl ConversationService {
     }
 
     /// Search messages across all conversations for the user.
+    ///
+    /// #4283: default to readable chat text only — hidden rows and tool/
+    /// thinking/plan messages are excluded unless the caller names those types
+    /// explicitly. The keyword is capped so a pathological query cannot scan
+    /// the whole table with a huge LIKE pattern.
     pub async fn search_messages(
         &self,
         user_id: &str,
         query: SearchMessagesQuery,
     ) -> Result<MessageSearchResponse, ConversationError> {
-        if query.keyword.trim().is_empty() {
+        const MAX_KEYWORD_CHARS: usize = 200;
+
+        let keyword = query.keyword.trim();
+        if keyword.is_empty() {
             return Err(ConversationError::BadRequest {
                 reason: "keyword must not be empty".into(),
+            });
+        }
+        if keyword.chars().count() > MAX_KEYWORD_CHARS {
+            return Err(ConversationError::BadRequest {
+                reason: format!("keyword must be at most {MAX_KEYWORD_CHARS} characters"),
             });
         }
 
         let page = query.page.unwrap_or(1);
         let page_size = query.page_size.unwrap_or(20);
+        // `messages.type` is the content kind: readable chat text is `text`
+        // (legacy rows may use user/assistant). Tool/thinking/plan rows carry
+        // their own types and are excluded unless the caller asks for them.
+        let default_types = vec!["text".to_string(), "user".to_string(), "assistant".to_string()];
+        let types = match query.types.as_deref() {
+            Some(types) if !types.is_empty() => types,
+            _ => default_types.as_slice(),
+        };
 
         let result = self
             .conversation_repo
-            .search_messages(user_id, &query.keyword, page, page_size)
+            .search_messages(SearchMessagesParams {
+                user_id,
+                keyword,
+                page,
+                page_size,
+                conversation_id: query.conversation_id.as_deref(),
+                types,
+                include_hidden: query.include_hidden.unwrap_or(false),
+            })
             .await?;
 
         let items = result

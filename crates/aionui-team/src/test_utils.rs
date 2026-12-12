@@ -599,10 +599,7 @@ pub(crate) mod workspace_harness {
 
         async fn search_messages(
             &self,
-            _user_id: &str,
-            _keyword: &str,
-            _page: u32,
-            _page_size: u32,
+            _params: aionui_db::SearchMessagesParams<'_>,
         ) -> Result<PaginatedResult<MessageSearchRow>, DbError> {
             Ok(PaginatedResult {
                 items: vec![],

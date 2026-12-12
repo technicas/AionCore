@@ -10,7 +10,7 @@ use crate::models::{
 use crate::repository::conversation::{
     ConversationFilters, ConversationRowUpdate, IConversationRepository, MentionableCandidatesParams,
     MessagePageCursor, MessagePageDirection, MessagePageParams, MessagePageResult, MessageRowUpdate, MessageSearchRow,
-    StaleRuntimeMessageRow,
+    SearchMessagesParams, StaleRuntimeMessageRow,
 };
 
 /// Bump `conversations.updated_at` so the conversation-list sort
@@ -1302,30 +1302,46 @@ impl IConversationRepository for SqliteConversationRepository {
 
     async fn search_messages(
         &self,
-        user_id: &str,
-        keyword: &str,
-        page: u32,
-        page_size: u32,
+        params: SearchMessagesParams<'_>,
     ) -> Result<PaginatedResult<MessageSearchRow>, DbError> {
-        let effective_page = if page == 0 { 1 } else { page };
-        let effective_size = if page_size == 0 { 20 } else { page_size };
+        let effective_page = if params.page == 0 { 1 } else { params.page };
+        let effective_size = if params.page_size == 0 { 20 } else { params.page_size };
         let offset = (effective_page - 1) * effective_size;
         let fetch_limit = effective_size + 1;
 
-        let like_pattern = format!("%{keyword}%");
+        let like_pattern = format!("%{}%", params.keyword);
 
-        let count_row: (i64,) = sqlx::query_as(
+        // One WHERE builder feeds both the COUNT and the page query so the two
+        // can never disagree about what is searchable.
+        let mut conditions = vec!["c.user_id = ?".to_string(), "m.content LIKE ?".to_string()];
+        let mut binds: Vec<String> = vec![params.user_id.to_string(), like_pattern];
+        if let Some(conversation_id) = params.conversation_id {
+            conditions.push("m.conversation_id = ?".to_string());
+            binds.push(conversation_id.to_string());
+        }
+        if !params.include_hidden {
+            conditions.push("m.hidden = 0".to_string());
+        }
+        if !params.types.is_empty() {
+            let placeholders = vec!["?"; params.types.len()].join(", ");
+            conditions.push(format!("m.type IN ({placeholders})"));
+            binds.extend(params.types.iter().cloned());
+        }
+        let where_clause = conditions.join(" AND ");
+
+        let count_sql = format!(
             "SELECT COUNT(*) FROM messages m \
              INNER JOIN conversations c ON m.conversation_id = c.id \
-             WHERE c.user_id = ? AND m.content LIKE ?",
-        )
-        .bind(user_id)
-        .bind(&like_pattern)
-        .fetch_one(&self.pool)
-        .await?;
+             WHERE {where_clause}"
+        );
+        let mut count_query = sqlx::query_as::<_, (i64,)>(&count_sql);
+        for bind in &binds {
+            count_query = count_query.bind(bind);
+        }
+        let count_row: (i64,) = count_query.fetch_one(&self.pool).await?;
         let total = count_row.0 as u64;
 
-        let rows = sqlx::query_as::<_, MessageSearchRow>(
+        let rows_sql = format!(
             "SELECT \
                 m.id AS message_id, \
                 m.type, \
@@ -1345,16 +1361,15 @@ impl IConversationRepository for SqliteConversationRepository {
                 c.updated_at AS conversation_updated_at \
              FROM messages m \
              INNER JOIN conversations c ON m.conversation_id = c.id \
-             WHERE c.user_id = ? AND m.content LIKE ? \
+             WHERE {where_clause} \
              ORDER BY m.created_at DESC \
-             LIMIT ? OFFSET ?",
-        )
-        .bind(user_id)
-        .bind(&like_pattern)
-        .bind(fetch_limit)
-        .bind(offset)
-        .fetch_all(&self.pool)
-        .await?;
+             LIMIT ? OFFSET ?"
+        );
+        let mut rows_query = sqlx::query_as::<_, MessageSearchRow>(&rows_sql);
+        for bind in &binds {
+            rows_query = rows_query.bind(bind);
+        }
+        let rows = rows_query.bind(fetch_limit).bind(offset).fetch_all(&self.pool).await?;
 
         let has_more = rows.len() as u32 > effective_size;
         let items = if has_more {
@@ -2710,7 +2725,18 @@ mod tests {
         msg2.content = r#"{"content":"Python 测试"}"#.to_string();
         repo.insert_message(&conv.user_id, &msg2).await.unwrap();
 
-        let result = repo.search_messages(SYSTEM_USER_ID, "审查", 1, 20).await.unwrap();
+        let result = repo
+            .search_messages(SearchMessagesParams {
+                user_id: SYSTEM_USER_ID,
+                keyword: "审查",
+                page: 1,
+                page_size: 20,
+                conversation_id: None,
+                types: &[],
+                include_hidden: true,
+            })
+            .await
+            .unwrap();
         assert_eq!(result.items.len(), 1);
         assert_eq!(result.total, 1);
         assert_eq!(result.items[0].conversation_name, "Test Conversation");
@@ -2726,7 +2752,15 @@ mod tests {
         repo.insert_message(&conv.user_id, &msg).await.unwrap();
 
         let result = repo
-            .search_messages(SYSTEM_USER_ID, "xxxxnotexist", 1, 20)
+            .search_messages(SearchMessagesParams {
+                user_id: SYSTEM_USER_ID,
+                keyword: "xxxxnotexist",
+                page: 1,
+                page_size: 20,
+                conversation_id: None,
+                types: &[],
+                include_hidden: true,
+            })
             .await
             .unwrap();
         assert!(result.items.is_empty());
@@ -2747,7 +2781,18 @@ mod tests {
             repo.insert_message(&conv.user_id, &msg).await.unwrap();
         }
 
-        let result = repo.search_messages(SYSTEM_USER_ID, "keyword", 1, 2).await.unwrap();
+        let result = repo
+            .search_messages(SearchMessagesParams {
+                user_id: SYSTEM_USER_ID,
+                keyword: "keyword",
+                page: 1,
+                page_size: 2,
+                conversation_id: None,
+                types: &[],
+                include_hidden: true,
+            })
+            .await
+            .unwrap();
         assert_eq!(result.items.len(), 2);
         assert_eq!(result.total, 5);
         assert!(result.has_more);

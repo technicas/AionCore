@@ -289,11 +289,41 @@ pub struct UpdateConversationArtifactRequest {
 }
 
 /// Query parameters for `GET /api/messages/search`.
-#[derive(Debug, Deserialize)]
+///
+/// Defaults keep the search to readable chat text: hidden rows and tool/
+/// thinking/plan messages are excluded unless `types` names them explicitly.
+/// `types` is a comma-separated query value (e.g. `types=user,assistant`).
+#[derive(Debug, Deserialize, Default)]
 pub struct SearchMessagesQuery {
     pub keyword: String,
     pub page: Option<u32>,
     pub page_size: Option<u32>,
+    /// Restrict the search to one conversation.
+    pub conversation_id: Option<String>,
+    /// Message types to include. Absent → `user` + `assistant`.
+    #[serde(default, deserialize_with = "deserialize_optional_csv")]
+    pub types: Option<Vec<String>>,
+    /// Include rows hidden from the transcript (default false).
+    pub include_hidden: Option<bool>,
+}
+
+/// `types=a,b` → `Some(["a","b"])`; empty/blank values → `None`.
+fn deserialize_optional_csv<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    let values = raw
+        .map(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .filter(|values| !values.is_empty());
+    Ok(values)
 }
 
 // ── Response types ─────────────────────────────────────────────────

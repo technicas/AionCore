@@ -299,13 +299,13 @@ pub trait IConversationRepository: Send + Sync {
         Ok(Vec::new())
     }
 
-    /// Full-text search across messages, joining conversation name.
+    /// Search across one user's messages, joining conversation name.
+    ///
+    /// `types` empty means no type filter; `conversation_id` scopes the search;
+    /// `include_hidden = false` excludes rows hidden from the transcript.
     async fn search_messages(
         &self,
-        user_id: &str,
-        keyword: &str,
-        page: u32,
-        page_size: u32,
+        params: SearchMessagesParams<'_>,
     ) -> Result<PaginatedResult<MessageSearchRow>, DbError>;
 
     /// Returns persisted conversation artifacts ordered by `created_at`.
@@ -524,4 +524,19 @@ pub struct MessageSearchRow {
     pub conversation_pinned_at: Option<TimestampMs>,
     pub conversation_created_at: TimestampMs,
     pub conversation_updated_at: TimestampMs,
+}
+
+/// Filters for [`IConversationRepository::search_messages`].
+#[derive(Debug, Clone)]
+pub struct SearchMessagesParams<'a> {
+    pub user_id: &'a str,
+    pub keyword: &'a str,
+    pub page: u32,
+    pub page_size: u32,
+    /// Restrict to one conversation when set.
+    pub conversation_id: Option<&'a str>,
+    /// Message types to include; empty = no type filter.
+    pub types: &'a [String],
+    /// Include rows hidden from the transcript.
+    pub include_hidden: bool,
 }

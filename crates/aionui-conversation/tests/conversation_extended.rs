@@ -544,6 +544,7 @@ async fn t9_1_keyword_match() {
         keyword: "review".into(),
         page: None,
         page_size: None,
+        ..Default::default()
     };
     let result = svc.search_messages(USER_ID, query).await.unwrap();
     assert_eq!(result.items.len(), 1);
@@ -571,6 +572,7 @@ async fn t9_2_no_match() {
         keyword: "xxxxnotexist".into(),
         page: None,
         page_size: None,
+        ..Default::default()
     };
     let result = svc.search_messages(USER_ID, query).await.unwrap();
     assert!(result.items.is_empty());
@@ -595,6 +597,7 @@ async fn t9_3_search_pagination() {
         keyword: "keyword".into(),
         page: Some(1),
         page_size: Some(2),
+        ..Default::default()
     };
     let result = svc.search_messages(USER_ID, query).await.unwrap();
     assert_eq!(result.items.len(), 2);
@@ -610,6 +613,7 @@ async fn t9_4_empty_keyword() {
         keyword: "".into(),
         page: None,
         page_size: None,
+        ..Default::default()
     };
     let err = svc.search_messages(USER_ID, query).await.unwrap_err();
     assert!(matches!(err, ConversationError::BadRequest { .. }));
@@ -638,6 +642,7 @@ async fn t9_5_preview_text_extracts_from_json_content() {
         keyword: "search".into(),
         page: None,
         page_size: None,
+        ..Default::default()
     };
     let result = svc.search_messages(USER_ID, query).await.unwrap();
     assert_eq!(result.items.len(), 1);
@@ -672,6 +677,7 @@ async fn t9_6_search_result_includes_conversation_model() {
         keyword: "model test".into(),
         page: None,
         page_size: None,
+        ..Default::default()
     };
     let result = svc.search_messages(USER_ID, query).await.unwrap();
     assert_eq!(result.items.len(), 1);
@@ -695,10 +701,104 @@ async fn t9_7_search_does_not_leak_other_users_messages() {
         keyword: "secret".into(),
         page: None,
         page_size: None,
+        ..Default::default()
     };
     let result = svc.search_messages("other_user_id", query).await.unwrap();
     assert!(result.items.is_empty());
     assert_eq!(result.total, 0);
+}
+
+// #4283: the default hit surface is readable chat text only.
+#[tokio::test]
+async fn t9_8_default_search_drops_hidden_and_tool_rows() {
+    let (svc, repo, _b) = setup().await;
+    let conv = svc.create(USER_ID, make_create_req()).await.unwrap();
+    repo.insert_message(USER_ID, &make_message(&conv.id, "needle in chat text", 0))
+        .await
+        .unwrap();
+    repo.insert_message(
+        USER_ID,
+        &make_acp_tool_message(&conv.id, "tool-needle", "needle in tool output", 100),
+    )
+    .await
+    .unwrap();
+    let mut hidden = make_message(&conv.id, "needle hidden text", 200);
+    hidden.hidden = true;
+    repo.insert_message(USER_ID, &hidden).await.unwrap();
+
+    let query = SearchMessagesQuery {
+        keyword: "needle".into(),
+        ..Default::default()
+    };
+    let result = svc.search_messages(USER_ID, query).await.unwrap();
+
+    assert_eq!(result.items.len(), 1, "only the visible chat text is readable");
+    assert_eq!(result.items[0].message_type, "text");
+    assert_eq!(result.total, 1, "COUNT must apply the same filters as the page");
+}
+
+#[tokio::test]
+async fn t9_9_explicit_types_include_tool_rows() {
+    let (svc, repo, _b) = setup().await;
+    let conv = svc.create(USER_ID, make_create_req()).await.unwrap();
+    repo.insert_message(USER_ID, &make_message(&conv.id, "needle in chat text", 0))
+        .await
+        .unwrap();
+    repo.insert_message(
+        USER_ID,
+        &make_acp_tool_message(&conv.id, "tool-needle", "needle in tool output", 100),
+    )
+    .await
+    .unwrap();
+
+    let query = SearchMessagesQuery {
+        keyword: "needle".into(),
+        types: Some(vec!["acp_tool_call".to_string()]),
+        ..Default::default()
+    };
+    let result = svc.search_messages(USER_ID, query).await.unwrap();
+
+    assert_eq!(result.items.len(), 1);
+    assert_eq!(result.items[0].message_type, "acp_tool_call");
+}
+
+#[tokio::test]
+async fn t9_10_search_scopes_to_one_conversation() {
+    let (svc, repo, _b) = setup().await;
+    let conv_a = svc.create(USER_ID, make_create_req()).await.unwrap();
+    let conv_b = svc.create(USER_ID, make_create_req()).await.unwrap();
+    repo.insert_message(USER_ID, &make_message(&conv_a.id, "scope needle a", 0))
+        .await
+        .unwrap();
+    repo.insert_message(USER_ID, &make_message(&conv_b.id, "scope needle b", 100))
+        .await
+        .unwrap();
+
+    let query = SearchMessagesQuery {
+        keyword: "needle".into(),
+        conversation_id: Some(conv_a.id.clone()),
+        ..Default::default()
+    };
+    let result = svc.search_messages(USER_ID, query).await.unwrap();
+
+    assert_eq!(result.items.len(), 1);
+    assert_eq!(result.items[0].conversation.id, conv_a.id);
+    assert_eq!(result.total, 1);
+}
+
+#[tokio::test]
+async fn t9_11_overlong_keyword_is_rejected() {
+    let (svc, _repo, _b) = setup().await;
+
+    let query = SearchMessagesQuery {
+        keyword: "x".repeat(201),
+        ..Default::default()
+    };
+    let err = svc.search_messages(USER_ID, query).await.unwrap_err();
+    assert!(
+        matches!(err, ConversationError::BadRequest { ref reason } if reason.contains("at most 200")),
+        "{err:?}"
+    );
 }
 
 // ── T10: Associated conversations ──────────────────────────────────
@@ -776,6 +876,7 @@ async fn t12_4_search_sql_injection() {
         keyword: "'; DROP TABLE messages; --".into(),
         page: None,
         page_size: None,
+        ..Default::default()
     };
     // Should return empty results, not crash
     let result = svc.search_messages(USER_ID, query).await.unwrap();

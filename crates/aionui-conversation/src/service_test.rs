@@ -605,10 +605,7 @@ impl IConversationRepository for MockRepo {
 
     async fn search_messages(
         &self,
-        _user_id: &str,
-        _keyword: &str,
-        _page: u32,
-        _page_size: u32,
+        _params: aionui_db::SearchMessagesParams<'_>,
     ) -> Result<PaginatedResult<MessageSearchRow>, aionui_db::DbError> {
         Ok(PaginatedResult {
             items: vec![],
@@ -3029,6 +3026,7 @@ async fn search_messages_empty_keyword_returns_bad_request() {
         keyword: "".into(),
         page: None,
         page_size: None,
+        ..Default::default()
     };
     let err = svc.search_messages("user_1", query).await.unwrap_err();
     assert!(matches!(err, ConversationError::BadRequest { .. }));
@@ -3042,6 +3040,7 @@ async fn search_messages_whitespace_keyword_returns_bad_request() {
         keyword: "   ".into(),
         page: None,
         page_size: None,
+        ..Default::default()
     };
     let err = svc.search_messages("user_1", query).await.unwrap_err();
     assert!(matches!(err, ConversationError::BadRequest { .. }));

@@ -37,7 +37,7 @@ pub use repository::channel::UpdatePluginStatusParams;
 pub use repository::conversation::{
     ConversationChildCounts, ConversationFilters, ConversationRowUpdate, MentionableCandidatesParams,
     MessagePageCursor, MessagePageDirection, MessagePageParams, MessagePageResult, MessageRowUpdate, MessageSearchRow,
-    StaleRuntimeMessageRow,
+    SearchMessagesParams, StaleRuntimeMessageRow,
 };
 pub use repository::cron::{
     ClaimCronRunParams, CronRunClaimResult, FinishCronRunParams, RecoverableCronRun, UpdateCronJobParams,
