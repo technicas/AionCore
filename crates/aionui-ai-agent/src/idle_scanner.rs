@@ -42,6 +42,13 @@ pub trait IdleCleanupCoordinator: Send + Sync {
     ) -> Vec<String>;
 }
 
+/// P5-261 (BUG-061): periodic registry↔process reconciliation. The scan asks
+/// the reaper to look at the legacy agent-process registry and kill entries
+/// whose conversation no longer has a live task (identity-gated inside).
+pub trait OrphanReaper: Send + Sync {
+    fn reap(&self, active_conversations: &std::collections::HashSet<String>);
+}
+
 /// Start the background idle agent scanner.
 ///
 /// Periodically scans active tasks and kills ACP agents that have been
@@ -62,6 +69,7 @@ pub fn start_idle_scanner(
         team_timeout_secs,
         scan_interval_secs,
         None,
+        None,
     )
 }
 
@@ -72,6 +80,7 @@ pub fn start_idle_scanner_with_coordinator(
     team_timeout_secs: Option<i64>,
     scan_interval_secs: Option<u64>,
     idle_cleanup_coordinator: Option<Arc<dyn IdleCleanupCoordinator>>,
+    orphan_reaper: Option<Arc<dyn OrphanReaper>>,
 ) -> tokio::task::JoinHandle<()> {
     let solo_threshold = protect_recent_activity(solo_timeout_secs.unwrap_or(DEFAULT_SOLO_IDLE_TIMEOUT_SECS));
     let team_threshold = protect_recent_activity(team_timeout_secs.unwrap_or(DEFAULT_TEAM_IDLE_TIMEOUT_SECS));
@@ -89,6 +98,15 @@ pub fn start_idle_scanner_with_coordinator(
         loop {
             tokio::select! {
                 _ = interval.tick() => {
+                    // P5-261: reconcile the registry before collecting idle
+                    // tasks. A task removed by a previous cleanup whose process
+                    // survived (kill error / lost handle) is invisible to Stop;
+                    // the reaper is the only thing that can still reach it.
+                    if let Some(reaper) = orphan_reaper.as_ref() {
+                        let active: std::collections::HashSet<String> =
+                            worker_task_manager.active_conversation_ids().into_iter().collect();
+                        reaper.reap(&active);
+                    }
                     scan_and_cleanup(
                         &worker_task_manager,
                         solo_threshold * 1000,

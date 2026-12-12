@@ -2423,9 +2423,25 @@ impl TeamSession {
         waited_secs: u64,
     ) -> Result<(), TeamError> {
         let Some(lead_slot_id) = self.scheduler.find_lead_slot_id().await else {
+            // P5-261 (BUG-061): an unaccepted message must never disappear
+            // without a trace. No lead means nobody gets the mailbox notice.
+            warn!(
+                team_id = %self.team.id,
+                slot_id = %stuck_slot_id,
+                message_id,
+                waited_secs,
+                "REQ-026: message was not started and no lead exists to notify"
+            );
             return Ok(());
         };
         if lead_slot_id == stuck_slot_id {
+            warn!(
+                team_id = %self.team.id,
+                slot_id = %stuck_slot_id,
+                message_id,
+                waited_secs,
+                "REQ-026: message was not started and the stuck slot IS the lead; notice skipped"
+            );
             return Ok(());
         }
         let content = accept_timeout_notice(stuck_slot_id, message_id, task_id, waited_secs);

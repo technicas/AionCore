@@ -392,8 +392,20 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
             } else {
                 info!(conversation_id = %id, ?reason, "Killing agent task");
             }
-            if let Some(managed) = slot.get() {
-                managed.agent.kill(reason)?;
+            if let Some(managed) = slot.get()
+                && let Err(error) = managed.agent.kill(reason)
+            {
+                // P5-261 (BUG-061): the kill did not succeed, so the process may
+                // still be alive. Re-register the task — otherwise the record is
+                // gone (Stop cannot find it) while the process keeps running.
+                self.tasks.insert(id.clone(), Arc::clone(&slot));
+                warn!(
+                    conversation_id = %id,
+                    ?reason,
+                    error = %ErrorChain(&error),
+                    "agent kill failed; task re-registered so the live process stays reachable"
+                );
+                return Err(error);
             }
         }
         Ok(())
@@ -610,6 +622,9 @@ mod tests {
         last_activity: AtomicI64,
         live_background_tasks: usize,
         killed: Arc<std::sync::atomic::AtomicUsize>,
+        /// P5-261: when set, `kill` fails with this message (simulates a kill
+        /// that cannot confirm process exit).
+        kill_error: Option<String>,
         event_tx: broadcast::Sender<AgentStreamEvent>,
     }
 
@@ -624,8 +639,14 @@ mod tests {
                 last_activity: AtomicI64::new(now_ms()),
                 live_background_tasks: 0,
                 killed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                kill_error: None,
                 event_tx,
             }
+        }
+
+        fn with_kill_error(mut self, message: &str) -> Self {
+            self.kill_error = Some(message.to_owned());
+            self
         }
 
         fn with_kill_counter(mut self, killed: Arc<std::sync::atomic::AtomicUsize>) -> Self {
@@ -683,6 +704,9 @@ mod tests {
         }
         fn kill(&self, _reason: Option<AgentKillReason>) -> Result<(), AgentError> {
             self.killed.fetch_add(1, Ordering::SeqCst);
+            if let Some(message) = &self.kill_error {
+                return Err(AgentError::internal(message.clone()));
+            }
             Ok(())
         }
     }
@@ -1078,6 +1102,31 @@ mod tests {
         mgr.kill("conv-1", Some(AgentKillReason::IdleTimeout)).unwrap();
         assert_eq!(mgr.active_count(), 0);
         assert!(mgr.get_task("conv-1").is_none());
+    }
+
+    // P5-261 (BUG-061): a kill that reports failure must not drop the task
+    // record, or the still-live process becomes a zombie Stop cannot reach.
+    #[tokio::test]
+    async fn failed_kill_keeps_the_task_registered_for_a_later_stop() {
+        let factory: AgentFactory = Arc::new(|opts: BuildTaskOptions| {
+            async move {
+                Ok(mock_instance(
+                    MockAgent::new(opts.conversation_id(), None).with_kill_error("simulated kill failure"),
+                ))
+            }
+            .boxed()
+        });
+        let mgr = WorkerTaskManagerImpl::new(factory);
+        mgr.get_or_build_task("conv-1", make_options("conv-1")).await.unwrap();
+
+        let error = mgr
+            .kill("conv-1", Some(AgentKillReason::IdleTimeout))
+            .expect_err("kill must report the failure");
+        assert!(error.to_string().contains("simulated kill failure"));
+        assert!(
+            mgr.get_task("conv-1").is_some(),
+            "a failed kill must keep the task registered — otherwise Stop cannot reach the live process"
+        );
     }
 
     #[test]

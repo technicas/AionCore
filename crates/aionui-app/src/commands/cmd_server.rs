@@ -252,6 +252,19 @@ fn emit_ready_event() {
     let _ = io::stdout().flush();
 }
 
+/// P5-261 (BUG-061): idle-scan registry↔process reconciliation. The agent
+/// runtime registry lives under `{data_dir}/runtime/agent-process-registry.json`;
+/// entries whose conversation has no live task are orphans Stop cannot reach.
+struct RegistryOrphanReaper {
+    data_dir: std::path::PathBuf,
+}
+
+impl aionui_ai_agent::OrphanReaper for RegistryOrphanReaper {
+    fn reap(&self, active_conversations: &std::collections::HashSet<String>) {
+        aionui_ai_agent::reap_orphan_agent_processes(&self.data_dir, active_conversations);
+    }
+}
+
 /// Start the HTTP server with fully constructed services.
 pub(crate) async fn run_server(
     env: ServerEnvironment,
@@ -337,6 +350,9 @@ pub(crate) async fn run_server(
         Some(team_timeout_secs),
         Some(scan_interval_secs),
         Some(idle_cleanup_coordinator),
+        Some(Arc::new(RegistryOrphanReaper {
+            data_dir: services.data_dir.clone(),
+        })),
     );
     let conversation_runtime_state = services.conversation_runtime_state.clone();
     let worker_task_manager = services.worker_task_manager.clone();

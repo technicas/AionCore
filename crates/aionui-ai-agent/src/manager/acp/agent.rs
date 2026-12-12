@@ -1688,7 +1688,19 @@ impl AcpAgentManager {
         let process = Arc::clone(&self.process);
         let grace = Duration::from_millis(ACP_KILL_GRACE_MS);
         Box::pin(async move {
-            let _ = process.kill(grace).await;
+            // P5-261 (BUG-061): this used to `let _ =` the result. A kill that
+            // failed to confirm exit was indistinguishable from a successful
+            // one in the logs, and the task manager had already dropped the
+            // record — the exact shape of the 30-minute zombie (process alive,
+            // registry empty, Stop a no-op). Surface it.
+            if let Err(error) = process.kill(grace).await {
+                error!(
+                    pid = process.pid(),
+                    grace_ms = ACP_KILL_GRACE_MS,
+                    error = %error,
+                    "ACP kill did not confirm process exit; the process may still be alive"
+                );
+            }
         })
     }
 

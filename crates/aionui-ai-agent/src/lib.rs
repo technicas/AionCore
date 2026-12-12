@@ -57,8 +57,40 @@ pub use capability::skill_manager::{
 pub use error::AgentError;
 pub use factory::{AgentFactoryDeps, build_agent_factory};
 pub use idle_scanner::{
-    IdleCleanupCoordinator, resolve_idle_config_from_env, start_idle_scanner, start_idle_scanner_with_coordinator,
+    IdleCleanupCoordinator, OrphanReaper, resolve_idle_config_from_env, start_idle_scanner,
+    start_idle_scanner_with_coordinator,
 };
+
+/// P5-261 (BUG-061): reconcile the legacy agent-process registry against the
+/// live task map and the OS. Entries whose conversation no longer has a task
+/// are orphans (Stop cannot reach them); they are killed only when the PID's
+/// live start time matches the one recorded at spawn. Returns the number of
+/// processes killed.
+pub fn reap_orphan_agent_processes(
+    data_dir: &std::path::Path,
+    active_conversations: &std::collections::HashSet<String>,
+) -> usize {
+    match manager::process_registry::reap_orphan_agent_processes(data_dir, active_conversations) {
+        Ok(stats) => {
+            if stats.killed > 0 || stats.pruned > 0 {
+                tracing::info!(
+                    killed = stats.killed,
+                    pruned = stats.pruned,
+                    kept = stats.kept,
+                    "orphan agent process reap completed"
+                );
+            }
+            stats.killed
+        }
+        Err(error) => {
+            tracing::warn!(
+                error = %aionui_common::ErrorChain(&error),
+                "orphan agent process reap failed"
+            );
+            0
+        }
+    }
+}
 pub use manager::acp::RequiredFullAutoApplication;
 pub use persistence::AcpSessionSyncService;
 pub use protocol::error::AcpError;

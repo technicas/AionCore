@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -27,6 +28,12 @@ pub(crate) struct RegisteredAgentProcess {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_preview: Option<String>,
     pub registered_at_ms: u64,
+    /// P5-261 (BUG-061): identity token for the orphan reaper. Compared
+    /// against the live process's start time before any kill, so a recycled
+    /// PID is pruned instead of killed. `None` on entries written before this
+    /// field existed / platforms without a cheap accessor → prune-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time_ticks: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +75,8 @@ pub(crate) fn register_session_process(
         backend,
         command_preview,
         registered_at_ms: now_ms(),
+        // P5-261: the identity token the orphan reaper gates kills on.
+        start_time_ticks: aionui_process::read_process_start_time(pid),
     };
 
     register_agent_process(data_dir, entry).map_err(|e| {
@@ -114,6 +123,109 @@ pub(crate) fn unregister_agent_process(data_dir: &Path, pid: u32) -> io::Result<
         }
         write_registry_file(&path, &registry)
     })
+}
+
+/// P5-261 (BUG-061): what the identity gate decides for one registry entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OrphanDecision {
+    /// The conversation still has a live task in this process — never touch.
+    Keep,
+    /// Dead, recycled, or not identity-gated (no recorded start time) — drop
+    /// the row without killing anything.
+    Prune,
+    /// Live AND the recorded start time matches the live process: the same
+    /// process we spawned, now orphaned — kill it.
+    Kill,
+}
+
+/// Pure identity gate for the orphan reaper (P5-261).
+///
+/// An entry is only a kill target when ALL hold: its conversation has no live
+/// task in this process, the PID is still held by a process, and that
+/// process's start time equals the one recorded at spawn. Anything uncertain
+/// (missing start time, zero sentinel, mismatched start time) prunes the row
+/// and never kills — a recycled PID must never cost an innocent process.
+pub(crate) fn decide_orphan(
+    entry: &RegisteredAgentProcess,
+    active_conversations: &HashSet<String>,
+    observed: aionui_process::ObservedLiveness,
+) -> OrphanDecision {
+    use aionui_process::ObservedLiveness;
+    if active_conversations.contains(&entry.conversation_id) {
+        return OrphanDecision::Keep;
+    }
+    match observed {
+        ObservedLiveness::Gone | ObservedLiveness::EpermAlive => OrphanDecision::Prune,
+        ObservedLiveness::Alive { start_ticks } => match (entry.start_time_ticks, start_ticks) {
+            (Some(recorded), Some(observed)) if recorded != 0 && observed != 0 && recorded == observed => {
+                OrphanDecision::Kill
+            }
+            _ => OrphanDecision::Prune,
+        },
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct OrphanReapStats {
+    pub killed: usize,
+    pub pruned: usize,
+    pub kept: usize,
+}
+
+/// P5-261 (BUG-061): reconcile the old `agent-process-registry.json` against
+/// the live task map and the actual OS processes.
+///
+/// This registry had no reader: a task removed from the in-memory map (idle
+/// reclamation, failed kill, crashed manager) left its process registered here
+/// but unreachable by Stop, which looks the task up in the map. Every scan now
+/// reaps entries whose conversation is no longer live, gated on the recorded
+/// process identity.
+pub(crate) fn reap_orphan_agent_processes(
+    data_dir: &Path,
+    active_conversations: &HashSet<String>,
+) -> io::Result<OrphanReapStats> {
+    let stats = with_registry_lock(data_dir, || {
+        let path = agent_process_registry_path(data_dir);
+        let mut registry = read_registry_file(&path)?;
+        let mut stats = OrphanReapStats::default();
+        let mut retained = Vec::with_capacity(registry.processes.len());
+        for entry in registry.processes.drain(..) {
+            match decide_orphan(&entry, active_conversations, aionui_process::probe(entry.pid)) {
+                OrphanDecision::Keep => {
+                    stats.kept += 1;
+                    retained.push(entry);
+                }
+                OrphanDecision::Prune => {
+                    stats.pruned += 1;
+                }
+                OrphanDecision::Kill => match aionui_process::force_kill(entry.pid, entry.process_group_id) {
+                    Ok(()) => {
+                        stats.killed += 1;
+                        warn!(
+                            pid = entry.pid,
+                            conversation_id = %entry.conversation_id,
+                            backend = ?entry.backend,
+                            "reaped orphan agent process (identity-confirmed, no live task)"
+                        );
+                    }
+                    Err(error) => {
+                        // Keep the row: the next scan retries rather than
+                        // forgetting a process that may still be alive.
+                        retained.push(entry);
+                        warn!(
+                            pid = retained.last().map(|e| e.pid).unwrap_or(0),
+                            error = %ErrorChain(&error),
+                            "failed to reap orphan agent process; keeping the registry row for retry"
+                        );
+                    }
+                },
+            }
+        }
+        registry.processes = retained;
+        write_registry_file(&path, &registry)?;
+        Ok(stats)
+    })?;
+    Ok(stats)
 }
 
 fn read_registry_file(path: &Path) -> io::Result<ProcessRegistry> {
@@ -333,6 +445,7 @@ mod tests {
             backend: None,
             command_preview: None,
             registered_at_ms: 1,
+            start_time_ticks: None,
         }
     }
 
@@ -374,6 +487,7 @@ mod tests {
             backend: Some("codex".into()),
             command_preview: Some("codex-acp".into()),
             registered_at_ms: 123,
+            start_time_ticks: None,
         };
 
         register_agent_process(dir.path(), entry.clone()).unwrap();
@@ -485,6 +599,97 @@ mod tests {
         assert!(
             quarantine_file_names(path.parent().unwrap()).is_empty(),
             "concurrent writes corrupted the registry"
+        );
+    }
+
+    // -- P5-261 (BUG-061): orphan reaper identity gate ----------------------
+
+    fn entry_with_identity(pid: u32, conversation_id: &str, start_time_ticks: Option<u64>) -> RegisteredAgentProcess {
+        RegisteredAgentProcess {
+            pid,
+            process_group_id: Some(pid),
+            conversation_id: conversation_id.into(),
+            agent_type: AgentType::Acp.serde_name().into(),
+            backend: Some("claude".into()),
+            command_preview: None,
+            registered_at_ms: 1,
+            start_time_ticks,
+        }
+    }
+
+    #[test]
+    fn orphan_with_matching_identity_is_a_kill_target() {
+        use aionui_process::ObservedLiveness;
+        let entry = entry_with_identity(4242, "conv-dead", Some(777));
+        let decision = decide_orphan(
+            &entry,
+            &HashSet::new(),
+            ObservedLiveness::Alive { start_ticks: Some(777) },
+        );
+        assert_eq!(
+            decision,
+            OrphanDecision::Kill,
+            "an identity-confirmed orphan must be killed — Stop can no longer reach it"
+        );
+    }
+
+    #[test]
+    fn orphan_with_recycled_pid_is_pruned_without_killing() {
+        use aionui_process::ObservedLiveness;
+        let entry = entry_with_identity(4242, "conv-dead", Some(777));
+        let decision = decide_orphan(
+            &entry,
+            &HashSet::new(),
+            ObservedLiveness::Alive { start_ticks: Some(999) },
+        );
+        assert_eq!(decision, OrphanDecision::Prune, "a recycled PID must never be killed");
+    }
+
+    #[test]
+    fn orphan_without_identity_is_prune_only() {
+        use aionui_process::ObservedLiveness;
+        let entry = entry_with_identity(4242, "conv-dead", None);
+        assert_eq!(
+            decide_orphan(
+                &entry,
+                &HashSet::new(),
+                ObservedLiveness::Alive { start_ticks: Some(777) }
+            ),
+            OrphanDecision::Prune,
+            "no recorded start time → never authorize a kill"
+        );
+        let zero = entry_with_identity(4242, "conv-dead", Some(0));
+        assert_eq!(
+            decide_orphan(&zero, &HashSet::new(), ObservedLiveness::Alive { start_ticks: Some(0) }),
+            OrphanDecision::Prune,
+            "the zero sentinel is not a valid identity"
+        );
+    }
+
+    #[test]
+    fn live_task_conversation_is_never_reaped() {
+        use aionui_process::ObservedLiveness;
+        let entry = entry_with_identity(4242, "conv-live", Some(777));
+        let active: HashSet<String> = ["conv-live".to_owned()].into_iter().collect();
+        assert_eq!(
+            decide_orphan(&entry, &active, ObservedLiveness::Alive { start_ticks: Some(777) }),
+            OrphanDecision::Keep,
+            "a conversation with a live task in this process is not an orphan"
+        );
+    }
+
+    #[test]
+    fn dead_process_is_pruned() {
+        use aionui_process::ObservedLiveness;
+        let entry = entry_with_identity(4242, "conv-dead", Some(777));
+        assert_eq!(
+            decide_orphan(&entry, &HashSet::new(), ObservedLiveness::Gone),
+            OrphanDecision::Prune
+        );
+        assert_eq!(
+            decide_orphan(&entry, &HashSet::new(), ObservedLiveness::EpermAlive),
+            OrphanDecision::Prune,
+            "EPERM means we cannot prove ownership → prune only"
         );
     }
 }
