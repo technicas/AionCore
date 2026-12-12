@@ -1634,6 +1634,9 @@ async fn reader_task(
     // wait so an unfollowed systemError still terminates the turn.
     let mut system_error_pending = false;
     let mut system_error_deadline: Option<tokio::time::Instant> = None;
+    // #4338: first terminal observed for a NON-bound thread on this connection.
+    // Held only as an EOF fallback; it never closes the parent turn by itself.
+    let mut foreign_thread_terminal: Option<SessionEvent> = None;
 
     let mut lines = BufReader::new(stdout).lines();
     // Unbounded mid-turn read (AGENTS.md §"出了问题必须查到根因": NO mid-turn
@@ -1744,6 +1747,7 @@ async fn reader_task(
                         }
                         if m == "turn/started" {
                             terminated = false; // a new turn can terminate once (R8 reset)
+                            foreign_thread_terminal = None; // a stale child terminal must not leak into this turn
                             idle_pending = false; // and a fresh turn has no deferred idle
                             system_error_pending = false; // nor a deferred systemError
                             system_error_deadline = None;
@@ -1769,6 +1773,27 @@ async fn reader_task(
                         // (deferred), then the authoritative turn/completed produces
                         // the rich terminal (M3). Exactly ONE TurnResult per turn.
                         if m == "turn/completed" || m == "thread/status/changed" {
+                            // #4338: attribute the terminal to the bound thread.
+                            // A terminal from a different (child) thread is kept
+                            // only as an EOF fallback and never closes this turn.
+                            let bound_thread = thread_binding.lock().await.clone();
+                            let frame_thread = params.get("threadId").and_then(Value::as_str);
+                            let foreign_thread = matches!(
+                                (frame_thread, bound_thread.as_deref()),
+                                (Some(frame), Some(bound)) if frame != bound
+                            );
+                            if foreign_thread {
+                                if m == "turn/completed" && !terminated && foreign_thread_terminal.is_none() {
+                                    foreign_thread_terminal = Some(map_turn_completed(params));
+                                }
+                                tracing::debug!(
+                                    conversation_id = %session_id,
+                                    frame_thread = frame_thread.unwrap_or("none"),
+                                    bound_thread = bound_thread.as_deref().unwrap_or("none"),
+                                    "codex: ignored a terminal from a non-bound thread"
+                                );
+                                continue;
+                            }
                             let was_pending = system_error_pending;
                             if let Some(ev) = reconcile_terminal(
                                 m,
@@ -1777,6 +1802,7 @@ async fn reader_task(
                                 &mut idle_pending,
                                 &mut system_error_pending,
                             ) {
+                                foreign_thread_terminal = None;
                                 // Turn ended → clear the active turn id (a stale token
                                 // would make a later steer/interrupt target a dead turn).
                                 *active_turn_id.lock().await = None;
@@ -2171,6 +2197,22 @@ async fn reader_task(
             turn_gen.load(Ordering::SeqCst),
             synth_error_terminal("codex reported a system error".into()),
         );
+    }
+
+    // #4338 EOF fallback: the bound thread never produced a terminal, but a
+    // foreign (child) thread did. Accept it as a degraded terminal instead of
+    // leaving the turn Running forever. (Only reachable when the parent terminal
+    // never arrived; a parent terminal clears the fallback.)
+    if let Some(terminal) = foreign_thread_terminal.take()
+        && !terminated
+    {
+        terminated = true;
+        *active_turn_id.lock().await = None;
+        tracing::warn!(
+            conversation_id = %session_id,
+            "codex: bound turn never reported a terminal; degrading to the foreign-thread terminal at EOF"
+        );
+        emit(&event_tx, &session_id, turn_gen.load(Ordering::SeqCst), terminal);
     }
 
     // M3 defensive flush: the stream ended with a deferred `status→idle` but NO
@@ -5857,6 +5899,66 @@ mod tests {
                 SessionEvent::ItemStarted { item_id, kind: crate::event::ItemKind::Text } if item_id == "m1"
             )),
             "item/started(agentMessage) → ItemStarted{{m1, Text}}, got {events:?}"
+        );
+    }
+
+    // #4338: no real-CLI sample on this machine proves a child thread emits
+    // `turn/completed` on the shared connection; these tests pin the
+    // connection-binding semantics we implement for that report.
+    #[tokio::test]
+    async fn child_thread_turn_completed_does_not_close_the_bound_turn() {
+        let events = drive_codex(&[
+            r#"{"jsonrpc":"2.0","method":"thread/started","params":{"thread":{"id":"th1"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"th1","turn":{"id":"p1"}}}"#,
+            // Child (sub-agent) thread fails its own turn…
+            r#"{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"th2","turn":{"id":"c1","status":"failed","error":{"message":"sub-agent failed"}}}}"#,
+            // …while the parent completes successfully afterwards.
+            r#"{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"th1","turn":{"id":"p1","status":"completed"}}}"#,
+        ])
+        .await;
+        let terminals: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                SessionEvent::TurnResult { is_error, .. } => Some(*is_error),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            terminals,
+            vec![false],
+            "only the parent terminal closes the turn (a child failure must not surface), got {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_foreign_terminal_is_degraded_at_eof_when_the_bound_turn_never_ends() {
+        let events = drive_codex(&[
+            r#"{"jsonrpc":"2.0","method":"thread/started","params":{"thread":{"id":"th1"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"th1","turn":{"id":"p1"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"th2","turn":{"id":"c1","status":"completed"}}}"#,
+        ])
+        .await;
+        let terminals = events
+            .iter()
+            .filter(|e| matches!(e, SessionEvent::TurnResult { .. }))
+            .count();
+        assert_eq!(
+            terminals, 1,
+            "EOF must degrade to the foreign terminal instead of hanging the turn, got {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_terminal_before_any_thread_binding_is_accepted() {
+        // Binding unknown → the frame cannot be attributed; accept it rather
+        // than risk hanging the turn (degrade immediately).
+        let events = drive_codex(&[
+            r#"{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"th9","turn":{"id":"t1","status":"completed"}}}"#,
+        ])
+        .await;
+        assert!(
+            events.iter().any(|e| matches!(e, SessionEvent::TurnResult { .. })),
+            "an unattributable terminal must still terminate the turn, got {events:?}"
         );
     }
 
