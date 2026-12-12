@@ -141,17 +141,13 @@ pub fn is_valid_claude_permission_mode(mode: &str) -> bool {
 /// Two of the bridge's six modes are conditionally advertised; we reproduce the
 /// condition, not just the mode list:
 ///
-/// - `auto` — bridge gates it on `modelInfo?.supportsAutoMode === true` (recomputed
-///   on model switch). The direct-CLI `initialize`/`system.init` response carries NO
-///   `supportsAutoMode` for ANY model (live-verified across default/sonnet/opus/
-///   haiku/fable-5; SDK 0.3.156 passes CLI models through without synthesizing the
-///   field), and [`ModelInfo`] has no such field to thread. So legacy-exact behavior
-///   under the current CLI = `auto` is NEVER advertised. We OMIT it here rather than
-///   emit dead structure. `is_valid_claude_permission_mode` still ACCEPTS `auto`
-///   (superset) so a session that carries it (legacy-persisted / future CLI) does not
-///   crash the spawn. TRIPWIRE: if a future CLI starts reporting `supportsAutoMode`,
-///   this omission becomes a real divergence — thread the current model's flag in and
-///   prepend the `auto` entry below.
+/// - `auto` — the legacy bridge gated it on `modelInfo?.supportsAutoMode === true`,
+///   and the direct-CLI `initialize`/`system.init` response carries no such field.
+///   #3864: the CLI itself still accepts `auto` — `claude --help` 2.1.337 lists
+///   `--permission-mode` choices `acceptEdits | auto | bypassPermissions | manual |
+///   dontAsk | plan` — so the picker advertises it unconditionally (product decision:
+///   the explicit permission choice must be reachable). The write path already
+///   forwards it and [`is_valid_claude_permission_mode`] accepts it.
 /// - `bypassPermissions` — bridge gates on `ALLOW_BYPASS` (`!IS_ROOT ||
 ///   $IS_SANDBOX`), i.e. shown for every non-root user. We advertise it
 ///   unconditionally (per product decision: bypass always selectable), which matches
@@ -159,10 +155,12 @@ pub fn is_valid_claude_permission_mode(mode: &str) -> bool {
 ///
 /// Unlike models/effort these are static (no `initialize`-response discovery).
 pub(crate) fn claude_permission_modes() -> Vec<ModeInfo> {
-    // `auto` is intentionally absent — see the doc comment (gated on
-    // supportsAutoMode, which the direct CLI never reports). Order and copy match the
-    // bridge's buildAvailableModes verbatim for the remaining five.
-    [
+    // Order and copy match the bridge's buildAvailableModes verbatim for the five
+    // legacy-unconditional entries; `auto` is appended (#3864) so the existing
+    // entries keep their positions. Its display description is left unset: unlike
+    // the other modes, no approved source describes what `auto` does internally,
+    // so the picker must not assert a behavior we cannot verify.
+    let mut modes: Vec<ModeInfo> = [
         (
             "default",
             "Default",
@@ -187,7 +185,13 @@ pub(crate) fn claude_permission_modes() -> Vec<ModeInfo> {
         name: name.to_string(),
         description: Some(description.to_string()),
     })
-    .collect()
+    .collect();
+    modes.push(ModeInfo {
+        id: "auto".to_string(),
+        name: "Auto".to_string(),
+        description: None,
+    });
+    modes
 }
 
 /// Mint the per-kind streaming item_id from a claude `message.id`. claude shares
@@ -3497,5 +3501,24 @@ mod tests {
             },
             other => panic!("expected one ToolResult, got {other:?}"),
         }
+    }
+
+    // #3864: the CLI still accepts `auto` (`claude --help` 2.1.337 lists it under
+    // `--permission-mode`), so the picker must advertise it. The five previously
+    // advertised modes must keep their ids (no option was removed to add it).
+    #[test]
+    fn claude_permission_modes_advertise_auto() {
+        let ids: Vec<String> = claude_permission_modes().into_iter().map(|mode| mode.id).collect();
+        assert!(
+            ids.iter().any(|id| id == "auto"),
+            "auto must be selectable again, got {ids:?}"
+        );
+        for expected in ["default", "acceptEdits", "plan", "dontAsk", "bypassPermissions"] {
+            assert!(ids.iter().any(|id| id == expected), "{expected} disappeared: {ids:?}");
+        }
+        assert!(
+            is_valid_claude_permission_mode("auto"),
+            "the spawn whitelist must keep accepting auto"
+        );
     }
 }

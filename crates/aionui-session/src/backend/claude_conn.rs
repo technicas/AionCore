@@ -3766,6 +3766,21 @@ mod tests {
         assert_eq!(build_claude_mcp_config(&[]), None, "no servers → no --mcp-config");
     }
 
+    // #3864: an explicit `auto` choice must reach the spawn as `--permission-mode
+    // auto` (the CLI's exact wire value; `claude --help` 2.1.337 accepts it).
+    #[test]
+    fn build_claude_init_args_forwards_auto_permission_mode() {
+        let config = SessionConfig {
+            mode: Some("auto".to_string()),
+            ..Default::default()
+        };
+        let args = build_claude_init_args(&config);
+        assert!(
+            args.windows(2).any(|pair| pair == ["--permission-mode", "auto"]),
+            "the explicit auto choice must be forwarded verbatim: {args:?}"
+        );
+    }
+
     /// MCP servers → `--mcp-config <json>` + `--strict-mcp-config` (the latter ONLY
     /// alongside --mcp-config). The JSON is claude's MAP shape keyed by server name,
     /// stdio carrying command/args/env.
@@ -5534,10 +5549,9 @@ mod tests {
     }
 
     /// Mode read/advertise parity: claude advertises its permission modes in
-    /// `available_modes` (so the picker has data), VERBATIM-EQUIVALENT to the legacy
-    /// ACP bridge `buildAvailableModes` — same ids, same order (default, acceptEdits,
-    /// plan, dontAsk, bypassPermissions). `auto` is omitted because the bridge gates it
-    /// on `supportsAutoMode`, which the direct CLI never reports (see
+    /// `available_modes` (so the picker has data): the five legacy bridge ids in the
+    /// bridge's order, plus `auto` (#3864: `claude --help` 2.1.337 still lists it under
+    /// `--permission-mode`, so the explicit choice is exposed again; see
     /// `claude_permission_modes`). current_mode is now REMEMBERED from claude's inbound
     /// `system/status{permissionMode}` (design §9.10.1 option A — de-optimistic), NOT
     /// optimistically at dispatch. This drives a system/status through the reader (as
@@ -5550,20 +5564,22 @@ mod tests {
         let fake = FakeAgentIo::never_exits(format!("{status}\n").into_bytes());
         let backend = ClaudeSessionBackend::build_with_io("s", Box::new(fake)).await;
 
-        // The advertised modes carry the EXACT wire ids claude accepts, in the legacy
-        // bridge's order. `auto` is gated out (see claude_permission_modes doc).
+        // The advertised modes carry the EXACT wire ids claude accepts: the legacy
+        // bridge's five in order, plus the restored `auto` (#3864).
         let caps = backend.capabilities();
         let ids: Vec<&str> = caps.available_modes.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(
             ids,
-            vec!["default", "acceptEdits", "plan", "dontAsk", "bypassPermissions"],
-            "claude advertises the legacy-equivalent permission-mode picker (picker data source)"
+            vec!["default", "acceptEdits", "plan", "dontAsk", "bypassPermissions", "auto"],
+            "claude advertises the legacy permission-mode picker plus auto (picker data source)"
         );
         assert!(
             caps.available_modes
                 .iter()
+                .filter(|m| m.id != "auto")
                 .all(|m| !m.name.is_empty() && m.description.is_some()),
-            "each mode carries display name + description"
+            "each legacy mode carries display name + description; auto keeps its description unset \
+             because no approved source describes the mode's behavior"
         );
 
         // Subscribe drives the reader; it consumes the system/status → sniff_mode sets
@@ -6335,11 +6351,11 @@ mod tests {
         assert_eq!(models[0].id, "default");
         assert_eq!(models[1].id, "opus");
         // claude's permission modes must ride along (whole-snapshot replace),
-        // legacy-bridge order, `auto` gated out (see claude_permission_modes).
+        // legacy-bridge order plus the restored `auto` (#3864).
         let mode_ids: Vec<&str> = modes.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(
             mode_ids,
-            vec!["default", "acceptEdits", "plan", "dontAsk", "bypassPermissions"],
+            vec!["default", "acceptEdits", "plan", "dontAsk", "bypassPermissions", "auto"],
             "the permission modes ride the catalog event so the mode picker survives the snapshot replace"
         );
         assert_eq!(slash_commands.len(), 1, "slash commands ride the event");
