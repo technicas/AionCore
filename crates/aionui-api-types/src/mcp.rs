@@ -104,6 +104,13 @@ pub struct UpdateMcpServerRequest {
 #[derive(Debug, Deserialize)]
 pub struct BatchImportMcpServersRequest {
     pub servers: Vec<ImportMcpServerRequest>,
+    /// Whether a row the user soft-deleted may be resurrected by this import.
+    ///
+    /// Defaults to `false`: automatic bootstrap/migration imports must not
+    /// undo an explicit delete. Callers that intentionally restore a deleted
+    /// server send `true` (the manual add path is unaffected either way).
+    #[serde(default)]
+    pub resurrect_deleted: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -456,6 +463,19 @@ mod tests {
         });
         let req: BatchImportMcpServersRequest = serde_json::from_value(json).unwrap();
         assert_eq!(req.servers.len(), 2);
+    }
+
+    #[test]
+    fn test_batch_import_resurrect_deleted_serde() {
+        let defaulted: BatchImportMcpServersRequest =
+            serde_json::from_value(serde_json::json!({ "servers": [] })).unwrap();
+        assert_eq!(defaulted.resurrect_deleted, None, "absent field means the safe default");
+        let explicit: BatchImportMcpServersRequest =
+            serde_json::from_value(serde_json::json!({ "servers": [], "resurrect_deleted": true })).unwrap();
+        assert_eq!(explicit.resurrect_deleted, Some(true));
+        let refused: BatchImportMcpServersRequest =
+            serde_json::from_value(serde_json::json!({ "servers": [], "resurrect_deleted": false })).unwrap();
+        assert_eq!(refused.resurrect_deleted, Some(false));
     }
 
     #[test]

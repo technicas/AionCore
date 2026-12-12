@@ -186,18 +186,33 @@ impl McpConfigService {
         req: BatchImportMcpServersRequest,
     ) -> Result<Vec<McpServerResponse>, McpError> {
         let requested_count = req.servers.len();
+        let resurrect_deleted = req.resurrect_deleted.unwrap_or(false);
         let mut rows = Vec::with_capacity(requested_count);
         let mut skipped_reserved_count = 0usize;
+        let mut skipped_deleted_count = 0usize;
         for server_req in req.servers {
-            if let Some(existing) = self.repo.find_by_name_any(user_id, &server_req.name).await?
-                && existing.builtin
-            {
-                skipped_reserved_count += 1;
-                warn!(
-                    name = %server_req.name,
-                    "skipping batch import for builtin MCP name"
-                );
-                continue;
+            if let Some(existing) = self.repo.find_by_name_any(user_id, &server_req.name).await? {
+                if existing.builtin {
+                    skipped_reserved_count += 1;
+                    warn!(
+                        name = %server_req.name,
+                        "skipping batch import for builtin MCP name"
+                    );
+                    continue;
+                }
+                // Automatic imports (bootstrap / legacy migration) must not
+                // undo an explicit delete: a soft-deleted row is invisible to
+                // list(), so a name-based "missing" check would otherwise
+                // resurrect it on every restart. Deliberate restores opt in.
+                if existing.deleted_at.is_some() && !resurrect_deleted {
+                    skipped_deleted_count += 1;
+                    info!(
+                        name = %server_req.name,
+                        server_id = %existing.id,
+                        "skipping batch import for a soft-deleted MCP server (resurrect_deleted not set)"
+                    );
+                    continue;
+                }
             }
 
             let transport = normalize_transport(McpServerTransport::from(server_req.transport))?;
@@ -218,6 +233,7 @@ impl McpConfigService {
             requested_count,
             imported_count = rows.len(),
             skipped_reserved_count,
+            skipped_deleted_count,
             enabled_count = rows.iter().filter(|row| row.enabled).count(),
             "batch imported MCP servers"
         );
@@ -1023,6 +1039,7 @@ mod tests {
     async fn batch_import_creates_new_servers() {
         let svc = make_service();
         let req = BatchImportMcpServersRequest {
+            resurrect_deleted: None,
             servers: vec![stdio_import_req("a"), http_import_req("b")],
         };
         let results = svc.batch_import(TEST_USER_ID, req).await.unwrap();
@@ -1040,6 +1057,7 @@ mod tests {
             .unwrap();
 
         let req = BatchImportMcpServersRequest {
+            resurrect_deleted: None,
             servers: vec![
                 http_import_req("existing"),   // update
                 stdio_import_req("brand-new"), // create
@@ -1159,6 +1177,7 @@ mod tests {
             .batch_import(
                 TEST_USER_ID,
                 BatchImportMcpServersRequest {
+                    resurrect_deleted: None,
                     servers: vec![
                         ImportMcpServerRequest {
                             name: "chrome-devtools".into(),
@@ -1229,7 +1248,13 @@ mod tests {
         let mut req = stdio_import_req("enabled-mcp");
         req.enabled = Some(true);
         let result = svc
-            .batch_import(TEST_USER_ID, BatchImportMcpServersRequest { servers: vec![req] })
+            .batch_import(
+                TEST_USER_ID,
+                BatchImportMcpServersRequest {
+                    resurrect_deleted: None,
+                    servers: vec![req],
+                },
+            )
             .await
             .unwrap();
 
@@ -1238,9 +1263,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn batch_import_default_skips_a_soft_deleted_row() {
+        let svc = make_service();
+        let created = svc
+            .add_server(TEST_USER_ID, stdio_create_req("deleted-mcp"))
+            .await
+            .unwrap();
+        svc.delete_server(TEST_USER_ID, &created.id).await.unwrap();
+
+        // Default import (automatic bootstrap path) must NOT resurrect a row
+        // the user deleted: no row, no conflict, no error.
+        let results = svc
+            .batch_import(
+                TEST_USER_ID,
+                BatchImportMcpServersRequest {
+                    resurrect_deleted: None,
+                    servers: vec![http_import_req("deleted-mcp")],
+                },
+            )
+            .await
+            .unwrap();
+        assert!(results.is_empty(), "a soft-deleted row must be skipped: {results:?}");
+        assert!(svc.list_servers(TEST_USER_ID).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn batch_import_resurrect_deleted_true_restores_the_same_row() {
+        let svc = make_service();
+        let created = svc
+            .add_server(TEST_USER_ID, stdio_create_req("revive-mcp"))
+            .await
+            .unwrap();
+        svc.delete_server(TEST_USER_ID, &created.id).await.unwrap();
+
+        let mut import = http_import_req("revive-mcp");
+        import.enabled = Some(true);
+        let results = svc
+            .batch_import(
+                TEST_USER_ID,
+                BatchImportMcpServersRequest {
+                    resurrect_deleted: Some(true),
+                    servers: vec![import],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(
+            results[0].id, created.id,
+            "the soft-deleted row is reused, not duplicated"
+        );
+        match &results[0].transport {
+            McpTransport::Http { .. } => {}
+            other => panic!("expected Http after resurrect, got {other:?}"),
+        }
+        assert!(svc.list_servers(TEST_USER_ID).await.unwrap().len() == 1);
+    }
+
+    #[tokio::test]
+    async fn batch_import_upsert_keeps_active_row_test_status_and_tools() {
+        let svc = make_service();
+        let created = svc
+            .add_server(TEST_USER_ID, stdio_create_req("active-mcp"))
+            .await
+            .unwrap();
+        svc.persist_test_result(
+            TEST_USER_ID,
+            &created.id,
+            &McpConnectionTestResult {
+                success: true,
+                tools: Some(vec![aionui_api_types::McpToolResponse {
+                    name: "search".into(),
+                    description: Some("Search".into()),
+                    input_schema: None,
+                }]),
+                error: None,
+                code: None,
+                details: None,
+                needs_auth: None,
+                auth_method: None,
+                www_authenticate: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut import = http_import_req("active-mcp");
+        import.enabled = Some(true);
+        svc.batch_import(
+            TEST_USER_ID,
+            BatchImportMcpServersRequest {
+                resurrect_deleted: None,
+                servers: vec![import],
+            },
+        )
+        .await
+        .unwrap();
+
+        let row = svc.get_server(TEST_USER_ID, &created.id).await.unwrap();
+        assert!(row.enabled, "import still updates an active row");
+        assert_eq!(
+            row.last_test_status,
+            McpServerStatus::Connected,
+            "test status must survive"
+        );
+        assert!(
+            row.tools.as_ref().is_some_and(|tools| !tools.is_empty()),
+            "discovered tools must survive an import upsert"
+        );
+    }
+
+    #[tokio::test]
     async fn batch_import_empty_list() {
         let svc = make_service();
-        let req = BatchImportMcpServersRequest { servers: vec![] };
+        let req = BatchImportMcpServersRequest {
+            resurrect_deleted: None,
+            servers: vec![],
+        };
         let results = svc.batch_import(TEST_USER_ID, req).await.unwrap();
         assert!(results.is_empty());
     }

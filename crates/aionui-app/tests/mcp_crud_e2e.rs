@@ -615,6 +615,69 @@ async fn batch_import_upserts_existing() {
 }
 
 #[tokio::test]
+async fn batch_import_skips_a_soft_deleted_server_unless_resurrect_is_requested() {
+    let (mut app, services) = build_app().await;
+    let (token, csrf) = setup_and_login(&mut app, &services, "admin", "StrongP@ss1").await;
+
+    let req = json_with_token(
+        "POST",
+        "/api/mcp/servers",
+        stdio_server_json("soft-deleted"),
+        &token,
+        &csrf,
+    );
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let json = body_json(resp).await;
+    let id = json["data"]["id"].as_str().unwrap().to_owned();
+
+    let req = delete_with_token(&format!("/api/mcp/servers/{id}"), &token, &csrf);
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Default import: the deleted row stays deleted.
+    let req = json_with_token(
+        "POST",
+        "/api/mcp/servers/import",
+        json!({ "servers": [http_server_json("soft-deleted")] }),
+        &token,
+        &csrf,
+    );
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp).await;
+    assert_eq!(
+        json["data"].as_array().unwrap().len(),
+        0,
+        "soft-deleted row must be skipped"
+    );
+    let resp = app
+        .clone()
+        .oneshot(get_with_token("/api/mcp/servers", &token))
+        .await
+        .unwrap();
+    assert_eq!(body_json(resp).await["data"].as_array().unwrap().len(), 0);
+
+    // Explicit resurrect: same row comes back.
+    let req = json_with_token(
+        "POST",
+        "/api/mcp/servers/import",
+        json!({ "servers": [http_server_json("soft-deleted")], "resurrect_deleted": true }),
+        &token,
+        &csrf,
+    );
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp).await;
+    assert_eq!(
+        json["data"].as_array().unwrap().len(),
+        1,
+        "explicit resurrect restores the row"
+    );
+    assert_eq!(json["data"][0]["id"].as_str().unwrap(), id);
+}
+
+#[tokio::test]
 async fn batch_import_empty_list() {
     let (mut app, services) = build_app().await;
     let (token, csrf) = setup_and_login(&mut app, &services, "admin", "StrongP@ss1").await;

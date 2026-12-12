@@ -373,6 +373,7 @@ async fn batch_import_creates_and_upserts() {
     svc.add_server(TEST_USER_ID, stdio_req("existing")).await.unwrap();
 
     let req = BatchImportMcpServersRequest {
+        resurrect_deleted: None,
         servers: vec![
             http_import_req("existing"), // upsert
             stdio_import_req("new"),     // create
@@ -392,7 +393,13 @@ async fn batch_import_preserves_enabled_in_database() {
     req.enabled = Some(true);
 
     let result = svc
-        .batch_import(TEST_USER_ID, BatchImportMcpServersRequest { servers: vec![req] })
+        .batch_import(
+            TEST_USER_ID,
+            BatchImportMcpServersRequest {
+                resurrect_deleted: None,
+                servers: vec![req],
+            },
+        )
         .await
         .unwrap();
 
