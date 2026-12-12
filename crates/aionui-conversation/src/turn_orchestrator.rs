@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use aionui_ai_agent::types::{BuildTaskOptions, SendMessageData};
 use aionui_ai_agent::{
@@ -662,6 +663,29 @@ impl ConversationTurnOrchestrator {
             .await;
         }
 
+        // P5-266 (BUG-076/#4399): a prompt's Finish can arrive while a
+        // background container (workflow / background bash / background
+        // subagent) is still running. Releasing the turn claim then lets the
+        // next prompt open a turn the agent cannot serve yet — the reported
+        // 6–23ms empty_response loops. Hold the claim while the task reports
+        // live background work, bounded so a wedged counter cannot pin the
+        // conversation forever (degradation is logged at warn).
+        {
+            let task_manager = Arc::clone(&self.task_manager);
+            let live_conv = conv_id.clone();
+            let _ = wait_for_background_drain(
+                move || {
+                    task_manager
+                        .get_task(&live_conv)
+                        .map(|task| task.live_background_tasks())
+                        .unwrap_or(0)
+                },
+                BACKGROUND_DRAIN_MAX_WAIT,
+                BACKGROUND_DRAIN_POLL,
+            )
+            .await;
+        }
+
         let was_deleting = turn_claim.release_for_turn(&turn_id);
         self.service
             .complete_released_turn(&input.user_id, &conv_id, &turn_id, was_deleting, input.origin)
@@ -676,6 +700,52 @@ impl ConversationTurnOrchestrator {
             error_message: if final_failed { final_error_message } else { None },
             saw_tool_or_side_effect,
         }
+    }
+}
+
+/// P5-266 (BUG-076/#4399): how long a finished prompt may keep its turn claim
+/// while background containers are still live. Bounded on purpose: a counter
+/// that never drains must degrade (warn + release), not pin the conversation.
+const BACKGROUND_DRAIN_MAX_WAIT: Duration = Duration::from_secs(30);
+const BACKGROUND_DRAIN_POLL: Duration = Duration::from_millis(100);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BackgroundDrain {
+    Drained,
+    TimedOut,
+}
+
+/// Wait until the conversation reports no live background containers, or until
+/// `max_wait` elapses. `live` is re-read on every poll because the backend's
+/// workflow/background card settle is asynchronous.
+pub(crate) async fn wait_for_background_drain(
+    mut live: impl FnMut() -> usize,
+    max_wait: Duration,
+    poll: Duration,
+) -> BackgroundDrain {
+    let started = std::time::Instant::now();
+    let mut announced = false;
+    loop {
+        let count = live();
+        if count == 0 {
+            return BackgroundDrain::Drained;
+        }
+        if !announced {
+            announced = true;
+            info!(
+                live_background_tasks = count,
+                "turn claim held: live background tasks outlive the prompt's Finish"
+            );
+        }
+        if started.elapsed() >= max_wait {
+            warn!(
+                live_background_tasks = count,
+                waited_ms = started.elapsed().as_millis() as u64,
+                "turn claim released with live background tasks after the bounded wait (degraded)"
+            );
+            return BackgroundDrain::TimedOut;
+        }
+        tokio::time::sleep(poll).await;
     }
 }
 
@@ -1008,5 +1078,56 @@ mod tests {
         assert!(!terminal_is_auth_failure(&error_outcome(
             AgentErrorCode::UserLlmProviderBillingRequired
         )));
+    }
+
+    // P5-266 (BUG-076/#4399): the turn claim must not be released while a
+    // background container is still running (that is what let the next prompt
+    // open an empty turn), but a wedged counter must degrade, not hang.
+
+    #[tokio::test]
+    async fn background_drain_returns_immediately_without_live_tasks() {
+        let started = std::time::Instant::now();
+        let outcome = wait_for_background_drain(|| 0, Duration::from_secs(5), Duration::from_millis(10)).await;
+        assert_eq!(outcome, BackgroundDrain::Drained);
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "a normal turn (no background tasks) must not be delayed"
+        );
+    }
+
+    #[tokio::test]
+    async fn background_drain_holds_the_claim_until_the_background_finishes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let live = Arc::new(AtomicUsize::new(1));
+        let flipper = Arc::clone(&live);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            flipper.store(0, Ordering::SeqCst);
+        });
+
+        let started = std::time::Instant::now();
+        let outcome = wait_for_background_drain(
+            || live.load(Ordering::SeqCst),
+            Duration::from_secs(3),
+            Duration::from_millis(10),
+        )
+        .await;
+
+        assert_eq!(outcome, BackgroundDrain::Drained);
+        assert!(
+            started.elapsed() >= Duration::from_millis(140),
+            "the claim must stay held while the background container is live"
+        );
+    }
+
+    #[tokio::test]
+    async fn background_drain_times_out_instead_of_hanging_forever() {
+        let started = std::time::Instant::now();
+        let outcome = wait_for_background_drain(|| 1, Duration::from_millis(60), Duration::from_millis(10)).await;
+        assert_eq!(outcome, BackgroundDrain::TimedOut);
+        assert!(
+            started.elapsed() >= Duration::from_millis(60),
+            "the bounded wait must actually wait before degrading"
+        );
     }
 }
