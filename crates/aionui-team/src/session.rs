@@ -2772,6 +2772,17 @@ pub(crate) fn spawn_attach_agent_process_bg(
     });
 }
 
+/// P5-253 (#4352): is this conversation executing a turn right now? The agent
+/// pump drives `IAgentTask::status()` off every turn's boundaries, including
+/// CLI-initiated turns, so a `Running` status means a rebuild would kill live
+/// work.
+pub(crate) fn conversation_turn_active(task_manager: &dyn IWorkerTaskManager, conversation_id: &str) -> bool {
+    matches!(
+        task_manager.get_task(conversation_id).and_then(|task| task.status()),
+        Some(ConversationStatus::Running)
+    )
+}
+
 pub(crate) async fn attach_member_runtime(
     service: Arc<TeamSessionService>,
     session: Arc<TeamSession>,
@@ -2790,6 +2801,33 @@ pub(crate) async fn attach_member_runtime(
         lease,
         notify_leader_on_failure,
         true,
+        true,
+    )
+    .await
+}
+
+/// Explicit restart variant: the caller (user restart) WANTS the rebuild even
+/// though the guard added by P5-253 protects reconciliation attaches. The
+/// restart path already refuses a busy slot before reserving.
+pub(crate) async fn attach_member_runtime_restart(
+    service: Arc<TeamSessionService>,
+    session: Arc<TeamSession>,
+    user_id: String,
+    agent: TeamAgent,
+    task_manager: Arc<dyn IWorkerTaskManager>,
+    lease: AttachLease,
+    notify_leader_on_failure: bool,
+) -> AttachOutcome {
+    attach_member_runtime_inner(
+        service,
+        session,
+        user_id,
+        agent,
+        task_manager,
+        lease,
+        notify_leader_on_failure,
+        true,
+        false,
     )
     .await
 }
@@ -2815,6 +2853,7 @@ pub(crate) async fn attach_member_runtime_after_kill(
         lease,
         notify_leader_on_failure,
         false,
+        true,
     )
     .await
 }
@@ -2829,6 +2868,7 @@ async fn attach_member_runtime_inner(
     lease: AttachLease,
     notify_leader_on_failure: bool,
     kill_existing: bool,
+    respect_active_turn: bool,
 ) -> AttachOutcome {
     let started_at = Instant::now();
     let operation_id = lease.operation_id();
@@ -2854,6 +2894,29 @@ async fn attach_member_runtime_inner(
         error_classification = "none",
         "team member runtime attach started"
     );
+
+    // P5-253 (#4352): a reconciliation attach must not rebuild a runtime whose
+    // conversation turn is executing — the rebuild kills that turn with
+    // `TeamMcpRebuild`. The reservation path already skips busy members; this
+    // closes the race where a turn starts between reservation and attach.
+    // Settle the lease as Ready so waiters proceed against the live runtime.
+    if respect_active_turn && kill_existing && conversation_turn_active(task_manager.as_ref(), &agent.conversation_id) {
+        if session.member_runtimes.commit_ready(&lease) {
+            session
+                .work_coordinator
+                .set_runtime_constraint(&agent.slot_id, RuntimeConstraint::Ready);
+            service.refresh_member_runtime_status(&session).await;
+        }
+        warn!(
+            team_id = session.team_id(),
+            slot_id = agent.slot_id,
+            conversation_id = agent.conversation_id,
+            operation_id,
+            generation,
+            "team member runtime attach skipped: conversation turn is active (rebuild would kill it)"
+        );
+        return AttachOutcome::Ready;
+    }
 
     let attach_result = TeamSession::attach_spawned_agent_process(
         &service,

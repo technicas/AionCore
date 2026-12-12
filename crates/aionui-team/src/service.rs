@@ -53,7 +53,7 @@ use crate::runtime_tools::{
 };
 use crate::session::{
     AgentMessageQueueResult, TeamSession, attach_member_runtime, attach_member_runtime_after_kill,
-    spawn_attach_agent_process_bg,
+    attach_member_runtime_restart, spawn_attach_agent_process_bg,
 };
 use crate::team_run::TeamRunManager;
 use crate::types::{Team, TeamAgent, TeamTask, TeammateRole};
@@ -1679,6 +1679,19 @@ impl TeamSessionService {
             if !scheduler_slots.contains(&agent.slot_id) {
                 session.scheduler().add_agent(agent).await;
             }
+            // P5-253 (#4352): never reconcile (and therefore never rebuild) a
+            // runtime whose conversation turn is executing — the rebuild kills
+            // that turn with `TeamMcpRebuild`. An ensure storm is a no-op for
+            // busy members; the next ensure after the turn reconciles normally.
+            if crate::session::conversation_turn_active(self.task_manager.as_ref(), &agent.conversation_id) {
+                info!(
+                    team_id = session.team_id(),
+                    slot_id = agent.slot_id,
+                    conversation_id = agent.conversation_id,
+                    "team member runtime reconciliation skipped: conversation turn is active"
+                );
+                continue;
+            }
             let snapshot = session.member_runtimes().snapshot(&agent.slot_id);
             // Skip dormant teammates: an Absent non-lead member was never
             // triggered, so a re-ensure (second warmupSession, model switch,
@@ -1864,6 +1877,16 @@ impl TeamSessionService {
             .get(captured_session.team_id())
             .is_some_and(|entry| !std::ptr::eq(entry.session.as_ref(), captured_session))
         {
+            return;
+        }
+        // P5-253 (#4352): a failed/stale attach must not tear down a runtime
+        // that is currently executing a turn. Leave it live; the next attach
+        // (or ensure) after the turn applies the config.
+        if crate::session::conversation_turn_active(self.task_manager.as_ref(), conversation_id) {
+            warn!(
+                team_id = captured_session.team_id(),
+                conversation_id, "stale member runtime cleanup skipped: conversation turn is active"
+            );
             return;
         }
         self.task_manager
@@ -2761,7 +2784,7 @@ impl TeamSessionService {
             conversation_id = agent.conversation_id,
             "team member runtime restart requested"
         );
-        match attach_member_runtime(
+        match attach_member_runtime_restart(
             service,
             Arc::clone(&session),
             user_id.to_owned(),
@@ -3572,6 +3595,22 @@ mod tests {
             .set_runtime_constraint(slot_id, RuntimeConstraint::Ready);
     }
 
+    /// Seed a `Failed` member runtime (the state a prior attach failure leaves
+    /// behind), which reconciliation retries.
+    fn mark_member_runtime_failed(session: &TeamSession, slot_id: &str) {
+        let lease = match session.member_runtimes().reserve_restart(slot_id) {
+            ReserveAttach::Start(lease) => lease,
+            other => panic!("failed-state seed must start, got {other:?}"),
+        };
+        assert!(session.member_runtimes().commit_failed(
+            &lease,
+            MemberRuntimeFailure {
+                classification: "test",
+                public_reason: "seeded failure".into(),
+            },
+        ));
+    }
+
     #[async_trait::async_trait]
     impl IWorkerTaskManager for MutableTaskManager {
         fn get_task(&self, conversation_id: &str) -> Option<AgentInstance> {
@@ -3741,6 +3780,134 @@ mod tests {
             .map(|event| event.data.get("status").and_then(serde_json::Value::as_str).unwrap())
             .collect();
         assert_eq!(worker_statuses, vec!["dormant"]);
+    }
+
+    // P5-253 (#4352): an ensure storm must not rebuild a member runtime whose
+    // conversation turn is running — the rebuild kills that turn with
+    // `TeamMcpRebuild`. A `Failed` member forces the old code straight into
+    // `reserve_attach` → attach(kill_existing=true).
+    #[tokio::test]
+    async fn ensure_does_not_kill_a_member_whose_turn_is_running() {
+        let task_manager = Arc::new(MutableTaskManager::new());
+        let (svc, _repo, _task_manager, _conv_repo, _broadcaster) =
+            setup_with_factory_metadata_team_repo_conversation_repo_broadcaster_and_task_manager(task_manager.clone());
+        let created = svc
+            .create_team("user-test", two_agent_team_request("Ensure Storm Active"))
+            .await
+            .unwrap();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .unwrap()
+            .clone();
+        let lead = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "lead")
+            .unwrap()
+            .clone();
+        svc.ensure_session("user-test", &created.id).await.unwrap();
+        let session = Arc::clone(&svc.sessions.get(&created.id).unwrap().session);
+        mark_member_runtime_failed(&session, &worker.slot_id);
+        // The lead's runtime is healthy and idle; only the worker's turn is live.
+        task_manager.insert_idle_finished_agent(&lead.conversation_id);
+        task_manager.insert_running_agent(&worker.conversation_id);
+        task_manager.reset_kills();
+
+        svc.ensure_session("user-test", &created.id).await.unwrap();
+
+        assert!(
+            task_manager.kills().is_empty(),
+            "a repeated ensure must not TeamMcpRebuild a member with a running turn: {:?}",
+            task_manager.kills()
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_still_reconciles_a_ready_idle_member() {
+        let task_manager = Arc::new(MutableTaskManager::new());
+        let (svc, _repo, _task_manager, _conv_repo, _broadcaster) =
+            setup_with_factory_metadata_team_repo_conversation_repo_broadcaster_and_task_manager(task_manager.clone());
+        let created = svc
+            .create_team("user-test", two_agent_team_request("Ensure Idle Member"))
+            .await
+            .unwrap();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .unwrap()
+            .clone();
+        let lead = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "lead")
+            .unwrap()
+            .clone();
+        svc.ensure_session("user-test", &created.id).await.unwrap();
+        let session = Arc::clone(&svc.sessions.get(&created.id).unwrap().session);
+        mark_member_runtime_ready(&session, &worker.slot_id);
+        task_manager.insert_idle_finished_agent(&lead.conversation_id);
+        task_manager.insert_idle_finished_agent(&worker.conversation_id);
+        task_manager.reset_kills();
+
+        svc.ensure_session("user-test", &created.id).await.unwrap();
+
+        assert!(
+            task_manager.kills().is_empty(),
+            "a ready idle member needs no rebuild: {:?}",
+            task_manager.kills()
+        );
+        let snapshot = svc.get_team("user-test", &created.id).await.unwrap();
+        let status = snapshot
+            .assistants
+            .iter()
+            .find(|agent| agent.slot_id == worker.slot_id)
+            .and_then(|agent| agent.status.clone());
+        assert_eq!(status, Some("idle".to_owned()));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_ensures_do_not_double_attach_or_kill_a_running_turn() {
+        let task_manager = Arc::new(MutableTaskManager::new());
+        let (svc, _repo, _task_manager, _conv_repo, _broadcaster) =
+            setup_with_factory_metadata_team_repo_conversation_repo_broadcaster_and_task_manager(task_manager.clone());
+        let created = svc
+            .create_team("user-test", two_agent_team_request("Ensure Storm Concurrent"))
+            .await
+            .unwrap();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .unwrap()
+            .clone();
+        let lead = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "lead")
+            .unwrap()
+            .clone();
+        svc.ensure_session("user-test", &created.id).await.unwrap();
+        let session = Arc::clone(&svc.sessions.get(&created.id).unwrap().session);
+        mark_member_runtime_failed(&session, &worker.slot_id);
+        task_manager.insert_idle_finished_agent(&lead.conversation_id);
+        task_manager.insert_running_agent(&worker.conversation_id);
+        task_manager.reset_kills();
+
+        let (first, second) = tokio::join!(
+            svc.ensure_session("user-test", &created.id),
+            svc.ensure_session("user-test", &created.id)
+        );
+        first.unwrap();
+        second.unwrap();
+
+        assert!(
+            task_manager.kills().is_empty(),
+            "two concurrent ensures must not attach/kill a member twice: {:?}",
+            task_manager.kills()
+        );
     }
 
     #[tokio::test]
