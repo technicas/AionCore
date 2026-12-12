@@ -657,6 +657,7 @@ mod tests {
                     current_model_id: Some(Some("claude-sonnet-4")),
                     config_selections_json: Some(Some(r#"{"reasoning":"high"}"#)),
                     context_usage_json: Some(Some(r#"{"used":10,"total":100}"#)),
+                    pending_compact_json: None,
                 },
             )
             .await

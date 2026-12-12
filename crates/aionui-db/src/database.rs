@@ -8,7 +8,7 @@ use sqlx::migrate::Migrator;
 use sqlx::pool::PoolOptions;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
 use sqlx::{Sqlite, SqlitePool};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::error::DbError;
 
@@ -30,6 +30,13 @@ static DB_MIGRATOR: Migrator = sqlx::migrate!();
 // Keep this pinned to migration version 7 even as newer migrations land.
 const MCP_SCHEMA_RECONCILIATION_MIGRATION_VERSION: i64 = 7;
 const RECOVERABLE_DATABASE_CORRUPTION_STAGE: &str = "database.recoverable_corruption";
+/// Stage reported when the startup self-check finds an inconsistent database
+/// (BUG-073 / upstream #4339: on Windows a restart could leave the main file
+/// intact while the WAL view disagreed, so model/CSS/history looked missing).
+const DATABASE_STARTUP_CHECK_STAGE: &str = "database.startup_check";
+/// Environment switch for the startup self-check and WAL checkpoint. On by
+/// default; `AIONUI_DB_STARTUP_CHECK=0` (or `false`/`no`/`off`) skips both.
+const DB_STARTUP_CHECK_ENV: &str = "AIONUI_DB_STARTUP_CHECK";
 /// Stage reported when the database was created by a NEWER app version than
 /// this binary: `_sqlx_migrations` contains a version the embedded migrator
 /// does not know (sqlx `MigrateError::VersionMissing`). This is a downgrade
@@ -302,6 +309,11 @@ async fn try_init_file_staged(path: &Path) -> Result<Database, DatabaseInitError
         .await
         .map_err(|e| DatabaseInitError::new("database.reopen", DbError::Query(e)))?;
 
+    // BUG-073: check and checkpoint once, on the fresh startup pool, before any
+    // business query. A failed check returns an error (after writing a
+    // recoverable copy) instead of running on an inconsistent database.
+    run_startup_check(path, &pool, startup_check_enabled()).await?;
+
     ensure_system_user(&pool)
         .await
         .map_err(|e| DatabaseInitError::new("database.seed", e))?;
@@ -427,6 +439,189 @@ async fn run_migrations_staged(pool: &SqlitePool) -> Result<(), DatabaseInitErro
         .await
         .map_err(|e| DatabaseInitError::new("database.migration", DbError::Query(e)))?;
     result
+}
+
+/// Result of the startup self-check and WAL checkpoint, kept for logging and
+/// tests. `(busy, log, checkpointed)` mirrors SQLite's
+/// `PRAGMA wal_checkpoint` columns: 0/1 for busy, total WAL frames, frames
+/// moved back into the main file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StartupCheckReport {
+    checkpoint_busy: i64,
+    checkpoint_log: i64,
+    checkpoint_done: i64,
+    /// WAL byte size before/after. sqlx's prepared-PRAGMA path reports zeros
+    /// for the counter columns even when the checkpoint truncates the WAL
+    /// (observed in tests), so these sizes are the reliable effect evidence.
+    wal_bytes_before: u64,
+    wal_bytes_after: u64,
+}
+
+/// Whether the startup self-check runs. On unless explicitly disabled.
+fn startup_check_enabled_from(value: Option<&str>) -> bool {
+    match value {
+        None => true,
+        Some(raw) => !matches!(raw.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
+    }
+}
+
+fn startup_check_enabled() -> bool {
+    startup_check_enabled_from(std::env::var(DB_STARTUP_CHECK_ENV).ok().as_deref())
+}
+
+/// Run the self-check (and checkpoint) when `enabled`; `Ok(None)` means skipped.
+///
+/// Runs once, on the fresh startup pool, before any business query. It never
+/// truncates or repairs silently: a failed check is reported with an actionable
+/// error after a recoverable copy has been written next to the database.
+async fn run_startup_check(
+    path: &Path,
+    pool: &SqlitePool,
+    enabled: bool,
+) -> Result<Option<StartupCheckReport>, DatabaseInitError> {
+    if !enabled {
+        info!("Database startup self-check disabled by {DB_STARTUP_CHECK_ENV}");
+        return Ok(None);
+    }
+
+    // quick_check is much faster than integrity_check; escalate only on failure
+    // so the error log carries the diagnostic detail.
+    let quick = match sqlx::query_scalar::<_, String>("PRAGMA quick_check")
+        .fetch_one(pool)
+        .await
+    {
+        Ok(result) => result,
+        Err(e) => {
+            return Err(fail_startup_check(
+                path,
+                format!("PRAGMA quick_check failed to run: {e}"),
+            ));
+        }
+    };
+    if quick.trim() != "ok" {
+        let detail = match sqlx::query_scalar::<_, String>("PRAGMA integrity_check")
+            .fetch_all(pool)
+            .await
+        {
+            Ok(rows) if !rows.is_empty() => rows.join("; "),
+            Ok(_) => "integrity_check returned no rows".to_string(),
+            Err(e) => format!("integrity_check failed to run: {e}"),
+        };
+        return Err(fail_startup_check(
+            path,
+            format!("PRAGMA quick_check reported corruption: {quick}; integrity_check: {detail}"),
+        ));
+    }
+
+    // Move the WAL back into the main file so the next open sees one consistent
+    // view. TRUNCATE also leaves an empty WAL instead of a growing one.
+    let wal = sqlite_sidecar_path(path, "-wal");
+    let wal_bytes_before = file_size(&wal);
+    let (busy, log, checkpointed): (i64, i64, i64) = sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
+        .fetch_one(pool)
+        .await
+        .map_err(|e| DatabaseInitError::new("database.checkpoint", DbError::Query(e)))?;
+    let wal_bytes_after = file_size(&wal);
+    if busy != 0 {
+        warn!(
+            path = %path.display(),
+            busy,
+            wal_frames = log,
+            checkpointed_frames = checkpointed,
+            wal_bytes_before,
+            wal_bytes_after,
+            "Database WAL checkpoint was busy at startup; the WAL was not fully folded into the main file"
+        );
+    } else {
+        info!(
+            path = %path.display(),
+            wal_frames = log,
+            checkpointed_frames = checkpointed,
+            wal_bytes_before,
+            wal_bytes_after,
+            "Database WAL checkpointed at startup"
+        );
+    }
+    Ok(Some(StartupCheckReport {
+        checkpoint_busy: busy,
+        checkpoint_log: log,
+        checkpoint_done: checkpointed,
+        wal_bytes_before,
+        wal_bytes_after,
+    }))
+}
+
+fn file_size(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0)
+}
+
+/// Log the failure with its path and write a recoverable copy before returning
+/// the error, so nothing is repaired or discarded silently.
+fn fail_startup_check(path: &Path, detail: String) -> DatabaseInitError {
+    let backup = match backup_database_files(path) {
+        Ok(dir) => Some(dir),
+        Err(e) => {
+            error!(
+                path = %path.display(),
+                error = %e,
+                "Database startup self-check failed and the recoverable copy could not be written"
+            );
+            None
+        }
+    };
+    error!(
+        path = %path.display(),
+        backup_path = backup.as_ref().map(|p| p.display().to_string()),
+        detail = %detail,
+        "Database startup self-check failed; refusing to continue on an inconsistent database"
+    );
+    let message = match backup {
+        Some(dir) => format!(
+            "Database startup self-check failed: {detail}. \
+             A recoverable copy of the database files was written to {}; the app will not run on the unchecked database.",
+            dir.display()
+        ),
+        None => format!("Database startup self-check failed: {detail}"),
+    };
+    DatabaseInitError::new(DATABASE_STARTUP_CHECK_STAGE, DbError::Init(message))
+}
+
+/// Copy `*.db`, `*.db-wal` and `*.db-shm` (whichever exist) into a fresh
+/// timestamped directory next to the database.
+///
+/// The directory is `{file}.startup-backup-{unix_ms}`, with a `-N` suffix if two
+/// attempts land in the same millisecond, so an older copy is never overwritten.
+fn backup_database_files(path: &Path) -> std::io::Result<PathBuf> {
+    let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or("database.db");
+    let stamp = aionui_common::now_ms();
+    let mut dir = path.with_file_name(format!("{file_name}.startup-backup-{stamp}"));
+    let mut attempt = 1;
+    while dir.exists() {
+        dir = path.with_file_name(format!("{file_name}.startup-backup-{stamp}-{attempt}"));
+        attempt += 1;
+    }
+    std::fs::create_dir_all(&dir)?;
+    for source in [
+        path.to_path_buf(),
+        sqlite_sidecar_path(path, "-wal"),
+        sqlite_sidecar_path(path, "-shm"),
+    ] {
+        if !source.exists() {
+            continue;
+        }
+        let Some(name) = source.file_name() else {
+            continue;
+        };
+        std::fs::copy(&source, dir.join(name))?;
+    }
+    Ok(dir)
+}
+
+/// `foo.db` + `-wal` -> `foo.db-wal` (SQLite appends to the full file name).
+fn sqlite_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut raw = path.as_os_str().to_os_string();
+    raw.push(suffix);
+    PathBuf::from(raw)
 }
 
 /// Run sqlx migrations with one retry on `_sqlx_migrations` UNIQUE conflict.
@@ -865,5 +1060,188 @@ mod tests {
     fn startup_file_retry_rejects_non_transient_errors() {
         let err = std::io::Error::new(std::io::ErrorKind::NotFound, "missing file");
         assert!(!is_retryable_startup_file_error(&err));
+    }
+
+    // BUG-073: the startup self-check defaults ON and only an explicit falsy
+    // value disables it (rollback switch).
+    #[test]
+    fn startup_check_defaults_on_and_only_explicit_falsy_values_disable_it() {
+        assert!(startup_check_enabled_from(None), "the check must run by default");
+        for value in ["0", "false", "FALSE", " no ", "off"] {
+            assert!(
+                !startup_check_enabled_from(Some(value)),
+                "{value:?} must disable the check"
+            );
+        }
+        for value in ["1", "true", "yes", "on", "", "maybe"] {
+            assert!(
+                startup_check_enabled_from(Some(value)),
+                "{value:?} must keep the check enabled"
+            );
+        }
+    }
+
+    async fn open_file_pool(path: &Path) -> SqlitePool {
+        // No WAL/journal pragma here: the connect-time pragma touches the
+        // schema and would itself fail on a deliberately damaged file, hiding
+        // the startup-check path under test.
+        let opts = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(false)
+            .busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS));
+        PoolOptions::<Sqlite>::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .expect("open the damaged database")
+    }
+
+    fn backup_dirs(parent: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(parent)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(".startup-backup-"))
+            })
+            .collect()
+    }
+
+    /// Zero every page after the first, leaving the file header (and thus the
+    /// ability to open the database) intact. The b-tree pages are destroyed, so
+    /// `quick_check` must report corruption instead of `ok`.
+    fn damage_every_page_after_the_first(path: &Path) {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut file = OpenOptions::new().write(true).open(path).unwrap();
+        let len = file.metadata().unwrap().len();
+        const PAGE_SIZE: u64 = 4096;
+        assert!(len > PAGE_SIZE, "the migrated database must span more than one page");
+        file.seek(SeekFrom::Start(PAGE_SIZE)).unwrap();
+        file.write_all(&vec![0u8; (len - PAGE_SIZE) as usize]).unwrap();
+        file.sync_all().unwrap();
+    }
+
+    #[tokio::test]
+    async fn startup_check_passes_and_checkpoints_a_file_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aionui.db");
+        let db = init_database(&path).await.unwrap();
+        sqlx::query("CREATE TABLE IF NOT EXISTS startup_probe (x INTEGER NOT NULL)")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO startup_probe (x) VALUES (1)")
+            .execute(db.pool())
+            .await
+            .unwrap();
+
+        {
+            let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+            assert_eq!(mode.to_ascii_lowercase(), "wal", "the test needs a WAL database");
+        }
+
+        let report = run_startup_check(&path, db.pool(), true)
+            .await
+            .unwrap()
+            .expect("the self-check must run when enabled");
+
+        assert_eq!(report.checkpoint_busy, 0, "{report:?}");
+        assert!(
+            report.wal_bytes_before > 0,
+            "the probe write must leave WAL bytes to fold back: {report:?}"
+        );
+        assert_eq!(
+            report.wal_bytes_after, 0,
+            "wal_checkpoint(TRUNCATE) must leave an empty WAL: {report:?}"
+        );
+        let wal = sqlite_sidecar_path(&path, "-wal");
+        if wal.exists() {
+            assert_eq!(
+                std::fs::metadata(&wal).unwrap().len(),
+                0,
+                "wal_checkpoint(TRUNCATE) must leave an empty WAL"
+            );
+        }
+        assert!(
+            backup_dirs(dir.path()).is_empty(),
+            "a healthy database must not be backed up"
+        );
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_database_fails_the_startup_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aionui.db");
+        let db = init_database(&path).await.unwrap();
+        sqlx::query("CREATE TABLE IF NOT EXISTS startup_probe (x INTEGER NOT NULL)")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO startup_probe (x) VALUES (1)")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        db.close().await;
+        for side in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(sqlite_sidecar_path(&path, side));
+        }
+        damage_every_page_after_the_first(&path);
+
+        let pool = open_file_pool(&path).await;
+        let err = run_startup_check(&path, &pool, true)
+            .await
+            .expect_err("a corrupt database must not pass the self-check");
+        pool.close().await;
+
+        assert!(
+            err.to_string().contains("startup self-check failed"),
+            "the error must name the failed check: {err}"
+        );
+        let dirs = backup_dirs(dir.path());
+        assert_eq!(dirs.len(), 1, "exactly one recoverable copy: {dirs:?}");
+        assert!(dirs[0].join("aionui.db").exists(), "the main file must be copied");
+    }
+
+    #[tokio::test]
+    async fn the_switch_skips_the_startup_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aionui.db");
+        let db = init_database(&path).await.unwrap();
+        db.close().await;
+        damage_every_page_after_the_first(&path);
+
+        let pool = open_file_pool(&path).await;
+        let report = run_startup_check(&path, &pool, false)
+            .await
+            .expect("disabled means no check, not a failure");
+        pool.close().await;
+
+        assert!(report.is_none());
+        assert!(
+            backup_dirs(dir.path()).is_empty(),
+            "a skipped check must not write a backup"
+        );
+    }
+
+    #[test]
+    fn backup_directories_never_overwrite_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aionui.db");
+        std::fs::write(&path, b"db").unwrap();
+        std::fs::write(sqlite_sidecar_path(&path, "-wal"), b"wal").unwrap();
+
+        let first = backup_database_files(&path).unwrap();
+        let second = backup_database_files(&path).unwrap();
+
+        assert_ne!(first, second, "two backups in the same millisecond must not collide");
+        assert!(second.join("aionui.db").exists());
+        assert!(second.join("aionui.db-wal").exists());
+        assert!(!second.join("aionui.db-shm").exists(), "missing sidecars are skipped");
     }
 }
