@@ -194,43 +194,63 @@ impl ITeamRepository for SqliteTeamRepository {
         team_id: &str,
         to_agent_id: &str,
     ) -> Result<Vec<MailboxMessageRow>, DbError> {
-        // Use BEGIN IMMEDIATE for atomicity: prevents concurrent readers
-        // from seeing the same unread messages.
-        let mut tx = self.pool.begin().await?;
+        // BEGIN IMMEDIATE claims the writer lock up front. A deferred BEGIN
+        // followed by SELECT→UPDATE upgrades a read snapshot to a writer; in
+        // WAL mode that upgrade fails immediately with SQLITE_BUSY_SNAPSHOT
+        // ("database is locked") when another consumer committed in between,
+        // and busy_timeout does not retry it (upstream #4359). The explicit
+        // transaction also keeps "read unread + mark read" atomic.
+        let mut connection = self.pool.acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *connection).await?;
 
-        // SQLite does not support RETURNING on UPDATE, so we use a
-        // two-step approach within the same IMMEDIATE transaction.
-        sqlx::query("PRAGMA read_uncommitted = false").execute(&mut *tx).await?;
+        let result: Result<Vec<MailboxMessageRow>, DbError> = async {
+            // SQLite does not support RETURNING on UPDATE, so we use a
+            // two-step approach within the same IMMEDIATE transaction.
+            sqlx::query("PRAGMA read_uncommitted = false")
+                .execute(&mut *connection)
+                .await?;
 
-        let rows = sqlx::query_as::<_, MailboxMessageRow>(
-            "SELECT id, team_id, to_agent_id, from_agent_id, \
-                    type, content, summary, files, read, created_at \
-             FROM mailbox \
-             WHERE team_id = ? AND to_agent_id = ? AND read = 0 \
-               AND EXISTS (SELECT 1 FROM teams t WHERE t.id = mailbox.team_id AND t.user_id = ?) \
-             ORDER BY created_at ASC",
-        )
-        .bind(team_id)
-        .bind(to_agent_id)
-        .bind(user_id)
-        .fetch_all(&mut *tx)
-        .await?;
-
-        if !rows.is_empty() {
-            sqlx::query(
-                "UPDATE mailbox SET read = 1 \
+            let rows = sqlx::query_as::<_, MailboxMessageRow>(
+                "SELECT id, team_id, to_agent_id, from_agent_id, \
+                        type, content, summary, files, read, created_at \
+                 FROM mailbox \
                  WHERE team_id = ? AND to_agent_id = ? AND read = 0 \
-                   AND EXISTS (SELECT 1 FROM teams t WHERE t.id = mailbox.team_id AND t.user_id = ?)",
+                   AND EXISTS (SELECT 1 FROM teams t WHERE t.id = mailbox.team_id AND t.user_id = ?) \
+                 ORDER BY created_at ASC",
             )
             .bind(team_id)
             .bind(to_agent_id)
             .bind(user_id)
-            .execute(&mut *tx)
+            .fetch_all(&mut *connection)
             .await?;
-        }
 
-        tx.commit().await?;
-        Ok(rows)
+            if !rows.is_empty() {
+                sqlx::query(
+                    "UPDATE mailbox SET read = 1 \
+                     WHERE team_id = ? AND to_agent_id = ? AND read = 0 \
+                       AND EXISTS (SELECT 1 FROM teams t WHERE t.id = mailbox.team_id AND t.user_id = ?)",
+                )
+                .bind(team_id)
+                .bind(to_agent_id)
+                .bind(user_id)
+                .execute(&mut *connection)
+                .await?;
+            }
+
+            Ok(rows)
+        }
+        .await;
+
+        match result {
+            Ok(rows) => {
+                sqlx::query("COMMIT").execute(&mut *connection).await?;
+                Ok(rows)
+            }
+            Err(error) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *connection).await;
+                Err(error)
+            }
+        }
     }
 
     async fn peek_unread(

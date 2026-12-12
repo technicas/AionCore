@@ -341,6 +341,42 @@ async fn write_and_read_unread_messages() {
     assert!(unread2.is_empty());
 }
 
+/// Upstream #4359: two concurrent `read_unread_and_mark` calls each take a read
+/// snapshot with a deferred BEGIN, then upgrade to a writer. If one commits
+/// between the other's SELECT and UPDATE, the second upgrade fails immediately
+/// with SQLITE_BUSY_SNAPSHOT ("database is locked") — busy_timeout does not
+/// retry it. BEGIN IMMEDIATE claims the writer lock up front, so calls queue
+/// and each message is consumed exactly once.
+#[tokio::test]
+async fn read_unread_and_mark_survives_concurrent_consumers_without_double_consumption() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = aionui_db::init_database(&dir.path().join("team.db")).await.unwrap();
+    let repo: Arc<dyn ITeamRepository> = Arc::new(SqliteTeamRepository::new(db.pool().clone()));
+    repo.create_team(&make_team("t1", "Team")).await.unwrap();
+
+    for round in 0..25 {
+        let msg_id = format!("m{round}");
+        repo.write_message(DEFAULT_USER_ID, &make_mailbox_msg(&msg_id, "t1", "a1", "a2", "message"))
+            .await
+            .unwrap();
+
+        let a = Arc::clone(&repo);
+        let b = Arc::clone(&repo);
+        let (first, second) = tokio::join!(
+            async move { a.read_unread_and_mark(DEFAULT_USER_ID, "t1", "a1").await },
+            async move { b.read_unread_and_mark(DEFAULT_USER_ID, "t1", "a1").await }
+        );
+        let first = first.expect("consumer A must not fail (database is locked)");
+        let second = second.expect("consumer B must not fail (database is locked)");
+        let consumed: Vec<String> = first.iter().chain(second.iter()).map(|row| row.id.clone()).collect();
+        assert_eq!(
+            consumed,
+            vec![msg_id.clone()],
+            "round {round}: each message must be consumed exactly once"
+        );
+    }
+}
+
 #[tokio::test]
 async fn read_unread_no_messages() {
     let (repo, _db) = repo().await;
