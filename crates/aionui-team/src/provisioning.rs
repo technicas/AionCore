@@ -7,7 +7,9 @@ use aionui_api_types::{
 };
 use aionui_common::{AgentKillReason, AgentType, ProviderWithModel, generate_id};
 use aionui_db::models::{AgentMetadataRow, TeamRow};
-use aionui_db::{IAgentMetadataRepository, IProviderRepository, ITeamRepository, UpdateTeamParams};
+use aionui_db::{
+    IAgentMetadataRepository, IAssistantDefinitionRepository, IProviderRepository, ITeamRepository, UpdateTeamParams,
+};
 use async_trait::async_trait;
 use tracing::{info, warn};
 
@@ -28,6 +30,9 @@ pub struct TeamAgentProvisioner {
     provider_repo: Arc<dyn IProviderRepository>,
     conversation_port: Arc<dyn TeamConversationProvisioningPort>,
     capability_port: Arc<dyn TeamToolCapabilityPort>,
+    /// Assistant definitions, used to inherit a member's FIXED permission
+    /// default when the team does not pin a mode of its own (upstream #4356).
+    assistant_definition_repo: Arc<dyn IAssistantDefinitionRepository>,
 }
 
 pub(crate) struct InitialProvisioningResult {
@@ -226,6 +231,7 @@ impl TeamAgentProvisioner {
         provider_repo: Arc<dyn IProviderRepository>,
         conversation_port: Arc<dyn TeamConversationProvisioningPort>,
         capability_port: Arc<dyn TeamToolCapabilityPort>,
+        assistant_definition_repo: Arc<dyn IAssistantDefinitionRepository>,
     ) -> Self {
         Self {
             repo,
@@ -234,7 +240,29 @@ impl TeamAgentProvisioner {
             provider_repo,
             conversation_port,
             capability_port,
+            assistant_definition_repo,
         }
+    }
+
+    /// The assistant's FIXED permission default, when it has one.
+    ///
+    /// Team members used to always run the backend's full-auto mode, which
+    /// silently overrode an assistant configured with a fixed mode (upstream
+    /// #4356). `None` keeps the old fallback path.
+    async fn fixed_assistant_permission(&self, user_id: &str, assistant_id: Option<&str>) -> Option<String> {
+        let assistant_id = assistant_id.map(str::trim).filter(|id| !id.is_empty())?;
+        let definition = self
+            .assistant_definition_repo
+            .get_by_assistant_id_for_user(user_id, assistant_id)
+            .await
+            .ok()??;
+        if definition.default_permission_mode != "fixed" {
+            return None;
+        }
+        definition
+            .default_permission_value
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
     }
 
     fn workspace_resolver(&self) -> TeamWorkspaceResolver {
@@ -659,7 +687,13 @@ impl TeamAgentProvisioner {
     ) -> Result<(), TeamError> {
         let cli_metadata = cli_backend_metadata(&self.agent_metadata_repo, user_id, &agent.backend).await?;
         let agent_type = agent_type_for_backend(cli_metadata.as_ref(), &agent.backend)?;
-        let session_mode = session_mode_for_backend(&agent.backend, agent_type, cli_metadata.as_ref());
+        let session_mode = match self
+            .fixed_assistant_permission(user_id, agent.assistant_id.as_deref())
+            .await
+        {
+            Some(fixed) => fixed,
+            None => session_mode_for_backend(&agent.backend, agent_type, cli_metadata.as_ref()),
+        };
         let mut patch = if preserve_session_mode {
             serde_json::json!({ "team_mcp_stdio_config": mcp_stdio_cfg })
         } else {
@@ -689,7 +723,13 @@ impl TeamAgentProvisioner {
     ) -> Result<(), TeamError> {
         let cli_metadata = cli_backend_metadata(&self.agent_metadata_repo, user_id, &agent.backend).await?;
         let agent_type = agent_type_for_backend(cli_metadata.as_ref(), &agent.backend)?;
-        let session_mode = session_mode_for_backend(&agent.backend, agent_type, cli_metadata.as_ref());
+        let session_mode = match self
+            .fixed_assistant_permission(user_id, agent.assistant_id.as_deref())
+            .await
+        {
+            Some(fixed) => fixed,
+            None => session_mode_for_backend(&agent.backend, agent_type, cli_metadata.as_ref()),
+        };
         let mut patch = if preserve_session_mode {
             serde_json::json!({ "team_mcp_stdio_config": null })
         } else {
@@ -777,6 +817,12 @@ impl TeamAgentProvisioner {
     ) -> Result<ProvisionedConversation, TeamError> {
         let cli_metadata = cli_backend_metadata(&self.agent_metadata_repo, user_id, backend).await?;
         let agent_type = agent_type_for_backend(cli_metadata.as_ref(), backend)?;
+        // Explicit team mode wins; otherwise inherit the assistant's fixed
+        // permission (build_team_extra falls back to the backend full-auto).
+        let session_mode = match session_mode.map(str::trim).filter(|mode| !mode.is_empty()) {
+            Some(mode) => Some(mode.to_owned()),
+            None => self.fixed_assistant_permission(user_id, assistant_id).await,
+        };
         let extra = self.build_team_extra(
             team_id,
             slot_id,
@@ -787,7 +833,7 @@ impl TeamAgentProvisioner {
             workspace,
             agent_type,
             cli_metadata.as_ref(),
-            session_mode,
+            session_mode.as_deref(),
             mcp_selection,
         );
         let provider_id = if agent_type == AgentType::Aionrs {
@@ -1461,6 +1507,7 @@ mod tests {
                 conversation_agent_id: None,
             }),
             Arc::new(TestCapabilityPort),
+            Arc::new(crate::test_utils::workspace_harness::EmptyAssistantDefinitionRepo),
         )
     }
 
@@ -1525,6 +1572,7 @@ mod tests {
                 conversation_agent_id: agent_id.map(str::to_owned),
             }),
             Arc::new(AgentAwareCapabilityPort { seen: seen.clone() }),
+            Arc::new(crate::test_utils::workspace_harness::EmptyAssistantDefinitionRepo),
         );
         (provisioner, seen)
     }

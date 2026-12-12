@@ -317,6 +317,7 @@ impl TeamSessionService {
             self.provider_repo.clone(),
             self.conversation_port.clone(),
             self.capability_port.clone(),
+            self.assistant_definition_repo.clone(),
         )
     }
 

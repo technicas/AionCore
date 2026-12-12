@@ -1493,7 +1493,7 @@ pub(crate) mod workspace_harness {
         }
     }
 
-    struct EmptyAssistantDefinitionRepo;
+    pub(crate) struct EmptyAssistantDefinitionRepo;
 
     #[async_trait]
     impl IAssistantDefinitionRepository for EmptyAssistantDefinitionRepo {

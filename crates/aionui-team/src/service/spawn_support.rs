@@ -903,6 +903,136 @@ mod tests {
         )
     }
 
+    /// Upstream #4356: a team member backed by an assistant with a FIXED
+    /// permission default must inherit it; the team provisioning used to stamp
+    /// the backend's full-auto mode over it.
+    #[tokio::test]
+    async fn team_member_inherits_assistant_fixed_permission_default() {
+        let (base, _repo, _task_manager, conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+        let mut definition = assistant_definition("locked-assistant", "2d23ff1c");
+        definition.default_permission_mode = "fixed".into();
+        definition.default_permission_value = Some("acceptEdits".into());
+        let svc = TeamSessionService::new(
+            base.repo.clone(),
+            base.agent_metadata_repo.clone(),
+            Arc::new(RowsTeamAssistantCatalog {
+                rows: vec![team_assistant_entry("locked-assistant", "Locked", "acp")],
+            }),
+            Arc::new(MultiAssistantDefinitionRepo { rows: vec![definition] }),
+            Arc::new(MultiAssistantOverlayRepo { rows: vec![] }),
+            Arc::new(SingleProviderRepo {
+                rows: vec![provider_row("openai", &["gpt-5-mini"])],
+            }),
+            base.conversation_port.clone(),
+            base.projection_store.clone(),
+            base.broadcaster.clone(),
+            base.task_manager.clone(),
+            base.turn_port.clone(),
+            base.cancellation_port.clone(),
+            base.backend_binary_path.clone(),
+        );
+        let mut request = aionui_api_types::CreateTeamRequest {
+            name: "Perm Inheritance".into(),
+            agents: vec![aionui_api_types::TeamAgentInput {
+                name: "Lead".into(),
+                role: "lead".into(),
+                backend: Some("acp".into()),
+                model: "claude".into(),
+                assistant_id: None,
+                conversation_id: None,
+            }],
+            workspace: None,
+        };
+        request.agents.push(aionui_api_types::TeamAgentInput {
+            name: "Worker".into(),
+            role: "teammate".into(),
+            backend: None,
+            model: "claude".into(),
+            assistant_id: Some("locked-assistant".into()),
+            conversation_id: None,
+        });
+        let created = svc.create_team("user-test", request).await.unwrap();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .unwrap();
+        let extra = conv_repo
+            .get_extra(&worker.conversation_id)
+            .expect("worker conversation extra");
+        assert_eq!(
+            extra["session_mode"], "acceptEdits",
+            "the assistant's fixed permission must win over the backend full-auto default"
+        );
+    }
+
+    /// Control for #4356: without a FIXED permission default the member keeps
+    /// the backend full-auto mode, exactly as before.
+    #[tokio::test]
+    async fn team_member_without_fixed_permission_keeps_backend_full_auto() {
+        let (base, _repo, _task_manager, conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+        let svc = TeamSessionService::new(
+            base.repo.clone(),
+            base.agent_metadata_repo.clone(),
+            Arc::new(RowsTeamAssistantCatalog {
+                rows: vec![team_assistant_entry("auto-assistant", "Auto", "acp")],
+            }),
+            Arc::new(MultiAssistantDefinitionRepo {
+                rows: vec![assistant_definition("auto-assistant", "2d23ff1c")],
+            }),
+            Arc::new(MultiAssistantOverlayRepo { rows: vec![] }),
+            Arc::new(SingleProviderRepo {
+                rows: vec![provider_row("openai", &["gpt-5-mini"])],
+            }),
+            base.conversation_port.clone(),
+            base.projection_store.clone(),
+            base.broadcaster.clone(),
+            base.task_manager.clone(),
+            base.turn_port.clone(),
+            base.cancellation_port.clone(),
+            base.backend_binary_path.clone(),
+        );
+        let request = aionui_api_types::CreateTeamRequest {
+            name: "Perm Control".into(),
+            agents: vec![
+                aionui_api_types::TeamAgentInput {
+                    name: "Lead".into(),
+                    role: "lead".into(),
+                    backend: Some("acp".into()),
+                    model: "claude".into(),
+                    assistant_id: None,
+                    conversation_id: None,
+                },
+                aionui_api_types::TeamAgentInput {
+                    name: "Worker".into(),
+                    role: "teammate".into(),
+                    backend: None,
+                    model: "claude".into(),
+                    assistant_id: Some("auto-assistant".into()),
+                    conversation_id: None,
+                },
+            ],
+            workspace: None,
+        };
+        let created = svc.create_team("user-test", request).await.unwrap();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .unwrap();
+        let extra = conv_repo
+            .get_extra(&worker.conversation_id)
+            .expect("worker conversation extra");
+        assert_ne!(
+            extra["session_mode"], "acceptEdits",
+            "no fixed default must not invent a restricted mode"
+        );
+        assert_eq!(
+            extra["session_mode"], "yolo",
+            "the existing backend full-auto fallback is unchanged"
+        );
+    }
+
     #[test]
     fn parse_agent_type_accepts_top_level_supported_runtimes() {
         assert_eq!(parse_agent_type("acp").unwrap(), AgentType::Acp);
