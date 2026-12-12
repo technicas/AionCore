@@ -124,6 +124,7 @@ fn decode_runtime_state(raw: &str) -> Result<PersistedSessionState, DbError> {
             .map(ToOwned::to_owned);
         state.config_selections_json = rt.get("config_selections").map(serde_json::Value::to_string);
         state.context_usage_json = rt.get("context_usage").map(serde_json::Value::to_string);
+        state.pending_compact_json = rt.get("pending_compact").map(serde_json::Value::to_string);
     }
     Ok(state)
 }
@@ -180,6 +181,20 @@ fn merge_runtime_state(raw: &str, params: &SaveRuntimeStateParams<'_>) -> Result
             }
             None => {
                 runtime.remove("context_usage");
+            }
+        }
+    }
+    // BUG-089: pending compaction lives BESIDE context_usage, so the usage
+    // write path (which replaces the whole usage object) never clobbers it.
+    if let Some(outer) = params.pending_compact_json {
+        match outer {
+            Some(json) => {
+                let v: Value = serde_json::from_str(json)
+                    .map_err(|e| DbError::Init(format!("invalid pending_compact JSON: {e}")))?;
+                runtime.insert("pending_compact".into(), v);
+            }
+            None => {
+                runtime.remove("pending_compact");
             }
         }
     }

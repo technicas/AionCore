@@ -142,6 +142,25 @@ struct SessionRuntime {
     /// A compaction already ran for this task — the force path fires once
     /// (the system prompt alone keeps occupancy high right after compaction).
     has_compacted: std::sync::atomic::AtomicBool,
+    /// BUG-089: a `/compact` was dispatched but no EFFECT has been observed
+    /// yet. The force latch (`has_compacted`) is now set from the effect, not
+    /// from scheduling — a silently lost compaction no longer suppresses the
+    /// backstop forever.
+    compact_pending: std::sync::atomic::AtomicBool,
+    /// BUG-089: occupancy when the pending compaction was scheduled (`0` =
+    /// unknown); used for the terminal/effect comparison and the logs.
+    compact_scheduled_percent: std::sync::atomic::AtomicU8,
+    /// BUG-089: silent-failure retries since the last effect or terminal.
+    /// Capped at [`MAX_COMPACT_SILENT_RETRIES`] so a compaction that never
+    /// changes occupancy cannot loop forever.
+    compact_retries: std::sync::atomic::AtomicU8,
+    /// BUG-089: when the pending compaction was scheduled (ms since epoch);
+    /// `0` = none. Feeds `elapsed_ms` in the lifecycle logs.
+    compact_scheduled_at_ms: std::sync::atomic::AtomicI64,
+    /// BUG-089: the next compaction dispatched by the worker is a STARTUP
+    /// RESUME of a persisted pending record (attempt #1), not a fresh request.
+    /// Consumed by the worker when it persists the new record.
+    compact_resumed: std::sync::atomic::AtomicBool,
     /// Pump → worker signal: "the turn ended and asked to compact".
     compact_tx: tokio::sync::mpsc::UnboundedSender<()>,
     /// REQ-023 consultation settings (env-configured with defaults).
@@ -276,8 +295,22 @@ impl SessionRuntime {
         if crate::compact_policy::usage_percent(total_tokens, context_window)
             .is_some_and(|pct| pct < crate::compact_policy::COMPACT_FORCE_PERCENT)
         {
+            // BUG-089: a below-threshold reading is proof the compaction took
+            // EFFECT — re-arm the force latch and clear the pending record.
             self.has_compacted.store(false, Ordering::SeqCst);
+            self.settle_compact_effect();
         }
+    }
+
+    /// BUG-089: the pending compaction produced a visible effect (usage fell
+    /// below the force threshold). Clears every in-memory pending marker; the
+    /// persisted record is cleared by the pump/worker that observes the
+    /// terminal.
+    fn settle_compact_effect(&self) {
+        self.compact_pending.store(false, Ordering::SeqCst);
+        self.compact_retries.store(0, Ordering::SeqCst);
+        self.compact_scheduled_percent.store(0, Ordering::SeqCst);
+        self.compact_scheduled_at_ms.store(0, Ordering::SeqCst);
     }
 
     /// Current occupancy percentage, or `None` before the first real report.
@@ -310,7 +343,61 @@ impl SessionRuntime {
         // A terminal that lands while a compaction is outstanding IS that
         // compaction turn's terminal; clear the latch and schedule nothing.
         if self.compact_in_flight.swap(false, Ordering::SeqCst) {
+            // BUG-089: the force latch is set by the EFFECT, not by dispatch.
+            // A below-force reading proves the compaction shrank the context;
+            // otherwise this was a silently failed compaction — allow a
+            // bounded retry instead of suppressing the backstop forever.
+            let settled = percent.is_some_and(|p| p < crate::compact_policy::COMPACT_FORCE_PERCENT);
+            let elapsed_ms = self.compact_elapsed_ms();
+            if settled || !self.compact_pending.load(Ordering::SeqCst) {
+                self.has_compacted.store(true, Ordering::SeqCst);
+                self.settle_compact_effect();
+                tracing::info!(
+                    conversation_id,
+                    percent = ?percent,
+                    phase = "terminal",
+                    elapsed_ms,
+                    result = "settled",
+                    "compact: outstanding compaction settled"
+                );
+            } else {
+                let retries = self.compact_retries.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+                self.compact_pending.store(false, Ordering::SeqCst);
+                self.compact_scheduled_percent.store(0, Ordering::SeqCst);
+                self.compact_scheduled_at_ms.store(0, Ordering::SeqCst);
+                if retries >= MAX_COMPACT_SILENT_RETRIES {
+                    // Stop the loop: keep the latch set so the force path does
+                    // not fire on every terminal. The next below-force usage
+                    // reading still re-arms it.
+                    self.has_compacted.store(true, Ordering::SeqCst);
+                    tracing::warn!(
+                        conversation_id,
+                        percent = ?percent,
+                        retries,
+                        phase = "terminal",
+                        elapsed_ms,
+                        result = "retry_budget_exhausted",
+                        "compact: silent failure retry budget exhausted; keeping the force latch set"
+                    );
+                } else {
+                    self.has_compacted.store(false, Ordering::SeqCst);
+                    tracing::warn!(
+                        conversation_id,
+                        percent = ?percent,
+                        retries,
+                        phase = "terminal",
+                        elapsed_ms,
+                        result = "silent_failure_retry",
+                        "compact: terminal without a usage drop; another compaction attempt is allowed"
+                    );
+                }
+            }
             return CompactTerminalOutcome::CompactionTerminal;
+        }
+        // BUG-089: do not stack another compaction onto one that is still
+        // pending settlement (the worker may not have flagged in-flight yet).
+        if self.compact_pending.load(Ordering::SeqCst) {
+            return CompactTerminalOutcome::NotScheduled;
         }
         let forced = crate::compact_policy::should_force(percent, self.has_compacted.load(Ordering::SeqCst));
         if !model_requested && !forced {
@@ -325,14 +412,29 @@ impl SessionRuntime {
             conversation_id,
             reason,
             percent = ?percent,
+            phase = "scheduled",
             "compact: scheduling context compaction after terminal"
         );
         if self.compact_tx.send(()).is_ok() {
-            self.has_compacted.store(true, Ordering::SeqCst);
+            // BUG-089: record the dispatch as PENDING. `has_compacted` is only
+            // set once the effect is observed (usage drop / settled terminal),
+            // so a compaction lost with the process is retried instead of
+            // silently disabling the 75% backstop.
+            self.compact_pending.store(true, Ordering::SeqCst);
+            self.compact_scheduled_percent
+                .store(percent.unwrap_or(0), Ordering::SeqCst);
+            self.compact_scheduled_at_ms.store(now_ms(), Ordering::SeqCst);
             CompactTerminalOutcome::Scheduled
         } else {
             CompactTerminalOutcome::NotScheduled
         }
+    }
+
+    /// BUG-089: ms elapsed since the pending compaction was scheduled; `0`
+    /// when none is pending.
+    fn compact_elapsed_ms(&self) -> i64 {
+        let at = self.compact_scheduled_at_ms.load(Ordering::SeqCst);
+        if at == 0 { 0 } else { now_ms().saturating_sub(at) }
     }
 
     /// After a normal turn's terminal: start an invisible consultation turn when
@@ -859,6 +961,11 @@ impl SessionAgentTask {
             last_usage: std::sync::Mutex::new(None),
             compact_in_flight: std::sync::atomic::AtomicBool::new(false),
             has_compacted: std::sync::atomic::AtomicBool::new(false),
+            compact_pending: std::sync::atomic::AtomicBool::new(false),
+            compact_scheduled_percent: std::sync::atomic::AtomicU8::new(0),
+            compact_retries: std::sync::atomic::AtomicU8::new(0),
+            compact_scheduled_at_ms: std::sync::atomic::AtomicI64::new(0),
+            compact_resumed: std::sync::atomic::AtomicBool::new(false),
             compact_tx,
             consult: consult_config,
             last_consult_percent: std::sync::atomic::AtomicU8::new(0),
@@ -880,12 +987,12 @@ impl SessionAgentTask {
         let events = backend.events();
         let task = Arc::new(Self {
             agent_type,
-            conversation_id,
-            user_id,
+            conversation_id: conversation_id.clone(),
+            user_id: user_id.clone(),
             workspace,
             backend,
             runtime,
-            session_repo,
+            session_repo: session_repo.clone(),
             catalog_preload,
             command_seq: AtomicI64::new(0),
             prompt_dump,
@@ -921,28 +1028,60 @@ impl SessionAgentTask {
                     if task.runtime.compact_in_flight.swap(true, Ordering::SeqCst) {
                         continue;
                     }
+                    // BUG-089: a startup resume is attempt #1 of the persisted
+                    // record (bounded to one resume per record).
+                    let attempts = if task.runtime.compact_resumed.swap(false, Ordering::SeqCst) {
+                        1
+                    } else {
+                        0
+                    };
+                    let msg_id = format!("compact-{}", aionui_common::now_ms());
+                    let percent = task.runtime.last_usage_percent();
+                    // Persist BEFORE the dispatch: a process that dies between
+                    // here and the terminal leaves a recoverable record.
+                    task.persist_compact_pending(&msg_id, percent, attempts).await;
                     let data = SendMessageData {
                         content: "/compact".to_owned(),
-                        msg_id: format!("compact-{}", aionui_common::now_ms()),
+                        msg_id: msg_id.clone(),
                         turn_id: None,
                         files: Vec::new(),
                         inject_skills: Vec::new(),
                     };
                     if let Err(error) = IAgentTask::send_message(&*task, data).await {
                         task.runtime.compact_in_flight.store(false, Ordering::SeqCst);
+                        task.runtime.compact_pending.store(false, Ordering::SeqCst);
+                        task.clear_compact_pending().await;
                         tracing::warn!(
                             conversation_id = %task.conversation_id,
+                            client_msg_id = %msg_id,
+                            percent = ?percent,
+                            phase = "dispatch_failed",
                             error = %error,
                             "compact: /compact dispatch failed"
                         );
                     } else {
                         tracing::info!(
                             conversation_id = %task.conversation_id,
+                            client_msg_id = %msg_id,
+                            percent = ?percent,
+                            attempts,
+                            phase = "dispatched",
                             "compact: /compact dispatched after terminal"
                         );
                     }
                     drop(task);
                 }
+            });
+        }
+        // BUG-089: a `/compact` persisted by the PREVIOUS process is resumed
+        // here (bounded: at most one resume per persisted record, only while
+        // the persisted occupancy still warrants compaction).
+        if let Some(repo) = session_repo.clone() {
+            let weak_task = Arc::downgrade(&task);
+            let resume_user = user_id.clone();
+            let resume_conv = conversation_id.clone();
+            tokio::spawn(async move {
+                resume_pending_compact(weak_task, repo, resume_user, resume_conv).await;
             });
         }
         // REQ-023 consultation worker: dispatches the invisible evaluation turn
@@ -1194,6 +1333,32 @@ impl SessionAgentTask {
             percent = ?self.runtime.last_usage_percent(),
             "compact: seeded context usage from persisted runtime state"
         );
+    }
+
+    /// BUG-089: persist a recoverable "compaction pending" record inside the
+    /// runtime `context_usage` JSON (reserved `_pending_compact` key). It
+    /// survives a process restart without a schema change; `used`/`size`
+    /// remain the authoritative usage fields.
+    async fn persist_compact_pending(&self, client_msg_id: &str, percent: Option<u8>, attempts: u64) {
+        let Some(repo) = self.session_repo.as_ref() else {
+            return;
+        };
+        let record = serde_json::json!({
+            "client_msg_id": client_msg_id,
+            "percent": percent,
+            "at_ms": now_ms(),
+            "attempts": attempts,
+            "status": "pending",
+        });
+        save_pending_compact(repo.as_ref(), &self.user_id, &self.conversation_id, Some(record)).await;
+    }
+
+    /// BUG-089: drop the persisted pending-compaction record.
+    async fn clear_compact_pending(&self) {
+        let Some(repo) = self.session_repo.as_ref() else {
+            return;
+        };
+        clear_pending_compact(repo.as_ref(), &self.user_id, &self.conversation_id).await;
     }
 
     async fn build_prompt_blocks(&self, data: &SendMessageData, wire_prefix: Option<&str>) -> Vec<ContentBlock> {
@@ -3468,6 +3633,11 @@ fn emit_config_options_snapshot(modes: &[ModeInfo], models: &[ModelInfo], runtim
     }
 }
 
+/// BUG-089: retries allowed after a `/compact` terminal that did not move
+/// occupancy. Two attempts per high-occupancy band, then the force latch is
+/// set to stop the loop (degraded, logged at warn).
+const MAX_COMPACT_SILENT_RETRIES: u8 = 2;
+
 /// REQ-021/BUG-042: what a turn terminal decided about compaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CompactTerminalOutcome {
@@ -4439,6 +4609,17 @@ fn spawn_event_pump(
                         // — the prompt would queue behind `/compact` for tens of
                         // seconds and burn its timeout unseen.
                         CompactTerminalOutcome::CompactionTerminal => {
+                            // BUG-089: the outstanding compaction's terminal
+                            // landed; drop its persisted pending record. The
+                            // in-memory retry budget (above) decides whether the
+                            // force path may fire again.
+                            if let Some(repo) = session_repo.as_ref().cloned() {
+                                let user = user_id.clone();
+                                let conv = conversation_id.clone();
+                                tokio::spawn(async move {
+                                    clear_pending_compact(repo.as_ref(), &user, &conv).await;
+                                });
+                            }
                             // REQ-009 P5-221: history was just rewritten.
                             runtime.mark_wire_rules_stale();
                         }
@@ -4597,6 +4778,7 @@ async fn persist_side_effects(
                 current_model_id: model.as_ref().map(|m| Some(m.as_str())),
                 config_selections_json: None,
                 context_usage_json: None,
+                pending_compact_json: None,
             };
             if let Err(err) = repo
                 .save_runtime_state_for_user(user_id, conversation_id, &params)
@@ -4697,6 +4879,111 @@ fn broadcast_usage_frame(bus: &dyn EventBroadcaster, conversation_id: &str, user
         "hidden": false,
     });
     bus.broadcast(aionui_api_types::WebSocketMessage::new("message.stream", payload));
+}
+
+/// BUG-089: write (or clear, with `record = None`) the pending-compaction
+/// record at `$.runtime.pending_compact` — a SIBLING of `context_usage`, so
+/// the usage write path (which replaces the whole usage object) and the
+/// anchor-clear (`json_remove '$.runtime.context_usage'`) can never clobber it.
+async fn save_pending_compact(
+    repo: &dyn IAcpSessionRepository,
+    user_id: &str,
+    conversation_id: &str,
+    record: Option<serde_json::Value>,
+) {
+    let json = record.map(|value| value.to_string());
+    if let Err(error) = repo
+        .save_runtime_state_for_user(
+            user_id,
+            conversation_id,
+            &SaveRuntimeStateParams {
+                pending_compact_json: Some(json.as_deref()),
+                ..Default::default()
+            },
+        )
+        .await
+    {
+        tracing::warn!(
+            conversation_id,
+            error = %error,
+            "compact: failed to persist pending compaction record"
+        );
+    }
+}
+
+async fn clear_pending_compact(repo: &dyn IAcpSessionRepository, user_id: &str, conversation_id: &str) {
+    save_pending_compact(repo, user_id, conversation_id, None).await;
+}
+
+/// BUG-089: re-schedule a compaction persisted by a previous process.
+///
+/// Bounded by design: only a `pending` record with `attempts == 0` is
+/// resumed, at most once per persisted record, and only while the persisted
+/// occupancy still warrants compaction. A record whose context already
+/// shrank is dropped instead of replayed.
+async fn resume_pending_compact(
+    weak_task: std::sync::Weak<SessionAgentTask>,
+    repo: Arc<dyn IAcpSessionRepository>,
+    user_id: String,
+    conversation_id: String,
+) {
+    let Ok(Some(state)) = repo.load_runtime_state_for_user(&user_id, &conversation_id).await else {
+        return;
+    };
+    let Some(raw) = state.pending_compact_json.as_deref() else {
+        return;
+    };
+    let Ok(record) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return;
+    };
+    if record.get("status").and_then(serde_json::Value::as_str) != Some("pending") {
+        return;
+    }
+    let attempts = record.get("attempts").and_then(serde_json::Value::as_u64).unwrap_or(0);
+    if attempts >= 1 {
+        // Already resumed once for this record — never reorder a second time.
+        return;
+    }
+    let percent = state
+        .context_usage_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|value| {
+            value
+                .get("used")
+                .and_then(serde_json::Value::as_u64)
+                .zip(value.get("size").and_then(serde_json::Value::as_u64))
+        })
+        .and_then(|(used, size)| crate::compact_policy::usage_percent(used, size));
+    let Some(task) = weak_task.upgrade() else {
+        return;
+    };
+    let Some(percent) = percent else {
+        return;
+    };
+    if percent < task.runtime.consult.start_percent {
+        // The context shrank since the record was written: the compaction
+        // either landed or is no longer needed. Drop the stale record.
+        clear_pending_compact(repo.as_ref(), &user_id, &conversation_id).await;
+        return;
+    }
+    if task.runtime.compact_in_flight.load(Ordering::SeqCst) || task.runtime.compact_pending.load(Ordering::SeqCst) {
+        return;
+    }
+    let old_client_msg_id = record
+        .get("client_msg_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    tracing::info!(
+        conversation_id = %conversation_id,
+        percent,
+        old_client_msg_id,
+        attempt = 1,
+        phase = "resume",
+        "compact: re-scheduling a pending compaction from a previous process"
+    );
+    task.runtime.compact_resumed.store(true, Ordering::SeqCst);
+    let _ = task.runtime.compact_tx.send(());
 }
 
 /// Merge one usage report into `acp_session.session_config.runtime.context_usage`.
@@ -7452,6 +7739,216 @@ mod persist_tests {
         );
     }
 
+    /// BUG-089: dispatch-recording backend for the startup-resume tests (the
+    /// resume path goes through the normal Send dispatch).
+    struct ResumeBackend {
+        commands: std::sync::Mutex<Vec<Command>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionBackend for ResumeBackend {
+        async fn dispatch(&self, c: Command) -> Result<CommandReceipt, BackendError> {
+            self.commands.lock().unwrap().push(c);
+            Ok(CommandReceipt {
+                accepted: true,
+                admission: Admission::NoTurn,
+                turn_gen: 1,
+            })
+        }
+        fn events(&self) -> BoxStream<'static, SessionEnvelope> {
+            use futures_util::StreamExt as _;
+            futures_util::stream::empty().boxed()
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+    }
+
+    async fn persist_pending_record(repo: &dyn IAcpSessionRepository, used: u64, size: u64, record: serde_json::Value) {
+        // BUG-089: the pending record is a SIBLING of context_usage — usage
+        // writes replace that object wholesale, so a nested marker would be
+        // silently lost.
+        let usage = serde_json::json!({ "used": used, "size": size }).to_string();
+        let pending = record.to_string();
+        repo.save_runtime_state_for_user(
+            "user-1",
+            "conv-1",
+            &SaveRuntimeStateParams {
+                context_usage_json: Some(Some(&usage)),
+                pending_compact_json: Some(Some(&pending)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn stored_pending(repo: &dyn IAcpSessionRepository) -> Option<serde_json::Value> {
+        let state = repo
+            .load_runtime_state_for_user("user-1", "conv-1")
+            .await
+            .unwrap()
+            .expect("runtime state exists");
+        state
+            .pending_compact_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+    }
+
+    fn compact_send_count(commands: &[Command]) -> usize {
+        commands
+            .iter()
+            .filter(|command| matches!(command, Command::Send { content, .. } if content.iter().any(|block| matches!(block, ContentBlock::Text(text) if text == "/compact"))))
+            .count()
+    }
+
+    async fn wait_for_compact_send(backend: &Arc<ResumeBackend>, timeout: std::time::Duration) -> usize {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let count = compact_send_count(&backend.commands.lock().unwrap());
+            if count > 0 || std::time::Instant::now() >= deadline {
+                return count;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    // BUG-089: a `/compact` in flight when the process died is persisted and
+    // re-scheduled exactly once by the next task build.
+    #[tokio::test]
+    async fn pending_compaction_is_resumed_once_after_restart() {
+        let (repo, _db) = seeded_repo().await;
+        persist_pending_record(
+            repo.as_ref(),
+            800_000,
+            1_000_000,
+            serde_json::json!({
+                "client_msg_id": "compact-old",
+                "percent": 80,
+                "at_ms": 1,
+                "attempts": 0,
+                "status": "pending",
+            }),
+        )
+        .await;
+
+        let backend = Arc::new(ResumeBackend {
+            commands: std::sync::Mutex::new(Vec::new()),
+        });
+        let _task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-1".into(),
+            "user-1".into(),
+            "/tmp".into(),
+            backend.clone() as Arc<dyn SessionBackend>,
+            Some(repo.clone()),
+        );
+        assert_eq!(
+            wait_for_compact_send(&backend, std::time::Duration::from_secs(2)).await,
+            1,
+            "a pending compaction from a previous process must be resumed"
+        );
+
+        let record = stored_pending(repo.as_ref()).await.expect("record persists");
+        assert_eq!(
+            record["attempts"].as_u64(),
+            Some(1),
+            "the resumed record must be marked as attempted once"
+        );
+
+        // A second build (another restart) must NOT reorder it again.
+        let second = Arc::new(ResumeBackend {
+            commands: std::sync::Mutex::new(Vec::new()),
+        });
+        let _task2 = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-1".into(),
+            "user-1".into(),
+            "/tmp".into(),
+            second.clone() as Arc<dyn SessionBackend>,
+            Some(repo.clone()),
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert!(
+            second.commands.lock().unwrap().is_empty(),
+            "a record already resumed once must never be reordered again"
+        );
+    }
+
+    #[tokio::test]
+    async fn completed_compaction_record_is_not_resumed() {
+        let (repo, _db) = seeded_repo().await;
+        persist_pending_record(
+            repo.as_ref(),
+            800_000,
+            1_000_000,
+            serde_json::json!({
+                "client_msg_id": "compact-done",
+                "percent": 80,
+                "at_ms": 1,
+                "attempts": 0,
+                "status": "completed",
+            }),
+        )
+        .await;
+
+        let backend = Arc::new(ResumeBackend {
+            commands: std::sync::Mutex::new(Vec::new()),
+        });
+        let _task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-1".into(),
+            "user-1".into(),
+            "/tmp".into(),
+            backend.clone() as Arc<dyn SessionBackend>,
+            Some(repo.clone()),
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert!(
+            backend.commands.lock().unwrap().is_empty(),
+            "a completed compaction must not be replayed"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_pending_record_is_dropped_when_the_context_shrank() {
+        let (repo, _db) = seeded_repo().await;
+        persist_pending_record(
+            repo.as_ref(),
+            300_000,
+            1_000_000,
+            serde_json::json!({
+                "client_msg_id": "compact-stale",
+                "percent": 80,
+                "at_ms": 1,
+                "attempts": 0,
+                "status": "pending",
+            }),
+        )
+        .await;
+
+        let backend = Arc::new(ResumeBackend {
+            commands: std::sync::Mutex::new(Vec::new()),
+        });
+        let _task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-1".into(),
+            "user-1".into(),
+            "/tmp".into(),
+            backend.clone() as Arc<dyn SessionBackend>,
+            Some(repo.clone()),
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert!(
+            backend.commands.lock().unwrap().is_empty(),
+            "a record whose context already fell below the start threshold must not be replayed"
+        );
+        assert!(
+            stored_pending(repo.as_ref()).await.is_none(),
+            "the stale record must be cleared"
+        );
+    }
+
     #[tokio::test]
     async fn backend_bound_persists_resume_anchor() {
         let (repo, _db) = seeded_repo().await;
@@ -8251,9 +8748,15 @@ mod pump_tests {
             task.runtime.compact_on_terminal(false, "c"),
             CompactTerminalOutcome::Scheduled
         );
+        // BUG-089: scheduling records a PENDING compaction; the force latch is
+        // set by the effect, not by dispatch.
         assert!(
-            task.runtime.has_compacted.load(Ordering::SeqCst),
-            "75% must force a compaction"
+            task.runtime.compact_pending.load(Ordering::SeqCst),
+            "75% must schedule a compaction"
+        );
+        assert!(
+            !task.runtime.has_compacted.load(Ordering::SeqCst),
+            "the force latch must not be set until the compaction takes effect"
         );
 
         // An outstanding compaction absorbs the next terminal and clears the
@@ -8267,6 +8770,10 @@ mod pump_tests {
         assert!(
             !task.runtime.compact_in_flight.load(Ordering::SeqCst),
             "the compaction turn's own terminal must clear the latch"
+        );
+        assert!(
+            !task.runtime.compact_pending.load(Ordering::SeqCst),
+            "the compaction turn's terminal settles the pending record"
         );
     }
 
@@ -8293,13 +8800,24 @@ mod pump_tests {
             task.runtime.compact_on_terminal(false, "c"),
             CompactTerminalOutcome::Scheduled
         );
-        assert!(task.runtime.has_compacted.load(Ordering::SeqCst), "80% must force once");
+        assert!(
+            task.runtime.compact_pending.load(Ordering::SeqCst),
+            "80% must schedule a compaction"
+        );
+        assert!(
+            !task.runtime.has_compacted.load(Ordering::SeqCst),
+            "the latch waits for the effect (BUG-089)"
+        );
 
         // The compaction landed: a much smaller reading re-arms the latch.
         task.runtime.record_usage(10_000, 100_000);
         assert!(
             !task.runtime.has_compacted.load(Ordering::SeqCst),
             "a below-threshold reading must reset the latch"
+        );
+        assert!(
+            !task.runtime.compact_pending.load(Ordering::SeqCst),
+            "a below-threshold reading settles the pending record"
         );
 
         // Climbing back to the threshold forces again.
@@ -8309,8 +8827,106 @@ mod pump_tests {
             CompactTerminalOutcome::Scheduled
         );
         assert!(
+            task.runtime.compact_pending.load(Ordering::SeqCst),
+            "a second climb to 75% must schedule again"
+        );
+    }
+
+    // BUG-089: scheduling a compaction is only PENDING. A terminal that
+    // leaves occupancy unchanged is a silent failure — the backstop must fire
+    // again, but never loop forever.
+    #[tokio::test]
+    async fn silent_compaction_failure_retries_twice_then_stops() {
+        let backend = Arc::new(RecordingBackend {
+            commands: std::sync::Mutex::new(Vec::new()),
+            blocks: aionui_session::BlockSet::default(),
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-compact-silent".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend as Arc<dyn SessionBackend>,
+            None,
+        );
+        task.runtime.record_usage(80_000, 100_000);
+        assert_eq!(
+            task.runtime.compact_on_terminal(false, "c"),
+            CompactTerminalOutcome::Scheduled
+        );
+        assert!(!task.runtime.has_compacted.load(Ordering::SeqCst));
+
+        for attempt in 1..=MAX_COMPACT_SILENT_RETRIES {
+            // The CLI's terminal lands but usage never drops: silent failure.
+            task.runtime.compact_in_flight.store(true, Ordering::SeqCst);
+            assert_eq!(
+                task.runtime.compact_on_terminal(false, "c"),
+                CompactTerminalOutcome::CompactionTerminal
+            );
+            if attempt < MAX_COMPACT_SILENT_RETRIES {
+                assert!(
+                    !task.runtime.has_compacted.load(Ordering::SeqCst),
+                    "a silent failure must leave the force path open for a retry"
+                );
+                assert_eq!(
+                    task.runtime.compact_on_terminal(false, "c"),
+                    CompactTerminalOutcome::Scheduled,
+                    "the retry within the budget must be allowed"
+                );
+            } else {
+                assert!(
+                    task.runtime.has_compacted.load(Ordering::SeqCst),
+                    "the retry budget is exhausted — the latch stops the loop"
+                );
+                assert_eq!(
+                    task.runtime.compact_on_terminal(false, "c"),
+                    CompactTerminalOutcome::NotScheduled,
+                    "no further compaction after the budget is spent"
+                );
+            }
+        }
+    }
+
+    // BUG-089: the latch is set by the EFFECT. Once the context actually
+    // shrank, the force path stays quiet at that level.
+    #[tokio::test]
+    async fn compaction_effect_sets_the_force_latch_and_prevents_repeats() {
+        let backend = Arc::new(RecordingBackend {
+            commands: std::sync::Mutex::new(Vec::new()),
+            blocks: aionui_session::BlockSet::default(),
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-compact-effect".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend as Arc<dyn SessionBackend>,
+            None,
+        );
+        task.runtime.record_usage(80_000, 100_000);
+        assert_eq!(
+            task.runtime.compact_on_terminal(false, "c"),
+            CompactTerminalOutcome::Scheduled
+        );
+        assert!(task.runtime.compact_pending.load(Ordering::SeqCst));
+
+        // The compaction landed: the terminal carries a below-force reading.
+        task.runtime.record_usage(50_000, 100_000);
+        task.runtime.compact_in_flight.store(true, Ordering::SeqCst);
+        assert_eq!(
+            task.runtime.compact_on_terminal(false, "c"),
+            CompactTerminalOutcome::CompactionTerminal
+        );
+        assert!(
             task.runtime.has_compacted.load(Ordering::SeqCst),
-            "a second climb to 75% must force again"
+            "an effective compaction must set the force latch"
+        );
+        assert!(!task.runtime.compact_pending.load(Ordering::SeqCst));
+
+        // 50% is below the force threshold: no repeat.
+        assert_eq!(
+            task.runtime.compact_on_terminal(false, "c"),
+            CompactTerminalOutcome::NotScheduled
         );
     }
 
@@ -8555,16 +9171,25 @@ mod pump_tests {
             "a standalone marker in the reply is a valid approval"
         );
         assert!(
-            task.runtime.has_compacted.load(Ordering::SeqCst),
+            task.runtime.compact_pending.load(Ordering::SeqCst),
             "the reply-carried marker must schedule /compact"
         );
+        assert!(
+            !task.runtime.has_compacted.load(Ordering::SeqCst),
+            "BUG-089: the latch waits for the compaction's effect"
+        );
 
-        // A marker routes to the existing compaction dispatch.
+        // A duplicate approval while the first compaction is still pending must
+        // not stack a second one.
         task.runtime.consult_in_flight.store(true, Ordering::SeqCst);
         task.runtime.resolve_consult_on_terminal(true, "", false, "marker", "c");
         assert!(
-            task.runtime.has_compacted.load(Ordering::SeqCst),
-            "the approval marker must schedule /compact"
+            task.runtime.compact_pending.load(Ordering::SeqCst),
+            "the pending compaction stays recorded"
+        );
+        assert!(
+            !task.runtime.has_compacted.load(Ordering::SeqCst),
+            "a duplicate approval must not latch a compaction that has not taken effect"
         );
     }
 

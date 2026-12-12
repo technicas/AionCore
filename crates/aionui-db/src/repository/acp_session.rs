@@ -42,6 +42,12 @@ pub struct PersistedSessionState {
     /// JSON-encoded `UsageUpdate`. Same rationale as
     /// `config_selections_json`.
     pub context_usage_json: Option<String>,
+    /// BUG-089: JSON-encoded pending-compaction record, stored as a SIBLING of
+    /// `context_usage` (`$.runtime.pending_compact`). It must not live inside
+    /// the usage object: usage writes replace that object wholesale
+    /// (`acp_session_sync` re-serialises it) and an anchor clear removes it, so
+    /// a nested marker would be lost exactly when it is needed.
+    pub pending_compact_json: Option<String>,
 }
 
 /// Partial update for [`IAcpSessionRepository::save_runtime_state_for_user`].
@@ -54,6 +60,8 @@ pub struct SaveRuntimeStateParams<'a> {
     pub current_model_id: Option<Option<&'a str>>,
     pub config_selections_json: Option<Option<&'a str>>,
     pub context_usage_json: Option<Option<&'a str>>,
+    /// BUG-089: pending-compaction record (sibling of `context_usage`).
+    pub pending_compact_json: Option<Option<&'a str>>,
 }
 
 impl SaveRuntimeStateParams<'_> {
@@ -62,6 +70,7 @@ impl SaveRuntimeStateParams<'_> {
             && self.current_model_id.is_none()
             && self.config_selections_json.is_none()
             && self.context_usage_json.is_none()
+            && self.pending_compact_json.is_none()
     }
 }
 
