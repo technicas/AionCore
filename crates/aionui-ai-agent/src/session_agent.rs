@@ -557,7 +557,7 @@ impl SessionRuntime {
                 source,
                 reply_len = reply.len(),
                 result = "no_compact",
-                "compact consult: model declined; will re-ask after the next growth step"
+                "compact consult: model declined; the next terminal will ask again"
             );
         } else {
             tracing::warn!(
@@ -1335,10 +1335,10 @@ impl SessionAgentTask {
         );
     }
 
-    /// BUG-089: persist a recoverable "compaction pending" record inside the
-    /// runtime `context_usage` JSON (reserved `_pending_compact` key). It
-    /// survives a process restart without a schema change; `used`/`size`
-    /// remain the authoritative usage fields.
+    /// BUG-089: persist a recoverable "compaction pending" record at the sibling
+    /// key `$.runtime.pending_compact`; the usage JSON is rewritten wholesale
+    /// and must not host it. The sibling key survives a process restart without
+    /// a schema change and is untouched by the usage write path.
     async fn persist_compact_pending(&self, client_msg_id: &str, percent: Option<u8>, attempts: u64) {
         let Some(repo) = self.session_repo.as_ref() else {
             return;
@@ -8986,10 +8986,11 @@ mod pump_tests {
         );
     }
 
-    // REQ-023: the same level is asked once; the question re-arms only after the
-    // configured growth step. A NO_COMPACT answer therefore does not loop.
+    // P5-277: a NO_COMPACT answer does not silence the next terminal. At the
+    // same occupancy (61% → 61%) the consultation is dispatched again; the 1%
+    // growth step that used to gate this is gone (step 0 = every terminal).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn consult_is_asked_once_per_growth_step() {
+    async fn consult_is_asked_on_every_terminal_at_the_same_level() {
         let backend = Arc::new(RecordingBackend {
             commands: std::sync::Mutex::new(Vec::new()),
             blocks: aionui_session::BlockSet {
@@ -9005,25 +9006,16 @@ mod pump_tests {
             backend.clone() as Arc<dyn SessionBackend>,
             None,
         );
-        task.runtime.record_usage(60_000, 100_000);
+        task.runtime.record_usage(61_000, 100_000);
         task.runtime.maybe_consult_on_terminal("c");
         wait_for_consult_dispatch(&backend, 1).await;
 
-        // The consultation turn's terminal resolved as NO_COMPACT: nothing more
-        // until occupancy grows by the 1-point step.
+        // The consultation turn's terminal resolved as NO_COMPACT: the NEXT
+        // normal terminal asks again even though occupancy did not move.
         task.runtime.consult_in_flight.store(false, Ordering::SeqCst);
         task.runtime.maybe_consult_on_terminal("c");
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert_eq!(
-            backend.commands.lock().unwrap().len(),
-            1,
-            "the same level must not be asked again"
-        );
-
-        task.runtime.record_usage(62_000, 100_000);
-        task.runtime.maybe_consult_on_terminal("c");
         wait_for_consult_dispatch(&backend, 2).await;
-        assert_eq!(task.runtime.last_consult_percent.load(Ordering::SeqCst), 62);
+        assert_eq!(task.runtime.last_consult_percent.load(Ordering::SeqCst), 61);
     }
 
     // REQ-023 / P5-240: a message still QUEUED for the next turn (the CLI

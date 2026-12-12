@@ -5,8 +5,10 @@
 //! The model, not the client, decides WHEN: once occupancy passes a soft
 //! threshold, the client asks the model — in its own invisible turn — whether
 //! this is a good moment, and the model answers `[COMPACT_NOW]` or
-//! `NO_COMPACT`. The client re-asks only after occupancy has grown by a step,
-//! and a hard threshold is the backstop for a model that never cooperates.
+//! `NO_COMPACT`. The client re-asks after every terminal once occupancy is at or
+//! above the soft threshold; a configurable growth step (0, the default, means
+//! "every terminal") can throttle that, and a hard threshold is the backstop for
+//! a model that never cooperates.
 //!
 //! Pure policy only — the pump owns the wiring (usage latch, invisible turn,
 //! stream filtering, post-terminal dispatch), which keeps every rule here
@@ -51,6 +53,8 @@ const _: () = assert!(COMPACT_PROMPT_PERCENT < COMPACT_FORCE_PERCENT);
 pub struct ConsultConfig {
     pub enabled: bool,
     pub start_percent: u8,
+    /// Minimum growth (percentage points) since the last ask before re-asking.
+    /// `0` (the default) asks after every terminal once `start_percent` is met.
     pub step_percent: u8,
     /// Seconds the invisible evaluation turn may take before it is cancelled
     /// and treated as NO_COMPACT.
@@ -62,7 +66,7 @@ impl Default for ConsultConfig {
         Self {
             enabled: true,
             start_percent: COMPACT_PROMPT_PERCENT,
-            step_percent: 1,
+            step_percent: 0,
             timeout_secs: COMPACT_CONSULT_TIMEOUT_SECS,
         }
     }
@@ -100,7 +104,6 @@ impl ConsultConfig {
             .unwrap_or(defaults.start_percent);
         let step_percent = step_percent
             .and_then(|value| value.trim().parse::<u8>().ok())
-            .filter(|value| *value >= 1)
             .unwrap_or(defaults.step_percent);
         let timeout_secs = timeout_secs
             .and_then(|value| value.trim().parse::<u64>().ok())
@@ -120,7 +123,8 @@ impl ConsultConfig {
     /// 1. consultation is enabled and no compaction/consultation is in flight;
     /// 2. the latest occupancy is at/above `start_percent`;
     /// 3. no user message arrived during the turn (`user_queued`);
-    /// 4. occupancy has grown by at least `step_percent` since the last ask.
+    /// 4. either the growth step is `0` (ask every terminal) or occupancy has
+    ///    grown by at least `step_percent` since the last ask.
     pub fn should_consult(
         &self,
         percent: Option<u8>,
@@ -157,6 +161,10 @@ impl ConsultConfig {
         };
         if percent < self.start_percent {
             return Some("below_start_percent");
+        }
+        if self.step_percent == 0 {
+            // 0 = ask on every terminal; `last_asked_percent` is log-only.
+            return None;
         }
         match last_asked_percent {
             None => None,
@@ -362,18 +370,20 @@ mod tests {
         assert_eq!(usage_percent(5, 0), None, "unknown window is not 0%");
     }
 
+    // P5-277: the default asks on EVERY terminal at/above the start threshold;
+    // `last_asked_percent` is logged but no longer gates the question.
     #[test]
-    fn consult_starts_at_the_threshold_and_respects_growth_step() {
+    fn consult_asks_every_terminal_by_default() {
         let policy = ConsultConfig::default();
         // 59/60/61 boundary.
         assert!(!policy.should_consult(Some(59), None, false, false));
         assert!(policy.should_consult(Some(60), None, false, false));
         assert!(policy.should_consult(Some(61), None, false, false));
-        // Step 1: one point of growth since the last ask re-arms the question;
-        // the same level (or a drop) does not.
+        // A flat level (61 → 61) is asked again, and even a drop does not
+        // suppress the next terminal's question.
+        assert!(policy.should_consult(Some(61), Some(61), false, false));
+        assert!(policy.should_consult(Some(61), Some(62), false, false));
         assert!(policy.should_consult(Some(62), Some(61), false, false));
-        assert!(!policy.should_consult(Some(61), Some(62), false, false));
-        assert!(!policy.should_consult(Some(62), Some(62), false, false));
         // No reading / unknown window never consults.
         assert!(!policy.should_consult(None, None, false, false));
     }
@@ -408,6 +418,20 @@ mod tests {
         assert!(policy.should_consult(Some(65), Some(60), false, false));
     }
 
+    // P5-277: `AIONUI_COMPACT_CONSULT_STEP_PERCENT=0` is the explicit spelling of
+    // the default "ask every terminal"; non-zero values still throttle.
+    #[test]
+    fn zero_consult_step_means_ask_every_terminal() {
+        let zero = ConsultConfig::from_values(None, None, Some("0"), None);
+        assert_eq!(zero.step_percent, 0);
+        assert!(zero.should_consult(Some(61), Some(61), false, false));
+
+        let two = ConsultConfig::from_values(None, None, Some("2"), None);
+        assert_eq!(two.step_percent, 2);
+        assert!(!two.should_consult(Some(62), Some(61), false, false));
+        assert!(two.should_consult(Some(63), Some(61), false, false));
+    }
+
     #[test]
     fn consult_config_parses_env_values_with_defaults_and_clamps() {
         // Missing → defaults.
@@ -424,9 +448,9 @@ mod tests {
                 timeout_secs: 15
             }
         );
-        // Malformed values fall back; out-of-range start, zero step and zero
-        // timeout are not accepted (a zero step would ask on every terminal,
-        // a zero timeout would cancel every evaluation immediately).
+        // Malformed values fall back; out-of-range start and zero timeout are
+        // not accepted. A zero step IS valid (P5-277: 0 = ask every terminal)
+        // and equals the default.
         let malformed = ConsultConfig::from_values(Some("maybe"), Some("0"), Some("0"), Some("0"));
         assert_eq!(malformed, ConsultConfig::default());
         let too_high = ConsultConfig::from_values(None, Some("101"), None, None);
