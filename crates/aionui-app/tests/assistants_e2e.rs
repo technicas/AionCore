@@ -1909,3 +1909,182 @@ async fn avatars_of_two_users_are_physically_isolated() {
         assert_eq!(&bytes[..], expected);
     }
 }
+
+// ---------------------------------------------------------------------------
+// #4265: staged avatar upload routes (multipart)
+// ---------------------------------------------------------------------------
+
+struct AvatarMultipart {
+    boundary: String,
+    parts: Vec<u8>,
+}
+
+impl AvatarMultipart {
+    fn new() -> Self {
+        Self {
+            boundary: "----AvatarUploadBoundary4Qm".to_owned(),
+            parts: Vec::new(),
+        }
+    }
+
+    fn add_file(mut self, data: &[u8]) -> Self {
+        self.parts
+            .extend_from_slice(format!("--{}\r\n", self.boundary).as_bytes());
+        // The declared name/type are deliberately untrusted: the backend must
+        // decide the format from the bytes.
+        self.parts
+            .extend_from_slice(b"Content-Disposition: form-data; name=\"file\"; filename=\"avatar.png\"\r\n");
+        self.parts.extend_from_slice(b"Content-Type: image/png\r\n\r\n");
+        self.parts.extend_from_slice(data);
+        self.parts.extend_from_slice(b"\r\n");
+        self
+    }
+
+    fn build(mut self) -> (String, Vec<u8>) {
+        self.parts
+            .extend_from_slice(format!("--{}--\r\n", self.boundary).as_bytes());
+        let content_type = format!("multipart/form-data; boundary={}", self.boundary);
+        (content_type, self.parts)
+    }
+}
+
+fn avatar_upload_request(
+    content_type: &str,
+    body: Vec<u8>,
+    token: Option<&str>,
+    csrf: &str,
+) -> axum::http::Request<axum::body::Body> {
+    let content_length = body.len();
+    let mut builder = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/assistant-avatars")
+        .header("content-type", content_type)
+        .header("x-csrf-token", csrf)
+        .header("cookie", format!("aionui-csrf-token={csrf}"))
+        .header("content-length", content_length);
+    if let Some(token) = token {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    builder.body(axum::body::Body::from(body)).unwrap()
+}
+
+fn tiny_png() -> Vec<u8> {
+    let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    bytes.resize(32, 0);
+    bytes
+}
+
+#[tokio::test]
+async fn avatar_upload_requires_authentication() {
+    let fx = fixture().await;
+    let (content_type, body) = AvatarMultipart::new().add_file(&tiny_png()).build();
+    let resp = fx
+        .app
+        .clone()
+        .oneshot(avatar_upload_request(&content_type, body, None, &fx.csrf))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn avatar_upload_rejects_a_body_over_two_mib() {
+    let fx = fixture().await;
+    let mut oversized = tiny_png();
+    oversized.resize(2 * 1024 * 1024 + 1024, 0);
+    let (content_type, body) = AvatarMultipart::new().add_file(&oversized).build();
+    let resp = fx
+        .app
+        .clone()
+        .oneshot(avatar_upload_request(&content_type, body, Some(&fx.token), &fx.csrf))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn avatar_upload_rejects_non_image_bytes() {
+    let fx = fixture().await;
+    let (content_type, body) = AvatarMultipart::new()
+        .add_file(b"this is definitely not an image")
+        .build();
+    let resp = fx
+        .app
+        .clone()
+        .oneshot(avatar_upload_request(&content_type, body, Some(&fx.token), &fx.csrf))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+}
+
+#[tokio::test]
+async fn avatar_upload_returns_a_same_origin_preview_url() {
+    let fx = fixture().await;
+    let png = tiny_png();
+    let (content_type, body) = AvatarMultipart::new().add_file(&png).build();
+    let resp = fx
+        .app
+        .clone()
+        .oneshot(avatar_upload_request(&content_type, body, Some(&fx.token), &fx.csrf))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    let json = body_json(resp).await;
+    let data = &json["data"];
+    let upload_id = data["upload_id"].as_str().expect("upload_id");
+    assert!(!upload_id.is_empty());
+    let expected_url = format!("/api/assistant-avatars/{upload_id}");
+    assert_eq!(data["url"].as_str(), Some(expected_url.as_str()));
+    assert!(data["expires_at"].as_i64().unwrap_or(0) > 0);
+
+    // The returned URL is servable by its owner.
+    let resp = fx
+        .app
+        .clone()
+        .oneshot(get_with_token(
+            &format!("/api/assistant-avatars/{upload_id}"),
+            &fx.token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let served = http_body_util::BodyExt::collect(resp.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    assert_eq!(&served[..], &png[..]);
+}
+
+#[tokio::test]
+async fn another_user_cannot_read_or_delete_a_staged_avatar() {
+    let mut fx = fixture().await;
+    let (content_type, body) = AvatarMultipart::new().add_file(&tiny_png()).build();
+    let resp = fx
+        .app
+        .clone()
+        .oneshot(avatar_upload_request(&content_type, body, Some(&fx.token), &fx.csrf))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let upload_id = body_json(resp).await["data"]["upload_id"]
+        .as_str()
+        .expect("upload_id")
+        .to_owned();
+
+    let (token_b, csrf_b) = setup_and_login(&mut fx.app, &fx.services, "avatar-bob", "StrongP@ss4").await;
+    let uri = format!("/api/assistant-avatars/{upload_id}");
+    let resp = fx.app.clone().oneshot(get_with_token(&uri, &token_b)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "cross-user GET must be a 404");
+    let resp = fx
+        .app
+        .clone()
+        .oneshot(delete_with_token(&uri, &token_b, &csrf_b))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "cross-user DELETE must be a 404");
+
+    // The owner's copy is still there after the rejected cross-user DELETE.
+    let resp = fx.app.clone().oneshot(get_with_token(&uri, &fx.token)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
