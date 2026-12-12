@@ -489,7 +489,13 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
                 let last_activity_at = agent.last_activity_at();
                 let idle_ms = now.saturating_sub(last_activity_at);
 
-                if agent_type != AgentType::Acp
+                // #333: ACP used to be the only reaped type. Aionrs keeps a
+                // `Mutex<AgentEngine>` + MCP managers and Antigravity keeps a
+                // CLI process, so both leaked for the life of the process.
+                // Other AgentType variants have no runnable instance in this
+                // manager (openclaw/nanobot/remote/legacy), so they stay out.
+                let reaps = matches!(agent_type, AgentType::Acp | AgentType::Aionrs | AgentType::Antigravity);
+                if !reaps
                     || !matches!(status, None | Some(ConversationStatus::Finished))
                     || idle_ms <= idle_threshold_ms
                 {
@@ -1148,7 +1154,7 @@ mod tests {
     }
 
     #[test]
-    fn collect_idle_finds_finished_and_warmup_only_stale_acp_tasks() {
+    fn collect_idle_finds_finished_and_warmup_only_stale_managed_tasks() {
         let factory: AgentFactory = Arc::new(|_| async { unreachable!() }.boxed());
         let mgr = WorkerTaskManagerImpl::new(factory);
 
@@ -1173,6 +1179,26 @@ mod tests {
             mock_instance(MockAgent::new("conv-warmup-only", None).with_last_activity(now_ms() - 600_000)),
         );
 
+        // #333: aionrs and Antigravity hold the same kind of long-lived runtime
+        // (engine + MCP managers / agy process), so a Finished idle one is
+        // collected exactly like ACP.
+        insert(
+            "conv-aionrs",
+            mock_instance(
+                MockAgent::new("conv-aionrs", Some(ConversationStatus::Finished))
+                    .with_agent_type(AgentType::Aionrs)
+                    .with_last_activity(now_ms() - 600_000),
+            ),
+        );
+        insert(
+            "conv-antigravity",
+            mock_instance(
+                MockAgent::new("conv-antigravity", Some(ConversationStatus::Finished))
+                    .with_agent_type(AgentType::Antigravity)
+                    .with_last_activity(now_ms() - 600_000),
+            ),
+        );
+
         // ACP + Finished + recent activity → should NOT be collected
         insert(
             "conv-recent",
@@ -1190,20 +1216,22 @@ mod tests {
             ),
         );
 
-        // Non-ACP (Aionrs) + Finished + old activity → should NOT be collected
+        // Running aionrs must stay protected exactly like Running ACP.
         insert(
-            "conv-aionrs",
+            "conv-aionrs-running",
             mock_instance(
-                MockAgent::new("conv-aionrs", Some(ConversationStatus::Finished))
+                MockAgent::new("conv-aionrs-running", Some(ConversationStatus::Running))
                     .with_agent_type(AgentType::Aionrs)
                     .with_last_activity(now_ms() - 600_000),
             ),
         );
 
         let idle = mgr.collect_idle(300_000); // 5-min threshold
-        assert_eq!(idle.len(), 2);
+        assert_eq!(idle.len(), 4, "{idle:?}");
         assert!(idle.contains(&"conv-stale".to_owned()));
         assert!(idle.contains(&"conv-warmup-only".to_owned()));
+        assert!(idle.contains(&"conv-aionrs".to_owned()));
+        assert!(idle.contains(&"conv-antigravity".to_owned()));
     }
 
     #[test]
@@ -1258,6 +1286,52 @@ mod tests {
 
         assert!(captured.contains("reason=LiveBackgroundTask"));
         assert!(captured.contains("live_background_tasks=1"));
+    }
+
+    // #333: the same protections must apply to the newly reaped backends.
+    #[test]
+    fn collect_idle_skips_aionrs_with_live_background_tasks() {
+        let factory: AgentFactory = Arc::new(|_| async { unreachable!() }.boxed());
+        let mgr = WorkerTaskManagerImpl::new(factory);
+
+        let cell: OnceCell<ManagedAgentTask> = OnceCell::new();
+        cell.set(managed_instance(mock_instance(
+            MockAgent::new("conv-aionrs-bg", Some(ConversationStatus::Finished))
+                .with_agent_type(AgentType::Aionrs)
+                .with_last_activity(now_ms() - 600_000)
+                .with_live_background_tasks(1),
+        )))
+        .ok();
+        mgr.tasks.insert("conv-aionrs-bg".into(), Arc::new(cell));
+
+        let idle = mgr.collect_idle(300_000);
+        assert!(
+            idle.is_empty(),
+            "a live background task must protect an idle aionrs agent, got {idle:?}"
+        );
+    }
+
+    #[test]
+    fn collect_idle_skips_aionrs_with_an_active_lease() {
+        let active_leases = Arc::new(crate::ActiveLeaseRegistry::new());
+        active_leases.renew("conv-aionrs-lease");
+        let factory: AgentFactory = Arc::new(|_| async { unreachable!() }.boxed());
+        let mgr = WorkerTaskManagerImpl::new_with_active_leases(factory, active_leases);
+
+        let cell: OnceCell<ManagedAgentTask> = OnceCell::new();
+        cell.set(managed_instance(mock_instance(
+            MockAgent::new("conv-aionrs-lease", Some(ConversationStatus::Finished))
+                .with_agent_type(AgentType::Aionrs)
+                .with_last_activity(now_ms() - 600_000),
+        )))
+        .ok();
+        mgr.tasks.insert("conv-aionrs-lease".into(), Arc::new(cell));
+
+        let idle = mgr.collect_idle(300_000);
+        assert!(
+            idle.is_empty(),
+            "an active lease must protect an idle aionrs agent, got {idle:?}"
+        );
     }
 
     #[test]
