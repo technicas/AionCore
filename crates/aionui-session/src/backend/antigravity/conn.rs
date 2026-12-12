@@ -693,13 +693,21 @@ impl AntigravitySessionBackend {
                 value: cwd.to_owned(),
             });
         }
+        let program = self
+            .config
+            .cli_program
+            .clone()
+            .unwrap_or_else(|| std::path::PathBuf::from("agy"));
+        let args = build_argv(&input);
+        // BUG-066 / upstream #4294: agy takes the prompt as a `-p` argument.
+        // Check the composed command line before spawning so an oversized
+        // prompt surfaces as an actionable error instead of a `CreateProcess`
+        // failure (and is never silently truncated).
+        super::argv::ensure_argv_fits(&program.to_string_lossy(), &input, &args)
+            .map_err(|err| BackendError::Transport(err.to_string()))?;
         let spec = CommandSpec {
-            command: self
-                .config
-                .cli_program
-                .clone()
-                .unwrap_or_else(|| std::path::PathBuf::from("agy")),
-            args: build_argv(&input),
+            command: program,
+            args,
             env: spawn_env,
             cwd: self.config.cwd.clone(),
         };

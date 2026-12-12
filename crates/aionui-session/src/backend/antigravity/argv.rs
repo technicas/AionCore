@@ -1,5 +1,37 @@
 //! Command-line construction for one agy turn. Pure: no IO, no spawning.
 
+/// Windows `CreateProcess` caps the whole command line at 32767 UTF-16 units.
+pub(crate) const MAX_WINDOWS_COMMAND_LINE: usize = 32_767;
+
+/// Fail-fast threshold for the composed argv (BUG-066 / upstream #4294).
+///
+/// Below [`MAX_WINDOWS_COMMAND_LINE`] to leave headroom for the quoting and
+/// escaping that the spawn layer adds; `agy` carries the prompt as a `-p`
+/// argument, so a long conversation context can silently exceed the OS limit
+/// and fail the spawn with an opaque system error.
+pub(crate) const ARGV_LENGTH_LIMIT: usize = 30_000;
+
+/// Why an argv was rejected before spawning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ArgvTooLong {
+    /// Conservative estimate of the full command line, in UTF-16 units.
+    pub estimated: usize,
+    pub limit: usize,
+    /// UTF-16 units contributed by the prompt itself (excluding flags/prefix).
+    pub prompt_units: usize,
+}
+
+impl std::fmt::Display for ArgvTooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "agy prompt is too long for a single command line: the composed argv needs about {} UTF-16 units, over the {} safety limit (the prompt alone is {} units; Windows caps a command line at {}). \
+             Shorten the conversation context or switch to a backend that passes the prompt over stdin, then retry.",
+            self.estimated, self.limit, self.prompt_units, MAX_WINDOWS_COMMAND_LINE
+        )
+    }
+}
+
 /// AionUi's sentinel mode id meaning "run without approval prompts".
 ///
 /// Not one of agy's modes and never sent to it; answered by removing the approval hook.
@@ -135,6 +167,44 @@ pub(crate) fn build_argv(input: &ArgvInput) -> Vec<String> {
     // Skill-delivery args last, so they cannot displace anything above.
     a.extend(input.extra_args.iter().cloned());
     a
+}
+
+/// Whether a composed argv fits the fail-fast threshold, or why not.
+///
+/// Called before spawning: an oversized prompt must surface as an actionable
+/// error instead of a `CreateProcess` failure. The prompt is never truncated —
+/// that would silently change what the model was asked.
+pub(crate) fn ensure_argv_fits(program: &str, input: &ArgvInput, argv: &[String]) -> Result<(), ArgvTooLong> {
+    argv_length_check(
+        estimated_command_line_len(program, argv),
+        input.prompt.encode_utf16().count(),
+    )
+}
+
+/// The threshold decision, split out so the exact boundary is testable.
+pub(crate) fn argv_length_check(estimated: usize, prompt_units: usize) -> Result<(), ArgvTooLong> {
+    if estimated > ARGV_LENGTH_LIMIT {
+        Err(ArgvTooLong {
+            estimated,
+            limit: ARGV_LENGTH_LIMIT,
+            prompt_units,
+        })
+    } else {
+        Ok(())
+    }
+}
+
+/// Conservative upper bound on the command line, in UTF-16 units.
+///
+/// Every argument may need surrounding quotes, and Windows quoting doubles
+/// backslashes before a quote and escapes every embedded quote, so `2·len + 3`
+/// per argument (a leading separator plus two quotes) is a safe over-estimate.
+pub(crate) fn estimated_command_line_len(program: &str, args: &[String]) -> usize {
+    let mut total = program.encode_utf16().count() * 2 + 2;
+    for arg in args {
+        total += arg.encode_utf16().count() * 2 + 3;
+    }
+    total
 }
 
 #[cfg(test)]
@@ -368,5 +438,77 @@ mod tests {
         assert!(!a.contains(&"--model".to_string()));
         assert!(!a.contains(&"--mode".to_string()));
         assert!(!a.contains(&"--conversation".to_string()));
+    }
+
+    // BUG-066 / upstream #4294: agy carries the whole prompt as a `-p` argument.
+    // Past the OS command-line limit the spawn dies with an opaque system error,
+    // so the argv is checked first and rejected with an actionable message. The
+    // prompt is never truncated.
+    #[test]
+    fn a_short_prompt_fits_the_command_line() {
+        let input = base();
+        let a = build_argv(&input);
+        assert!(ensure_argv_fits("agy", &input, &a).is_ok());
+    }
+
+    #[test]
+    fn an_oversized_prompt_is_rejected_with_an_actionable_error() {
+        let mut input = base();
+        input.prompt = "x".repeat(20_000);
+        let a = build_argv(&input);
+        let err = ensure_argv_fits("agy", &input, &a).expect_err("20000 units cannot fit");
+
+        assert_eq!(err.limit, ARGV_LENGTH_LIMIT);
+        assert_eq!(err.prompt_units, 20_000);
+        assert!(err.estimated > ARGV_LENGTH_LIMIT);
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&ARGV_LENGTH_LIMIT.to_string()),
+            "the limit must be visible: {msg}"
+        );
+        assert!(
+            msg.contains("20000"),
+            "the current prompt length must be visible: {msg}"
+        );
+        assert!(msg.contains("stdin"), "the error must suggest an alternative: {msg}");
+    }
+
+    #[test]
+    fn the_length_gate_is_exact_at_the_threshold() {
+        assert!(argv_length_check(ARGV_LENGTH_LIMIT, 1).is_ok());
+        let err = argv_length_check(ARGV_LENGTH_LIMIT + 1, 1).expect_err("one unit over must fail");
+        assert_eq!(err.estimated, ARGV_LENGTH_LIMIT + 1);
+        assert_eq!(err.limit, ARGV_LENGTH_LIMIT);
+    }
+
+    #[test]
+    fn a_prompt_just_fits_and_one_unit_more_does_not() {
+        let empty = ArgvInput {
+            prompt: String::new(),
+            ..base()
+        };
+        let overhead = estimated_command_line_len("agy", &build_argv(&empty));
+        // Each prompt unit adds exactly 2 to the conservative estimate.
+        let fitting = (ARGV_LENGTH_LIMIT - overhead) / 2;
+        let estimate = |len: usize| {
+            let input = ArgvInput {
+                prompt: "x".repeat(len),
+                ..base()
+            };
+            let a = build_argv(&input);
+            (
+                estimated_command_line_len("agy", &a),
+                ensure_argv_fits("agy", &input, &a),
+            )
+        };
+
+        let (below, verdict) = estimate(fitting);
+        assert!(below <= ARGV_LENGTH_LIMIT, "test setup: estimate {below} must fit");
+        assert!(verdict.is_ok(), "a prompt at the boundary must be accepted");
+
+        let (above, verdict) = estimate(fitting + 1);
+        assert!(above > ARGV_LENGTH_LIMIT, "one more unit must cross the limit");
+        assert!(verdict.is_err(), "a prompt past the boundary must be rejected");
     }
 }
