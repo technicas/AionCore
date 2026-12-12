@@ -69,6 +69,18 @@ pub fn assistant_rules_first_message_enabled(cli_program: Option<&std::path::Pat
     assistant_rules_first_message_decision(assistant_rules_first_message_env_override(), cfg!(windows), cli_program)
 }
 
+/// Whether the API member-removal path reconciles in-flight team work before
+/// killing the process (upstream #4279).
+///
+/// Off by default so the previous removal behaviour stays available for
+/// rollback; enable with `AIONUI_TEAM_REMOVE_SLOT_RECONCILE=1` (truthy values).
+pub fn team_remove_slot_reconcile_enabled() -> bool {
+    match std::env::var("AIONUI_TEAM_REMOVE_SLOT_RECONCILE") {
+        Ok(value) => matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"),
+        Err(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

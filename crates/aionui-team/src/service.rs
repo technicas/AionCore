@@ -1062,6 +1062,20 @@ impl TeamSessionService {
             (removed, session, removal_lease)
         };
 
+        // Upstream #4279: terminalize the slot's in-flight work before the
+        // process dies, so the run summary can leave Running. Gated so the old
+        // removal behaviour stays available for rollback.
+        if let Some(session) = &session
+            && aionui_common::feature_flags::team_remove_slot_reconcile_enabled()
+        {
+            session.cancel_work_for_removed_slot(slot_id).await?;
+            info!(
+                team_id = %team_id,
+                slot_id,
+                "removed member's in-flight work terminalized via session reconcile"
+            );
+        }
+
         // Cancellation and process cleanup intentionally happen without the
         // membership lock. Concurrent ensure calls observe Removing and join
         // the same registry operation instead of starting a replacement.
@@ -4013,6 +4027,95 @@ mod tests {
             model_error,
             TeamError::MemberRuntimeStarting { ref slot_id, .. } if slot_id == &worker.slot_id
         ));
+    }
+
+    /// Seed one started (Running) batch for a slot on an ensured session.
+    fn seed_running_batch(session: &Arc<TeamSession>, slot_id: &str) {
+        let coordinator = session.work_coordinator();
+        coordinator.set_runtime_constraint(slot_id, RuntimeConstraint::Ready);
+        let lease = coordinator
+            .acquire_enqueue(EnqueueRequest {
+                slot_id: slot_id.to_owned(),
+                role: TeamRunTargetRole::Teammate,
+                source: WorkSource::McpSendMessage,
+                binding: CausalBinding::UserVisible,
+            })
+            .expect("enqueue lease");
+        coordinator
+            .commit_enqueue(&lease, Some("msg-remove-1".into()))
+            .expect("commit enqueue");
+        let ReconcileDecision::Claim(batch) = coordinator.next(slot_id) else {
+            panic!("seed batch must be claimable");
+        };
+        coordinator.mark_started(&batch, "turn-remove-1");
+        assert!(
+            coordinator.active_batch_id(slot_id).is_some(),
+            "seed must leave a running batch"
+        );
+    }
+
+    /// Upstream #4279: removing a member mid-batch must terminalize its work
+    /// (Cancelled(slot_removed)) so the run summary can stop reporting Running.
+    /// Gated: default off keeps the historical behaviour.
+    #[tokio::test]
+    async fn remove_agent_terminalizes_running_work_when_reconcile_switch_is_on() {
+        // Unset first so the control phase sees the historical default.
+        unsafe {
+            std::env::remove_var("AIONUI_TEAM_REMOVE_SLOT_RECONCILE");
+        }
+        let (svc, _repo, _task_manager, _conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+
+        // Control: switch off → the coordinator keeps the running batch.
+        let control = svc
+            .create_team("user-test", two_agent_team_request("Remove Control"))
+            .await
+            .unwrap();
+        svc.ensure_session("user-test", &control.id).await.unwrap();
+        let control_worker = control
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .unwrap();
+        let control_session = Arc::clone(&svc.sessions.get(&control.id).unwrap().session);
+        seed_running_batch(&control_session, &control_worker.slot_id);
+        svc.remove_agent("user-test", &control.id, &control_worker.slot_id)
+            .await
+            .unwrap();
+        assert!(
+            control_session
+                .work_coordinator()
+                .active_batch_id(&control_worker.slot_id)
+                .is_some(),
+            "switch off keeps the historical behaviour (work left running)"
+        );
+
+        // Switch on → removal cancels the in-flight batch.
+        unsafe {
+            std::env::set_var("AIONUI_TEAM_REMOVE_SLOT_RECONCILE", "1");
+        }
+        let enabled = svc
+            .create_team("user-test", two_agent_team_request("Remove Enabled"))
+            .await
+            .unwrap();
+        svc.ensure_session("user-test", &enabled.id).await.unwrap();
+        let worker = enabled
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .unwrap();
+        let session = Arc::clone(&svc.sessions.get(&enabled.id).unwrap().session);
+        seed_running_batch(&session, &worker.slot_id);
+
+        svc.remove_agent("user-test", &enabled.id, &worker.slot_id)
+            .await
+            .unwrap();
+        unsafe {
+            std::env::remove_var("AIONUI_TEAM_REMOVE_SLOT_RECONCILE");
+        }
+        assert!(
+            session.work_coordinator().active_batch_id(&worker.slot_id).is_none(),
+            "switch on must cancel the running batch before the process dies"
+        );
     }
 
     #[tokio::test]

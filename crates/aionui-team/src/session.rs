@@ -1789,6 +1789,36 @@ impl TeamSession {
         }
     }
 
+    /// Terminalize every in-flight work item for a slot that is being removed,
+    /// without touching the process or the scheduler.
+    ///
+    /// Upstream #4279: the API removal path killed the process but never called
+    /// `work_coordinator.remove_slot`, so the slot's WorkIntents stayed
+    /// non-terminal and the run summary kept reporting a running batch forever.
+    /// This is the cancellation half of [`Self::remove_agent`]; the caller owns
+    /// the kill/scheduler steps so they happen exactly once.
+    pub(crate) async fn cancel_work_for_removed_slot(
+        &self,
+        slot_id: &str,
+    ) -> Result<crate::work_coordinator::RemoveWorkResult, TeamError> {
+        let work = self.work_coordinator.remove_slot(slot_id);
+        if !work.terminal_message_ids.is_empty() {
+            self.mailbox
+                .mark_read_batch(&self.team.id, &work.terminal_message_ids)
+                .await?;
+        }
+        if let Some(target) = work.cancel_target.as_ref()
+            && let Some(turn_id) = target.turn_id.as_ref()
+        {
+            let agent = self.scheduler.get_agent(slot_id).await?;
+            let _ = self
+                .cancellation_port
+                .cancel_agent_turn(&self.user_id, &agent.conversation_id, turn_id)
+                .await;
+        }
+        Ok(work)
+    }
+
     pub async fn remove_agent(&self, slot_id: &str) -> Result<(), TeamError> {
         let removal = match self.member_runtimes.begin_remove(slot_id) {
             BeginRemove::Join(waiter) => {
@@ -1805,21 +1835,7 @@ impl TeamSession {
                 },
             );
         }
-        let work = self.work_coordinator.remove_slot(slot_id);
-        if !work.terminal_message_ids.is_empty() {
-            self.mailbox
-                .mark_read_batch(&self.team.id, &work.terminal_message_ids)
-                .await?;
-        }
-        if let Some(target) = work.cancel_target
-            && let Some(turn_id) = target.turn_id
-        {
-            let agent = self.scheduler.get_agent(slot_id).await?;
-            let _ = self
-                .cancellation_port
-                .cancel_agent_turn(&self.user_id, &agent.conversation_id, &turn_id)
-                .await;
-        }
+        self.cancel_work_for_removed_slot(slot_id).await?;
         self.event_loops.remove(slot_id);
         let conversation_id = self.scheduler.remove_agent(slot_id).await?;
         if let Some(conversation_id) = conversation_id {
