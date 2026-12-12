@@ -343,6 +343,7 @@ impl WorkflowCard {
             return None;
         }
         let card = ToolCallEventData {
+            image: None,
             call_id: self.call_id.clone(),
             name: self.tool_name.clone(),
             args: self.args.clone(),

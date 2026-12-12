@@ -69,6 +69,7 @@ impl OutputSink for BackendOutputSink {
         );
 
         let _ = self.event_tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
+            image: None,
             call_id,
             name: name.to_owned(),
             args: parsed_input.clone(),
@@ -105,6 +106,7 @@ impl OutputSink for BackendOutputSink {
         );
 
         let _ = self.event_tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
+            image: None,
             call_id,
             name: name.to_owned(),
             args: serde_json::Value::Null,

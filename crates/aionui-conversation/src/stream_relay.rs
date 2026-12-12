@@ -1697,6 +1697,7 @@ mod tests {
         fn progress_event() -> AgentStreamEvent {
             AgentStreamEvent::WorkflowProgress(WorkflowProgressData {
                 card: ToolCallEventData {
+                    image: None,
                     call_id: "toolu_wf".into(),
                     name: "Workflow".into(),
                     args: serde_json::json!({"script": "phase('Run')"}),
@@ -1750,6 +1751,7 @@ mod tests {
         // Control: a plain ToolCall DOES split the reply. Without this, the
         // assertion above could pass simply because nothing ever splits.
         let (control_inserts, _) = run_with(AgentStreamEvent::ToolCall(ToolCallEventData {
+            image: None,
             call_id: "toolu_other".into(),
             name: "Bash".into(),
             args: serde_json::Value::Null,
@@ -1833,6 +1835,7 @@ mod tests {
         }))
         .unwrap();
         tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
+            image: None,
             call_id: "tc-001".into(),
             name: "read_file".into(),
             args: json!({"path": "a.ts"}),
@@ -2190,6 +2193,7 @@ mod tests {
         .with_defer_clean_terminal_errors(true);
 
         tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
+            image: None,
             call_id: "call-1".into(),
             name: "write_file".into(),
             args: serde_json::json!({}),
@@ -2451,6 +2455,7 @@ mod tests {
         }))
         .unwrap();
         tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
+            image: None,
             call_id: "tc-001".into(),
             name: "read_file".into(),
             args: json!({"path": "a.ts"}),
@@ -2518,6 +2523,7 @@ mod tests {
         }))
         .unwrap();
         tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
+            image: None,
             call_id: "tc-001".into(),
             name: "read_file".into(),
             args: json!({"path": "a.ts"}),
@@ -2829,6 +2835,7 @@ mod tests {
 
         // First event: Running with input but no output
         tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
+            image: None,
             call_id: "tc-001".into(),
             name: "image_gen".into(),
             args: json!({"prompt": "a cat"}),
@@ -2841,6 +2848,7 @@ mod tests {
         .unwrap();
         // Second event: Completed with output but no input
         tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
+            image: None,
             call_id: "tc-001".into(),
             name: "image_gen".into(),
             args: json!({"prompt": "a cat"}),
@@ -3612,6 +3620,7 @@ mod tests {
     fn tool_call_event() -> AgentStreamEvent {
         use aionui_ai_agent::protocol::events::tool_call::{ToolCallEventData, ToolCallStatus};
         AgentStreamEvent::ToolCall(ToolCallEventData {
+            image: None,
             call_id: "call-1".into(),
             name: "read_file".into(),
             args: serde_json::Value::Null,

@@ -187,6 +187,11 @@ impl AcpProtocol {
     ) -> Result<Self, AcpError> {
         let alive = Arc::new(AtomicBool::new(true));
         let replay_suppression = Arc::new(AtomicBool::new(false));
+        // Tool-result images land inside the session workspace so the image
+        // sandbox can serve them by path.
+        let image_store = terminal_cwd
+            .clone()
+            .map(crate::tool_images::ToolImageStore::for_workspace);
         let terminal_registry = Arc::new(crate::terminal::TerminalRegistry::with_runtime_env(
             terminal_label,
             terminal_cwd,
@@ -218,6 +223,7 @@ impl AcpProtocol {
             Arc::clone(&alive),
             Arc::clone(&replay_suppression),
             Arc::clone(&terminal_registry),
+            image_store,
         ));
 
         // Wait for init to complete with timeout.
@@ -624,6 +630,7 @@ async fn run_sdk_background(
     alive: Arc<AtomicBool>,
     replay_suppression: Arc<AtomicBool>,
     terminal_registry: Arc<crate::terminal::TerminalRegistry>,
+    image_store: Option<crate::tool_images::ToolImageStore>,
 ) {
     // Tolerant transport: intercept incoming lines *before* the SDK parses them
     // so CodeBuddy's non-standard dialect notifications (`session_end` /
@@ -684,6 +691,7 @@ async fn run_sdk_background(
                 let notification_tx = notification_tx.clone();
                 let replay_suppression = Arc::clone(&replay_suppression);
                 let todo_tool_call_ids = Arc::clone(&todo_tool_call_ids);
+                let image_store = image_store.clone();
                 async move |notification: SessionNotification, _cx: ConnectionTo<Agent>| {
                     // Fan out the raw SDK notification to the manager's apply-loop
                     // FIRST, so session state is consistent by the time the UI
@@ -699,7 +707,8 @@ async fn run_sdk_background(
                     // notification_tx (event_tracker still needs metadata like
                     // available_commands_update), but skip the UI broadcast.
                     if !replay_suppression.load(Ordering::Acquire) {
-                        handle_session_notification(notification, &event_tx, &todo_tool_call_ids).await;
+                        handle_session_notification(notification, &event_tx, &todo_tool_call_ids, image_store.as_ref())
+                            .await;
                     }
                     Ok(())
                 }
@@ -827,12 +836,13 @@ async fn handle_session_notification(
     notification: SessionNotification,
     event_tx: &broadcast::Sender<AgentStreamEvent>,
     todo_tool_call_ids: &Arc<tokio::sync::Mutex<std::collections::HashSet<String>>>,
+    images: Option<&crate::tool_images::ToolImageStore>,
 ) {
     log_agent_notify("session/update", &json_str(&notification));
 
     let events = {
         let mut todo_tool_call_ids = todo_tool_call_ids.lock().await;
-        stream_event::session_notification_to_events_with_todo_ids(&notification, &mut todo_tool_call_ids)
+        stream_event::session_notification_to_events_with_todo_ids(&notification, &mut todo_tool_call_ids, images)
     };
     for event in events {
         if let Err(e) = event_tx.send(event) {

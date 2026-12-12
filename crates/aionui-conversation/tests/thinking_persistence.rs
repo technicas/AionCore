@@ -84,6 +84,7 @@ impl SkillResolver for EmptySkillResolver {
 
 fn tool_call(call_id: &str) -> AgentStreamEvent {
     AgentStreamEvent::ToolCall(ToolCallEventData {
+        image: None,
         call_id: call_id.into(),
         name: "read_file".into(),
         args: json!({"path": "a.ts"}),

@@ -7048,6 +7048,7 @@ async fn send_message_does_not_auto_replay_after_tool_side_effect() {
         &conv.id,
         vec![vec![
             AgentStreamEvent::ToolCall(ToolCallEventData {
+                image: None,
                 call_id: "call-1".into(),
                 name: "write_file".into(),
                 args: serde_json::json!({ "path": "a.txt" }),

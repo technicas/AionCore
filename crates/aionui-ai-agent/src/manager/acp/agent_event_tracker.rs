@@ -91,7 +91,13 @@ impl AcpAgentManager {
                 .todo_tool_call_ids
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            crate::protocol::events::session_notification_to_events_with_todo_ids(notif, &mut todo_tool_call_ids)
+            crate::protocol::events::session_notification_to_events_with_todo_ids(
+                notif,
+                &mut todo_tool_call_ids,
+                Some(&crate::tool_images::ToolImageStore::for_workspace(
+                    &self.params.workspace.path,
+                )),
+            )
         };
         for event in events {
             self.apply_event_to_session(&event).await;

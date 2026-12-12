@@ -750,6 +750,7 @@ mod tests {
     fn settled_card_with(call_id: &str, status: ToolCallStatus) -> AgentStreamEvent {
         AgentStreamEvent::WorkflowProgress(WorkflowProgressData {
             card: ToolCallEventData {
+                image: None,
                 call_id: call_id.into(),
                 name: "Bash".into(),
                 args: serde_json::json!({"command": "sleep 30"}),
@@ -767,6 +768,7 @@ mod tests {
     fn settled_card() -> AgentStreamEvent {
         AgentStreamEvent::WorkflowProgress(WorkflowProgressData {
             card: ToolCallEventData {
+                image: None,
                 call_id: "toolu_bg".into(),
                 name: "Bash".into(),
                 args: serde_json::json!({"command": "sleep 30"}),
@@ -930,6 +932,7 @@ mod tests {
         rig.tx
             .send(AgentStreamEvent::WorkflowProgress(WorkflowProgressData {
                 card: ToolCallEventData {
+                    image: None,
                     call_id: "toolu_seed".into(),
                     name: String::new(),
                     args: serde_json::Value::Null,
@@ -947,6 +950,7 @@ mod tests {
         rig.tx
             .send(AgentStreamEvent::WorkflowProgress(WorkflowProgressData {
                 card: ToolCallEventData {
+                    image: None,
                     call_id: "toolu_ghost".into(),
                     name: String::new(),
                     args: serde_json::Value::Null,

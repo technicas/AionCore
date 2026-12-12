@@ -25,12 +25,13 @@ use crate::agent_task::IAgentTask;
 use crate::error::AgentError;
 use crate::protocol::events::session_updates::AvailableCommandsEventData;
 use crate::protocol::events::session_updates::ThinkingEventData;
-use crate::protocol::events::tool_call::{ToolCallEventData, ToolCallStatus};
+use crate::protocol::events::tool_call::{ToolCallEventData, ToolCallStatus, ToolResultImage};
 use crate::protocol::events::{
     AgentStreamEvent, FinishEventData, StartEventData, TextEventData, TipType, TipsEventData,
 };
 use crate::protocol::send_error::AgentSendError;
 use crate::shared_kernel::PersistedSessionState;
+use crate::tool_images::ToolImageStore;
 use crate::types::{PromptMediaCaps, SendMessageData};
 use aionui_api_types::{AcpBuildExtra, TEAM_MCP_SERVER_NAME};
 use aionui_common::AgentType;
@@ -1011,6 +1012,7 @@ impl SessionAgentTask {
             task.runtime.clone(),
             task.conversation_id.clone(),
             task.user_id.clone(),
+            task.workspace.clone(),
             task.session_repo.clone(),
             broadcaster,
         );
@@ -3661,6 +3663,7 @@ fn spawn_event_pump(
     runtime: Arc<SessionRuntime>,
     conversation_id: String,
     user_id: String,
+    workspace: String,
     session_repo: Option<Arc<dyn IAcpSessionRepository>>,
     broadcaster: Option<Arc<dyn EventBroadcaster>>,
 ) {
@@ -3976,6 +3979,7 @@ fn spawn_event_pump(
                 let acc = tool_output.entry(item_id.clone()).or_default();
                 acc.push_str(text);
                 let _ = runtime.tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
+                    image: None,
                     call_id: item_id.clone(),
                     // The wire delta carries no name; use the remembered one so this
                     // live-output frame doesn't overwrite the persisted row's name to "".
@@ -4187,6 +4191,7 @@ fn spawn_event_pump(
                             // Finish (the relay stops forwarding the turn at Finish).
                             for (call_id, name) in open_tools.drain() {
                                 let _ = runtime.tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
+                                    image: None,
                                     call_id,
                                     name,
                                     args: serde_json::Value::Null,
@@ -4327,6 +4332,7 @@ fn spawn_event_pump(
                         );
                         if !consult_turn {
                             let _ = runtime.tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
+                                image: None,
                                 call_id,
                                 name,
                                 args: serde_json::Value::Null,
@@ -4416,7 +4422,12 @@ fn spawn_event_pump(
             } else {
                 None
             };
-            for mut ev in translate_event(env.event, &conversation_id, terminal_result_seen) {
+            for mut ev in translate_event(
+                env.event,
+                &conversation_id,
+                terminal_result_seen,
+                Some(&ToolImageStore::for_workspace(&workspace)),
+            ) {
                 // Keep the tool name alive across a call's multi-frame lifecycle (see
                 // `stamp_tool_name`): the terminal ToolResult frame leaves the name
                 // empty, and the upsert-by-call_id persistence would otherwise clobber
@@ -4855,7 +4866,7 @@ fn informative_usage(event: &SessionEvent) -> Option<&SessionEvent> {
 /// on backend here would trade a harmless repeat for a rule that silently rots the
 /// moment another backend starts reporting after its turn ends.
 fn broadcast_usage_frame(bus: &dyn EventBroadcaster, conversation_id: &str, user_id: &str, event: &SessionEvent) {
-    let Some(frame) = translate_event(event.clone(), conversation_id, false)
+    let Some(frame) = translate_event(event.clone(), conversation_id, false, None)
         .into_iter()
         .next()
     else {
@@ -5320,6 +5331,7 @@ fn update_workflow_cards(
                         );
                         out.push(WorkflowProgressData {
                             card: crate::protocol::events::ToolCallEventData {
+                                image: None,
                                 call_id,
                                 // Empty name / null args are SKIPPED at
                                 // serialization, so the stored row keeps its own.
@@ -5569,7 +5581,12 @@ fn empty_turn_tip(outcome: &aionui_session::TurnOutcome) -> Option<TipsEventData
 /// `TurnResult`? Only consulted for `Detached` — it lets this stateless fn
 /// replicate the reducer's `crash_outcome` guard (a Detached AFTER the turn's
 /// result is an absorbed teardown, not a crash). Immaterial for every other arm.
-fn translate_event(event: SessionEvent, conversation_id: &str, terminal_result_seen: bool) -> Vec<AgentStreamEvent> {
+fn translate_event(
+    event: SessionEvent,
+    conversation_id: &str,
+    terminal_result_seen: bool,
+    images: Option<&ToolImageStore>,
+) -> Vec<AgentStreamEvent> {
     match event {
         // NOTE: the Start lifecycle frame is emitted by `send_message` (before
         // dispatch), mirroring the ACP path which emits Start right before prompt().
@@ -5603,6 +5620,7 @@ fn translate_event(event: SessionEvent, conversation_id: &str, terminal_result_s
             ..
         } => {
             vec![AgentStreamEvent::ToolCall(ToolCallEventData {
+                image: None,
                 call_id: tool_use_id,
                 name,
                 args: input.clone(),
@@ -5622,8 +5640,21 @@ fn translate_event(event: SessionEvent, conversation_id: &str, terminal_result_s
             parent_tool_use_id,
             ..
         } => {
-            let output = tool_result_text(&content);
+            let had_image = content
+                .iter()
+                .any(|part| matches!(part, ToolResultContent::Image { .. }));
+            let (output, image) = tool_result_parts(&content, images);
+            if had_image && image.is_none() {
+                // Persisting failed or the image was oversized/unsupported. The
+                // text placeholder carries only the mime/size, never the bytes.
+                tracing::warn!(
+                    conversation_id,
+                    tool_use_id = %tool_use_id,
+                    "tool result image could not be persisted; degraded to a text placeholder"
+                );
+            }
             vec![AgentStreamEvent::ToolCall(ToolCallEventData {
+                image,
                 call_id: tool_use_id,
                 name: String::new(),
                 args: serde_json::Value::Null,
@@ -5961,19 +5992,47 @@ fn translate_event(event: SessionEvent, conversation_id: &str, terminal_result_s
     }
 }
 
-/// Flatten a tool result's content parts into a single text string for the
-/// `ToolCallEventData.output` field (origin renders that).
-fn tool_result_text(content: &[ToolResultContent]) -> Option<String> {
+/// Flatten a tool result's content parts for the `ToolCallEventData.output`
+/// field, and persist the first image inside the workspace so the frontend can
+/// render it by path.
+///
+/// Text parts keep their previous newline-joined form. Images that cannot be
+/// persisted (no store, oversized, unsupported mime, IO failure) degrade to an
+/// actionable text placeholder — the bytes are never logged.
+fn tool_result_parts(
+    content: &[ToolResultContent],
+    images: Option<&ToolImageStore>,
+) -> (Option<String>, Option<ToolResultImage>) {
     let mut buf = String::new();
+    let mut image = None;
     for part in content {
-        if let ToolResultContent::Text(t) = part {
-            if !buf.is_empty() {
-                buf.push('\n');
+        match part {
+            ToolResultContent::Text(t) => {
+                if !buf.is_empty() {
+                    buf.push('\n');
+                }
+                buf.push_str(t);
             }
-            buf.push_str(t);
+            ToolResultContent::Image { media_type, data } => {
+                let persisted = images.and_then(|store| store.persist(media_type, data));
+                if let (Some(path), None) = (persisted, image.as_ref()) {
+                    image = Some(ToolResultImage {
+                        path: path.to_string_lossy().into_owned(),
+                        mime_type: media_type.clone(),
+                        source: "tool_result".to_string(),
+                    });
+                } else {
+                    if !buf.is_empty() {
+                        buf.push('\n');
+                    }
+                    buf.push_str(&format!("[image: {media_type}, {} bytes]", data.len()));
+                }
+            }
+            // FilePath parts had no text projection before; keep that behaviour.
+            ToolResultContent::FilePath { .. } => {}
         }
     }
-    if buf.is_empty() { None } else { Some(buf) }
+    (if buf.is_empty() { None } else { Some(buf) }, image)
 }
 
 #[cfg(test)]
@@ -6832,6 +6891,7 @@ mod translate_tests {
             },
             "conv-1",
             false,
+            None,
         );
         match events.into_iter().next() {
             Some(AgentStreamEvent::AcpContextUsage(v)) => v,
@@ -6871,6 +6931,7 @@ mod translate_tests {
             },
             "conv-1",
             false,
+            None,
         );
         let v = match with.into_iter().next() {
             Some(AgentStreamEvent::AcpContextUsage(v)) => v,
@@ -6902,6 +6963,7 @@ mod translate_tests {
 
     fn tool_call(call_id: &str, name: &str, status: ToolCallStatus) -> AgentStreamEvent {
         AgentStreamEvent::ToolCall(ToolCallEventData {
+            image: None,
             call_id: call_id.into(),
             name: name.into(),
             args: serde_json::Value::Null,
@@ -6972,6 +7034,7 @@ mod translate_tests {
             },
             "conv-1",
             false,
+            None,
         );
         assert_eq!(events.len(), 1, "permission must project to exactly one card");
         let crate::protocol::events::AgentStreamEvent::AcpPermission(
@@ -7017,6 +7080,7 @@ mod translate_tests {
             },
             "conv-1",
             false,
+            None,
         );
         let crate::protocol::events::AgentStreamEvent::AcpPermission(
             crate::protocol::events::AcpPermissionEventData::Request(req),
@@ -7051,6 +7115,7 @@ mod translate_tests {
             },
             "conv-1",
             false,
+            None,
         );
         let crate::protocol::events::AgentStreamEvent::AcpPermission(
             crate::protocol::events::AcpPermissionEventData::Request(req),
@@ -7075,6 +7140,7 @@ mod translate_tests {
             },
             "conv-1",
             false,
+            None,
         );
         assert_eq!(events.len(), 1);
         let crate::protocol::events::AgentStreamEvent::AcpContextUsage(v) = &events[0] else {
@@ -7112,6 +7178,7 @@ mod translate_tests {
                 },
                 "conv-1",
                 false,
+                None,
             );
             assert_eq!(events.len(), 1, "a Notice must produce exactly one Tips frame");
             let crate::protocol::events::AgentStreamEvent::Tips(tip) = &events[0] else {
@@ -7148,6 +7215,7 @@ mod translate_tests {
             },
             "conv-1",
             false,
+            None,
         );
         assert!(
             events.is_empty(),
@@ -7180,6 +7248,7 @@ mod translate_tests {
             },
             "conv-1",
             false,
+            None,
         );
         assert_eq!(events.len(), 1);
         let crate::protocol::events::AgentStreamEvent::Plan(data) = &events[0] else {
@@ -7212,6 +7281,7 @@ mod translate_tests {
             },
             "conv-1",
             false,
+            None,
         );
         assert!(
             !events.iter().any(|e| matches!(e, AgentStreamEvent::Error(_))),
@@ -7242,6 +7312,7 @@ mod translate_tests {
             },
             "conv-1",
             false,
+            None,
         );
         assert_eq!(
             events.len(),
@@ -7281,6 +7352,7 @@ mod translate_tests {
             // No terminal TurnResult was seen this turn → a genuine mid-turn crash.
             "conv-1",
             false,
+            None,
         );
         assert_eq!(events.len(), 1, "a crash is a single Error terminal, got {events:?}");
         let AgentStreamEvent::Error(data) = &events[0] else {
@@ -7319,6 +7391,7 @@ mod translate_tests {
             // The turn already reached its terminal TurnResult.
             "conv-1",
             true,
+            None,
         );
         assert!(
             !events.iter().any(|e| matches!(e, AgentStreamEvent::Error(_))),
@@ -7345,6 +7418,7 @@ mod translate_tests {
             },
             "conv-1",
             false,
+            None,
         );
         assert!(
             !events.iter().any(|e| matches!(e, AgentStreamEvent::Error(_))),
@@ -13754,5 +13828,38 @@ mod catalog_writeback_tests {
         assert!(!super::is_detached_exec_call(Some(&json!({ "source": "userShell" }))));
         assert!(!super::is_detached_exec_call(Some(&json!({ "command": "ls" }))));
         assert!(!super::is_detached_exec_call(None));
+    }
+
+    // #4287: a direct-CLI tool-result image is persisted inside the workspace and
+    // attached to the tool event; failures degrade to a text placeholder.
+    #[test]
+    fn a_tool_result_image_is_persisted_inside_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ToolImageStore::for_workspace(dir.path());
+        let content = vec![aionui_session::ToolResultContent::Image {
+            media_type: "image/png".to_string(),
+            data: b"png-bytes".to_vec(),
+        }];
+
+        let (output, image) = tool_result_parts(&content, Some(&store));
+
+        assert!(output.is_none(), "the image must not be flattened into text");
+        let image = image.expect("persisted image");
+        assert_eq!(image.mime_type, "image/png");
+        assert_eq!(image.source, "tool_result");
+        assert_eq!(std::fs::read(&image.path).unwrap(), b"png-bytes");
+    }
+
+    #[test]
+    fn an_unpersistable_tool_result_image_degrades_to_text() {
+        let content = vec![aionui_session::ToolResultContent::Image {
+            media_type: "image/png".to_string(),
+            data: b"png-bytes".to_vec(),
+        }];
+
+        let (output, image) = tool_result_parts(&content, None);
+
+        assert!(image.is_none());
+        assert_eq!(output.as_deref(), Some("[image: image/png, 9 bytes]"));
     }
 }

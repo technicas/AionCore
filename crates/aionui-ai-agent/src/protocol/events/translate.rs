@@ -39,7 +39,7 @@ fn available_commands_event(update: &AvailableCommandsUpdate) -> Option<AgentStr
 #[cfg(test)]
 pub(crate) fn session_notification_to_events(notif: &SessionNotification) -> Vec<AgentStreamEvent> {
     let mut todo_tool_call_ids = TodoToolCallIds::new();
-    session_notification_to_events_with_todo_ids(notif, &mut todo_tool_call_ids)
+    session_notification_to_events_with_todo_ids(notif, &mut todo_tool_call_ids, None)
 }
 
 /// Tool-call ids already translated into a plan snapshot. Kept by the caller
@@ -50,6 +50,7 @@ pub(crate) type TodoToolCallIds = std::collections::HashSet<String>;
 pub(crate) fn session_notification_to_events_with_todo_ids(
     notif: &SessionNotification,
     todo_tool_call_ids: &mut TodoToolCallIds,
+    images: Option<&crate::tool_images::ToolImageStore>,
 ) -> Vec<AgentStreamEvent> {
     let session_id = notif.session_id.to_string();
     let mut events = Vec::new();
@@ -89,6 +90,7 @@ pub(crate) fn session_notification_to_events_with_todo_ids(
                     entries,
                 }));
             } else {
+                let (content, image) = map_tool_call_content(&tc.content, images);
                 events.push(AgentStreamEvent::AcpToolCall(AcpToolCallEventData {
                     session_id,
                     update: AcpToolCallUpdateData {
@@ -98,8 +100,8 @@ pub(crate) fn session_notification_to_events_with_todo_ids(
                         title: Some(tc.title.clone()),
                         kind: Some(map_sdk_tool_kind(&tc.kind)),
                         raw_input: tc.raw_input.clone(),
-                        raw_output: None,
-                        content: map_tool_call_content(&tc.content),
+                        raw_output: image,
+                        content,
                         locations: map_tool_call_locations(&tc.locations),
                     },
                     meta: tc.meta.clone(),
@@ -124,7 +126,19 @@ pub(crate) fn session_notification_to_events_with_todo_ids(
                 }));
                 return events;
             }
+            let (content, image) = tcu
+                .fields
+                .content
+                .as_ref()
+                .map(|content| map_tool_call_content(content, images))
+                .unwrap_or((None, None));
             let mut raw_output = sanitize_raw_output(tcu.fields.raw_output.clone());
+            if let Some(image) = image {
+                let obj = raw_output.get_or_insert_with(|| serde_json::json!({}));
+                if let Some(map) = obj.as_object_mut() {
+                    map.insert("image".to_string(), image);
+                }
+            }
             let status = normalize_tool_status(tcu.fields.status.as_ref(), raw_output.as_ref());
             normalize_raw_output_status(&mut raw_output, status.as_ref());
 
@@ -138,11 +152,7 @@ pub(crate) fn session_notification_to_events_with_todo_ids(
                     kind: tcu.fields.kind.as_ref().map(map_sdk_tool_kind),
                     raw_input: tcu.fields.raw_input.clone(),
                     raw_output,
-                    content: tcu
-                        .fields
-                        .content
-                        .as_ref()
-                        .and_then(|content| map_tool_call_content(content)),
+                    content,
                     locations: tcu
                         .fields
                         .locations
@@ -435,7 +445,7 @@ fn map_permission_tool_call(tool_call: &SdkToolCallUpdate) -> AcpPermissionToolC
             .fields
             .content
             .as_ref()
-            .and_then(|content| map_tool_call_content(content)),
+            .and_then(|content| map_tool_call_content(content, None).0),
         locations: tool_call
             .fields
             .locations
@@ -454,30 +464,72 @@ fn map_permission_option(option: &PermissionOption) -> AcpPermissionOptionData {
     }
 }
 
-fn map_tool_call_content(content: &[SdkToolCallContent]) -> Option<Vec<AcpToolCallContentItem>> {
-    let items: Vec<AcpToolCallContentItem> = content
-        .iter()
-        .filter_map(|item| match item {
+/// Map ACP tool-call content items to the frontend content list and, when the
+/// tool returned an image, persist that image and return the `raw_output.image`
+/// object (`{path, mime_type, source}`).
+///
+/// An image that cannot be persisted (no workspace store, bad base64,
+/// unsupported mime, oversized, IO failure) degrades to a text placeholder;
+/// the bytes are never logged.
+fn map_tool_call_content(
+    content: &[SdkToolCallContent],
+    images: Option<&crate::tool_images::ToolImageStore>,
+) -> (Option<Vec<AcpToolCallContentItem>>, Option<serde_json::Value>) {
+    let mut items: Vec<AcpToolCallContentItem> = Vec::new();
+    let mut image: Option<serde_json::Value> = None;
+    for item in content {
+        match item {
             SdkToolCallContent::Content(content) => match &content.content {
-                ContentBlock::Text(text) => Some(AcpToolCallContentItem::Content {
+                ContentBlock::Text(text) => items.push(AcpToolCallContentItem::Content {
                     content: AcpToolCallTextBlock {
                         block_type: AcpToolCallTextBlockType::Text,
                         text: text.text.clone(),
                     },
                 }),
-                _ => None,
+                ContentBlock::Image(img) => {
+                    let bytes = decode_image_data(&img.data);
+                    let persisted = match (images, bytes.as_deref()) {
+                        (Some(store), Some(bytes)) => store.persist(&img.mime_type, bytes),
+                        _ => None,
+                    };
+                    if let (Some(path), None) = (persisted, image.as_ref()) {
+                        image = Some(serde_json::json!({
+                            "path": path.to_string_lossy(),
+                            "mime_type": img.mime_type,
+                            "source": "tool_result",
+                        }));
+                    } else {
+                        let placeholder = match bytes {
+                            Some(bytes) => format!("[image: {}, {} bytes]", img.mime_type, bytes.len()),
+                            None => format!("[image: {}]", img.mime_type),
+                        };
+                        items.push(AcpToolCallContentItem::Content {
+                            content: AcpToolCallTextBlock {
+                                block_type: AcpToolCallTextBlockType::Text,
+                                text: placeholder,
+                            },
+                        });
+                    }
+                }
+                _ => {}
             },
-            SdkToolCallContent::Diff(diff) => Some(AcpToolCallContentItem::Diff {
+            SdkToolCallContent::Diff(diff) => items.push(AcpToolCallContentItem::Diff {
                 path: diff.path.to_string_lossy().into_owned(),
                 old_text: diff.old_text.clone(),
                 new_text: diff.new_text.clone(),
             }),
-            SdkToolCallContent::Terminal(_) => None,
-            _ => None,
-        })
-        .collect();
+            SdkToolCallContent::Terminal(_) => {}
+            _ => {}
+        }
+    }
 
-    if items.is_empty() { None } else { Some(items) }
+    (if items.is_empty() { None } else { Some(items) }, image)
+}
+
+/// ACP carries image bytes as standard base64.
+fn decode_image_data(data: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.decode(data.trim()).ok()
 }
 
 fn map_tool_call_locations(locations: &[SdkToolCallLocation]) -> Option<Vec<AcpToolCallLocationItem>> {
@@ -494,8 +546,7 @@ fn map_tool_call_locations(locations: &[SdkToolCallLocation]) -> Option<Vec<AcpT
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client_protocol::schema::v1::AvailableCommand;
-
+    use agent_client_protocol::schema::v1::{AvailableCommand, ImageContent, ToolCallUpdateFields};
     #[test]
     fn empty_available_commands_update_emits_nothing() {
         let update = AvailableCommandsUpdate::new(Vec::new());
@@ -515,5 +566,59 @@ mod tests {
             }
             other => panic!("expected AvailableCommands event, got {other:?}"),
         }
+    }
+
+    fn image_tool_update(tool_call_id: &str, mime_type: &str, bytes: &[u8]) -> SessionNotification {
+        use base64::Engine;
+        let image = ImageContent::new(base64::engine::general_purpose::STANDARD.encode(bytes), mime_type);
+        let content = SdkToolCallContent::from(ContentBlock::Image(image));
+        SessionNotification::new(
+            "sess-1",
+            SessionUpdate::ToolCallUpdate(SdkToolCallUpdate::new(
+                tool_call_id.to_string(),
+                ToolCallUpdateFields::new()
+                    .status(SdkToolCallStatus::Completed)
+                    .content(vec![content]),
+            )),
+        )
+    }
+
+    // #4287: a tool-result image is persisted inside the workspace and exposed
+    // as `raw_output.image` so the frontend can render it by path.
+    #[test]
+    fn an_image_tool_result_is_persisted_and_exposed_by_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::tool_images::ToolImageStore::for_workspace(dir.path());
+        let notif = image_tool_update("tool-img", "image/png", b"fake-png-bytes");
+        let mut todo_tool_call_ids = TodoToolCallIds::new();
+
+        let events = session_notification_to_events_with_todo_ids(&notif, &mut todo_tool_call_ids, Some(&store));
+        assert_eq!(events.len(), 1, "{events:?}");
+        let json = serde_json::to_value(&events[0]).unwrap();
+        let image = &json["data"]["update"]["rawOutput"]["image"];
+        let path = image["path"].as_str().expect("image.path");
+        assert_eq!(image["mime_type"], "image/png");
+        assert_eq!(image["source"], "tool_result");
+        assert_eq!(std::fs::read(path).unwrap(), b"fake-png-bytes");
+        assert!(
+            json["data"]["update"].get("content").is_none(),
+            "a persisted image must not also become a text item: {json}"
+        );
+    }
+
+    #[test]
+    fn an_unpersistable_image_degrades_to_a_text_placeholder() {
+        let notif = image_tool_update("tool-img", "image/png", b"fake-png-bytes");
+        let mut todo_tool_call_ids = TodoToolCallIds::new();
+
+        // No store = persistence unavailable.
+        let events = session_notification_to_events_with_todo_ids(&notif, &mut todo_tool_call_ids, None);
+        assert_eq!(events.len(), 1, "{events:?}");
+        let json = serde_json::to_value(&events[0]).unwrap();
+        assert!(json["data"]["update"]["rawOutput"].get("image").is_none());
+        assert_eq!(
+            json["data"]["update"]["content"][0]["content"]["text"],
+            "[image: image/png, 14 bytes]"
+        );
     }
 }

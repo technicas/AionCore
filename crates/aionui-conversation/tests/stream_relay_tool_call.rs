@@ -79,6 +79,7 @@ async fn run_tool_call_with_empty_call_id_is_not_persisted() {
 
     let rx = tx.subscribe();
     tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
+        image: None,
         call_id: "".into(),
         name: "Glob".into(),
         args: json!({"pattern": "*.rs"}),
@@ -128,6 +129,7 @@ async fn run_tool_call_late_running_event_does_not_regress_completed_message() {
 
     let rx = tx.subscribe();
     tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
+        image: None,
         call_id: "glob-1".into(),
         name: "Glob".into(),
         args: json!({"pattern": "*.rs"}),
@@ -139,6 +141,7 @@ async fn run_tool_call_late_running_event_does_not_regress_completed_message() {
     }))
     .unwrap();
     tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
+        image: None,
         call_id: "glob-1".into(),
         name: "Glob".into(),
         args: json!({"pattern": "*.rs"}),
@@ -195,6 +198,7 @@ async fn run_tool_call_canceled_status_persists_as_terminal_finish() {
 
     let rx = tx.subscribe();
     tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
+        image: None,
         call_id: "bash-1".into(),
         name: "Bash".into(),
         args: json!({"command": "sleep 60"}),
@@ -208,6 +212,7 @@ async fn run_tool_call_canceled_status_persists_as_terminal_finish() {
     // The turn was interrupted: the fold layer closes the still-open call as
     // Canceled instead of a Completed/Error ToolResult ever arriving.
     tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
+        image: None,
         call_id: "bash-1".into(),
         name: "Bash".into(),
         args: serde_json::Value::Null,
@@ -289,6 +294,7 @@ impl IAgentTask for ToolCallAgent {
 
     async fn send_message(&self, _data: SendMessageData) -> Result<(), aionui_ai_agent::AgentSendError> {
         let _ = self.event_tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
+            image: None,
             call_id: "".into(),
             name: "Glob".into(),
             args: json!({"pattern": "*.rs"}),

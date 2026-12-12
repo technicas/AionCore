@@ -1245,6 +1245,7 @@ mod tests {
         let mut rx = tx.subscribe();
         tx.send(AgentStreamEvent::Start(StartEventData::default())).unwrap();
         tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
+            image: None,
             call_id: "c1".into(),
             name: "read_file".into(),
             args: serde_json::json!({}),

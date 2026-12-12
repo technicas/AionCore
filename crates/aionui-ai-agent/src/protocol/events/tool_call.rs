@@ -30,6 +30,21 @@ pub struct ToolCallEventData {
     /// would DELETE the stored attribution).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_call_id: Option<String>,
+    /// An image returned by the tool (screenshot, chart, generated file),
+    /// persisted under the workspace and rendered by path. Skipped when `None`
+    /// for the same merge-patch reason as the other optional fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<ToolResultImage>,
+}
+
+/// A persisted tool-result image. The frontend reads `path` and loads the bytes
+/// through the workspace-sandboxed image endpoint.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolResultImage {
+    pub path: String,
+    pub mime_type: String,
+    /// Origin marker, matching the ACP lane's `raw_output.image.source`.
+    pub source: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

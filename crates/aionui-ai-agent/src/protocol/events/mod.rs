@@ -313,6 +313,7 @@ mod tests {
     #[test]
     fn tool_call_event_roundtrip() {
         let event = AgentStreamEvent::ToolCall(ToolCallEventData {
+            image: None,
             call_id: "call-1".into(),
             name: "read_file".into(),
             args: json!({ "path": "/tmp/a.txt" }),
@@ -331,6 +332,7 @@ mod tests {
     #[test]
     fn tool_call_event_includes_enriched_fields() {
         let event = AgentStreamEvent::ToolCall(ToolCallEventData {
+            image: None,
             call_id: "call-1".into(),
             name: "Glob".into(),
             args: json!({}),
@@ -351,6 +353,7 @@ mod tests {
     #[test]
     fn tool_call_event_omits_none_fields() {
         let event = AgentStreamEvent::ToolCall(ToolCallEventData {
+            image: None,
             call_id: "call-1".into(),
             name: "Glob".into(),
             args: json!({}),
@@ -497,7 +500,7 @@ mod tests {
             ),
         );
         let mut todo_tool_call_ids = super::TodoToolCallIds::new();
-        let events = session_notification_to_events_with_todo_ids(&notif, &mut todo_tool_call_ids);
+        let events = session_notification_to_events_with_todo_ids(&notif, &mut todo_tool_call_ids, None);
 
         assert_eq!(events.len(), 1, "{events:?}");
         let json = serde_json::to_value(&events[0]).unwrap();
@@ -514,7 +517,7 @@ mod tests {
                 ToolCallUpdateFields::new().status(SdkToolCallStatus::Completed),
             )),
         );
-        let events = session_notification_to_events_with_todo_ids(&update, &mut todo_tool_call_ids);
+        let events = session_notification_to_events_with_todo_ids(&update, &mut todo_tool_call_ids, None);
         assert!(events.is_empty(), "the paired update must be suppressed: {events:?}");
     }
 
@@ -525,7 +528,7 @@ mod tests {
             SessionUpdate::ToolCall(SdkToolCall::new("todo-2", "SetTodoList").raw_input(json!({ "other": true }))),
         );
         let mut todo_tool_call_ids = super::TodoToolCallIds::new();
-        let events = session_notification_to_events_with_todo_ids(&notif, &mut todo_tool_call_ids);
+        let events = session_notification_to_events_with_todo_ids(&notif, &mut todo_tool_call_ids, None);
 
         assert_eq!(events.len(), 1, "{events:?}");
         let json = serde_json::to_value(&events[0]).unwrap();
@@ -545,7 +548,7 @@ mod tests {
             ),
         );
         let mut todo_tool_call_ids = super::TodoToolCallIds::new();
-        let events = session_notification_to_events_with_todo_ids(&notif, &mut todo_tool_call_ids);
+        let events = session_notification_to_events_with_todo_ids(&notif, &mut todo_tool_call_ids, None);
 
         assert_eq!(events.len(), 1, "{events:?}");
         let json = serde_json::to_value(&events[0]).unwrap();

@@ -133,6 +133,7 @@ async fn weixin_flushes_pending_text_before_tool_call() {
         .unwrap();
     event_tx
         .send(AgentStreamEvent::ToolCall(ToolCallEventData {
+            image: None,
             call_id: "call-1".into(),
             name: "read_file".into(),
             args: serde_json::Value::Null,
@@ -187,6 +188,7 @@ async fn telegram_does_not_flush_text_before_tool_call() {
         .unwrap();
     event_tx
         .send(AgentStreamEvent::ToolCall(ToolCallEventData {
+            image: None,
             call_id: "call-1".into(),
             name: "read_file".into(),
             args: serde_json::Value::Null,
@@ -226,6 +228,7 @@ async fn weixin_skips_flush_when_buffer_is_empty() {
 
     event_tx
         .send(AgentStreamEvent::ToolCall(ToolCallEventData {
+            image: None,
             call_id: "call-1".into(),
             name: "read_file".into(),
             args: serde_json::Value::Null,

@@ -604,6 +604,7 @@ mod tests {
     #[test]
     fn tool_call_event_produces_tool_call() {
         let event = AgentStreamEvent::ToolCall(ToolCallEventData {
+            image: None,
             call_id: "c1".into(),
             name: "read_file".into(),
             args: serde_json::Value::Null,

@@ -35,6 +35,7 @@ pub mod shared_kernel;
 pub mod skill_delivery_plan;
 pub mod task_manager;
 pub mod terminal;
+pub(crate) mod tool_images;
 pub mod types;
 mod workflow_progress;
 
