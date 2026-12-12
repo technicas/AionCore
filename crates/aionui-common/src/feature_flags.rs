@@ -72,12 +72,21 @@ pub fn assistant_rules_first_message_enabled(cli_program: Option<&std::path::Pat
 /// Whether the API member-removal path reconciles in-flight team work before
 /// killing the process (upstream #4279).
 ///
-/// Off by default so the previous removal behaviour stays available for
-/// rollback; enable with `AIONUI_TEAM_REMOVE_SLOT_RECONCILE=1` (truthy values).
+/// Enabled by default (BUG-060): without the reconcile, removing a member
+/// mid-batch leaves its run reporting `Running` forever. The switch stays
+/// operable for rollback — set `AIONUI_TEAM_REMOVE_SLOT_RECONCILE=0` (also
+/// `false`/`no`/`off`) to restore the previous removal behaviour; unset,
+/// empty, and unrecognized values keep the enabled default.
 pub fn team_remove_slot_reconcile_enabled() -> bool {
-    match std::env::var("AIONUI_TEAM_REMOVE_SLOT_RECONCILE") {
-        Ok(value) => matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"),
-        Err(_) => false,
+    team_remove_slot_reconcile_from(std::env::var("AIONUI_TEAM_REMOVE_SLOT_RECONCILE").ok().as_deref())
+}
+
+/// Pure decision behind [`team_remove_slot_reconcile_enabled`] (the unit-test
+/// seam: mutating process env in tests races with parallel tests).
+pub fn team_remove_slot_reconcile_from(value: Option<&str>) -> bool {
+    match value {
+        None => true,
+        Some(raw) => !matches!(raw.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
     }
 }
 
@@ -158,6 +167,30 @@ mod tests {
         assert_eq!(parse_assistant_rules_first_message_env("off"), Some(false));
         assert_eq!(parse_assistant_rules_first_message_env(""), None);
         assert_eq!(parse_assistant_rules_first_message_env("maybe"), None);
+    }
+
+    #[test]
+    fn removed_slot_reconcile_is_on_when_unset() {
+        assert!(
+            team_remove_slot_reconcile_from(None),
+            "BUG-060: the reconcile must run by default"
+        );
+    }
+
+    #[test]
+    fn removed_slot_reconcile_only_an_explicit_falsy_value_disables_it() {
+        for value in ["0", "false", "FALSE", " no ", "off"] {
+            assert!(
+                !team_remove_slot_reconcile_from(Some(value)),
+                "{value:?} must disable the reconcile"
+            );
+        }
+        for value in ["1", "true", "yes", "on", "", "maybe"] {
+            assert!(
+                team_remove_slot_reconcile_from(Some(value)),
+                "{value:?} must keep the reconcile enabled"
+            );
+        }
     }
 
     #[test]

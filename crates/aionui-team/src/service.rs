@@ -4430,12 +4430,12 @@ mod tests {
 
     /// Upstream #4279: removing a member mid-batch must terminalize its work
     /// (Cancelled(slot_removed)) so the run summary can stop reporting Running.
-    /// Gated: default off keeps the historical behaviour.
+    /// Enabled by default (BUG-060); `=0` restores the historical behaviour.
     #[tokio::test]
     async fn remove_agent_terminalizes_running_work_when_reconcile_switch_is_on() {
-        // Unset first so the control phase sees the historical default.
+        // Explicitly off so the control phase sees the historical behaviour.
         unsafe {
-            std::env::remove_var("AIONUI_TEAM_REMOVE_SLOT_RECONCILE");
+            std::env::set_var("AIONUI_TEAM_REMOVE_SLOT_RECONCILE", "0");
         }
         let (svc, _repo, _task_manager, _conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
 
