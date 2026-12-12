@@ -2669,6 +2669,9 @@ impl ConversationService {
     /// Drop only the persisted backend resume anchor. Runtime mode/model and
     /// the visible conversation history are preserved, so the next rebuilt
     /// ACP runtime opens `SessionSpec::Fresh` with the same conversation id.
+    /// The persisted `context_usage` snapshot is dropped with the anchor
+    /// (BUG-085): it belongs to the backend session that is being discarded, so
+    /// seeding it into the Fresh session would show the old utilisation.
     pub async fn clear_acp_context_anchor(
         &self,
         user_id: &str,

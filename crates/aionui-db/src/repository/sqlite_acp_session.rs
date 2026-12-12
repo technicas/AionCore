@@ -282,8 +282,22 @@ impl IAcpSessionRepository for SqliteAcpSessionRepository {
 
     async fn clear_session_id_for_user(&self, user_id: &str, conversation_id: &str) -> Result<bool, DbError> {
         let now = now_ms();
+        // BUG-085 / P5-246: the resume anchor and the persisted `context_usage`
+        // describe the SAME backend session. Once the anchor is dropped that
+        // session can never be resumed, so its usage snapshot must die with it —
+        // otherwise `seed_usage_from_persisted` revives the old occupancy on the
+        // freshly opened session (observed: 78% shown right after a team context
+        // reset). Same statement = atomic; mode/model selections stay untouched.
+        // `json_remove` is a no-op when the key is absent; the `json_valid` guard
+        // keeps a malformed blob from being nulled out by the JSON function.
         let result = sqlx::query(
-            "UPDATE acp_session SET session_id = NULL, last_active_at = ? \
+            "UPDATE acp_session SET session_id = NULL, \
+                session_config = CASE \
+                    WHEN session_config IS NOT NULL AND json_valid(session_config) \
+                    THEN json_remove(session_config, '$.runtime.context_usage') \
+                    ELSE session_config \
+                END, \
+                last_active_at = ? \
              WHERE conversation_id = ? \
                AND EXISTS (SELECT 1 FROM conversations c WHERE c.id = acp_session.conversation_id AND c.user_id = ?)",
         )
@@ -516,6 +530,44 @@ mod tests {
             fetched.session_status, "idle",
             "the row (and its config) survives the clear"
         );
+    }
+
+    #[tokio::test]
+    async fn clear_session_id_drops_context_usage_but_keeps_runtime_selections() {
+        let (repo, _db) = setup().await;
+        insert_conversation(&repo, "user-1", "conv-1").await;
+        repo.create(&create_params("conv-1")).await.unwrap();
+        repo.update_session_id_unscoped("conv-1", "sess-abc").await.unwrap();
+        repo.save_runtime_state_for_user(
+            "user-1",
+            "conv-1",
+            &SaveRuntimeStateParams {
+                current_mode_id: Some(Some("full_auto")),
+                current_model_id: Some(Some("model-x")),
+                context_usage_json: Some(Some(r#"{"used":777783,"size":1000000}"#)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(repo.clear_session_id_for_user("user-1", "conv-1").await.unwrap());
+
+        let state = repo
+            .load_runtime_state_for_user("user-1", "conv-1")
+            .await
+            .unwrap()
+            .expect("the runtime state survives the anchor clear");
+        assert!(
+            state.context_usage_json.is_none(),
+            "the dead session's usage snapshot must be dropped with the anchor (BUG-085)"
+        );
+        assert_eq!(
+            state.current_mode_id.as_deref(),
+            Some("full_auto"),
+            "mode/model selections stay — only the usage snapshot is session-scoped"
+        );
+        assert_eq!(state.current_model_id.as_deref(), Some("model-x"));
     }
 
     #[tokio::test]

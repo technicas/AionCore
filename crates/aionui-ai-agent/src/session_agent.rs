@@ -7381,6 +7381,77 @@ mod persist_tests {
         assert_eq!(served["size"], 258_400);
     }
 
+    // BUG-085 / P5-246: a team context reset clears the resume anchor because the
+    // backend session is gone for good. The persisted `context_usage` describes
+    // that dead session, so it must die with the anchor — otherwise
+    // `seed_usage_from_persisted` revives the old occupancy (observed: 78% shown
+    // immediately after `team_clear_agent_context`).
+    #[tokio::test]
+    async fn context_reset_drops_the_persisted_usage_snapshot() {
+        let (repo, _db) = seeded_repo().await;
+        persist_side_effects(
+            repo.as_ref(),
+            "user-1",
+            "conv-1",
+            &usage(777_783, Some(0.5), Some(1_000_000)),
+        )
+        .await;
+        assert_eq!(stored_usage(repo.as_ref()).await["used"].as_u64(), Some(777_783));
+
+        // Exactly what the conversation layer calls on a team context reset.
+        repo.clear_session_id_for_user("user-1", "conv-1").await.unwrap();
+
+        let state = repo
+            .load_runtime_state_for_user("user-1", "conv-1")
+            .await
+            .unwrap()
+            .expect("the row survives the anchor clear");
+        assert!(
+            state.context_usage_json.is_none(),
+            "the cleared session's usage snapshot must not survive the reset"
+        );
+
+        // A task rebuilt right after the reset (the team path) must start blank.
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-1".into(),
+            "user-1".into(),
+            "/tmp".into(),
+            Arc::new(super::pump_tests::StaticCapsBackend),
+            Some(repo.clone()),
+        );
+        task.seed_usage_from_persisted().await;
+        assert_eq!(
+            task.runtime.last_usage_percent(),
+            None,
+            "the fresh session must not revive the old 78% occupancy"
+        );
+    }
+
+    // REQ-021 regression: a cold task (process restart / idle reclaim) that still
+    // owns its resume anchor MUST keep seeding the persisted usage — P5-246 must
+    // not turn the seed off wholesale.
+    #[tokio::test]
+    async fn cold_task_still_seeds_persisted_usage_without_a_context_reset() {
+        let (repo, _db) = seeded_repo().await;
+        persist_side_effects(repo.as_ref(), "user-1", "conv-1", &usage(70_000, None, Some(100_000))).await;
+
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-1".into(),
+            "user-1".into(),
+            "/tmp".into(),
+            Arc::new(super::pump_tests::StaticCapsBackend),
+            Some(repo.clone()),
+        );
+        task.seed_usage_from_persisted().await;
+        assert_eq!(
+            task.runtime.last_usage_percent(),
+            Some(70),
+            "a cold task with a live anchor still seeds the persisted usage (REQ-021)"
+        );
+    }
+
     #[tokio::test]
     async fn backend_bound_persists_resume_anchor() {
         let (repo, _db) = seeded_repo().await;

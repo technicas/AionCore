@@ -86,9 +86,13 @@ pub trait IAcpSessionRepository: Send + Sync {
     ) -> Result<bool, DbError>;
 
     /// Null the stored `session_id`, dropping the resume anchor while keeping the
-    /// row (config/runtime state) intact. Called on an unrecoverable resume error
-    /// ("No conversation found" / `error_during_execution`) so the NEXT turn opens
-    /// Fresh instead of re-resuming a dead backend session forever. Distinct from
+    /// row (config/runtime selections) intact. The persisted `context_usage`
+    /// snapshot is dropped too (BUG-085): it describes the backend session that
+    /// just became unreachable, and a seed of that stale occupancy would show the
+    /// old utilisation on the next Fresh session. Called on an unrecoverable
+    /// resume error ("No conversation found" / `error_during_execution`) so the
+    /// NEXT turn opens Fresh instead of re-resuming a dead backend session
+    /// forever, and by the team context reset. Distinct from
     /// [`delete_for_user`](Self::delete_for_user), which drops the whole row.
     /// Returns `true` when the row existed under `user_id`'s conversation. This
     /// is the direct-CLI equivalent of the clean-slate `Orchestrator` emitting
