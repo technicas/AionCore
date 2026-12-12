@@ -85,6 +85,15 @@ pub enum TeamError {
     #[error("Workspace path is unavailable: {0}")]
     WorkspacePathUnavailable(String),
 
+    /// #4269: the requested role change is a no-op because the target already
+    /// holds that role.
+    #[error("Team member is already the leader: {slot_id}")]
+    AlreadyLeader { slot_id: String },
+
+    /// #4269: the target is mid-removal, so its role must not change.
+    #[error("Team member is being removed: {slot_id}")]
+    MemberRemoving { slot_id: String },
+
     #[error("Workspace path is unavailable during execution: {0}")]
     WorkspacePathRuntimeUnavailable(String),
 

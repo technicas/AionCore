@@ -4,11 +4,24 @@ use tracing::{debug, info};
 
 use super::{TeammateManager, is_settled};
 use crate::error::TeamError;
-use crate::types::{MailboxMessageType, TeammateRole, TeammateStatus};
+use crate::types::{MailboxMessageType, TeamAgent, TeammateRole, TeammateStatus};
 
 impl TeammateManager {
     pub async fn set_status(&self, slot_id: &str, status: TeammateStatus) -> Result<(), TeamError> {
         self.set_status_with_reason(slot_id, status, "unspecified").await
+    }
+
+    /// #4269: change one slot's role in the live scheduler and re-arm its role
+    /// prompt so the next wake states the new duties. The caller persists the
+    /// same change; this keeps the in-memory roster consistent with the DB.
+    pub async fn set_role(&self, slot_id: &str, role: TeammateRole) -> Result<TeamAgent, TeamError> {
+        let mut slots = self.slots.lock().await;
+        let slot = slots
+            .get_mut(slot_id)
+            .ok_or_else(|| TeamError::AgentNotFound(slot_id.to_owned()))?;
+        slot.agent.role = role;
+        slot.needs_role_prompt = true;
+        Ok(slot.agent.clone())
     }
 
     /// P5-251 (BUG-086): `reason` names the transition for the production log

@@ -1247,6 +1247,103 @@ impl TeamSessionService {
         Ok(())
     }
 
+    /// #4269: promote `slot_id` to leader; the current leader becomes a
+    /// teammate.
+    ///
+    /// Serialized with the other membership mutations. Rejected while a team
+    /// run or the target's own attach is live, so the roster cannot change
+    /// under an in-flight run. The DB write persists the full roster and
+    /// `lead_agent_id` together, and the live session updates its slots and
+    /// leaves both leaders a mailbox note.
+    pub async fn change_leader(&self, user_id: &str, team_id: &str, slot_id: &str) -> Result<TeamResponse, TeamError> {
+        let lock = self
+            .add_agent_locks
+            .entry(team_id.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        let _guard = lock.lock().await;
+
+        let mut team = self.load_owned_team(user_id, team_id).await?;
+        let target = team
+            .agents
+            .iter()
+            .find(|agent| agent.slot_id == slot_id)
+            .cloned()
+            .ok_or_else(|| TeamError::AgentNotFound(slot_id.into()))?;
+        if target.role == crate::types::TeammateRole::Lead {
+            return Err(TeamError::AlreadyLeader {
+                slot_id: slot_id.to_owned(),
+            });
+        }
+
+        let session = self.sessions.get(team_id).map(|entry| Arc::clone(&entry.session));
+        if let Some(session) = &session {
+            let snapshot = session.member_runtimes().snapshot(slot_id);
+            if matches!(snapshot, MemberRuntimeSnapshot::Removing { .. }) {
+                return Err(TeamError::MemberRemoving {
+                    slot_id: slot_id.to_owned(),
+                });
+            }
+            if session.team_run_manager().current_active_run_id().is_some()
+                || matches!(snapshot, MemberRuntimeSnapshot::Attaching { .. })
+            {
+                return Err(TeamError::MemberBusy {
+                    team_id: team_id.to_owned(),
+                    slot_id: slot_id.to_owned(),
+                    conversation_id: target.conversation_id.clone(),
+                });
+            }
+        }
+
+        let old_lead_slot = team
+            .agents
+            .iter()
+            .find(|agent| agent.role == crate::types::TeammateRole::Lead)
+            .map(|agent| agent.slot_id.clone());
+        for agent in &mut team.agents {
+            if agent.slot_id == slot_id {
+                agent.role = crate::types::TeammateRole::Lead;
+            } else if agent.role == crate::types::TeammateRole::Lead {
+                agent.role = crate::types::TeammateRole::Teammate;
+            }
+        }
+        team.lead_agent_id = Some(slot_id.to_owned());
+
+        let agents_json = serde_json::to_string(&team.agents)?;
+        self.repo
+            .update_team(
+                user_id,
+                team_id,
+                &UpdateTeamParams {
+                    agents: Some(agents_json),
+                    lead_agent_id: Some(slot_id.to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+        if let Some(session) = &session {
+            session.set_leader(slot_id).await?;
+        }
+
+        // Reuse the agent-upsert event so the frontend replaces both changed
+        // rows (the payload carries the full agent, role included).
+        let emitter = TeamEventEmitter::new(team_id.to_owned(), user_id.to_owned(), self.broadcaster.clone());
+        for agent in &team.agents {
+            if agent.slot_id == slot_id || old_lead_slot.as_deref() == Some(agent.slot_id.as_str()) {
+                emitter.broadcast_agent_spawned(agent);
+            }
+        }
+
+        info!(
+            team_id,
+            slot_id,
+            previous_leader = old_lead_slot.as_deref().unwrap_or(""),
+            "team leader changed"
+        );
+        self.build_team_response(user_id, &team).await
+    }
+
     pub async fn rename_agent(&self, user_id: &str, team_id: &str, slot_id: &str, name: &str) -> Result<(), TeamError> {
         let lock = self
             .add_agent_locks
@@ -4426,6 +4523,128 @@ mod tests {
             coordinator.active_batch_id(slot_id).is_some(),
             "seed must leave a running batch"
         );
+    }
+
+    // #4269: the leader is a role marker; the runtime derives permissions from
+    // `find_lead_slot_id`, so swapping the role is enough to move authority.
+    #[tokio::test]
+    async fn change_leader_promotes_the_target_and_demotes_the_old_lead() {
+        let (svc, _repo, _task_manager, _conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+        let created = svc
+            .create_team("user-test", two_agent_team_request("Leader Swap"))
+            .await
+            .unwrap();
+        svc.ensure_session("user-test", &created.id).await.unwrap();
+        let lead = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "lead")
+            .unwrap()
+            .slot_id
+            .clone();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .unwrap()
+            .slot_id
+            .clone();
+        let session = Arc::clone(&svc.sessions.get(&created.id).unwrap().session);
+
+        let updated = svc.change_leader("user-test", &created.id, &worker).await.unwrap();
+
+        let role_of = |slot: &str| {
+            updated
+                .assistants
+                .iter()
+                .find(|agent| agent.slot_id == slot)
+                .unwrap()
+                .role
+                .clone()
+        };
+        assert_eq!(role_of(&worker), "lead");
+        assert_eq!(role_of(&lead), "teammate");
+        assert_eq!(updated.leader_assistant_id.as_deref(), Some(worker.as_str()));
+        assert_eq!(
+            session.scheduler().find_lead_slot_id().await.as_deref(),
+            Some(worker.as_str()),
+            "the live scheduler must report the new leader"
+        );
+
+        // Persisted roster and lead id must agree with the response.
+        let persisted = svc.load_owned_team("user-test", &created.id).await.unwrap();
+        assert_eq!(persisted.lead_agent_id.as_deref(), Some(worker.as_str()));
+        assert_eq!(
+            persisted
+                .agents
+                .iter()
+                .find(|agent| agent.slot_id == worker)
+                .unwrap()
+                .role,
+            crate::types::TeammateRole::Lead
+        );
+        assert_eq!(
+            persisted
+                .agents
+                .iter()
+                .find(|agent| agent.slot_id == lead)
+                .unwrap()
+                .role,
+            crate::types::TeammateRole::Teammate
+        );
+    }
+
+    #[tokio::test]
+    async fn change_leader_rejects_a_team_with_an_active_run() {
+        let (svc, _repo, _task_manager, _conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+        let created = svc
+            .create_team("user-test", two_agent_team_request("Leader Swap Busy"))
+            .await
+            .unwrap();
+        svc.ensure_session("user-test", &created.id).await.unwrap();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .unwrap()
+            .slot_id
+            .clone();
+        let session = Arc::clone(&svc.sessions.get(&created.id).unwrap().session);
+        seed_running_batch(&session, &worker);
+
+        let err = svc
+            .change_leader("user-test", &created.id, &worker)
+            .await
+            .expect_err("a live run must reject the swap");
+        assert!(matches!(err, TeamError::MemberBusy { .. }), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn change_leader_rejects_the_current_leader_and_unknown_slots() {
+        let (svc, _repo, _task_manager, _conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+        let created = svc
+            .create_team("user-test", two_agent_team_request("Leader Swap Invalid"))
+            .await
+            .unwrap();
+        let lead = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "lead")
+            .unwrap()
+            .slot_id
+            .clone();
+
+        let err = svc
+            .change_leader("user-test", &created.id, &lead)
+            .await
+            .expect_err("the current leader cannot be promoted again");
+        assert!(matches!(err, TeamError::AlreadyLeader { .. }), "{err:?}");
+
+        let err = svc
+            .change_leader("user-test", &created.id, "missing-slot")
+            .await
+            .expect_err("an unknown slot must be a 404");
+        assert!(matches!(err, TeamError::AgentNotFound(_)), "{err:?}");
     }
 
     /// Upstream #4279: removing a member mid-batch must terminalize its work

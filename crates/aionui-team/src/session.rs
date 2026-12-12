@@ -349,6 +349,63 @@ impl TeamSession {
         &self.scheduler
     }
 
+    /// #4269: switch the live team's leader.
+    ///
+    /// The caller has already persisted the new roster; this updates the
+    /// in-memory slots and leaves both leaders a mailbox note (the new one with
+    /// the current roster) so the next wake states the new duties. Both slots
+    /// re-arm `needs_role_prompt`; waking is left to the mailbox/event-loop
+    /// path, so a Dormant new leader gets the prompt on its next attach.
+    pub(crate) async fn set_leader(&self, slot_id: &str) -> Result<TeamAgent, TeamError> {
+        let previous = self.scheduler.find_lead_slot_id().await.filter(|id| id != slot_id);
+        let promoted = self.scheduler.set_role(slot_id, TeammateRole::Lead).await?;
+        if let Some(old_id) = previous.as_deref() {
+            self.scheduler.set_role(old_id, TeammateRole::Teammate).await?;
+        }
+
+        // `system` is the host sender: this instruction comes from the product,
+        // not from another member, and must not look like a peer message.
+        let roster = self
+            .scheduler
+            .list_agents()
+            .await
+            .iter()
+            .map(|agent| format!("- {} ({}) — {}", agent.name, agent.slot_id, agent.role))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let content = format!(
+            "You are now the leader of team \"{}\". Lead the team, assign work, and keep this roster in mind:\n{roster}",
+            self.team.name
+        );
+        self.mailbox
+            .write(
+                &self.team.id,
+                &promoted.slot_id,
+                "system",
+                MailboxMessageType::Message,
+                &content,
+                Some("You are now the team leader"),
+            )
+            .await?;
+        if let Some(old_id) = previous.as_deref() {
+            let content = format!(
+                "You are no longer the leader of team \"{}\"; {} now leads. Continue as a teammate.",
+                self.team.name, promoted.name
+            );
+            self.mailbox
+                .write(
+                    &self.team.id,
+                    old_id,
+                    "system",
+                    MailboxMessageType::Message,
+                    &content,
+                    Some("Leadership changed"),
+                )
+                .await?;
+        }
+        Ok(promoted)
+    }
+
     pub fn event_loops(&self) -> &Arc<EventLoopRegistry> {
         &self.event_loops
     }

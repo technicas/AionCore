@@ -133,6 +133,16 @@ pub struct AddAgentRequest {
     pub assistant_id: Option<String>,
 }
 
+/// Request body for `PATCH /api/teams/:id/agents/:slot_id/role`.
+///
+/// Only `{"role": "leader"}` is accepted: the target is promoted and the
+/// current leader is demoted in the same operation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SetAgentRoleRequest {
+    pub role: String,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AddAgentRequestCompat {

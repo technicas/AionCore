@@ -6,16 +6,16 @@ use axum::Router;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, Json, Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::{get, post, put};
+use axum::routing::{get, patch, post, put};
 
 use aionui_ai_agent::ActiveLeaseRegistry;
 use aionui_api_types::{
     AddAgentRequest, ApiResponse, CancelTeamChildTurnRequest, CancelTeamRunRequest, CreateTeamRequest,
     GetConfigOptionsResponse, InterruptTeamAgentRequest, PauseTeamSlotRequest, RenameAgentRequest, RenameTeamRequest,
-    SendAgentMessageRequest, SendTeamMessageRequest, SetConfigOptionRequest, SetConfigOptionResponse, SetModeRequest,
-    SetModelRequest, TeamActivityPageResponse, TeamAgentResponse, TeamContextResetAvailability,
-    TeamContextResetResponse, TeamInterruptAgentResponse, TeamListResponse, TeamMailboxMessageResponse, TeamResponse,
-    TeamRunAckResponse, TeamRunStateResponse, TeamTaskResponse,
+    SendAgentMessageRequest, SendTeamMessageRequest, SetAgentRoleRequest, SetConfigOptionRequest,
+    SetConfigOptionResponse, SetModeRequest, SetModelRequest, TeamActivityPageResponse, TeamAgentResponse,
+    TeamContextResetAvailability, TeamContextResetResponse, TeamInterruptAgentResponse, TeamListResponse,
+    TeamMailboxMessageResponse, TeamResponse, TeamRunAckResponse, TeamRunStateResponse, TeamTaskResponse,
 };
 use aionui_auth::CurrentUser;
 use aionui_common::ApiError;
@@ -170,6 +170,18 @@ impl From<TeamError> for ApiError {
             }
             TeamError::WorkspacePathUnavailable(path) => ApiError::WorkspacePathUnavailable(path),
             TeamError::WorkspacePathRuntimeUnavailable(path) => ApiError::WorkspacePathRuntimeUnavailable(path),
+            TeamError::AlreadyLeader { slot_id } => ApiError::coded(
+                StatusCode::BAD_REQUEST,
+                "TEAM_ALREADY_LEADER",
+                "Agent is already the team leader",
+                Some(serde_json::json!({ "slot_id": slot_id })),
+            ),
+            TeamError::MemberRemoving { slot_id } => ApiError::coded(
+                StatusCode::CONFLICT,
+                "TEAM_MEMBER_REMOVING",
+                "Team member is being removed",
+                Some(serde_json::json!({ "slot_id": slot_id })),
+            ),
             TeamError::Database(db_err) => db_error_to_api_error(db_err),
             TeamError::Json(e) => ApiError::Internal(format!("JSON error: {e}")),
         }
@@ -187,6 +199,7 @@ pub fn team_routes(state: TeamRouterState) -> Router {
         .route("/api/teams/{id}/name", axum::routing::patch(rename_team))
         .route("/api/teams/{id}/agents", post(add_agent))
         .route("/api/teams/{id}/agents/{slot_id}", axum::routing::delete(remove_agent))
+        .route("/api/teams/{id}/agents/{slot_id}/role", patch(set_agent_role))
         .route(
             "/api/teams/{id}/agents/{slot_id}/name",
             axum::routing::patch(rename_agent),
@@ -433,6 +446,25 @@ async fn remove_agent(
         .remove_agent(&user.id, &params.id, &params.slot_id)
         .await?;
     Ok(Json(ApiResponse::success()))
+}
+
+async fn set_agent_role(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(params): Path<AgentPathParams>,
+    body: Result<Json<SetAgentRoleRequest>, JsonRejection>,
+) -> Result<Json<ApiResponse<TeamResponse>>, ApiError> {
+    let Json(req) = body.map_err(ApiError::from)?;
+    if req.role != "leader" {
+        return Err(ApiError::BadRequest(
+            "role must be \"leader\": the previous leader is demoted automatically".into(),
+        ));
+    }
+    let team = state
+        .service
+        .change_leader(&user.id, &params.id, &params.slot_id)
+        .await?;
+    Ok(Json(ApiResponse::ok(team)))
 }
 
 async fn rename_agent(
