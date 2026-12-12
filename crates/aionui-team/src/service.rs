@@ -880,14 +880,63 @@ impl TeamSessionService {
     pub async fn remove_team(&self, user_id: &str, team_id: &str) -> Result<(), TeamError> {
         let team = self.load_owned_team(user_id, team_id).await?;
 
+        // P5-255 (#4250): serialize the whole teardown with ensure_session /
+        // member reconciliation. Without this, an ensure already in flight can
+        // attach (warm up) members AFTER the stop below, leaving live processes
+        // behind a deleted team row — invisible in the UI and never reaped.
+        let lock = self
+            .add_agent_locks
+            .entry(team_id.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        let _membership_guard = lock.lock().await;
+
         self.stop_team_runtime_and_agents(team_id, &team, AgentKillReason::TeamDeleted)
             .await;
 
         for agent in &team.agents {
-            let _ = self
+            match self
                 .conversation_port
                 .delete_team_conversation(user_id, &agent.conversation_id)
-                .await;
+                .await
+            {
+                Ok(()) => {}
+                Err(error) => {
+                    // The delete hook is the second (and normally only
+                    // remaining) kill on this path. If the row delete failed,
+                    // make sure the process is still torn down rather than
+                    // leaked behind a row we could not remove.
+                    warn!(
+                        team_id,
+                        slot_id = %agent.slot_id,
+                        conversation_id = %agent.conversation_id,
+                        error = %error,
+                        "team removal: member conversation delete failed; forcing a process kill"
+                    );
+                    self.task_manager
+                        .kill_and_wait(&agent.conversation_id, Some(AgentKillReason::TeamDeleted))
+                        .await;
+                }
+            }
+        }
+
+        // P5-255 (#4250): an attach that was already in flight when the
+        // membership lock was taken can still finish its warmup after the stop
+        // above. Sweep once more: any member runtime that (re)appeared during
+        // the conversation deletes is killed now instead of leaking behind the
+        // deleted team row.
+        for agent in &team.agents {
+            if self.task_manager.get_task(&agent.conversation_id).is_some() {
+                warn!(
+                    team_id,
+                    slot_id = %agent.slot_id,
+                    conversation_id = %agent.conversation_id,
+                    "team removal: member runtime re-appeared during teardown; killing it"
+                );
+                self.task_manager
+                    .kill_and_wait(&agent.conversation_id, Some(AgentKillReason::TeamDeleted))
+                    .await;
+            }
         }
 
         self.repo.delete_mailbox_by_team(user_id, team_id).await?;
@@ -921,11 +970,17 @@ impl TeamSessionService {
             .map(|agent| self.task_manager.kill_and_wait(&agent.conversation_id, Some(reason)))
             .collect();
 
-        let _ = tokio::time::timeout(
+        let killed = tokio::time::timeout(
             std::time::Duration::from_secs(3),
             futures_util::future::join_all(kill_futures),
         )
         .await;
+        if killed.is_err() {
+            warn!(
+                team_id,
+                "team teardown: member kills exceeded 3s; conversation deletes still force-kill each member"
+            );
+        }
     }
 
     /// Archive-time teardown: stop the team runtime and kill every member agent
@@ -3491,6 +3546,10 @@ mod tests {
     struct MutableTaskManager {
         tasks: Mutex<HashMap<String, AgentInstance>>,
         kills: Mutex<Vec<String>>,
+        /// P5-255 test seam: record kills but leave the task registered, so a
+        /// test can simulate a process that survives the first teardown kill
+        /// and prove the removal sweep kills it again.
+        kill_keeps_task: std::sync::atomic::AtomicBool,
     }
 
     impl MutableTaskManager {
@@ -3498,7 +3557,12 @@ mod tests {
             Self {
                 tasks: Mutex::new(HashMap::new()),
                 kills: Mutex::new(Vec::new()),
+                kill_keeps_task: std::sync::atomic::AtomicBool::new(false),
             }
+        }
+
+        fn set_kill_keeps_task(&self, keeps: bool) {
+            self.kill_keeps_task.store(keeps, std::sync::atomic::Ordering::SeqCst);
         }
 
         fn insert_mode_agent(&self, conversation_id: &str) {
@@ -3627,7 +3691,9 @@ mod tests {
 
         fn kill(&self, conversation_id: &str, _reason: Option<AgentKillReason>) -> Result<(), AgentError> {
             self.kills.lock().unwrap().push(conversation_id.to_owned());
-            self.remove(conversation_id);
+            if !self.kill_keeps_task.load(std::sync::atomic::Ordering::SeqCst) {
+                self.remove(conversation_id);
+            }
             Ok(())
         }
 
@@ -3780,6 +3846,136 @@ mod tests {
             .map(|event| event.data.get("status").and_then(serde_json::Value::as_str).unwrap())
             .collect();
         assert_eq!(worker_statuses, vec!["dormant"]);
+    }
+
+    // P5-255 (#4250): a remove_team racing an in-flight ensure must not leave
+    // members behind. The teardown takes the same per-team membership lock that
+    // ensure_session/member reconciliation hold, so an attach can only complete
+    // BEFORE the stop (and is then killed) — never after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn remove_team_serializes_with_a_concurrent_ensure() {
+        let task_manager = Arc::new(MutableTaskManager::new());
+        let (svc, _repo, _task_manager, _conv_repo, _broadcaster) =
+            setup_with_factory_metadata_team_repo_conversation_repo_broadcaster_and_task_manager(task_manager.clone());
+        let created = svc
+            .create_team("user-test", two_agent_team_request("Remove vs Ensure"))
+            .await
+            .unwrap();
+        let lock = svc
+            .add_agent_locks
+            .entry(created.id.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        let guard = lock.lock().await;
+
+        // An ensure/reconcile holds this lock while it attaches members. The
+        // teardown must wait instead of deleting rows under it.
+        let timed_out = tokio::time::timeout(
+            std::time::Duration::from_millis(150),
+            svc.remove_team("user-test", &created.id),
+        )
+        .await
+        .is_err();
+        assert!(
+            timed_out,
+            "remove_team must wait for the per-team membership lock held by an in-flight ensure"
+        );
+
+        drop(guard);
+        svc.remove_team("user-test", &created.id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn remove_team_terminates_every_member_runtime() {
+        let task_manager = Arc::new(MutableTaskManager::new());
+        let (svc, _repo, _task_manager, _conv_repo, _broadcaster) =
+            setup_with_factory_metadata_team_repo_conversation_repo_broadcaster_and_task_manager(task_manager.clone());
+        let created = svc
+            .create_team("user-test", two_agent_team_request("Remove Terminalize"))
+            .await
+            .unwrap();
+        svc.ensure_session("user-test", &created.id).await.unwrap();
+        for agent in &created.assistants {
+            task_manager.insert_mode_agent(&agent.conversation_id);
+        }
+
+        svc.remove_team("user-test", &created.id).await.unwrap();
+
+        for agent in &created.assistants {
+            assert!(
+                task_manager.get_task(&agent.conversation_id).is_none(),
+                "member runtime {} must be torn down and untracked after remove_team",
+                agent.slot_id
+            );
+        }
+        assert!(!svc.sessions.contains_key(&created.id), "the team session must be gone");
+    }
+
+    // P5-255: a member runtime that (re)appeared during the teardown (an
+    // attach that was already in flight when the membership lock was taken)
+    // must be killed by the removal sweep, not left behind the deleted rows.
+    #[tokio::test]
+    async fn remove_team_kills_a_runtime_that_reappeared_during_teardown() {
+        let task_manager = Arc::new(MutableTaskManager::new());
+        let (svc, _repo, _task_manager, _conv_repo, _broadcaster) =
+            setup_with_factory_metadata_team_repo_conversation_repo_broadcaster_and_task_manager(task_manager.clone());
+        let created = svc
+            .create_team("user-test", two_agent_team_request("Remove Reappeared Runtime"))
+            .await
+            .unwrap();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .unwrap()
+            .clone();
+        svc.ensure_session("user-test", &created.id).await.unwrap();
+        // Simulate the late attach: the task exists when teardown starts, and
+        // the first kill does not actually remove it.
+        task_manager.insert_mode_agent(&worker.conversation_id);
+        task_manager.set_kill_keeps_task(true);
+        task_manager.reset_kills();
+
+        svc.remove_team("user-test", &created.id).await.unwrap();
+
+        let killed = task_manager
+            .kills()
+            .iter()
+            .filter(|conversation_id| **conversation_id == worker.conversation_id)
+            .count();
+        assert!(
+            killed >= 2,
+            "the removal sweep must kill a runtime that survived the first teardown kill, kills: {:?}",
+            task_manager.kills()
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_after_remove_does_not_rebuild_members() {
+        let task_manager = Arc::new(MutableTaskManager::new());
+        let (svc, _repo, _task_manager, _conv_repo, _broadcaster) =
+            setup_with_factory_metadata_team_repo_conversation_repo_broadcaster_and_task_manager(task_manager.clone());
+        let created = svc
+            .create_team("user-test", two_agent_team_request("Remove No Rebuild"))
+            .await
+            .unwrap();
+        svc.remove_team("user-test", &created.id).await.unwrap();
+
+        let error = svc
+            .ensure_session("user-test", &created.id)
+            .await
+            .expect_err("deleted team");
+        assert!(
+            matches!(error, TeamError::TeamNotFound(_)),
+            "ensure after delete must fail with TeamNotFound, got {error:?}"
+        );
+        for agent in &created.assistants {
+            assert!(
+                task_manager.get_task(&agent.conversation_id).is_none(),
+                "a deleted team's member {} must never be rebuilt",
+                agent.slot_id
+            );
+        }
     }
 
     // P5-253 (#4352): an ensure storm must not rebuild a member runtime whose
