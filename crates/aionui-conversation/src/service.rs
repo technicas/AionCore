@@ -1790,14 +1790,14 @@ impl ConversationService {
         };
         let mcp_ids = match overrides.mcp_ids.as_ref() {
             Some(value) => value.clone(),
-            None if definition.default_mcps_mode == "fixed" => {
-                parse_json_string_list(Some(definition.default_mcp_ids.as_str()), "default_mcp_ids")?
-            }
-            None => preference
-                .as_ref()
-                .map(|row| parse_json_string_list(Some(row.last_mcp_ids.as_str()), "last_mcp_ids"))
-                .transpose()?
-                .unwrap_or_default(),
+            // One resolver for both creation paths: `fixed` uses the definition,
+            // and `auto` falls back to the definition's defaults when the user
+            // has no preference yet (#4307).
+            None => resolve_effective_assistant_mcp_ids(
+                &definition.default_mcps_mode,
+                &definition.default_mcp_ids,
+                preference.as_ref().map(|row| row.last_mcp_ids.as_str()),
+            )?,
         };
 
         let model = overrides
@@ -6191,18 +6191,25 @@ fn changed_assistant_mcp_fingerprint(
     Ok((assistant_mcp_binding_fingerprint(&previous) != next).then_some(next))
 }
 
+/// Resolve an assistant's effective MCP ids for a FIRST-time `auto` binding.
+///
+/// `fixed` always uses the definition's ids. `auto` follows the user's last
+/// choice; when there is no preference row at all (a brand-new assistant or a
+/// team member that was just provisioned), #4307 requires falling back to the
+/// assistant's configured defaults instead of binding an empty MCP set. An
+/// explicit empty last selection (`Some("[]")`) still means "none" — only a
+/// missing preference falls back.
 fn resolve_effective_assistant_mcp_ids(
     mode: &str,
     default_mcp_ids: &str,
     last_mcp_ids: Option<&str>,
 ) -> Result<Vec<String>, ConversationError> {
     if mode == "fixed" {
-        parse_json_string_list(Some(default_mcp_ids), "default_mcp_ids")
-    } else {
-        last_mcp_ids
-            .map(|value| parse_json_string_list(Some(value), "last_mcp_ids"))
-            .transpose()
-            .map(Option::unwrap_or_default)
+        return parse_json_string_list(Some(default_mcp_ids), "default_mcp_ids");
+    }
+    match last_mcp_ids {
+        Some(value) => parse_json_string_list(Some(value), "last_mcp_ids"),
+        None => parse_json_string_list(Some(default_mcp_ids), "default_mcp_ids"),
     }
 }
 
@@ -6567,6 +6574,32 @@ mod tests {
     fn fixed_empty_mcp_binding_stays_explicitly_empty() {
         let ids = resolve_effective_assistant_mcp_ids("fixed", "[]", Some(r#"["globally-enabled"]"#)).unwrap();
         assert!(ids.is_empty());
+    }
+
+    // #4307: a newly provisioned team member has no preference row yet. Auto mode
+    // must bind the assistant's configured defaults instead of an empty set.
+    #[test]
+    fn auto_without_a_preference_falls_back_to_the_default_mcp_ids() {
+        let ids = resolve_effective_assistant_mcp_ids("auto", r#"["mcp-a","mcp-b"]"#, None).unwrap();
+        assert_eq!(ids, vec!["mcp-a".to_string(), "mcp-b".to_string()]);
+    }
+
+    #[test]
+    fn auto_with_a_preference_keeps_the_user_choice() {
+        let ids = resolve_effective_assistant_mcp_ids("auto", r#"["mcp-default"]"#, Some(r#"["mcp-last"]"#)).unwrap();
+        assert_eq!(ids, vec!["mcp-last".to_string()]);
+    }
+
+    #[test]
+    fn auto_with_an_explicitly_empty_preference_stays_empty() {
+        let ids = resolve_effective_assistant_mcp_ids("auto", r#"["mcp-default"]"#, Some("[]")).unwrap();
+        assert!(ids.is_empty(), "an explicit empty choice is not a missing preference");
+    }
+
+    #[test]
+    fn fixed_mode_still_ignores_a_stale_preference() {
+        let ids = resolve_effective_assistant_mcp_ids("fixed", r#"["mcp-fixed"]"#, Some(r#"["mcp-last"]"#)).unwrap();
+        assert_eq!(ids, vec!["mcp-fixed".to_string()]);
     }
 
     #[test]
