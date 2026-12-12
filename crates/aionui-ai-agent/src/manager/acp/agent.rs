@@ -275,6 +275,11 @@ async fn spawn_and_connect_acp_once(
         notification_tx,
         &params.conversation_id,
         Some(std::path::PathBuf::from(&params.workspace.path)),
+        // P5-268 (BUG-065/#4267): client-hosted terminals inherit the SAME
+        // filtered AIONUI_* runtime context the agent process got, so
+        // `$AIONUI_HELPER_BIN` (and `aioncore config`) work inside commands the
+        // agent delegates to this client.
+        crate::types::conversation_runtime_env(&params.command_spec),
         crate::protocol::acp_init_budget::init_budget(&params.command_spec),
     );
     tokio::pin!(connect_fut);

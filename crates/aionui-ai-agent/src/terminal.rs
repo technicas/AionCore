@@ -86,6 +86,14 @@ pub struct TerminalRegistry {
     /// aioncore process's cwd (the app bundle), which is never what the
     /// agent means.
     default_cwd: Option<std::path::PathBuf>,
+    /// P5-268 (BUG-065/#4267): the conversation runtime env the AGENT process
+    /// was spawned with (`AIONUI_HELPER_BIN` / `BASE_URL` / `USER_ID` /
+    /// `CONVERSATION_ID` / `RUNTIME_TOKEN`). Client-hosted terminals execute
+    /// commands on the agent's behalf and must see the same runtime context —
+    /// without it `$AIONUI_HELPER_BIN` expanded empty and `aioncore config`
+    /// failed with CONFIG_ENV_MISSING. Only this filtered set is inherited;
+    /// provider keys and other spawn env never reach a terminal.
+    inherited_env: Vec<(String, String)>,
 }
 
 impl TerminalRegistry {
@@ -93,6 +101,22 @@ impl TerminalRegistry {
         Self {
             label: label.into(),
             default_cwd,
+            ..Self::default()
+        }
+    }
+
+    /// P5-268: same as [`Self::new`], plus the filtered `AIONUI_*` runtime env
+    /// the agent process was spawned with. Applied to every terminal this
+    /// registry spawns; an explicit `terminal/create` env entry still wins.
+    pub fn with_runtime_env(
+        label: impl Into<String>,
+        default_cwd: Option<std::path::PathBuf>,
+        inherited_env: Vec<(String, String)>,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            default_cwd,
+            inherited_env,
             ..Self::default()
         }
     }
@@ -140,7 +164,12 @@ impl TerminalRegistry {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
+        for (k, v) in &self.inherited_env {
+            builder.env(k, v);
+        }
         for (k, v) in &params.env {
+            // Agent-supplied env comes LAST so an explicit terminal/create
+            // value overrides the inherited runtime context.
             builder.env(k, v);
         }
         if let Some(cwd) = params.cwd.as_ref().or(self.default_cwd.as_ref()) {
@@ -524,5 +553,56 @@ mod tests {
         let id_a = a.create(params("true", &[])).await.unwrap();
         let id_b = b.create(params("true", &[])).await.unwrap();
         assert_ne!(id_a, id_b);
+    }
+
+    // P5-268 (BUG-065/#4267): a client-hosted terminal runs commands the agent
+    // delegates, so it must see the conversation's AIONUI_* runtime context.
+
+    fn print_env(var: &str) -> CreateTerminalParams {
+        if cfg!(windows) {
+            params("cmd", &["/C", &format!("echo %{var}%")])
+        } else {
+            params("sh", &["-c", &format!("printf %s \"${var}\"")])
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_inherits_the_conversation_runtime_env() {
+        let marker = "aionui-terminal-inherited-helper";
+        let reg = TerminalRegistry::with_runtime_env(
+            "conv-t",
+            None,
+            vec![("AIONUI_HELPER_BIN".to_owned(), marker.to_owned())],
+        );
+        let id = reg.create(print_env("AIONUI_HELPER_BIN")).await.unwrap();
+        reg.wait_for_exit(&id).await.unwrap();
+
+        let snap = wait_for_output_contains(&reg, &id, marker).await;
+        assert!(
+            snap.output.contains(marker),
+            "a client terminal must inherit AIONUI_HELPER_BIN; output: {}",
+            snap.output
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_create_env_overrides_the_inherited_runtime_env() {
+        let reg = TerminalRegistry::with_runtime_env(
+            "conv-t",
+            None,
+            vec![("AIONUI_HELPER_BIN".to_owned(), "inherited-value".to_owned())],
+        );
+        let mut p = print_env("AIONUI_HELPER_BIN");
+        p.env = vec![("AIONUI_HELPER_BIN".to_owned(), "explicit-value".to_owned())];
+        let id = reg.create(p).await.unwrap();
+        reg.wait_for_exit(&id).await.unwrap();
+
+        let snap = wait_for_output_contains(&reg, &id, "explicit-value").await;
+        assert!(
+            snap.output.contains("explicit-value"),
+            "an explicit terminal/create env entry must win; output: {}",
+            snap.output
+        );
+        assert!(!snap.output.contains("inherited-value"));
     }
 }

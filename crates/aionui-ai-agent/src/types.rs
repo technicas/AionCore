@@ -102,6 +102,29 @@ pub const AIONUI_BASE_URL_ENV: &str = "AIONUI_BASE_URL";
 pub const AIONUI_RUNTIME_TOKEN_ENV: &str = "AIONUI_RUNTIME_TOKEN";
 pub const CONVERSATION_RUNTIME_CONTEXT_VERSION: u32 = 2;
 
+/// P5-268 (BUG-065/#4267): the `AIONUI_*` runtime context to hand to a
+/// client-hosted terminal, extracted from the agent's own spawn env.
+///
+/// Only these five variables are inherited — the spawn env also carries
+/// provider API keys, which must never reach a terminal. `RUNTIME_TOKEN` is
+/// included because the in-conversation CLI (`aioncore config` / `diagnose`)
+/// authenticates with it in AionPro mode, and the terminal executes work the
+/// agent itself delegated (same trust domain as the agent holding the token).
+pub fn conversation_runtime_env(spec: &aionui_common::CommandSpec) -> Vec<(String, String)> {
+    const INHERITED: [&str; 5] = [
+        AIONUI_USER_ID_ENV,
+        AIONUI_CONVERSATION_ID_ENV,
+        AIONUI_HELPER_BIN_ENV,
+        AIONUI_BASE_URL_ENV,
+        AIONUI_RUNTIME_TOKEN_ENV,
+    ];
+    spec.env
+        .iter()
+        .filter(|var| INHERITED.contains(&var.name.as_str()))
+        .map(|var| (var.name.clone(), var.value.clone()))
+        .collect()
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RuntimeCapabilities {
     pub conversation_runtime_context_version: Option<u32>,
@@ -496,6 +519,48 @@ mod tests {
         assert!(
             current.satisfies(&no_revision),
             "no rules requirement is always satisfied"
+        );
+    }
+
+    // P5-268 (BUG-065/#4267): only the five runtime variables reach a terminal.
+    #[test]
+    fn conversation_runtime_env_filters_out_provider_secrets() {
+        use aionui_common::{CommandSpec, EnvVar};
+        let spec = CommandSpec {
+            command: "agent".into(),
+            args: vec![],
+            env: vec![
+                EnvVar {
+                    name: AIONUI_HELPER_BIN_ENV.into(),
+                    value: "/opt/aioncore".into(),
+                },
+                EnvVar {
+                    name: AIONUI_CONVERSATION_ID_ENV.into(),
+                    value: "conv-1".into(),
+                },
+                EnvVar {
+                    name: AIONUI_RUNTIME_TOKEN_ENV.into(),
+                    value: "tok-1".into(),
+                },
+                EnvVar {
+                    name: "ANTHROPIC_API_KEY".into(),
+                    value: "secret".into(),
+                },
+            ],
+            cwd: None,
+        };
+
+        let env = conversation_runtime_env(&spec);
+        assert!(env.contains(&(AIONUI_HELPER_BIN_ENV.to_owned(), "/opt/aioncore".to_owned())));
+        assert!(env.contains(&(AIONUI_CONVERSATION_ID_ENV.to_owned(), "conv-1".to_owned())));
+        assert!(env.contains(&(AIONUI_RUNTIME_TOKEN_ENV.to_owned(), "tok-1".to_owned())));
+        assert!(
+            env.iter().all(|(key, _)| key.starts_with("AIONUI_")),
+            "no non-runtime variable may reach a terminal: {env:?}"
+        );
+        assert!(
+            !env.iter().any(|(key, _)| key == "ANTHROPIC_API_KEY"),
+            "provider secrets must never be inherited by a terminal"
         );
     }
 }
