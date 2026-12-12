@@ -196,7 +196,10 @@ enum ExecuteResult {
 
 async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: WakeInput) -> ExecuteResult {
     ctx.session.mirror_unread_to_conversation(&input).await;
-    let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Working).await;
+    let _ = ctx
+        .scheduler
+        .set_status_with_reason(&ctx.slot_id, TeammateStatus::Working, "batch_start")
+        .await;
 
     let files = input
         .unread
@@ -354,7 +357,11 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
                     );
                 }
             }
-            let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Idle).await;
+            // P5-251 (BUG-086): do NOT report Idle here — the batch just folded
+            // into a turn that is still running. Settle the display when that
+            // turn's terminal ends (probe flips), reason `reconcile`.
+            ctx.scheduler
+                .spawn_idle_reconcile(ctx.slot_id.clone(), input.conversation_id.clone());
             info!(
                 team_id = %ctx.team_id,
                 slot_id = %ctx.slot_id,
@@ -390,7 +397,10 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
         Ok(outcome) => outcome,
         Err(error) if !started_seen.load(Ordering::SeqCst) && is_retryable_start_skip(&error) => {
             ctx.session.work_coordinator().retry_start(&batch, "already_running");
-            let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Idle).await;
+            let _ = ctx
+                .scheduler
+                .set_status_with_reason(&ctx.slot_id, TeammateStatus::Idle, "start_skip")
+                .await;
             return ExecuteResult::WaitForSignal;
         }
         Err(error) => {
@@ -410,7 +420,10 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
                         "interrupted team batch never started; interrupt metadata drained without a child-turn event"
                     );
                 }
-                let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Idle).await;
+                let _ = ctx
+                    .scheduler
+                    .set_status_with_reason(&ctx.slot_id, TeammateStatus::Idle, "cancelled")
+                    .await;
                 finalize_scheduler_turn(ctx).await;
                 return ExecuteResult::ContinueDraining;
             }
@@ -423,13 +436,19 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
             );
             let failure = ctx.session.work_coordinator().fail_batch(&batch, "turn_start_failed");
             finalize_failed_delivery(ctx, &batch, &failure).await;
-            let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Error).await;
+            let _ = ctx
+                .scheduler
+                .set_status_with_reason(&ctx.slot_id, TeammateStatus::Error, "turn_start_failed")
+                .await;
             return ExecuteResult::ContinueDraining;
         }
     };
 
     let (terminal_status, terminal_team_run_ids) = if ctx.session.work_coordinator().is_batch_cancelled(&batch) {
-        let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Idle).await;
+        let _ = ctx
+            .scheduler
+            .set_status_with_reason(&ctx.slot_id, TeammateStatus::Idle, "cancelled")
+            .await;
         (None, batch.team_run_ids.clone())
     } else if outcome.status.is_success() {
         // BUG-048: a task-assigned notice must not be acknowledged just because
@@ -498,7 +517,10 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
     } else {
         let failure = ctx.session.work_coordinator().fail_batch(&batch, "turn_failed");
         finalize_failed_delivery(ctx, &batch, &failure).await;
-        let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Error).await;
+        let _ = ctx
+            .scheduler
+            .set_status_with_reason(&ctx.slot_id, TeammateStatus::Error, "turn_failed")
+            .await;
         (
             (failure.commit_result == CommitResult::Committed).then_some(TeamRunStatus::Failed),
             batch.team_run_ids.clone(),

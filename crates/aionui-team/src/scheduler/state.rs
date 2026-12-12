@@ -1,4 +1,6 @@
-use tracing::debug;
+use std::sync::Arc;
+
+use tracing::{debug, info};
 
 use super::{TeammateManager, is_settled};
 use crate::error::TeamError;
@@ -6,17 +8,52 @@ use crate::types::{MailboxMessageType, TeammateRole, TeammateStatus};
 
 impl TeammateManager {
     pub async fn set_status(&self, slot_id: &str, status: TeammateStatus) -> Result<(), TeamError> {
-        {
+        self.set_status_with_reason(slot_id, status, "unspecified").await
+    }
+
+    /// P5-251 (BUG-086): `reason` names the transition for the production log
+    /// (`batch_start` / `steer` / `orphan_start` / `turn_end` / `reconcile`).
+    ///
+    /// The status STORED here stays authoritative. Only the broadcast is
+    /// merged: while the conversation still has a running turn (a CLI-initiated
+    /// turn or a user turn the scheduler never started), an `Idle` write is
+    /// announced as `Working`, so the status dot cannot go idle mid-execution.
+    pub async fn set_status_with_reason(
+        &self,
+        slot_id: &str,
+        status: TeammateStatus,
+        reason: &'static str,
+    ) -> Result<(), TeamError> {
+        let conversation_id = {
             let mut slots = self.slots.lock().await;
             let slot = slots
                 .get_mut(slot_id)
                 .ok_or_else(|| TeamError::AgentNotFound(slot_id.to_owned()))?;
             slot.status = status;
             slot.agent.status = Some(status);
-        }
-        self.events.broadcast_agent_status(slot_id, status);
-        debug!(team_id = %self.team_id, slot_id, %status, "agent status changed");
+            slot.agent.conversation_id.clone()
+        };
+        let effective = self.effective_status(&conversation_id, status);
+        self.events.broadcast_agent_status(slot_id, effective);
+        info!(
+            team_id = %self.team_id,
+            slot_id,
+            stored_status = %status,
+            effective_status = %effective,
+            reason,
+            "agent status changed"
+        );
         Ok(())
+    }
+
+    /// The status a status outlet should REPORT for `stored`: `Idle` becomes
+    /// `Working` while the conversation's turn is still running (P5-251).
+    pub(crate) fn effective_status(&self, conversation_id: &str, stored: TeammateStatus) -> TeammateStatus {
+        if stored == TeammateStatus::Idle && self.is_turn_active(conversation_id) {
+            TeammateStatus::Working
+        } else {
+            stored
+        }
     }
 
     pub async fn get_status(&self, slot_id: &str) -> Result<TeammateStatus, TeamError> {
@@ -38,13 +75,51 @@ impl TeammateManager {
             );
             return Ok(None);
         }
-        self.set_status(slot_id, TeammateStatus::Working).await?;
+        self.set_status_with_reason(slot_id, TeammateStatus::Working, "wake")
+            .await?;
         let payload = self.build_wake_payload(slot_id).await?;
         Ok(Some(payload))
     }
 
+    /// P5-251 (BUG-086): a batch was folded into a turn the scheduler is NOT
+    /// running (`event_loop` `steer` branch), so no team terminal will settle
+    /// this slot. Poll the active-turn probe and mark Idle once that turn ends
+    /// (reason `reconcile`). Without a probe (unit tests) the settle is
+    /// immediate, preserving the pre-fix behavior.
+    pub fn spawn_idle_reconcile(self: &Arc<Self>, slot_id: String, conversation_id: String) {
+        let manager = Arc::clone(self);
+        tokio::spawn(async move {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30 * 60);
+            loop {
+                if !manager.is_turn_active(&conversation_id) {
+                    if manager
+                        .get_status(&slot_id)
+                        .await
+                        .is_ok_and(|status| status == TeammateStatus::Working)
+                    {
+                        let _ = manager
+                            .set_status_with_reason(&slot_id, TeammateStatus::Idle, "reconcile")
+                            .await;
+                    }
+                    return;
+                }
+                if std::time::Instant::now() >= deadline {
+                    tracing::warn!(
+                        team_id = %manager.team_id,
+                        slot_id,
+                        conversation_id,
+                        "steer idle reconcile timed out; status left unchanged"
+                    );
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        });
+    }
+
     pub async fn mark_idle(&self, slot_id: &str, summary: Option<&str>) -> Result<Option<String>, TeamError> {
-        self.set_status(slot_id, TeammateStatus::Idle).await?;
+        self.set_status_with_reason(slot_id, TeammateStatus::Idle, "turn_end")
+            .await?;
 
         let is_lead = {
             let slots = self.slots.lock().await;

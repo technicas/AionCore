@@ -36,16 +36,26 @@ impl TeamSessionService {
     /// Same source as the MCP `team_members` tool (`scheduler.list_agents()`),
     /// so REST snapshots and tool output agree. No session means no runtime,
     /// which is not an error — the caller keeps `status = None`.
+    ///
+    /// P5-251 (BUG-086): the scheduler only knows turns IT started. A stored
+    /// `Idle` is re-reported as `Working` while the slot's conversation still
+    /// has a running turn (CLI-initiated orphan turn / user turn), so a member
+    /// executing tools is never shown idle. The stored status is untouched.
     async fn live_member_statuses(&self, team_id: &str) -> HashMap<String, TeammateStatus> {
         let Some(session) = self.sessions.get(team_id).map(|entry| Arc::clone(&entry.session)) else {
             return HashMap::new();
         };
+        let scheduler = session.scheduler();
         session
             .scheduler()
             .list_agents()
             .await
             .into_iter()
-            .filter_map(|agent| agent.status.map(|status| (agent.slot_id, status)))
+            .filter_map(|agent| {
+                let status = agent.status?;
+                let effective = scheduler.effective_status(&agent.conversation_id, status);
+                Some((agent.slot_id, effective))
+            })
             .collect()
     }
 

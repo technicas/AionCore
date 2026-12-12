@@ -124,6 +124,11 @@ pub struct TeammateManager {
     // and double-write the IdleNotification (aionui-audit 4.3, 8 #3).
     pub(crate) finalized_turns: Arc<DashMap<String, Instant>>,
     pub(crate) wake_timeouts: Arc<DashMap<String, tokio::task::JoinHandle<()>>>,
+    /// P5-251 (BUG-086): live view of each conversation's turn. Used only at
+    /// the status OUTLETS (broadcast / query) to report Working while a turn
+    /// the scheduler never started is running; the stored status stays
+    /// authoritative. `None` keeps the stored status authoritative everywhere.
+    pub(crate) active_turn_probe: Option<Arc<dyn crate::ports::ActiveTurnProbe>>,
 }
 
 impl TeammateManager {
@@ -134,6 +139,21 @@ impl TeammateManager {
         mailbox: Arc<Mailbox>,
         task_board: Arc<TaskBoard>,
         broadcaster: Arc<dyn EventBroadcaster>,
+    ) -> Self {
+        Self::with_active_turn_probe(team_id, user_id, agents, mailbox, task_board, broadcaster, None)
+    }
+
+    /// P5-251: same as [`Self::new`] plus the conversation turn probe used to
+    /// merge orphan/user turns into the status outlets. Production wires this
+    /// from `TeamSession`; tests that do not exercise the merge pass `None`.
+    pub fn with_active_turn_probe(
+        team_id: String,
+        user_id: String,
+        agents: &[TeamAgent],
+        mailbox: Arc<Mailbox>,
+        task_board: Arc<TaskBoard>,
+        broadcaster: Arc<dyn EventBroadcaster>,
+        active_turn_probe: Option<Arc<dyn crate::ports::ActiveTurnProbe>>,
     ) -> Self {
         let mut slots = HashMap::new();
         for agent in agents {
@@ -158,7 +178,17 @@ impl TeammateManager {
             active_wakes: DashSet::new(),
             finalized_turns: Arc::new(DashMap::new()),
             wake_timeouts: Arc::new(DashMap::new()),
+            active_turn_probe,
         }
+    }
+
+    /// P5-251 (BUG-086): does this conversation have a turn running right now,
+    /// including turns the scheduler never started? `false` when no probe was
+    /// wired (tests) — the stored status is then authoritative.
+    pub fn is_turn_active(&self, conversation_id: &str) -> bool {
+        self.active_turn_probe
+            .as_ref()
+            .is_some_and(|probe| probe.is_turn_active(conversation_id))
     }
 
     pub async fn get_agent(&self, slot_id: &str) -> Result<TeamAgent, TeamError> {

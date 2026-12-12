@@ -143,6 +143,115 @@ async fn set_status_nonexistent_agent_fails() {
     assert!(matches!(result, Err(TeamError::AgentNotFound(_))));
 }
 
+// -- P5-251 (BUG-086): status outlets merge the conversation's live turn -----
+
+/// Test probe: a fixed set of conversation ids that currently have a turn.
+struct FixedTurnProbe {
+    active: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+impl FixedTurnProbe {
+    fn new(active: &[&str]) -> Self {
+        Self {
+            active: std::sync::Mutex::new(active.iter().map(|id| (*id).to_owned()).collect()),
+        }
+    }
+
+    fn set_active(&self, conversation_id: &str, active: bool) {
+        let mut set = self.active.lock().unwrap();
+        if active {
+            set.insert(conversation_id.to_owned());
+        } else {
+            set.remove(conversation_id);
+        }
+    }
+}
+
+impl crate::ports::ActiveTurnProbe for FixedTurnProbe {
+    fn is_turn_active(&self, conversation_id: &str) -> bool {
+        self.active.lock().unwrap().contains(conversation_id)
+    }
+}
+
+fn make_manager_with_probe(
+    agents: &[TeamAgent],
+    active: &[&str],
+) -> (Arc<TeammateManager>, Arc<RecordingBroadcaster>, Arc<FixedTurnProbe>) {
+    let repo = Arc::new(MockTeamRepo::new());
+    let mailbox = Arc::new(Mailbox::new(repo.clone()));
+    let task_board = Arc::new(TaskBoard::new(repo));
+    let broadcaster = Arc::new(RecordingBroadcaster::new());
+    let probe = Arc::new(FixedTurnProbe::new(active));
+    let mgr = Arc::new(TeammateManager::with_active_turn_probe(
+        "t1".into(),
+        "user-1".into(),
+        agents,
+        mailbox,
+        task_board,
+        broadcaster.clone(),
+        Some(probe.clone()),
+    ));
+    (mgr, broadcaster, probe)
+}
+
+#[tokio::test]
+async fn idle_status_broadcast_reports_working_while_the_turn_is_active() {
+    let agents = make_team_agents();
+    let (mgr, bc, _probe) = make_manager_with_probe(&agents, &["conv-worker-1"]);
+
+    mgr.set_status("worker-1", TeammateStatus::Idle).await.unwrap();
+
+    let last = bc.events().pop().expect("one status broadcast");
+    assert_eq!(last.name, "team.agentStatusChanged");
+    assert_eq!(
+        last.data["status"], "working",
+        "an Idle write must be announced as working while the conversation's turn is still running"
+    );
+    assert_eq!(
+        mgr.get_status("worker-1").await.unwrap(),
+        TeammateStatus::Idle,
+        "the stored status stays authoritative — only the outlet merged"
+    );
+
+    // An unrelated member without an active turn still broadcasts idle.
+    mgr.set_status("worker-2", TeammateStatus::Idle).await.unwrap();
+    let last = bc.events().pop().expect("second status broadcast");
+    assert_eq!(last.data["slot_id"], "worker-2");
+    assert_eq!(last.data["status"], "idle");
+}
+
+#[tokio::test]
+async fn steer_idle_reconcile_waits_for_the_folded_turn_to_end() {
+    let agents = make_team_agents();
+    let (mgr, _bc, probe) = make_manager_with_probe(&agents, &["conv-worker-1"]);
+    mgr.set_status_with_reason("worker-1", TeammateStatus::Working, "batch_start")
+        .await
+        .unwrap();
+
+    // The steer branch hands the slot to the reconcile path instead of idling.
+    mgr.spawn_idle_reconcile("worker-1".into(), "conv-worker-1".into());
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        mgr.get_status("worker-1").await.unwrap(),
+        TeammateStatus::Working,
+        "the slot must not go idle while the folded turn is still running"
+    );
+
+    // The folded turn's terminal flips the probe; the reconcile then settles Idle.
+    probe.set_active("conv-worker-1", false);
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if mgr.get_status("worker-1").await.unwrap() == TeammateStatus::Idle {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the reconcile must settle the slot once the folded turn ends"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 // -- Wake / try_wake -----------------------------------------------------
 
 #[tokio::test]

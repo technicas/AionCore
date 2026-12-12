@@ -202,6 +202,17 @@ impl fmt::Debug for AgentTurnRequest {
 pub type AgentTurnStartedCallback =
     Arc<dyn Fn(AgentTurnStarted) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
+/// P5-251 (BUG-086): synchronous "is this conversation's turn running right
+/// now?" probe. The scheduler's stored status only reflects the work IT
+/// started — a CLI-initiated (orphan) turn or a user turn is invisible to it
+/// while the agent is visibly executing tools. The composition layer backs this
+/// with `IAgentTask::status()`, which the agent pump drives off turn boundaries
+/// for every turn. `None` (unit tests / no live task) keeps the stored status
+/// authoritative.
+pub trait ActiveTurnProbe: Send + Sync {
+    fn is_turn_active(&self, conversation_id: &str) -> bool;
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentTurnStarted {
     pub team_run_id: Option<String>,

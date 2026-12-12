@@ -10,7 +10,7 @@ use aionui_api_types::{
     TeamInterruptAgentResponse, TeamInterruptOutcome, TeamMessageEnqueueStatus, TeamQueuedPolicy, TeamRunAckResponse,
     TeamRunStatus, TeamRunTargetRole, TeamSlotWorkPayload, TeamToolTransport,
 };
-use aionui_common::{AgentKillReason, TimestampMs, generate_id};
+use aionui_common::{AgentKillReason, ConversationStatus, TimestampMs, generate_id};
 use aionui_db::ITeamRepository;
 use aionui_realtime::EventBroadcaster;
 use tracing::{info, warn};
@@ -20,6 +20,31 @@ use crate::event_loop::EventLoopRegistry;
 use crate::events::{TEAM_CHILD_TURN_CANCELLED_EVENT, TEAM_CHILD_TURN_STEERED_EVENT, TeamEventEmitter};
 use crate::mailbox::Mailbox;
 use crate::mcp::{TeamMcpServer, TeamMcpStdioConfig};
+use crate::ports::ActiveTurnProbe;
+
+/// P5-251 (BUG-086): team-side view of the conversation runtime. The agent
+/// pump drives `IAgentTask::status()` off EVERY turn's boundaries, including
+/// the CLI-initiated (orphan) turns the scheduler never starts, so this is the
+/// only reliable "is the member executing right now" signal for the status
+/// outlets.
+struct TaskStatusProbe {
+    tasks: Arc<dyn IWorkerTaskManager>,
+}
+
+impl TaskStatusProbe {
+    fn new(tasks: Arc<dyn IWorkerTaskManager>) -> Self {
+        Self { tasks }
+    }
+}
+
+impl ActiveTurnProbe for TaskStatusProbe {
+    fn is_turn_active(&self, conversation_id: &str) -> bool {
+        matches!(
+            self.tasks.get_task(conversation_id).and_then(|task| task.status()),
+            Some(ConversationStatus::Running)
+        )
+    }
+}
 use crate::member_runtime::{
     AttachLease, AttachOutcome, BeginRemove, MemberRuntimeFailure, MemberRuntimeRegistry, MemberRuntimeSnapshot,
     ReserveAttach,
@@ -242,13 +267,14 @@ impl TeamSession {
             team_run_manager.clone(),
         ));
 
-        let scheduler = Arc::new(TeammateManager::new(
+        let scheduler = Arc::new(TeammateManager::with_active_turn_probe(
             team.id.clone(),
             user_id.clone(),
             &team.agents,
             mailbox.clone(),
             task_board.clone(),
             broadcaster.clone(),
+            Some(Arc::new(TaskStatusProbe::new(task_manager.clone()))),
         ));
 
         let auth_token = aionui_common::generate_id();

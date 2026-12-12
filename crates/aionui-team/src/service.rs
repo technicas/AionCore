@@ -3499,6 +3499,17 @@ mod tests {
             );
         }
 
+        /// P5-251 (BUG-086): an agent whose conversation turn is running right
+        /// now — the state the scheduler cannot see for CLI-initiated turns.
+        fn insert_running_agent(&self, conversation_id: &str) {
+            self.tasks.lock().unwrap().insert(
+                conversation_id.to_owned(),
+                AgentInstance::Mock(Arc::new(
+                    ModeSettingAgent::accepts_mode(conversation_id).with_status(Some(ConversationStatus::Running)),
+                )),
+            );
+        }
+
         fn remove(&self, conversation_id: &str) {
             self.tasks.lock().unwrap().remove(conversation_id);
         }
@@ -4150,6 +4161,86 @@ mod tests {
         };
         assert_eq!(status_of(&worker.slot_id), Some("working".to_owned()));
         assert_eq!(status_of(&lead.slot_id), Some("idle".to_owned()));
+    }
+
+    // BUG-086 / P5-251: the scheduler only knows the turns IT started. A
+    // CLI-initiated (orphan) turn or a user turn leaves the stored status Idle
+    // while the agent is visibly executing. The snapshot outlet must merge the
+    // conversation's live turn state so the member reads as working.
+    #[tokio::test]
+    async fn get_team_reports_working_while_the_conversation_turn_is_active() {
+        let task_manager = Arc::new(MutableTaskManager::new());
+        let (svc, _repo, _task_manager, _conv_repo, _broadcaster) =
+            setup_with_factory_metadata_team_repo_conversation_repo_broadcaster_and_task_manager(task_manager.clone());
+        let created = svc
+            .create_team("user-test", two_agent_team_request("Orphan Turn"))
+            .await
+            .unwrap();
+        let lead = created.assistants.iter().find(|agent| agent.role == "lead").unwrap();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .unwrap();
+
+        svc.ensure_session("user-test", &created.id).await.unwrap();
+        // The scheduler never started this turn (orphan / user turn): its stored
+        // status stays Idle while the conversation reports a running turn.
+        task_manager.insert_running_agent(&worker.conversation_id);
+
+        let refreshed = svc.get_team("user-test", &created.id).await.unwrap();
+        let status_of = |slot_id: &str| {
+            refreshed
+                .assistants
+                .iter()
+                .find(|agent| agent.slot_id == slot_id)
+                .and_then(|agent| agent.status.clone())
+        };
+        assert_eq!(
+            status_of(&worker.slot_id),
+            Some("working".to_owned()),
+            "an active conversation turn must report working even though the scheduler never started it"
+        );
+        assert_eq!(
+            status_of(&lead.slot_id),
+            Some("idle".to_owned()),
+            "a member whose conversation has no active turn stays idle"
+        );
+
+        // Storage stays authoritative — only the outlet merged.
+        let session = Arc::clone(&svc.sessions.get(&created.id).unwrap().session);
+        assert_eq!(
+            session.scheduler().get_status(&worker.slot_id).await.unwrap(),
+            TeammateStatus::Idle,
+            "the stored scheduler status must not be rewritten by the read path"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_team_keeps_idle_when_no_conversation_turn_is_active() {
+        let task_manager = Arc::new(MutableTaskManager::new());
+        let (svc, _repo, _task_manager, _conv_repo, _broadcaster) =
+            setup_with_factory_metadata_team_repo_conversation_repo_broadcaster_and_task_manager(task_manager.clone());
+        let created = svc
+            .create_team("user-test", two_agent_team_request("Quiet Turn"))
+            .await
+            .unwrap();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .unwrap();
+
+        svc.ensure_session("user-test", &created.id).await.unwrap();
+        task_manager.insert_idle_finished_agent(&worker.conversation_id);
+
+        let refreshed = svc.get_team("user-test", &created.id).await.unwrap();
+        let status = refreshed
+            .assistants
+            .iter()
+            .find(|agent| agent.slot_id == worker.slot_id)
+            .and_then(|agent| agent.status.clone());
+        assert_eq!(status, Some("idle".to_owned()));
     }
 
     #[tokio::test]
