@@ -188,6 +188,24 @@ pub(crate) struct TextContent {
     pub text: String,
 }
 
+/// Post (rich text) message content: `{ title, content: [[{tag,text},...]] }`.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct PostContent {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub content: Vec<Vec<PostElement>>,
+}
+
+/// One element of a post paragraph. Only `text` nodes (text / link labels)
+/// carry prose; image, emotion and media nodes have no `text` and are ignored.
+/// The `tag` discriminant itself is not needed.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct PostElement {
+    #[serde(default)]
+    pub text: Option<String>,
+}
+
 /// Image message content: `{ "image_key": "..." }`.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ImageContent {

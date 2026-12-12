@@ -832,6 +832,33 @@ async fn handle_bot_menu_event(event_data: serde_json::Value, message_tx: &mpsc:
 // Message content extraction
 // ---------------------------------------------------------------------------
 
+/// Flatten a post (rich-text) message into plain text.
+///
+/// Feishu posts are paragraph rows of tagged elements; only elements with a
+/// `text` field carry prose (plain text and link labels). The title, when
+/// present, leads the text. Empty rows collapse so no blank lines are sent.
+fn post_to_plain_text(post: &super::types::PostContent) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(title) = post.title.as_deref().map(str::trim).filter(|title| !title.is_empty()) {
+        lines.push(title.to_owned());
+    }
+    for row in &post.content {
+        let line: String = row
+            .iter()
+            .filter_map(|element| element.text.as_deref())
+            .collect::<Vec<_>>()
+            .join("");
+        let line = line.trim();
+        if !line.is_empty() {
+            lines.push(line.to_owned());
+        }
+    }
+    lines.join(
+        "
+",
+    )
+}
+
 /// Extract content type, text, and attachments from a Lark message.
 ///
 /// The `content` field is a JSON string; the structure depends on
@@ -900,6 +927,14 @@ fn extract_message_content(
                 url: None,
             }];
             (MessageContentType::Audio, String::new(), Some(attachments))
+        }
+        "post" => {
+            // Rich-text posts used to fall through to the unsupported
+            // placeholder, dropping the whole message (upstream #4362).
+            let text = serde_json::from_str::<super::types::PostContent>(content_json)
+                .map(|post| post_to_plain_text(&post))
+                .unwrap_or_default();
+            (MessageContentType::Text, text, None)
         }
         _ => {
             // Unsupported type — treat as text with the raw JSON
@@ -1116,6 +1151,31 @@ mod tests {
         assert_eq!(ct, MessageContentType::Audio);
         let atts = att.unwrap();
         assert_eq!(atts[0].file_id.as_deref(), Some("audio_123"));
+    }
+
+    #[test]
+    fn extract_post_content_returns_plain_text() {
+        // Feishu post: {title, content: [[{tag:"text",text:...},...]]}
+        let post = r#"{"title":"Daily report","content":[[{"tag":"text","text":"Line one. "},{"tag":"a","text":"Link","href":"https://example.com"}],[{"tag":"text","text":"Line two."}]]}"#;
+        let (ct, text, att) = extract_message_content("post", post, None);
+        assert_eq!(ct, MessageContentType::Text);
+        assert!(text.contains("Daily report"), "title is part of the text: {text}");
+        assert!(text.contains("Line one."), "text nodes are extracted: {text}");
+        assert!(text.contains("Link"), "rich-text link label is kept: {text}");
+        assert!(text.contains("Line two."), "every paragraph is kept: {text}");
+        assert!(
+            !text.contains("[Unsupported message type"),
+            "post must not fall back: {text}"
+        );
+        assert!(att.is_none());
+    }
+
+    #[test]
+    fn extract_file_content_keeps_attachment_and_empty_text() {
+        let (ct, text, att) = extract_message_content("file", r#"{"file_key":"file_123","file_name":"doc.pdf"}"#, None);
+        assert_eq!(ct, MessageContentType::Document);
+        assert!(text.is_empty(), "file messages carry the payload as an attachment");
+        assert_eq!(att.as_ref().map(Vec::len), Some(1));
     }
 
     #[test]
