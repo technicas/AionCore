@@ -671,6 +671,10 @@ async fn run_sdk_background(
     let mut shutdown_rx = Some(shutdown_rx);
     let phase = Arc::new(Mutex::new(AcpConnectionPhase::Starting));
     let phase_for_main = Arc::clone(&phase);
+    // #4266: per-connection set of todo tool calls already rendered as a plan.
+    // Held in an async mutex because the notification callback can run
+    // concurrently for successive frames.
+    let todo_tool_call_ids = Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new()));
 
     let result = Client
         .builder()
@@ -679,6 +683,7 @@ async fn run_sdk_background(
                 let event_tx = event_tx.clone();
                 let notification_tx = notification_tx.clone();
                 let replay_suppression = Arc::clone(&replay_suppression);
+                let todo_tool_call_ids = Arc::clone(&todo_tool_call_ids);
                 async move |notification: SessionNotification, _cx: ConnectionTo<Agent>| {
                     // Fan out the raw SDK notification to the manager's apply-loop
                     // FIRST, so session state is consistent by the time the UI
@@ -694,7 +699,7 @@ async fn run_sdk_background(
                     // notification_tx (event_tracker still needs metadata like
                     // available_commands_update), but skip the UI broadcast.
                     if !replay_suppression.load(Ordering::Acquire) {
-                        handle_session_notification(notification, &event_tx).await;
+                        handle_session_notification(notification, &event_tx, &todo_tool_call_ids).await;
                     }
                     Ok(())
                 }
@@ -821,10 +826,14 @@ async fn run_sdk_background(
 async fn handle_session_notification(
     notification: SessionNotification,
     event_tx: &broadcast::Sender<AgentStreamEvent>,
+    todo_tool_call_ids: &Arc<tokio::sync::Mutex<std::collections::HashSet<String>>>,
 ) {
     log_agent_notify("session/update", &json_str(&notification));
 
-    let events = stream_event::session_notification_to_events(&notification);
+    let events = {
+        let mut todo_tool_call_ids = todo_tool_call_ids.lock().await;
+        stream_event::session_notification_to_events_with_todo_ids(&notification, &mut todo_tool_call_ids)
+    };
     for event in events {
         if let Err(e) = event_tx.send(event) {
             // broadcast::SendError means no active receivers — expected when

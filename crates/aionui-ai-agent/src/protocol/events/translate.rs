@@ -32,7 +32,25 @@ fn available_commands_event(update: &AvailableCommandsUpdate) -> Option<AgentStr
 }
 
 /// Convert an SDK [`SessionNotification`] into zero or more [`AgentStreamEvent`]s.
+///
+/// Test-only convenience wrapper for one-off notifications. Production paths
+/// keep per-session state through
+/// [`session_notification_to_events_with_todo_ids`].
+#[cfg(test)]
 pub(crate) fn session_notification_to_events(notif: &SessionNotification) -> Vec<AgentStreamEvent> {
+    let mut todo_tool_call_ids = TodoToolCallIds::new();
+    session_notification_to_events_with_todo_ids(notif, &mut todo_tool_call_ids)
+}
+
+/// Tool-call ids already translated into a plan snapshot. Kept by the caller
+/// across a session's notifications: the tool call itself must not reach the
+/// tool stream, and neither must its later updates/tool_result.
+pub(crate) type TodoToolCallIds = std::collections::HashSet<String>;
+
+pub(crate) fn session_notification_to_events_with_todo_ids(
+    notif: &SessionNotification,
+    todo_tool_call_ids: &mut TodoToolCallIds,
+) -> Vec<AgentStreamEvent> {
     let session_id = notif.session_id.to_string();
     let mut events = Vec::new();
 
@@ -59,24 +77,53 @@ pub(crate) fn session_notification_to_events(notif: &SessionNotification) -> Vec
         SessionUpdate::UserMessageChunk(_chunk) => {}
 
         SessionUpdate::ToolCall(tc) => {
-            events.push(AgentStreamEvent::AcpToolCall(AcpToolCallEventData {
-                session_id,
-                update: AcpToolCallUpdateData {
-                    session_update: AcpToolCallSessionUpdateKind::ToolCall,
-                    tool_call_id: tc.tool_call_id.to_string(),
-                    status: Some(map_sdk_tool_status(&tc.status)),
-                    title: Some(tc.title.clone()),
-                    kind: Some(map_sdk_tool_kind(&tc.kind)),
-                    raw_input: tc.raw_input.clone(),
-                    raw_output: None,
-                    content: map_tool_call_content(&tc.content),
-                    locations: map_tool_call_locations(&tc.locations),
-                },
-                meta: tc.meta.clone(),
-            }));
+            let tool_call_id = tc.tool_call_id.to_string();
+            // #4266: an ACP agent's todo tool (Kimi `SetTodoList`, claude-style
+            // `TodoWrite`) is a plan SNAPSHOT, not a tool step. Render it as a
+            // plan and remember the id so its updates never resurrect a tool
+            // card. A malformed payload falls through to the ordinary tool path.
+            if let Some(entries) = todo_plan_entries(&tc.title, tc.raw_input.as_ref()) {
+                todo_tool_call_ids.insert(tool_call_id);
+                events.push(AgentStreamEvent::Plan(PlanEventData {
+                    session_id: Some(session_id),
+                    entries,
+                }));
+            } else {
+                events.push(AgentStreamEvent::AcpToolCall(AcpToolCallEventData {
+                    session_id,
+                    update: AcpToolCallUpdateData {
+                        session_update: AcpToolCallSessionUpdateKind::ToolCall,
+                        tool_call_id,
+                        status: Some(map_sdk_tool_status(&tc.status)),
+                        title: Some(tc.title.clone()),
+                        kind: Some(map_sdk_tool_kind(&tc.kind)),
+                        raw_input: tc.raw_input.clone(),
+                        raw_output: None,
+                        content: map_tool_call_content(&tc.content),
+                        locations: map_tool_call_locations(&tc.locations),
+                    },
+                    meta: tc.meta.clone(),
+                }));
+            }
         }
 
         SessionUpdate::ToolCallUpdate(tcu) => {
+            let tool_call_id = tcu.tool_call_id.to_string();
+            // Updates for a call that already became a plan snapshot (including
+            // the paired tool_result) must not create a trailing tool entry.
+            if todo_tool_call_ids.contains(&tool_call_id) {
+                return events;
+            }
+            let raw_input = tcu.fields.raw_input.as_ref();
+            let title = tcu.fields.title.as_deref().unwrap_or("");
+            if let Some(entries) = todo_plan_entries(title, raw_input) {
+                todo_tool_call_ids.insert(tool_call_id);
+                events.push(AgentStreamEvent::Plan(PlanEventData {
+                    session_id: Some(session_id),
+                    entries,
+                }));
+                return events;
+            }
             let mut raw_output = sanitize_raw_output(tcu.fields.raw_output.clone());
             let status = normalize_tool_status(tcu.fields.status.as_ref(), raw_output.as_ref());
             normalize_raw_output_status(&mut raw_output, status.as_ref());
@@ -85,7 +132,7 @@ pub(crate) fn session_notification_to_events(notif: &SessionNotification) -> Vec
                 session_id,
                 update: AcpToolCallUpdateData {
                     session_update: AcpToolCallSessionUpdateKind::ToolCallUpdate,
-                    tool_call_id: tcu.tool_call_id.to_string(),
+                    tool_call_id,
                     status,
                     title: tcu.fields.title.clone(),
                     kind: tcu.fields.kind.as_ref().map(map_sdk_tool_kind),
@@ -163,6 +210,55 @@ pub(crate) fn permission_request_to_event_data(request: &RequestPermissionReques
         options: request.options.iter().map(map_permission_option).collect(),
         meta: request.meta.clone(),
     })
+}
+
+/// Plan entries for a todo tool call, or `None` when the call is not a todo tool.
+///
+/// The primary signal is `rawInput.todos` (an array of objects carrying
+/// `title`/`content` and `status`) — the shape of Kimi's native `SetTodoList`
+/// and claude's `TodoWrite`. Without a payload, a title that names a todo tool is
+/// still recognized (robust fallback) and yields an empty snapshot.
+///
+/// NOTE: no real ACP frame for these agents is captured yet; the mapping is
+/// built on the agents' native wire shapes plus this conservative rule.
+fn todo_plan_entries(title: &str, raw_input: Option<&serde_json::Value>) -> Option<Vec<serde_json::Value>> {
+    if let Some(entries) = raw_input.and_then(todo_entries_from_raw_input) {
+        return Some(entries);
+    }
+    is_todo_tool_title(title).then(Vec::new)
+}
+
+fn todo_entries_from_raw_input(raw_input: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
+    let todos = raw_input.get("todos")?.as_array()?;
+    let entries: Vec<serde_json::Value> = todos
+        .iter()
+        .filter_map(|todo| {
+            let content = todo
+                .get("title")
+                .or_else(|| todo.get("content"))
+                .and_then(serde_json::Value::as_str)?;
+            let status = map_todo_status(todo.get("status").and_then(serde_json::Value::as_str));
+            Some(serde_json::json!({ "content": content, "status": status }))
+        })
+        .collect();
+    Some(entries)
+}
+
+fn is_todo_tool_title(title: &str) -> bool {
+    let title = title.to_ascii_lowercase();
+    title.contains("todo") || title.contains("set_todolist")
+}
+
+/// The frontend's plan contract is snake_case statuses
+/// (`pending`/`in_progress`/`completed`), matching
+/// `aionui_session::backend::acp_conn::map_plan_status` (not public here) plus
+/// the synonyms todo tools commonly use.
+fn map_todo_status(status: Option<&str>) -> &'static str {
+    match status.unwrap_or("") {
+        "inProgress" | "in_progress" | "doing" | "active" => "in_progress",
+        "completed" | "done" => "completed",
+        _ => "pending",
+    }
 }
 
 fn map_sdk_tool_status(sdk: &SdkToolCallStatus) -> AcpToolCallStatus {

@@ -83,7 +83,16 @@ impl AcpAgentManager {
         // dispatch through the existing apply logic.
         // A future Stage 3b can collapse this round-trip to consume SessionUpdate
         // directly, avoiding the JSON serialization step.
-        let events = crate::protocol::events::session_notification_to_events(notif);
+        let events = {
+            // #4266: the todo-tool set must persist across notifications so a
+            // call rendered as a plan never resurfaces as a tool card. Poison
+            // recovery keeps the session usable after an unrelated panic.
+            let mut todo_tool_call_ids = self
+                .todo_tool_call_ids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            crate::protocol::events::session_notification_to_events_with_todo_ids(notif, &mut todo_tool_call_ids)
+        };
         for event in events {
             self.apply_event_to_session(&event).await;
         }

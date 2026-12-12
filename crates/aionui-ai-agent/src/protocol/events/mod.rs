@@ -20,7 +20,9 @@ pub use tool_call::{
     AcpToolCallSessionUpdateKind, AcpToolCallStatus, AcpToolCallTextBlock, AcpToolCallTextBlockType,
     AcpToolCallUpdateData, ToolCallEventData, ToolCallStatus, ToolGroupEntry, ToolGroupStatus,
 };
-pub(crate) use translate::{permission_request_to_event_data, session_notification_to_events};
+#[cfg(test)]
+pub(crate) use translate::{TodoToolCallIds, session_notification_to_events};
+pub(crate) use translate::{permission_request_to_event_data, session_notification_to_events_with_todo_ids};
 
 /// Events emitted by an Agent during a message processing turn.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -473,6 +475,83 @@ mod tests {
         assert_eq!(json["data"]["update"]["status"], "completed");
         assert!(json["data"]["update"].get("title").is_none());
         assert!(json["data"]["update"].get("rawInput").is_none());
+    }
+
+    // #4266: an ACP agent's todo tool (Kimi `SetTodoList`) is a plan snapshot.
+    // It must render as a plan, not as a "View Steps" tool call, and its paired
+    // update/result must not resurrect a tool entry.
+    #[test]
+    fn a_todo_tool_call_becomes_a_plan_and_suppresses_its_updates() {
+        let notif = SessionNotification::new(
+            "sess-1",
+            SessionUpdate::ToolCall(
+                SdkToolCall::new("todo-1", "SetTodoList")
+                    .kind(SdkToolKind::Other)
+                    .status(SdkToolCallStatus::InProgress)
+                    .raw_input(json!({
+                        "todos": [
+                            { "title": "Write tests", "status": "completed" },
+                            { "title": "Ship it", "status": "in_progress" }
+                        ]
+                    })),
+            ),
+        );
+        let mut todo_tool_call_ids = super::TodoToolCallIds::new();
+        let events = session_notification_to_events_with_todo_ids(&notif, &mut todo_tool_call_ids);
+
+        assert_eq!(events.len(), 1, "{events:?}");
+        let json = serde_json::to_value(&events[0]).unwrap();
+        assert_eq!(json["type"], "plan");
+        assert_eq!(json["data"]["entries"][0]["content"], "Write tests");
+        assert_eq!(json["data"]["entries"][0]["status"], "completed");
+        assert_eq!(json["data"]["entries"][1]["content"], "Ship it");
+        assert_eq!(json["data"]["entries"][1]["status"], "in_progress");
+
+        let update = SessionNotification::new(
+            "sess-1",
+            SessionUpdate::ToolCallUpdate(SdkToolCallUpdate::new(
+                "todo-1",
+                ToolCallUpdateFields::new().status(SdkToolCallStatus::Completed),
+            )),
+        );
+        let events = session_notification_to_events_with_todo_ids(&update, &mut todo_tool_call_ids);
+        assert!(events.is_empty(), "the paired update must be suppressed: {events:?}");
+    }
+
+    #[test]
+    fn a_todo_tool_title_without_a_payload_is_still_a_plan() {
+        let notif = SessionNotification::new(
+            "sess-1",
+            SessionUpdate::ToolCall(SdkToolCall::new("todo-2", "SetTodoList").raw_input(json!({ "other": true }))),
+        );
+        let mut todo_tool_call_ids = super::TodoToolCallIds::new();
+        let events = session_notification_to_events_with_todo_ids(&notif, &mut todo_tool_call_ids);
+
+        assert_eq!(events.len(), 1, "{events:?}");
+        let json = serde_json::to_value(&events[0]).unwrap();
+        assert_eq!(json["type"], "plan");
+        assert_eq!(json["data"]["entries"], json!([]));
+        assert!(todo_tool_call_ids.contains("todo-2"));
+    }
+
+    #[test]
+    fn an_ordinary_tool_call_keeps_the_acp_tool_event() {
+        let notif = SessionNotification::new(
+            "sess-1",
+            SessionUpdate::ToolCall(
+                SdkToolCall::new("tool-9", "Terminal")
+                    .kind(SdkToolKind::Execute)
+                    .raw_input(json!({ "command": "ls" })),
+            ),
+        );
+        let mut todo_tool_call_ids = super::TodoToolCallIds::new();
+        let events = session_notification_to_events_with_todo_ids(&notif, &mut todo_tool_call_ids);
+
+        assert_eq!(events.len(), 1, "{events:?}");
+        let json = serde_json::to_value(&events[0]).unwrap();
+        assert_eq!(json["type"], "acp_tool_call");
+        assert_eq!(json["data"]["update"]["tool_call_id"], "tool-9");
+        assert!(todo_tool_call_ids.is_empty());
     }
 
     #[test]

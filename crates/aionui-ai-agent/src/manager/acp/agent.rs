@@ -614,6 +614,11 @@ pub struct AcpAgentManager {
 
     /// Mutex for serializing session operations (new/load/send).
     session_lock: Mutex<()>,
+
+    /// #4266: tool-call ids already translated into a plan snapshot. Their
+    /// later updates/tool_result are suppressed so a todo tool never leaves a
+    /// "View Steps" entry behind.
+    pub(super) todo_tool_call_ids: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl AcpAgentManager {
@@ -702,6 +707,7 @@ impl AcpAgentManager {
             process,
             protocol,
             session_lock: Mutex::new(()),
+            todo_tool_call_ids: std::sync::Mutex::new(std::collections::HashSet::new()),
             permission_router,
             skill_manager,
             domain_event_tx,
