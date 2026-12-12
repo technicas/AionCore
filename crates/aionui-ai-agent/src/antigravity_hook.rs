@@ -103,7 +103,7 @@ pub fn hooks_json_body(hook_binary: &Path) -> String {
     // quotes (verified against 1.1.8, including a path containing spaces).
     // Without the subcommand agy would launch the whole backend; without the
     // quotes any install path with a space would break word splitting.
-    let command = format!("\"{}\" {HOOK_SUBCOMMAND}", hook_binary.to_string_lossy());
+    let command = format!("\"{}\" {HOOK_SUBCOMMAND}", normalize_command_path(hook_binary));
     let body = serde_json::json!({
         AntigravityHookConfig::HOOK_NAME: {
             "enabled": true,
@@ -117,6 +117,29 @@ pub fn hooks_json_body(hook_binary: &Path) -> String {
         }
     });
     serde_json::to_string_pretty(&body).unwrap_or_else(|_| "{}".to_owned())
+}
+
+fn normalize_command_path(path: &Path) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+
+    let raw = path.to_string_lossy();
+    // Windows verbatim forms. `cmd.exe` cannot launch a `\\?\`-prefixed program
+    // path (same reason the app's caller canonicalizes with `dunce`; see
+    // aionui-app/src/services.rs:156-163). `hooks_json_body` is also reachable
+    // with a caller-supplied path when a full-auto session restores the hook, so
+    // the formatting boundary strips the prefix defensively.
+    // `\\?\UNC\server\share` is the verbatim spelling of `\\server\share`.
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        return Cow::Owned(format!(r"\\{rest}"));
+    }
+    // Only drive-letter paths have a plain form; device namespaces such as
+    // `\\?\Volume{...}` cannot be represented without the prefix and stay as-is.
+    if let Some(rest) = raw.strip_prefix(r"\\?\")
+        && rest.as_bytes().get(1) == Some(&b':')
+    {
+        return Cow::Owned(rest.to_owned());
+    }
+    raw
 }
 
 #[cfg(test)]
@@ -196,6 +219,63 @@ mod tests {
         assert_eq!(
             v[AntigravityHookConfig::HOOK_NAME]["PreToolUse"][0]["hooks"][0]["command"],
             "\"/Apps/Aion UI/backend\" antigravity-hook"
+        );
+    }
+
+    // #4317: the Windows install path is the real-world case. The existing tests
+    // only cover Unix-style paths, so a Windows drive path (backslashes, a space
+    // in `Program Files`) must be proven to round-trip through JSON and to yield
+    // exactly the quoted command line agy will word-split.
+    #[test]
+    fn a_windows_drive_path_round_trips_with_its_space_intact() {
+        let body = hooks_json_body(Path::new(r"C:\Program Files\AionUi\aioncore.exe"));
+        let v: serde_json::Value = serde_json::from_str(&body).expect("a Windows path must still yield valid JSON");
+        assert_eq!(
+            v[AntigravityHookConfig::HOOK_NAME]["PreToolUse"][0]["hooks"][0]["command"],
+            r#""C:\Program Files\AionUi\aioncore.exe" antigravity-hook"#
+        );
+    }
+
+    #[test]
+    fn a_chinese_install_path_round_trips_unchanged() {
+        let body = hooks_json_body(Path::new(r"C:\用户\AionUi\aioncore.exe"));
+        let v: serde_json::Value =
+            serde_json::from_str(&body).expect("a non-ASCII Windows path must still yield valid JSON");
+        assert_eq!(
+            v[AntigravityHookConfig::HOOK_NAME]["PreToolUse"][0]["hooks"][0]["command"],
+            r#""C:\用户\AionUi\aioncore.exe" antigravity-hook"#
+        );
+        assert!(body.contains("用户"), "the path must stay UTF-8 in the file");
+    }
+
+    // A verbatim path cannot be launched through cmd.exe, so it must never reach
+    // the command line (the caller canonicalizes with dunce, but a restored hook
+    // can carry a caller-supplied path).
+    #[test]
+    fn a_verbatim_drive_path_loses_its_prefix() {
+        let body = hooks_json_body(Path::new(r"\\?\C:\AionUi\aioncore.exe"));
+        assert!(
+            !body.contains(r"\\?\"),
+            "verbatim prefix leaked into hooks.json: {body}"
+        );
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            v[AntigravityHookConfig::HOOK_NAME]["PreToolUse"][0]["hooks"][0]["command"],
+            r#""C:\AionUi\aioncore.exe" antigravity-hook"#
+        );
+    }
+
+    #[test]
+    fn a_verbatim_unc_path_becomes_a_plain_unc_path() {
+        let body = hooks_json_body(Path::new(r"\\?\UNC\server\share\aioncore.exe"));
+        assert!(
+            !body.contains(r"\\?\"),
+            "verbatim prefix leaked into hooks.json: {body}"
+        );
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            v[AntigravityHookConfig::HOOK_NAME]["PreToolUse"][0]["hooks"][0]["command"],
+            r#""\\server\share\aioncore.exe" antigravity-hook"#
         );
     }
 
