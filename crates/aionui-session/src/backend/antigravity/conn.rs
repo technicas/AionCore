@@ -272,6 +272,7 @@ impl BackendConnection for AntigravityConnection {
             slash_commands,
             models: Arc::new(std::sync::RwLock::new(Vec::new())),
             mode_override: Arc::new(std::sync::RwLock::new(None)),
+            model_override: Arc::new(std::sync::RwLock::new(None)),
             config,
             spawner: Arc::clone(&self.spawner),
             event_tx,
@@ -316,6 +317,12 @@ pub struct AntigravitySessionBackend {
     models: Arc<std::sync::RwLock<Vec<ModelInfo>>>,
     /// Mode chosen at runtime, overriding the create-time seed.
     mode_override: Arc<std::sync::RwLock<Option<String>>>,
+    /// P5-264 (BUG-082/#4392): model chosen at runtime. agy spawns one process
+    /// per turn and reads `--model` off argv, so a `SetModel` applies to the
+    /// NEXT turn's spawn. Before this field the command was accepted and then
+    /// ignored — the switch persisted in the DB/UI while every turn kept
+    /// running the build-time model.
+    model_override: Arc<std::sync::RwLock<Option<String>>>,
     config: SessionConfig,
     spawner: Arc<dyn Spawner>,
     event_tx: broadcast::Sender<SessionEnvelope>,
@@ -626,7 +633,15 @@ impl AntigravitySessionBackend {
     /// artifact, never a real agy id, so it is dropped even while the list is
     /// empty — this heals member sessions persisted before the AionUi fix.
     fn effective_model(&self) -> Option<String> {
-        let requested = self.config.model.clone()?;
+        // P5-264: a runtime switch wins over the build-time seed. agy reads
+        // this per turn (one process per turn), so the switch takes effect on
+        // the next spawn.
+        let requested = self
+            .model_override
+            .read()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .or_else(|| self.config.model.clone())?;
         let known = self.models.read().ok()?;
         if known.is_empty() {
             if requested == UI_PLACEHOLDER_MODEL {
@@ -979,11 +994,30 @@ impl SessionBackend for AntigravitySessionBackend {
                     turn_gen,
                 })
             }
-            Command::SetModel { .. } => Ok(CommandReceipt {
-                accepted: true,
-                admission: Admission::Started,
-                turn_gen: self.turn_gen.load(Ordering::SeqCst),
-            }),
+            Command::SetModel { model } => {
+                let turn_gen = self.turn_gen.load(Ordering::SeqCst);
+                // P5-264 (BUG-082/#4392): agy takes `--model` on the per-turn
+                // spawn, so the switch must land on THIS backend for the next
+                // turn. It used to be accepted and silently dropped — the DB
+                // and UI said "switched" while every turn kept the old model.
+                if let Ok(mut slot) = self.model_override.write() {
+                    *slot = Some(model.clone());
+                }
+                // Confirm upward like the mode path does: the pump persists the
+                // selection off `ConfigChanged`, so a rebuild/resume keeps it.
+                self.emit(
+                    turn_gen,
+                    SessionEvent::ConfigChanged {
+                        mode: None,
+                        model: Some(model),
+                    },
+                );
+                Ok(CommandReceipt {
+                    accepted: true,
+                    admission: Admission::Started,
+                    turn_gen,
+                })
+            }
             Command::Steer { .. } => Err(BackendError::CommandNotSupported { command: "steer" }),
             Command::Rewind { .. } => Err(BackendError::CommandNotSupported { command: "rewind" }),
             Command::AnswerAuth { .. } => Err(BackendError::CommandNotSupported { command: "answer_auth" }),
@@ -1008,7 +1042,10 @@ impl SessionBackend for AntigravitySessionBackend {
         Capabilities {
             available_models: self.models.read().map(|m| m.clone()).unwrap_or_default(),
             available_modes: antigravity_modes(),
-            current_model: self.config.model.clone(),
+            // P5-264: reflect the runtime switch, not just the build-time seed —
+            // the picker and get_config_options must agree with what the next
+            // turn will actually spawn.
+            current_model: self.effective_model(),
             current_mode: self.config.mode.clone(),
             slash_commands: self.slash_commands.clone(),
             // agy runs one process per turn and `--mode` is a spawn flag, so a turn
@@ -1256,6 +1293,7 @@ mod tests {
             models: Arc::new(std::sync::RwLock::new(Vec::new())),
             slash_commands: Vec::new(),
             mode_override: Arc::new(std::sync::RwLock::new(None)),
+            model_override: Arc::new(std::sync::RwLock::new(None)),
             config: config("/w"),
             spawner: Arc::new(FakeSpawner::new()),
             event_tx,
@@ -1390,6 +1428,7 @@ mod tests {
             session_id: "s1".into(),
             slash_commands: Vec::new(),
             mode_override: Arc::new(std::sync::RwLock::new(None)),
+            model_override: Arc::new(std::sync::RwLock::new(None)),
             models: Arc::new(std::sync::RwLock::new(Vec::new())),
             config: cfg,
             spawner: Arc::new(crate::testing::FakeSpawner::new()),
@@ -1679,6 +1718,7 @@ mod tests {
             session_id: "s1".into(),
             slash_commands: Vec::new(),
             mode_override: Arc::new(std::sync::RwLock::new(None)),
+            model_override: Arc::new(std::sync::RwLock::new(None)),
             models: Arc::new(std::sync::RwLock::new(Vec::new())),
             config: cfg,
             spawner: Arc::new(crate::testing::FakeSpawner::new()),
@@ -1750,6 +1790,7 @@ mod tests {
             }])),
             slash_commands: Vec::new(),
             mode_override: Arc::new(std::sync::RwLock::new(None)),
+            model_override: Arc::new(std::sync::RwLock::new(None)),
             config: SessionConfig {
                 cwd: Some("/w".into()),
                 model: Some("gemini-3.1-pro-high".into()),
@@ -1886,6 +1927,7 @@ mod tests {
             session_id: "s1".into(),
             slash_commands: Vec::new(),
             mode_override: Arc::new(std::sync::RwLock::new(None)),
+            model_override: Arc::new(std::sync::RwLock::new(None)),
             models: Arc::new(std::sync::RwLock::new(
                 models
                     .iter()
@@ -2040,5 +2082,66 @@ mod tests {
         }]);
         let cached = cached_models().expect("a non-empty list must be cached");
         assert!(cached.iter().any(|m| m.id == "gemini-3.1-pro-low"));
+    }
+
+    // P5-264 (BUG-082/#4392): a team/user model switch was accepted and then
+    // silently dropped — the next turn's `agy --model` kept the build-time
+    // seed. The switch must land on THIS backend and ride the next spawn.
+    #[tokio::test]
+    async fn set_model_applies_to_the_next_turn_spawn() {
+        use futures_util::StreamExt as _;
+        let backend = backend_with_models(&["gemini-3.1-pro-low", "claude-sonnet-4-5"], Some("gemini-3.1-pro-low"));
+        let mut events = backend.events();
+
+        backend
+            .dispatch(Command::SetModel {
+                model: "claude-sonnet-4-5".into(),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            backend.effective_model().as_deref(),
+            Some("claude-sonnet-4-5"),
+            "the next turn's spawn must carry the model the user switched to"
+        );
+        assert_eq!(
+            backend.capabilities().current_model.as_deref(),
+            Some("claude-sonnet-4-5"),
+            "the picker must read back what the next turn will actually use"
+        );
+
+        let first = events.next().await.expect("a confirming event");
+        match first.event {
+            SessionEvent::ConfigChanged { model, .. } => {
+                assert_eq!(model.as_deref(), Some("claude-sonnet-4-5"));
+            }
+            other => panic!("expected ConfigChanged, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn set_model_does_not_mutate_the_build_time_seed() {
+        // The override is a runtime layer: the seed stays intact so a fresh
+        // backend built from the same SessionConfig still starts from it, and
+        // switching never silently rewrites persisted build inputs.
+        let backend = backend_with_models(&["gemini-3.1-pro-low", "claude-sonnet-4-5"], Some("gemini-3.1-pro-low"));
+        backend
+            .dispatch(Command::SetModel {
+                model: "claude-sonnet-4-5".into(),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            backend.config.model.as_deref(),
+            Some("gemini-3.1-pro-low"),
+            "the switch must not rewrite the build-time seed"
+        );
+        assert_eq!(
+            backend.effective_model().as_deref(),
+            Some("claude-sonnet-4-5"),
+            "an existing runtime keeps applying the switched model"
+        );
     }
 }
