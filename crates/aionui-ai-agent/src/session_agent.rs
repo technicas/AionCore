@@ -159,17 +159,21 @@ struct SessionRuntime {
     /// terminal carrying this exact epoch: a delayed result from the previous
     /// turn must not be mistaken for the model's answer. `0` = no receipt yet.
     consult_epoch: std::sync::atomic::AtomicU64,
-    /// A user message arrived while the current turn was running (mid-turn
-    /// steer). Cleared at each new turn and when a terminal is evaluated: a
-    /// consultation must not compete with a message the user is already
-    /// waiting on.
+    /// P5-240: user messages the CLI has echoed as `Queued` (written to it) but
+    /// not yet consumed by a turn. Keyed by `client_msg_id`; a `Started`,
+    /// `Completed`, or `Cancelled` echo removes the entry. A consultation must
+    /// not compete with a message that is still waiting for the NEXT turn.
     ///
-    /// This is the whole definition of "user queued messages" for REQ-023: the
-    /// conversation-side 409 retry queue lives above this layer and is not
-    /// observable here, so a message retrying client-side is NOT covered. A
-    /// consultation turn in that situation only delays such a message by one
-    /// short exchange — it is never lost.
-    user_input_during_turn: std::sync::atomic::AtomicBool,
+    /// Only the CLI's own lifecycle echo feeds this set — the previous
+    /// `user_input_during_turn` bool recorded "a steer happened in this turn",
+    /// which stayed true after the steer was consumed inside the same turn and
+    /// silently suppressed the consultation (the P5-240 defect). The
+    /// conversation-side 409 retry queue lives above this layer and is still not
+    /// observable: a message retrying client-side does not appear here, and the
+    /// consultation only delays it by one short exchange — it is never lost.
+    /// A CLI that emits no lifecycle frames leaves the set empty, which is the
+    /// intended fallback (never suppress forever on an echo that never comes).
+    pending_user_msgs: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Pump → worker signal: "start the invisible consultation turn at `percent`".
     consult_tx: tokio::sync::mpsc::UnboundedSender<u8>,
     /// Pump → worker signal: "the consultation turn needs to be cancelled"
@@ -335,19 +339,31 @@ impl SessionRuntime {
     /// the REQ-023 conditions hold. Called only when no compaction was scheduled
     /// for this terminal.
     ///
-    /// "User queued messages" is represented by `user_input_during_turn`: a
-    /// mid-turn steer that arrived while this turn was running. The
-    /// conversation-side 409 retry queue is not visible to this layer (see
-    /// `deliver_midturn`), so a message still waiting client-side cannot be
-    /// observed here; the consultation turn would simply delay it by one short
-    /// exchange.
+    /// "User queued messages" means messages the CLI has accepted but not yet
+    /// consumed (see [`Self::note_message_lifecycle`]). A steer that was consumed
+    /// inside THIS turn no longer counts — only a message still waiting for the
+    /// next turn does. The conversation-side 409 retry queue is still not
+    /// visible to this layer; the consultation turn would simply delay such a
+    /// message by one short exchange.
     fn maybe_consult_on_terminal(&self, conversation_id: &str) {
-        let user_queued = self.user_input_during_turn.swap(false, Ordering::SeqCst);
+        let pending = self.pending_user_msg_count();
+        let user_queued = pending > 0;
         let busy = self.consult_in_flight.load(Ordering::SeqCst) || self.compact_in_flight.load(Ordering::SeqCst);
         let percent = self.last_usage_percent();
         let last_asked = self.last_consult_percent.load(Ordering::SeqCst);
         let last_asked = (last_asked > 0).then_some(last_asked);
         if !self.consult.should_consult(percent, last_asked, user_queued, busy) {
+            // P5-240: the old code skipped here in silence; production logs could
+            // not tell "below threshold" from "a queued message suppressed it".
+            tracing::info!(
+                conversation_id,
+                percent = ?percent,
+                last_asked = ?last_asked,
+                pending_user_msgs = pending,
+                busy,
+                reason = self.consult.consult_skip_reason(percent, last_asked, user_queued, busy),
+                "compact consult: skipped"
+            );
             return;
         }
         let Some(percent) = percent else {
@@ -360,6 +376,30 @@ impl SessionRuntime {
             "compact consult: scheduling invisible consultation turn"
         );
         let _ = self.consult_tx.send(percent);
+    }
+
+    /// P5-240: track the CLI's lifecycle echo for a user message. `Queued` means
+    /// the CLI accepted the frame but no turn has taken it yet; `Started` /
+    /// `Completed` / `Cancelled` mean it is no longer waiting for a turn.
+    fn note_message_lifecycle(&self, client_msg_id: &str, phase: aionui_session::MessageLifecyclePhase) {
+        let Ok(mut pending) = self.pending_user_msgs.lock() else {
+            return;
+        };
+        match phase {
+            aionui_session::MessageLifecyclePhase::Queued => {
+                pending.insert(client_msg_id.to_string());
+            }
+            aionui_session::MessageLifecyclePhase::Started
+            | aionui_session::MessageLifecyclePhase::Completed
+            | aionui_session::MessageLifecyclePhase::Cancelled => {
+                pending.remove(client_msg_id);
+            }
+        }
+    }
+
+    /// Number of messages the CLI has queued but not yet consumed (P5-240).
+    fn pending_user_msg_count(&self) -> usize {
+        self.pending_user_msgs.lock().map_or(0, |pending| pending.len())
     }
     /// Resolve the invisible consultation turn when its terminal arrives.
     ///
@@ -824,7 +864,7 @@ impl SessionAgentTask {
             last_consult_percent: std::sync::atomic::AtomicU8::new(0),
             consult_in_flight: std::sync::atomic::AtomicBool::new(false),
             consult_epoch: std::sync::atomic::AtomicU64::new(0),
-            user_input_during_turn: std::sync::atomic::AtomicBool::new(false),
+            pending_user_msgs: std::sync::Mutex::new(std::collections::HashSet::new()),
             consult_tx,
             consult_abort_tx,
             consult_timeout_secs: std::sync::atomic::AtomicU64::new(consult_config.timeout_secs),
@@ -1244,9 +1284,9 @@ impl SessionAgentTask {
     /// boundary mid-stream).
     pub async fn deliver_midturn(&self, data: SendMessageData) -> Result<(), AgentSendError> {
         self.runtime.touch();
-        // A user message arrived while this turn is running: the REQ-023
-        // consultation must not compete with it once the turn ends.
-        self.runtime.user_input_during_turn.store(true, Ordering::SeqCst);
+        // P5-240: no per-turn flag here. Whether this steer still blocks the
+        // consultation is decided by the CLI's lifecycle echo (Queued until a
+        // turn consumes it), not by the fact that it was dispatched.
         // A restart can make mid-turn delivery the FIRST post-boot turn; without
         // the persisted snapshot it would start with no usage reading (REQ-021).
         self.seed_usage_from_persisted().await;
@@ -1991,9 +2031,8 @@ impl IAgentTask for SessionAgentTask {
         if self.runtime.consult_in_flight.load(Ordering::SeqCst) {
             self.preempt_consult().await;
         }
-        // A new turn starts with a clean per-turn interjection flag; only
-        // `deliver_midturn` (a steer into THIS turn) raises it again.
-        self.runtime.user_input_during_turn.store(false, Ordering::SeqCst);
+        // P5-240: no per-turn flag to clear. "A message is queued" now comes from
+        // the CLI's lifecycle echo and is consumed by the echo itself.
         // REQ-021 fix: a freshly built task (process restart / idle reclaim) has
         // no live usage reading until this turn's terminal, so the hint would be
         // missing from the FIRST message of every session. Seed from the
@@ -4214,6 +4253,13 @@ fn spawn_event_pump(
                 // the row's name to "". Runs before any routing decision below;
                 // no-op on non-ToolCall frames (e.g. the suppressed Finish).
                 stamp_tool_name(&mut tool_name, &mut ev);
+                // P5-240: feed the CLI's message-lifecycle echo into the
+                // "still queued for the next turn" set BEFORE the terminal arm
+                // below evaluates the consultation. A steer consumed inside this
+                // turn (Queued → Started → Completed) must no longer suppress it.
+                if let AgentStreamEvent::MessageLifecycle(data) = &ev {
+                    runtime.note_message_lifecycle(&data.client_msg_id, data.phase);
+                }
                 // While a progress card is LIVE on a tool call, no translated
                 // frame may repaint that call terminal. The launching call's own
                 // tool_result lands one frame AFTER task_started (verified:
@@ -8293,10 +8339,11 @@ mod pump_tests {
         assert_eq!(task.runtime.last_consult_percent.load(Ordering::SeqCst), 62);
     }
 
-    // REQ-023: a user message that arrived during the turn suppresses the
-    // consultation for that terminal (and the flag is consumed).
+    // REQ-023 / P5-240: a message still QUEUED for the next turn (the CLI
+    // echoed `Queued` but never `Started`/`Completed`) suppresses the
+    // consultation for this terminal.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn consult_is_skipped_when_the_user_spoke_during_the_turn() {
+    async fn consult_is_skipped_while_a_message_is_still_queued_for_the_next_turn() {
         let backend = Arc::new(RecordingBackend {
             commands: std::sync::Mutex::new(Vec::new()),
             blocks: aionui_session::BlockSet {
@@ -8313,18 +8360,89 @@ mod pump_tests {
             None,
         );
         task.runtime.record_usage(70_000, 100_000);
-        task.runtime.user_input_during_turn.store(true, Ordering::SeqCst);
+        task.runtime
+            .note_message_lifecycle("next-1", aionui_session::MessageLifecyclePhase::Queued);
 
         task.runtime.maybe_consult_on_terminal("c");
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(
             backend.commands.lock().unwrap().is_empty(),
-            "no consultation may compete with a queued user message"
+            "no consultation may compete with a message still queued for the next turn"
         );
-        assert!(
-            !task.runtime.user_input_during_turn.load(Ordering::SeqCst),
-            "the per-turn flag must be consumed"
+        assert_eq!(
+            task.runtime.pending_user_msg_count(),
+            1,
+            "the queued message stays counted until the CLI consumes it"
         );
+    }
+
+    // P5-240: a steer the CLI ALREADY consumed inside this turn
+    // (Queued → Started → Completed before the terminal) must not block the
+    // consultation. The old `user_input_during_turn` flag only remembered that
+    // a steer happened, so every steered turn silently skipped asking.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn consult_runs_after_a_steer_was_consumed_inside_the_same_turn() {
+        let backend = Arc::new(RecordingBackend {
+            commands: std::sync::Mutex::new(Vec::new()),
+            blocks: aionui_session::BlockSet {
+                text: true,
+                ..Default::default()
+            },
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-consult-steer-consumed".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend.clone() as Arc<dyn SessionBackend>,
+            None,
+        );
+        task.runtime.record_usage(70_000, 100_000);
+        task.deliver_midturn(SendMessageData {
+            content: "please check the failing test too".into(),
+            msg_id: "steer-1".into(),
+            turn_id: None,
+            files: Vec::new(),
+            inject_skills: Vec::new(),
+        })
+        .await
+        .expect("steer dispatch");
+        task.runtime
+            .note_message_lifecycle("steer-1", aionui_session::MessageLifecyclePhase::Queued);
+        task.runtime
+            .note_message_lifecycle("steer-1", aionui_session::MessageLifecyclePhase::Started);
+        task.runtime
+            .note_message_lifecycle("steer-1", aionui_session::MessageLifecyclePhase::Completed);
+        assert_eq!(task.runtime.pending_user_msg_count(), 0);
+
+        task.runtime.maybe_consult_on_terminal("c");
+        // The steer itself is the first recorded command; the consultation Send
+        // is the second.
+        wait_for_consult_dispatch(&backend, 2).await;
+    }
+
+    // REQ-023 regression: with no steer at all the consultation still starts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn consult_runs_without_any_steer() {
+        let backend = Arc::new(RecordingBackend {
+            commands: std::sync::Mutex::new(Vec::new()),
+            blocks: aionui_session::BlockSet {
+                text: true,
+                ..Default::default()
+            },
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-consult-clean".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend.clone() as Arc<dyn SessionBackend>,
+            None,
+        );
+        task.runtime.record_usage(70_000, 100_000);
+
+        task.runtime.maybe_consult_on_terminal("c");
+        wait_for_consult_dispatch(&backend, 1).await;
     }
 
     // REQ-023: an approval marker resolves into the existing `/compact` dispatch;
@@ -8526,6 +8644,129 @@ mod pump_tests {
             !task.runtime.consult_in_flight.load(Ordering::SeqCst),
             "the aborted evaluation must release the turn"
         );
+    }
+
+    // P5-240: the TEAM path — a mailbox steer relayed through `deliver_midturn`
+    // and consumed inside its turn — must still trigger the consultation at a
+    // ≥60% terminal. The lifecycle echoes arrive through the pump, exactly as
+    // the claude `command_lifecycle` frames do in production.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn consult_runs_after_a_team_steer_consumed_inside_its_turn() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let script = vec![
+            env(SessionEvent::MessageLifecycle {
+                client_msg_id: "mail-1".into(),
+                phase: aionui_session::MessageLifecyclePhase::Queued,
+            }),
+            env(SessionEvent::MessageLifecycle {
+                client_msg_id: "mail-1".into(),
+                phase: aionui_session::MessageLifecyclePhase::Started,
+            }),
+            env(SessionEvent::MessageLifecycle {
+                client_msg_id: "mail-1".into(),
+                phase: aionui_session::MessageLifecyclePhase::Completed,
+            }),
+            env(SessionEvent::TurnResult {
+                is_error: false,
+                api_error_status: None,
+                result_text: "done".into(),
+                epoch: 0,
+                outcome: aionui_session::TurnOutcome::EndTurn,
+            }),
+        ];
+        let backend = Arc::new(GatedLifecycleBackend {
+            script,
+            gate: gate.clone(),
+            commands: std::sync::Mutex::new(Vec::new()),
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-team-steer".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend.clone() as Arc<dyn SessionBackend>,
+            None,
+        );
+        task.runtime.record_usage(70_000, 100_000);
+        task.deliver_midturn(SendMessageData {
+            content: "teammate steer: also verify the migration".into(),
+            msg_id: "mail-1".into(),
+            turn_id: None,
+            files: Vec::new(),
+            inject_skills: Vec::new(),
+        })
+        .await
+        .expect("team steer dispatch");
+        gate.notify_one();
+
+        // Steer + invisible consultation Send.
+        wait_for_gated_commands(&backend, 2).await;
+        let commands = backend.commands.lock().unwrap();
+        assert!(
+            commands.iter().any(|command| matches!(command, Command::Steer { .. })),
+            "the team steer must have been dispatched"
+        );
+        assert!(
+            commands.iter().any(|command| matches!(
+                command,
+                Command::Send { content, .. }
+                    if content.iter().any(|block| matches!(
+                        block,
+                        ContentBlock::Text(text) if text == crate::compact_policy::COMPACT_CONSULT_PROMPT
+                    ))
+            )),
+            "a team steer consumed inside the turn must not suppress the consultation"
+        );
+    }
+
+    /// Like [`GatedScriptBackend`] but also records every dispatched command —
+    /// for asserting the post-terminal consultation Send.
+    struct GatedLifecycleBackend {
+        script: Vec<SessionEnvelope>,
+        gate: Arc<tokio::sync::Notify>,
+        commands: std::sync::Mutex<Vec<Command>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionBackend for GatedLifecycleBackend {
+        async fn dispatch(&self, c: Command) -> Result<CommandReceipt, BackendError> {
+            let admission = match c {
+                Command::Send { .. } => Admission::Started,
+                _ => Admission::NoTurn,
+            };
+            self.commands.lock().unwrap().push(c);
+            Ok(CommandReceipt {
+                accepted: true,
+                admission,
+                turn_gen: 1,
+            })
+        }
+        fn events(&self) -> BoxStream<'static, SessionEnvelope> {
+            use futures_util::StreamExt as _;
+            let gate = self.gate.clone();
+            let script = self.script.clone();
+            futures_util::stream::once(async move { gate.notified().await })
+                .flat_map(move |_| futures_util::stream::iter(script.clone()))
+                .boxed()
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+    }
+
+    async fn wait_for_gated_commands(backend: &Arc<GatedLifecycleBackend>, expected: usize) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let count = backend.commands.lock().unwrap().len();
+            if count >= expected {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the steering turn / consultation was not dispatched in time (commands: {count})"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 
     // BUG-043 (B): consultation suppression is scoped to the consultation's own

@@ -128,18 +128,40 @@ impl ConsultConfig {
         user_queued: bool,
         busy: bool,
     ) -> bool {
-        if !self.enabled || busy || user_queued {
-            return false;
+        self.consult_skip_reason(percent, last_asked_percent, user_queued, busy)
+            .is_none()
+    }
+
+    /// Why [`Self::should_consult`] returned `false`, or `None` when it returns
+    /// `true`. The checks are the same ones, in the same order, so the two can
+    /// never disagree; the reason exists only for the production skip log
+    /// (P5-240: the skip path used to be silent).
+    pub fn consult_skip_reason(
+        &self,
+        percent: Option<u8>,
+        last_asked_percent: Option<u8>,
+        user_queued: bool,
+        busy: bool,
+    ) -> Option<&'static str> {
+        if !self.enabled {
+            return Some("consult_disabled");
+        }
+        if busy {
+            return Some("compaction_or_consult_in_flight");
+        }
+        if user_queued {
+            return Some("pending_user_message");
         }
         let Some(percent) = percent else {
-            return false;
+            return Some("no_usage_reading");
         };
         if percent < self.start_percent {
-            return false;
+            return Some("below_start_percent");
         }
         match last_asked_percent {
-            None => true,
-            Some(last) => percent.saturating_sub(last) >= self.step_percent,
+            None => None,
+            Some(last) if percent.saturating_sub(last) < self.step_percent => Some("below_growth_step"),
+            Some(_) => None,
         }
     }
 }
