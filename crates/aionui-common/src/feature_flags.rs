@@ -21,25 +21,131 @@ pub fn channel_segmented_delivery_enabled() -> bool {
     }
 }
 
+/// Parse the explicit first-message override. `None` means "unset or
+/// unrecognized" so the caller can apply the automatic policy.
+pub fn parse_assistant_rules_first_message_env(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// The explicit `AIONUI_ASSISTANT_RULES_FIRST_MESSAGE` override, if any.
+pub fn assistant_rules_first_message_env_override() -> Option<bool> {
+    std::env::var("AIONUI_ASSISTANT_RULES_FIRST_MESSAGE")
+        .ok()
+        .and_then(|raw| parse_assistant_rules_first_message_env(&raw))
+}
+
+/// Whether the resolved CLI program is a Windows `.cmd` shim (case-insensitive).
+pub fn claude_program_is_cmd_shim(cli_program: Option<&std::path::Path>) -> bool {
+    cli_program
+        .and_then(|program| program.file_name())
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.to_ascii_lowercase().ends_with(".cmd"))
+}
+
+/// Pure decision: explicit override wins; otherwise the automatic rule applies
+/// (Windows + `.cmd` shim), because that argv path is where `cmd.exe` truncates
+/// a multi-line `--append-system-prompt` to its first line (upstream #4296).
+pub fn assistant_rules_first_message_decision(
+    env_override: Option<bool>,
+    is_windows: bool,
+    cli_program: Option<&std::path::Path>,
+) -> bool {
+    match env_override {
+        Some(value) => value,
+        None => is_windows && claude_program_is_cmd_shim(cli_program),
+    }
+}
+
 /// Whether claude sessions carry assistant rules as a prefix on the first user
 /// message (`REQ-009`) instead of `--append-system-prompt`.
 ///
-/// Off by default: the argv injection is the shipped behaviour, and the
-/// first-message path is opt-in for real-machine validation. Enable with
-/// `AIONUI_ASSISTANT_RULES_FIRST_MESSAGE=1` (true/yes/on accepted).
-pub fn assistant_rules_first_message_enabled() -> bool {
-    match std::env::var("AIONUI_ASSISTANT_RULES_FIRST_MESSAGE") {
-        Ok(value) => matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"),
-        Err(_) => false,
-    }
+/// Automatic on the Windows `.cmd` shim path; the env var is an explicit
+/// override for every platform (`=1` force on, `=0` force off).
+pub fn assistant_rules_first_message_enabled(cli_program: Option<&std::path::Path>) -> bool {
+    assistant_rules_first_message_decision(assistant_rules_first_message_env_override(), cfg!(windows), cli_program)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     /// The parser is exercised directly: mutating process env in tests races
     /// with parallel tests, so the parsing rule is mirrored here.
     fn parse(value: &str) -> bool {
         matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+    }
+
+    use std::path::Path;
+
+    #[test]
+    fn first_message_defaults_on_for_the_windows_cmd_shim() {
+        // Upstream #4296: cmd.exe truncates a multi-line --append-system-prompt
+        // to its first line, so the first-message path is the safe one there.
+        assert!(assistant_rules_first_message_decision(
+            None,
+            true,
+            Some(Path::new("C:/npm/claude.cmd"))
+        ));
+        assert!(
+            assistant_rules_first_message_decision(None, true, Some(Path::new("CLAUDE.CMD"))),
+            "extension match is case-insensitive"
+        );
+    }
+
+    #[test]
+    fn first_message_stays_off_for_a_native_windows_binary() {
+        assert!(!assistant_rules_first_message_decision(
+            None,
+            true,
+            Some(Path::new("C:/npm/claude.exe"))
+        ));
+        assert!(!assistant_rules_first_message_decision(
+            None,
+            true,
+            Some(Path::new("claude"))
+        ));
+    }
+
+    #[test]
+    fn first_message_stays_off_for_a_non_windows_cmd_name() {
+        assert!(!assistant_rules_first_message_decision(
+            None,
+            false,
+            Some(Path::new("/usr/local/bin/claude.cmd"))
+        ));
+    }
+
+    #[test]
+    fn explicit_env_true_forces_first_message_anywhere() {
+        assert!(assistant_rules_first_message_decision(Some(true), false, None));
+        assert!(assistant_rules_first_message_decision(
+            Some(true),
+            false,
+            Some(Path::new("/usr/local/bin/claude"))
+        ));
+    }
+
+    #[test]
+    fn explicit_env_false_overrides_the_windows_cmd_default() {
+        assert!(!assistant_rules_first_message_decision(
+            Some(false),
+            true,
+            Some(Path::new("C:/npm/claude.cmd"))
+        ));
+    }
+
+    #[test]
+    fn first_message_env_parse_distinguishes_unset_from_false() {
+        assert_eq!(parse_assistant_rules_first_message_env("1"), Some(true));
+        assert_eq!(parse_assistant_rules_first_message_env(" TRUE "), Some(true));
+        assert_eq!(parse_assistant_rules_first_message_env("0"), Some(false));
+        assert_eq!(parse_assistant_rules_first_message_env("off"), Some(false));
+        assert_eq!(parse_assistant_rules_first_message_env(""), None);
+        assert_eq!(parse_assistant_rules_first_message_env("maybe"), None);
     }
 
     #[test]

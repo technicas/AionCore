@@ -2613,9 +2613,13 @@ pub async fn build_session_instance(
     // suppresses the CLI's prompt_suggestion frames) and the task prepends it
     // to the first user message instead. Every other backend, and claude with
     // the switch off, keeps the existing init surface unchanged.
+    // The first-message path is automatic for the Windows `.cmd` shim (where
+    // cmd.exe truncates a multi-line --append-system-prompt, upstream #4296);
+    // the env var remains an explicit override on every platform.
+    let cli_program = resolve_session_cli_program(backend_label, metadata);
     let wire_rules = wire_rules_for_backend(
         backend_label,
-        aionui_common::feature_flags::assistant_rules_first_message_enabled(),
+        aionui_common::feature_flags::assistant_rules_first_message_enabled(cli_program.as_deref()),
         config.preset_context.as_deref(),
     );
     let init = SessionInit {
@@ -2651,7 +2655,7 @@ pub async fn build_session_instance(
         // `cmd.exe` since the BatBadBut fix). `None` (nothing on PATH either)
         // keeps the bare name so the spawn error stays diagnosable. Detection
         // (cli_probe) stays PATH-only and is unaffected.
-        cli_program: resolve_session_cli_program(backend_label, metadata),
+        cli_program,
         // Layer 1 (argv). `--plugin-dir <view>` plus one `--add-dir <source>` per
         // enabled skill, already substituted by the delivery plan. Empty for a
         // non-argv vendor or an empty snapshot.
