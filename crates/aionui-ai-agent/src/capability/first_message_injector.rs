@@ -99,6 +99,7 @@ fn is_light_mode(mode: &SkillDeliveryMode) -> bool {
 mod tests {
     use super::*;
     use aionui_extension::{BUILTIN_SKILLS_ENV_VAR, resolve_skill_paths};
+    use std::sync::OnceLock;
     use tempfile::TempDir;
 
     fn test_mgr(base: &std::path::Path) -> Arc<AcpSkillManager> {
@@ -106,15 +107,28 @@ mod tests {
         AcpSkillManager::new(paths)
     }
 
+    /// `EmptyBuiltinGuard` mutates a PROCESS-WIDE env var, so the tests using
+    /// it must not run concurrently: one test's Drop removes the value another
+    /// test just installed, which made the module flaky under full-suite load.
+    /// Same pattern as `factory::acp::path_test_lock`.
+    fn env_test_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
     /// Point the embedded corpus at an empty dir so tests don't pick up
-    /// real auto-inject builtin skills.
-    struct EmptyBuiltinGuard;
+    /// real auto-inject builtin skills. Holds the serialization lock for its
+    /// whole lifetime so the env var is never mutated concurrently.
+    struct EmptyBuiltinGuard {
+        _lock: tokio::sync::MutexGuard<'static, ()>,
+    }
     impl EmptyBuiltinGuard {
-        fn new(empty_path: &std::path::Path) -> Self {
+        async fn new(empty_path: &std::path::Path) -> Self {
+            let lock = env_test_lock().lock().await;
             unsafe {
                 std::env::set_var(BUILTIN_SKILLS_ENV_VAR, empty_path);
             }
-            Self
+            Self { _lock: lock }
         }
     }
     impl Drop for EmptyBuiltinGuard {
@@ -142,7 +156,7 @@ mod tests {
     async fn protocol_mode_is_light_just_like_argv() {
         let tmp = TempDir::new().unwrap();
         skill_corpus(tmp.path());
-        let _guard = EmptyBuiltinGuard::new(tmp.path());
+        let _guard = EmptyBuiltinGuard::new(tmp.path()).await;
         let mgr = test_mgr(tmp.path());
 
         let out = inject_first_message_prefix(
@@ -170,7 +184,7 @@ mod tests {
     async fn injected_mode_carries_the_dual_channel_instructions() {
         let tmp = TempDir::new().unwrap();
         skill_corpus(tmp.path());
-        let _guard = EmptyBuiltinGuard::new(tmp.path());
+        let _guard = EmptyBuiltinGuard::new(tmp.path()).await;
         let mgr = test_mgr(tmp.path());
 
         let out = inject_first_message_prefix(
@@ -195,7 +209,7 @@ mod tests {
     async fn compose_injected_prefix_returns_the_block_without_content() {
         let tmp = TempDir::new().unwrap();
         skill_corpus(tmp.path());
-        let _guard = EmptyBuiltinGuard::new(tmp.path());
+        let _guard = EmptyBuiltinGuard::new(tmp.path()).await;
         let mgr = test_mgr(tmp.path());
 
         let prefix = compose_injected_prefix(
@@ -225,7 +239,7 @@ mod tests {
     #[tokio::test]
     async fn compose_injected_prefix_is_none_when_there_is_nothing_to_inject() {
         let tmp = TempDir::new().unwrap();
-        let _guard = EmptyBuiltinGuard::new(tmp.path());
+        let _guard = EmptyBuiltinGuard::new(tmp.path()).await;
         let mgr = test_mgr(tmp.path());
 
         assert!(
@@ -287,7 +301,7 @@ mod tests {
     #[tokio::test]
     async fn injected_mode_with_no_skills_and_no_context_passes_through() {
         let tmp = TempDir::new().unwrap();
-        let _guard = EmptyBuiltinGuard::new(tmp.path());
+        let _guard = EmptyBuiltinGuard::new(tmp.path()).await;
         let mgr = test_mgr(tmp.path());
 
         let out = inject_first_message_prefix(
@@ -307,7 +321,7 @@ mod tests {
     #[tokio::test]
     async fn injected_mode_with_preset_context_and_no_skills() {
         let tmp = TempDir::new().unwrap();
-        let _guard = EmptyBuiltinGuard::new(tmp.path());
+        let _guard = EmptyBuiltinGuard::new(tmp.path()).await;
         let mgr = test_mgr(tmp.path());
 
         let out = inject_first_message_prefix(
@@ -344,7 +358,7 @@ mod tests {
             "---\nname: pdf\ndescription: Render PDFs\n---\nBody.",
         )
         .unwrap();
-        let _guard = EmptyBuiltinGuard::new(tmp.path());
+        let _guard = EmptyBuiltinGuard::new(tmp.path()).await;
         let mgr = test_mgr(tmp.path());
 
         let out = inject_first_message_prefix(
@@ -366,7 +380,7 @@ mod tests {
     #[tokio::test]
     async fn a_layer_one_vendor_stays_light_even_with_skills() {
         let tmp = TempDir::new().unwrap();
-        let _guard = EmptyBuiltinGuard::new(tmp.path());
+        let _guard = EmptyBuiltinGuard::new(tmp.path()).await;
         let mgr = test_mgr(tmp.path());
 
         let out = inject_first_message_prefix(

@@ -10244,19 +10244,29 @@ mod pump_tests {
         let mut rx = crate::agent_task::IAgentTask::subscribe(task.as_ref());
         let _ = task;
 
-        let mut terminal_names: Vec<String> = Vec::new();
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1500);
-        while tokio::time::Instant::now() < deadline {
-            match tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await {
-                Ok(Ok(AgentStreamEvent::ToolCall(data)))
-                    if data.call_id == "call-detached" && data.status == ToolCallStatus::Completed =>
-                {
-                    terminal_names.push(data.name.clone());
+        // A fixed polling budget (1500 ms) flaked under full-suite load. Wait
+        // for the event itself with a generous ceiling: a real regression (the
+        // late frame never arrives or loses its name) still fails the test,
+        // while a slow machine no longer does.
+        let terminal_names = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut names: Vec<String> = Vec::new();
+            loop {
+                match rx.recv().await {
+                    Ok(AgentStreamEvent::ToolCall(data))
+                        if data.call_id == "call-detached" && data.status == ToolCallStatus::Completed =>
+                    {
+                        names.push(data.name.clone());
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => break,
                 }
-                Ok(Ok(_)) => {}
-                _ => break,
             }
-        }
+            names
+        })
+        .await
+        .expect("the late terminal frame must arrive within the bounded wait");
         assert!(
             terminal_names.iter().any(|n| n == "commandExecution"),
             "late terminal must keep the tool name, got: {terminal_names:?}"
