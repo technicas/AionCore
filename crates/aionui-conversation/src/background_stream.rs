@@ -266,9 +266,13 @@ impl BackgroundStreamWatcher {
                 }
                 continue;
             }
-            // Title-only watchers (ACP manager instances) stop here: orphan
-            // turns and card refreshes are Session-instance semantics.
-            if self.title_only {
+            // Title-only watchers (ACP manager instances) still consume ORPHAN
+            // TURN CONTENT: agent-internal background work (e.g. an
+            // image-generator subagent) completes after the prompt's Finish and
+            // no relay is alive, so these frames would otherwise be dropped
+            // forever (#4383 Bug2). Titles are handled above; every other
+            // out-of-turn frame keeps the old title-only behaviour.
+            if self.title_only && !Self::is_orphan_turn_content(&ev) {
                 continue;
             }
             // While a user turn is active its own relay owns the stream.
@@ -1399,8 +1403,11 @@ mod tests {
     /// A title-only (ACP manager) watcher applies titles even while a user
     /// turn is ACTIVE — pi/omp fire session_info_update ~1ms before the turn's
     /// Finish, racing the per-turn relay's exit; the gate-free consumer is the
-    /// only one that reliably sees it. Non-title frames must stay untouched
-    /// (no orphan turns for ACP instances).
+    /// only one that reliably sees it.
+    ///
+    /// Since #4383 Bug2 the title-only whitelist also lets orphan CONTENT
+    /// frames through, but the active-turn gate still keeps the watcher out of
+    /// a turn the per-turn relay owns.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn title_only_watcher_applies_title_even_during_active_turn() {
         let rig = rig_with(true).await;
@@ -1433,13 +1440,250 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        // The stray text frame must NOT spawn an orphan turn on the ACP path.
+        // The content frame must not be delivered while a user turn owns the
+        // stream; that is the active-turn gate, not the title-only whitelist.
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert!(
             rows_of_type(&rig, "text").await.is_empty(),
-            "title-only watcher must never deliver content frames"
+            "an active turn must keep the watcher out of content delivery"
         );
         drop(claim);
+    }
+
+    /// #4383 Bug2: an ACP background turn that completes after the prompt's
+    /// Finish (image-generator subagent, CLI-initiated unprompted turn) must
+    /// open an orphan turn and persist its content, even though ACP watchers
+    /// are title-only.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn title_only_watcher_delivers_acp_orphan_content() {
+        use aionui_ai_agent::protocol::events::tool_call::{
+            AcpToolCallEventData, AcpToolCallSessionUpdateKind, AcpToolCallStatus, AcpToolCallUpdateData,
+        };
+
+        let rig = rig_with(true).await;
+        let mut ws = rig.bus.subscribe();
+        rig.tx
+            .send(AgentStreamEvent::AcpToolCall(AcpToolCallEventData {
+                session_id: "sess-1".into(),
+                update: AcpToolCallUpdateData {
+                    session_update: AcpToolCallSessionUpdateKind::ToolCall,
+                    tool_call_id: "atc-bg-1".into(),
+                    status: Some(AcpToolCallStatus::InProgress),
+                    title: Some("Bash".into()),
+                    kind: None,
+                    raw_input: Some(serde_json::json!({"command": "generate-image"})),
+                    raw_output: None,
+                    content: None,
+                    locations: None,
+                },
+                meta: None,
+            }))
+            .unwrap();
+        rig.tx
+            .send(AgentStreamEvent::Text(TextEventData {
+                content: "background subagent finished".into(),
+            }))
+            .unwrap();
+        rig.tx
+            .send(AgentStreamEvent::Finish(FinishEventData::default()))
+            .unwrap();
+
+        let texts = eventually(|| async {
+            let rows = rows_of_type(&rig, "text").await;
+            (!rows.is_empty()).then_some(rows)
+        })
+        .await
+        .expect("ACP orphan turn must persist its text");
+        assert_eq!(texts.len(), 1, "one assistant message per orphan turn");
+        let text_body: serde_json::Value = serde_json::from_str(&texts[0].content).unwrap();
+        assert_eq!(text_body["content"], "background subagent finished");
+
+        let tools = rows_of_type(&rig, "acp_tool_call").await;
+        assert_eq!(tools.len(), 1, "the ACP tool card must be persisted");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut completed = 0;
+        while std::time::Instant::now() < deadline && completed == 0 {
+            while let Ok(msg) = ws.try_recv() {
+                if msg.name == "turn.completed" {
+                    completed += 1;
+                }
+            }
+            if completed == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+        // Drain anything that arrives just after the first completion.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        while let Ok(msg) = ws.try_recv() {
+            if msg.name == "turn.completed" {
+                completed += 1;
+            }
+        }
+        assert!(completed > 0, "the orphan turn must emit turn.completed");
+        assert_eq!(completed, 1, "turn.completed must fire exactly once");
+    }
+
+    /// The active-turn gate still wins over the title-only content whitelist:
+    /// no orphan turn may be created while a user turn is claimed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn title_only_watcher_skips_orphan_content_during_active_turn() {
+        let rig = rig_with(true).await;
+        let claim = rig
+            .runtime_state
+            .try_claim_turn("conv-1", "turn-user")
+            .expect("claimed");
+        rig.tx
+            .send(AgentStreamEvent::Text(TextEventData {
+                content: "content owned by the per-turn relay".into(),
+            }))
+            .unwrap();
+        rig.tx
+            .send(AgentStreamEvent::Finish(FinishEventData::default()))
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        assert!(
+            rows_of_type(&rig, "text").await.is_empty(),
+            "no orphan turn while a user turn is active"
+        );
+        drop(claim);
+    }
+
+    /// The title-only whitelist must not widen beyond orphan-turn content:
+    /// config/mode snapshots keep the old dropped behaviour for ACP watchers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn title_only_watcher_still_drops_config_and_mode_frames() {
+        let rig = rig_with(true).await;
+        let mut ws = rig.bus.subscribe();
+        rig.tx
+            .send(AgentStreamEvent::AcpConfigOption(serde_json::json!({
+                "config_options": [{"id": "mode", "category": "mode", "current_value": "plan"}]
+            })))
+            .unwrap();
+        rig.tx
+            .send(AgentStreamEvent::AcpModeInfo(serde_json::json!({
+                "current_mode_id": "plan"
+            })))
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        while let Ok(msg) = ws.try_recv() {
+            assert_ne!(
+                msg.data["type"], "acp_config_option",
+                "title-only watchers must keep dropping config snapshots"
+            );
+            assert_ne!(
+                msg.data["type"], "acp_mode_info",
+                "title-only watchers must keep dropping mode snapshots"
+            );
+        }
+        assert!(rows_of_type(&rig, "text").await.is_empty());
+    }
+
+    /// ACP permission requests raised by background work must reach the
+    /// frontend, but the relay forwards them without persisting a row
+    /// (`stream_relay.rs:770-780`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn title_only_watcher_forwards_acp_permission_without_persisting() {
+        use aionui_ai_agent::protocol::events::{
+            AcpPermissionEventData, AcpPermissionOptionData, AcpPermissionOptionKind, AcpPermissionRequestData,
+            AcpPermissionToolCall,
+        };
+
+        let rig = rig_with(true).await;
+        let mut ws = rig.bus.subscribe();
+        rig.tx
+            .send(AgentStreamEvent::AcpPermission(AcpPermissionEventData::Request(
+                AcpPermissionRequestData {
+                    session_id: "sess-1".into(),
+                    tool_call: AcpPermissionToolCall {
+                        tool_call_id: "atc-perm-1".into(),
+                        status: None,
+                        title: Some("Bash".into()),
+                        kind: None,
+                        raw_input: None,
+                        raw_output: None,
+                        content: None,
+                        locations: None,
+                        meta: None,
+                    },
+                    options: vec![AcpPermissionOptionData {
+                        option_id: "allow-once".into(),
+                        name: "Allow once".into(),
+                        kind: AcpPermissionOptionKind::AllowOnce,
+                        meta: None,
+                    }],
+                    meta: None,
+                },
+            )))
+            .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut forwarded = None;
+        while std::time::Instant::now() < deadline && forwarded.is_none() {
+            while let Ok(msg) = ws.try_recv() {
+                if msg.name == "message.stream" && msg.data["type"] == "acp_permission" {
+                    forwarded = Some(msg);
+                    break;
+                }
+            }
+            if forwarded.is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+        let forwarded = forwarded.expect("an out-of-turn ACP permission must reach the frontend");
+        assert_eq!(forwarded.data["conversation_id"], "conv-1");
+
+        assert!(
+            rows_of_type(&rig, "acp_permission").await.is_empty(),
+            "permission frames are forwarded, never persisted"
+        );
+        assert!(rows_of_type(&rig, "permission").await.is_empty());
+    }
+
+    /// Repeated updates for one ACP tool call must update the same row, not
+    /// append a second one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn title_only_watcher_upserts_repeated_acp_tool_updates() {
+        use aionui_ai_agent::protocol::events::tool_call::{
+            AcpToolCallEventData, AcpToolCallSessionUpdateKind, AcpToolCallStatus, AcpToolCallUpdateData,
+        };
+
+        let rig = rig_with(true).await;
+        let send_update = |kind, status| {
+            let event = AgentStreamEvent::AcpToolCall(AcpToolCallEventData {
+                session_id: "sess-1".into(),
+                update: AcpToolCallUpdateData {
+                    session_update: kind,
+                    tool_call_id: "atc-upsert-1".into(),
+                    status: Some(status),
+                    title: None,
+                    kind: None,
+                    raw_input: None,
+                    raw_output: None,
+                    content: None,
+                    locations: None,
+                },
+                meta: None,
+            });
+            rig.tx.send(event).unwrap();
+        };
+        send_update(AcpToolCallSessionUpdateKind::ToolCall, AcpToolCallStatus::InProgress);
+        send_update(
+            AcpToolCallSessionUpdateKind::ToolCallUpdate,
+            AcpToolCallStatus::Completed,
+        );
+        rig.tx
+            .send(AgentStreamEvent::Finish(FinishEventData::default()))
+            .unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert_eq!(
+            rows_of_type(&rig, "acp_tool_call").await.len(),
+            1,
+            "updates for one call_id must not create extra rows"
+        );
     }
 
     /// The claude generate_session_title reply lands seconds AFTER the first
