@@ -2739,6 +2739,28 @@ async fn handle_reverse_rpc(
         // emits the matching PermissionResolved{Tool} on answer.
         "mcpServer/elicitation/request" => {
             let request_id = format!("{ELICIT_PREFIX}{id}");
+            let params = frame.get("params");
+            // #4316 observability: one elicitation reverse-RPC carries BOTH an
+            // MCP tool-approval and a real form `elicitation/create`, told apart
+            // by `mode` + `_meta.codex_approval_kind`. The current reply path is
+            // accept/decline only (no session-wide grant), so record which shape
+            // actually arrived — without any user payload (no message/schema).
+            let approval_kind = params
+                .and_then(|p| p.get("_meta"))
+                .and_then(|m| m.get("codex_approval_kind"))
+                .and_then(Value::as_str);
+            let server_name = params.and_then(|p| p.get("serverName")).and_then(Value::as_str);
+            let mode = params.and_then(|p| p.get("mode")).and_then(Value::as_str);
+            tracing::info!(
+                session_id = %session_id,
+                turn_gen = cur,
+                method = %method,
+                codex_approval_kind = ?approval_kind,
+                has_server_name = server_name.is_some(),
+                server_name = ?server_name,
+                mode = ?mode,
+                "codex elicitation request surfaced"
+            );
             // Carry the elicitation context so the conversation can render a form /
             // approval prompt: the message, the requested schema, and the mode.
             let input = json!({
@@ -2784,6 +2806,20 @@ async fn handle_reverse_rpc(
         // current mode"). Per the no-parser-for-an-unprobed-shape discipline, deferred
         // until the trigger/mode is found and a real frame is captured.
         _ => {
+            // #4316 observability: `item/permissions/requestApproval` is
+            // deliberately rejected (-32601) because its response shape is a
+            // permission profile, not a decision. Record whether codex invokes
+            // it at all and whether it carries a scope — no payload.
+            if method == "item/permissions/requestApproval" {
+                let has_scope = frame.get("params").and_then(|p| p.get("scope")).is_some();
+                tracing::info!(
+                    session_id = %session_id,
+                    turn_gen = cur,
+                    method = %method,
+                    has_scope,
+                    "codex permissions approval rejected with -32601"
+                );
+            }
             write_reverse_error(stdin, &id, -32601, "method not handled by aionui-session").await;
             emit(
                 event_tx,
@@ -4479,6 +4515,16 @@ impl SessionBackend for CodexSessionBackend {
                 // elicitation). The reducer never read the request_id, so the prefix
                 // is purely a dispatch-side wire-shape selector.
                 let frame = if let Some(raw_id) = request_id.strip_prefix(ELICIT_PREFIX) {
+                    // #4316 observability: elicitation has accept/decline only —
+                    // there is no per-session grant, so AllowAlways collapses to
+                    // accept. Log the answer shape the user's choice produced.
+                    tracing::info!(
+                        session_id = %self.session_id,
+                        request_id = %request_id,
+                        action = if approved { "accept" } else { "decline" },
+                        wire_shape = "elicitation_action",
+                        "codex elicitation answered"
+                    );
                     let id: Value = serde_json::from_str(raw_id).unwrap_or(Value::String(raw_id.to_string()));
                     // Elicitation has only accept/decline (no per-session variant);
                     // accept executes the tool / submits the form; decline cancels.
@@ -4489,6 +4535,17 @@ impl SessionBackend for CodexSessionBackend {
                         "result": { "action": if approved { "accept" } else { "decline" }, "content": {} }
                     })
                 } else {
+                    // #4316 observability: the answer codex sees for a
+                    // command/file approval (accept / acceptForSession /
+                    // decline). Makes "AllowAlways did not stick" diagnosable
+                    // from logs alone.
+                    tracing::info!(
+                        session_id = %self.session_id,
+                        request_id = %request_id,
+                        decision = decision_str,
+                        wire_shape = "approval_decision",
+                        "codex approval answered"
+                    );
                     let id: Value = serde_json::from_str(&request_id).unwrap_or(Value::String(request_id.clone()));
                     json!({
                         "jsonrpc": "2.0", "id": id,
