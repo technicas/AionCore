@@ -160,86 +160,139 @@ fn agent_session_kind_is_limited_to_runnable_runtimes() {
     let _ = assert_runnable;
 }
 
-#[tokio::test]
-async fn collect_idle_ignores_aionrs_agent_type() {
+fn mock_factory(status: Option<ConversationStatus>, last_activity: TimestampMs) -> AgentFactory {
     use futures_util::FutureExt;
-    let old_ts = now_ms() - 600_000; // 10 min ago
-
-    // Build a factory that creates typed mocks (all finished + old)
-    let factory: AgentFactory = Arc::new(move |opts: BuildTaskOptions| {
+    Arc::new(move |opts: BuildTaskOptions| {
         async move {
             let agent_type = opts.context.conversation.agent_type;
             let conversation_id = opts.context.conversation.conversation_id.clone();
-            let mock = TypedMockAgent::new(agent_type, &conversation_id, Some(ConversationStatus::Finished))
-                .with_last_activity(old_ts);
+            let mock = TypedMockAgent::new(agent_type, &conversation_id, status).with_last_activity(last_activity);
             Ok(AgentInstance::Mock(Arc::new(mock)))
         }
         .boxed()
-    });
-    let mgr = WorkerTaskManagerImpl::new(factory);
+    })
+}
 
-    let make_opts = |agent_type: AgentType, id: &str| {
-        let kind = match agent_type {
-            AgentType::Acp => AgentSessionKind::Acp(Box::new(AcpSessionBuildContext {
-                config: Default::default(),
-                team: None,
-                belongs_to_team: false,
-                session_id: None,
-                session_snapshot: None,
-            })),
-            AgentType::Aionrs => AgentSessionKind::Aionrs(Box::new(AionrsSessionBuildContext {
-                config: Default::default(),
-                team: None,
-                belongs_to_team: false,
-            })),
-            AgentType::Antigravity => {
-                unreachable!("antigravity has no AgentSessionKind until its factory lands")
-            }
-            AgentType::Gemini
-            | AgentType::OpenclawGateway
-            | AgentType::Remote
-            | AgentType::Nanobot
-            | AgentType::Codex => {
-                unreachable!("legacy agent types cannot build an AgentSessionKind")
-            }
-        };
-        BuildTaskOptions::new(AgentSessionContext {
-            conversation: ConversationContext {
-                conversation_id: id.into(),
-                user_id: "user-1".into(),
-                agent_type,
-                source: None,
-            },
-            workspace: WorkspaceContext {
-                path: "/tmp".into(),
-                stored_path: "/tmp".into(),
-                is_custom: true,
-            },
-            model: ProviderWithModel {
-                provider_id: "p".into(),
-                model: "m".into(),
-                use_model: None,
-            },
-            skills: vec![],
-            runtime_env: vec![],
+fn make_mock_opts(agent_type: AgentType, id: &str) -> BuildTaskOptions {
+    let kind = match agent_type {
+        AgentType::Acp => AgentSessionKind::Acp(Box::new(AcpSessionBuildContext {
+            config: Default::default(),
             team: None,
-            kind,
-        })
+            belongs_to_team: false,
+            session_id: None,
+            session_snapshot: None,
+        })),
+        AgentType::Aionrs => AgentSessionKind::Aionrs(Box::new(AionrsSessionBuildContext {
+            config: Default::default(),
+            team: None,
+            belongs_to_team: false,
+        })),
+        AgentType::Antigravity => {
+            unreachable!("antigravity has no AgentSessionKind until its factory lands")
+        }
+        AgentType::Gemini | AgentType::OpenclawGateway | AgentType::Remote | AgentType::Nanobot | AgentType::Codex => {
+            unreachable!("legacy agent types cannot build an AgentSessionKind")
+        }
     };
+    BuildTaskOptions::new(AgentSessionContext {
+        conversation: ConversationContext {
+            conversation_id: id.into(),
+            user_id: "user-1".into(),
+            agent_type,
+            source: None,
+        },
+        workspace: WorkspaceContext {
+            path: "/tmp".into(),
+            stored_path: "/tmp".into(),
+            is_custom: true,
+        },
+        model: ProviderWithModel {
+            provider_id: "p".into(),
+            model: "m".into(),
+            use_model: None,
+        },
+        skills: vec![],
+        runtime_env: vec![],
+        team: None,
+        kind,
+    })
+}
 
-    mgr.get_or_build_task("acp-1", make_opts(AgentType::Acp, "acp-1"))
+/// BUG-100 / upstream #333 replaced the old "ACP only" reaping rule with
+/// `Acp | Aionrs | Antigravity` (`task_manager.rs` `reaps`). This test used to
+/// assert the pre-#333 behavior (Aionrs never reclaimed); it now pins the new
+/// behavior: a finished Aionrs task past the threshold, with no live background
+/// work and no active lease, is reclaimed — and so is a warmup (`status == None`)
+/// one.
+#[tokio::test]
+async fn collect_idle_reaps_aionrs_agent_type() {
+    let old_ts = now_ms() - 600_000; // 10 min ago
+    let mgr = WorkerTaskManagerImpl::new(mock_factory(Some(ConversationStatus::Finished), old_ts));
+
+    mgr.get_or_build_task("aionrs-1", make_mock_opts(AgentType::Aionrs, "aionrs-1"))
         .await
         .unwrap();
-    mgr.get_or_build_task("aionrs-1", make_opts(AgentType::Aionrs, "aionrs-1"))
+    mgr.get_or_build_task("acp-1", make_mock_opts(AgentType::Acp, "acp-1"))
         .await
         .unwrap();
-
     assert_eq!(mgr.active_count(), 2);
 
-    // Only ACP should be collected
     let idle = mgr.collect_idle(300_000); // 5-min threshold
-    assert_eq!(idle.len(), 1);
-    assert_eq!(idle[0], "acp-1");
+    assert_eq!(idle.len(), 2, "both runnable agent types are reaped: {idle:?}");
+    assert!(
+        idle.iter().any(|id| id == "aionrs-1"),
+        "finished Aionrs must be reclaimed: {idle:?}"
+    );
+    assert!(idle.iter().any(|id| id == "acp-1"));
+}
+
+/// Warmup (`status == None`) is the other status the scanner treats as idle once
+/// the activity threshold has passed.
+#[tokio::test]
+async fn collect_idle_reaps_warmup_aionrs_agent_type() {
+    let old_ts = now_ms() - 600_000;
+    let mgr = WorkerTaskManagerImpl::new(mock_factory(None, old_ts));
+    mgr.get_or_build_task("aionrs-warm", make_mock_opts(AgentType::Aionrs, "aionrs-warm"))
+        .await
+        .unwrap();
+
+    let idle = mgr.collect_idle(300_000);
+    assert_eq!(idle, vec!["aionrs-warm".to_string()]);
+}
+
+/// A running turn is always protected, whatever the agent type.
+#[tokio::test]
+async fn collect_idle_keeps_running_aionrs_agent_type() {
+    let old_ts = now_ms() - 600_000;
+    let mgr = WorkerTaskManagerImpl::new(mock_factory(Some(ConversationStatus::Running), old_ts));
+    mgr.get_or_build_task("aionrs-run", make_mock_opts(AgentType::Aionrs, "aionrs-run"))
+        .await
+        .unwrap();
+
+    assert!(
+        mgr.collect_idle(300_000).is_empty(),
+        "a running Aionrs task must not be reclaimed"
+    );
+}
+
+/// An active lease (frontend heartbeat) protects an otherwise idle Aionrs task.
+#[tokio::test]
+async fn collect_idle_active_lease_protects_aionrs_agent_type() {
+    let old_ts = now_ms() - 600_000;
+    let leases = Arc::new(ActiveLeaseRegistry::new());
+    let mgr = WorkerTaskManagerImpl::new_with_active_leases(
+        mock_factory(Some(ConversationStatus::Finished), old_ts),
+        Arc::clone(&leases),
+    );
+    mgr.get_or_build_task("aionrs-lease", make_mock_opts(AgentType::Aionrs, "aionrs-lease"))
+        .await
+        .unwrap();
+
+    leases.renew("aionrs-lease");
+    assert!(
+        mgr.collect_idle(300_000).is_empty(),
+        "an active lease must protect an idle Aionrs task"
+    );
 }
 
 // ---------------------------------------------------------------------------
