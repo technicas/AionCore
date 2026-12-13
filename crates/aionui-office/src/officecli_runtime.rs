@@ -17,6 +17,37 @@ pub(crate) const OFFICECLI_INSTALL_PS1_URL: &str =
     "https://raw.githubusercontent.com/iOfficeAI/OfficeCli/main/install.ps1";
 pub(crate) const OFFICECLI_LATEST_RELEASE_URL: &str = "https://github.com/iOfficeAI/OfficeCli/releases/latest";
 
+/// Upstream #4405: the preview path auto-downloads and executes OfficeCLI's
+/// install script when the binary is missing (and, for PPT, auto-replaces an
+/// outdated binary). Deployments that do not accept remote code execution can
+/// set this variable to a falsey value to disable both paths. Unset (or any
+/// other value) keeps the historical behavior.
+pub(crate) const OFFICECLI_AUTO_INSTALL_ENV: &str = "AIONUI_OFFICECLI_AUTO_INSTALL";
+
+/// Message carried by the "auto install disabled" error. Deliberately
+/// actionable: whoever sees it in logs knows to install OfficeCLI manually
+/// instead of hunting a download failure.
+pub(crate) const AUTO_INSTALL_DISABLED_MESSAGE: &str =
+    "automatic OfficeCLI installation is disabled by AIONUI_OFFICECLI_AUTO_INSTALL; install OfficeCLI manually";
+
+/// Whether automatic install/update is allowed. Defaults to `true`; only the
+/// explicit values `0`, `false` and `off` (case-insensitive, trimmed) disable
+/// it. Unknown values keep the default so a typo cannot silently break preview.
+pub(crate) fn auto_install_enabled() -> bool {
+    auto_install_enabled_for(std::env::var_os(OFFICECLI_AUTO_INSTALL_ENV).as_deref())
+}
+
+fn auto_install_enabled_for(value: Option<&OsStr>) -> bool {
+    match value.and_then(OsStr::to_str) {
+        Some(raw) => !matches!(raw.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"),
+        None => true,
+    }
+}
+
+pub(crate) fn auto_install_disabled_error() -> crate::error::OfficeError {
+    crate::error::OfficeError::InstallFailed(AUTO_INSTALL_DISABLED_MESSAGE.to_owned())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OfficecliInstallPlatform {
     Unix,
@@ -205,5 +236,33 @@ mod tests {
             windows_mirror < windows_github,
             "windows installer must try the mirror first"
         );
+    }
+
+    // Upstream #4405: the switch must be conservative — only explicit falsey
+    // values disable it, so a typo cannot silently turn preview installation off.
+
+    #[test]
+    fn auto_install_defaults_to_enabled_when_unset() {
+        assert!(auto_install_enabled_for(None));
+    }
+
+    #[test]
+    fn auto_install_disabled_by_falsey_values() {
+        for value in ["0", "false", "FALSE", "off", "OFF", "  Off  "] {
+            assert!(
+                !auto_install_enabled_for(Some(OsStr::new(value))),
+                "{value:?} must disable automatic installation"
+            );
+        }
+    }
+
+    #[test]
+    fn auto_install_stays_enabled_for_other_values() {
+        for value in ["", "1", "true", "on", "yes", "disabled?"] {
+            assert!(
+                auto_install_enabled_for(Some(OsStr::new(value))),
+                "{value:?} must keep automatic installation enabled"
+            );
+        }
     }
 }
