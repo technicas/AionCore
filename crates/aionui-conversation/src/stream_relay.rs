@@ -652,19 +652,23 @@ impl StreamRelay {
                             if let AgentStreamEvent::Error(data) = &event {
                                 attempt.terminal_error = Some(data.clone());
                             }
-                            let mut outcome = if deleting {
-                                RelayOutcome {
-                                    system_responses: Vec::new(),
-                                    terminal,
-                                    attempt: attempt.clone(),
-                                }
+                            let (mut outcome, persisted) = if deleting {
+                                (
+                                    RelayOutcome {
+                                        system_responses: Vec::new(),
+                                        terminal,
+                                        attempt: attempt.clone(),
+                                    },
+                                    false,
+                                )
                             } else {
-                                self.finalize(&full_text_buffer, &text_segments, &segment_texts, &event, terminal).await
+                                self.finalize(&full_text_buffer, &text_segments, &segment_texts, &event, terminal)
+                                    .await
                             };
                             outcome.attempt = attempt.clone();
-                            if !full_text_buffer.is_empty() {
-                                outcome.attempt.persisted_assistant_output = true;
-                            }
+                            // upstream #4399: derived from the write that just
+                            // happened, not from the in-memory buffer.
+                            outcome.attempt.persisted_assistant_output = persisted;
                             if self.complete_turn && !deleting {
                                 self.adapter
                                     .complete_conversation(
@@ -861,12 +865,15 @@ impl StreamRelay {
                         .await;
                     }
                     // Channel closed without finish/error — still finalize
-                    let mut outcome = if deleting {
-                        RelayOutcome {
-                            system_responses: Vec::new(),
-                            terminal: RelayTerminal::ChannelClosed,
-                            attempt: attempt.clone(),
-                        }
+                    let (mut outcome, persisted) = if deleting {
+                        (
+                            RelayOutcome {
+                                system_responses: Vec::new(),
+                                terminal: RelayTerminal::ChannelClosed,
+                                attempt: attempt.clone(),
+                            },
+                            false,
+                        )
                     } else {
                         self.finalize(
                             &full_text_buffer,
@@ -878,9 +885,9 @@ impl StreamRelay {
                         .await
                     };
                     outcome.attempt = attempt.clone();
-                    if !full_text_buffer.is_empty() {
-                        outcome.attempt.persisted_assistant_output = true;
-                    }
+                    // upstream #4399: derived from the write that just happened,
+                    // not from the in-memory buffer.
+                    outcome.attempt.persisted_assistant_output = persisted;
                     if self.complete_turn && !deleting {
                         self.adapter
                             .complete_conversation(&self.broadcaster, &self.turn_id, None, self.send_origin)
@@ -993,6 +1000,11 @@ impl StreamRelay {
     }
 
     /// Finalize assistant text on stream end and apply middleware rewrites.
+    ///
+    /// Returns the outcome plus whether the assistant's final text actually
+    /// reached the DB (`persisted_assistant_output`). The caller owns the
+    /// attempt summary, so the flag is handed back rather than written into
+    /// `outcome.attempt` here.
     #[tracing::instrument(skip_all)]
     async fn finalize(
         &self,
@@ -1001,7 +1013,7 @@ impl StreamRelay {
         segment_texts: &[String],
         event: &AgentStreamEvent,
         terminal: RelayTerminal,
-    ) -> RelayOutcome {
+    ) -> (RelayOutcome, bool) {
         let mut outcome = RelayOutcome {
             system_responses: Vec::new(),
             terminal,
@@ -1011,6 +1023,7 @@ impl StreamRelay {
             AgentStreamEvent::Error(_) => "error",
             _ => "finish",
         };
+        let mut persisted = false;
 
         if !text.is_empty() {
             let processed = self.process_final_text(text).await;
@@ -1018,11 +1031,12 @@ impl StreamRelay {
             let hidden = final_text.is_empty();
 
             let rewrite_segments = processed.message != text || hidden;
-            let overrides = self
+            let write = self
                 .adapter
                 .persist_final_text(text_segments, status, &final_text, hidden, rewrite_segments)
                 .await;
-            for override_event in overrides {
+            persisted = write.wrote_primary;
+            for override_event in write.overrides {
                 self.send_final_text_override(&override_event.msg_id, &override_event.text, override_event.hidden);
             }
 
@@ -1068,7 +1082,7 @@ impl StreamRelay {
             self.adapter.persist_error_tip(data).await;
         }
 
-        outcome
+        (outcome, persisted)
     }
 
     #[tracing::instrument(skip_all)]
@@ -3229,7 +3243,7 @@ mod tests {
             bus,
         );
 
-        let outcome = relay
+        let (outcome, persisted) = relay
             .finalize(
                 "partial answer",
                 &[],
@@ -3241,9 +3255,96 @@ mod tests {
 
         assert_eq!(outcome.terminal, RelayTerminal::Finish);
         assert!(
+            !persisted,
+            "a failed fallback write must not be reported as persisted assistant output"
+        );
+        assert!(
             repo.take_inserts().is_empty(),
             "failed fallback writes must not be recorded as persisted messages"
         );
+    }
+
+    // upstream #4399: `persisted_assistant_output` gates `safe_to_auto_replay`,
+    // so it must reflect the actual DB write, not the in-memory buffer.
+
+    #[tokio::test]
+    async fn persisted_output_is_true_when_the_write_succeeds() {
+        let repo = Arc::new(RecordingRepo::new());
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
+        let (tx, _) = broadcast::channel(64);
+        let relay = StreamRelay::new(
+            "conv-1".into(),
+            "asst-1".into(),
+            "turn-1".into(),
+            "user-1".into(),
+            repo.clone(),
+            bus.clone(),
+        );
+        let rx = tx.subscribe();
+
+        tx.send(AgentStreamEvent::Text(TextEventData {
+            content: "Hello".into(),
+        }))
+        .unwrap();
+        tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+
+        let outcome = relay.consume(rx).await;
+        assert_eq!(outcome.terminal, RelayTerminal::Finish);
+        assert!(
+            outcome.attempt.persisted_assistant_output,
+            "text that reached the DB must be reported as persisted"
+        );
+    }
+
+    #[tokio::test]
+    async fn persisted_output_is_false_when_the_write_fails() {
+        let repo = Arc::new(RecordingRepo::new());
+        // Every message write fails from here on.
+        repo.set_not_found(true);
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
+        let (tx, _) = broadcast::channel(64);
+        let relay = StreamRelay::new(
+            "conv-1".into(),
+            "asst-1".into(),
+            "turn-1".into(),
+            "user-1".into(),
+            repo.clone(),
+            bus.clone(),
+        );
+        let rx = tx.subscribe();
+
+        tx.send(AgentStreamEvent::Text(TextEventData {
+            content: "Hello".into(),
+        }))
+        .unwrap();
+        tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+
+        let outcome = relay.consume(rx).await;
+        assert_eq!(outcome.terminal, RelayTerminal::Finish);
+        assert!(
+            !outcome.attempt.persisted_assistant_output,
+            "a buffer that never reached the DB must not count as persisted output"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_turn_is_not_persisted_output() {
+        let repo = Arc::new(RecordingRepo::new());
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
+        let (tx, _) = broadcast::channel(64);
+        let relay = StreamRelay::new(
+            "conv-1".into(),
+            "asst-1".into(),
+            "turn-1".into(),
+            "user-1".into(),
+            repo.clone(),
+            bus.clone(),
+        );
+        let rx = tx.subscribe();
+
+        tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+        let outcome = relay.consume(rx).await;
+        assert!(!outcome.attempt.persisted_assistant_output);
     }
 
     #[tokio::test]

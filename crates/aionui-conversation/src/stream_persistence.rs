@@ -64,6 +64,19 @@ pub(crate) struct FinalTextOverride {
     pub hidden: bool,
 }
 
+/// Outcome of [`StreamPersistenceAdapter::persist_final_text`].
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FinalTextWrite {
+    pub overrides: Vec<FinalTextOverride>,
+    /// True only when the assistant's final text actually reached the DB.
+    ///
+    /// Derived from the write result, never from the in-memory buffer: a
+    /// failed insert/update means the answer was NOT persisted, and pretending
+    /// otherwise suppressed auto-replay of a turn whose output was lost
+    /// (upstream #4399).
+    pub wrote_primary: bool,
+}
+
 #[derive(Clone)]
 pub(crate) struct StreamPersistenceAdapter {
     user_id: String,
@@ -263,12 +276,12 @@ impl StreamPersistenceAdapter {
         final_text: &str,
         hidden: bool,
         rewrite_segments: bool,
-    ) -> Vec<FinalTextOverride> {
+    ) -> FinalTextWrite {
+        let mut result = FinalTextWrite::default();
         if !self.allows_write(RuntimeWriteKind::TerminalFinalize) {
-            return Vec::new();
+            return result;
         }
 
-        let mut overrides = Vec::new();
         if let Some(primary_segment) = text_segments.first() {
             if rewrite_segments {
                 let content = json!({ "content": final_text }).to_string();
@@ -277,14 +290,17 @@ impl StreamPersistenceAdapter {
                     status: Some(Some(status.to_owned())),
                     hidden: Some(hidden),
                 };
-                if let Err(e) = self
+                match self
                     .repo
                     .update_message(&self.user_id, &self.conversation_id, &primary_segment.id, &update)
                     .await
                 {
-                    log_persist_error(&e, "Failed to rewrite finalized text segment");
+                    // A hidden rewrite persisted an empty body, which is not
+                    // assistant output.
+                    Ok(()) => result.wrote_primary = !hidden,
+                    Err(e) => log_persist_error(&e, "Failed to rewrite finalized text segment"),
                 }
-                overrides.push(FinalTextOverride {
+                result.overrides.push(FinalTextOverride {
                     msg_id: primary_segment.id.clone(),
                     text: final_text.to_owned(),
                     hidden,
@@ -303,7 +319,7 @@ impl StreamPersistenceAdapter {
                     {
                         log_persist_error(&e, "Failed to hide superseded text segment");
                     }
-                    overrides.push(FinalTextOverride {
+                    result.overrides.push(FinalTextOverride {
                         msg_id: segment.id.clone(),
                         text: String::new(),
                         hidden: true,
@@ -324,6 +340,11 @@ impl StreamPersistenceAdapter {
                         log_persist_error(&e, "Failed to finalize text segment status");
                     }
                 }
+                // `text_segments` only contains rows whose content write
+                // already succeeded (`finalize_text_segment` pushes after a
+                // successful update/insert), so the body is on disk even if a
+                // terminal status update just failed.
+                result.wrote_primary = true;
             }
         } else if !hidden {
             let row = MessageRow {
@@ -338,12 +359,13 @@ impl StreamPersistenceAdapter {
                 created_at: now_ms(),
                 backend_turn_id: self.current_backend_turn_id(),
             };
-            if let Err(e) = self.repo.insert_message(&self.user_id, &row).await {
-                log_persist_error(&e, "Failed to create final fallback message");
+            match self.repo.insert_message(&self.user_id, &row).await {
+                Ok(()) => result.wrote_primary = true,
+                Err(e) => log_persist_error(&e, "Failed to create final fallback message"),
             }
         }
 
-        overrides
+        result
     }
 
     #[tracing::instrument(skip_all)]
