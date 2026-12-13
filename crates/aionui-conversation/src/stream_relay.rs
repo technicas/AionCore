@@ -608,6 +608,9 @@ impl StreamRelay {
                                 saw_visible_output = attempt.saw_visible_output,
                                 saw_tool_or_side_effect = attempt.saw_tool_or_side_effect,
                                 persisted_assistant_output = !full_text_buffer.is_empty(),
+                                // The real write result is not known until
+                                // finalize() runs; see turn_terminal_final.
+                                persisted_assistant_output_source = "buffer",
                                 lagged_events,
                                 lagged_dropped_frames,
                                 "feedback.runtime.turn_terminal"
@@ -680,6 +683,21 @@ impl StreamRelay {
                             // upstream #4399: derived from the write that just
                             // happened, not from the in-memory buffer.
                             outcome.attempt.persisted_assistant_output = persisted;
+                            info!(
+                                target: "aionui_feedback_diagnostics",
+                                diagnostic_event = "feedback.runtime.turn_terminal_final",
+                                conversation_id = %self.conversation_id,
+                                turn_id = %self.turn_id,
+                                msg_id = %self.msg_id,
+                                terminal_event = %event_type,
+                                elapsed_ms,
+                                text_len = full_text_buffer.len(),
+                                persisted_assistant_output = persisted,
+                                persisted_assistant_output_source = "write",
+                                lagged_events,
+                                lagged_dropped_frames,
+                                "feedback.runtime.turn_terminal_final"
+                            );
                             if self.complete_turn && !deleting {
                                 self.adapter
                                     .complete_conversation(
@@ -859,6 +877,9 @@ impl StreamRelay {
                         saw_visible_output = attempt.saw_visible_output,
                         saw_tool_or_side_effect = attempt.saw_tool_or_side_effect,
                         persisted_assistant_output = !full_text_buffer.is_empty(),
+                        // The real write result is not known until finalize()
+                        // runs; see turn_terminal_final.
+                        persisted_assistant_output_source = "buffer",
                         lagged_events,
                         lagged_dropped_frames,
                         "feedback.runtime.turn_terminal"
@@ -901,6 +922,21 @@ impl StreamRelay {
                     // upstream #4399: derived from the write that just happened,
                     // not from the in-memory buffer.
                     outcome.attempt.persisted_assistant_output = persisted;
+                    info!(
+                        target: "aionui_feedback_diagnostics",
+                        diagnostic_event = "feedback.runtime.turn_terminal_final",
+                        conversation_id = %self.conversation_id,
+                        turn_id = %self.turn_id,
+                        msg_id = %self.msg_id,
+                        terminal_event = "ChannelClosed",
+                        elapsed_ms,
+                        text_len = full_text_buffer.len(),
+                        persisted_assistant_output = persisted,
+                        persisted_assistant_output_source = "write",
+                        lagged_events,
+                        lagged_dropped_frames,
+                        "feedback.runtime.turn_terminal_final"
+                    );
                     if self.complete_turn && !deleting {
                         self.adapter
                             .complete_conversation(&self.broadcaster, &self.turn_id, None, self.send_origin)
