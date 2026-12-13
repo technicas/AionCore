@@ -134,6 +134,7 @@ impl OfficecliWatchManager {
 
     /// Upstream #4405 test seam: override the auto-install snapshot without
     /// touching the process-wide environment (tests run in parallel).
+    #[cfg(test)]
     fn with_auto_install(mut self, enabled: bool) -> Self {
         self.auto_install = enabled;
         self
