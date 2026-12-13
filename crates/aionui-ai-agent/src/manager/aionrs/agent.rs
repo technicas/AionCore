@@ -483,6 +483,14 @@ impl IAgentTask for AionrsAgentManager {
                     context_window = status.context_window,
                     input_tokens = result.usage.input_tokens,
                     output_tokens = result.usage.output_tokens,
+                    // Upstream #4314 / BUG-069: the engine returns its final text
+                    // here, but AionCore never emits it as a Text frame (the UI
+                    // only ever sees streamed deltas). Comparing these bytes with
+                    // the relay's `turn_terminal.text_len` shows whether text was
+                    // produced but never streamed.
+                    text_bytes = result.text.len(),
+                    stop_reason = ?result.stop_reason,
+                    turns = result.turns,
                     "Aionrs engine.run() completed, emitting Finish"
                 );
                 self.runtime.emit_finish(None);

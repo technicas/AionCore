@@ -401,6 +401,12 @@ impl StreamRelay {
         let mut send_error_done = send_error_rx.is_none();
         let mut pending_send_error: Option<AgentSendError> = None;
         let mut attempt = TurnAttemptSummary::default();
+        // Upstream #4314 / BUG-069: a long, fast stream can overflow the
+        // broadcast buffer; every dropped frame is permanently lost. Count both
+        // the lag events and the dropped frames so the per-turn terminal log
+        // shows whether the final text could have been truncated in transit.
+        let mut lagged_events: u64 = 0;
+        let mut lagged_dropped_frames: u64 = 0;
 
         loop {
             let recv_result = if send_error_done {
@@ -602,6 +608,8 @@ impl StreamRelay {
                                 saw_visible_output = attempt.saw_visible_output,
                                 saw_tool_or_side_effect = attempt.saw_tool_or_side_effect,
                                 persisted_assistant_output = !full_text_buffer.is_empty(),
+                                lagged_events,
+                                lagged_dropped_frames,
                                 "feedback.runtime.turn_terminal"
                             );
 
@@ -623,7 +631,10 @@ impl StreamRelay {
                                 }
                                 info!(
                                     event_type,
-                                    elapsed_ms, "StreamRelay deferred clean terminal error for possible auto replay"
+                                    elapsed_ms,
+                                    lagged_events,
+                                    lagged_dropped_frames,
+                                    "StreamRelay deferred clean terminal error for possible auto replay"
                                 );
                                 break RelayOutcome {
                                     system_responses: Vec::new(),
@@ -848,6 +859,8 @@ impl StreamRelay {
                         saw_visible_output = attempt.saw_visible_output,
                         saw_tool_or_side_effect = attempt.saw_tool_or_side_effect,
                         persisted_assistant_output = !full_text_buffer.is_empty(),
+                        lagged_events,
+                        lagged_dropped_frames,
                         "feedback.runtime.turn_terminal"
                     );
 
@@ -896,6 +909,8 @@ impl StreamRelay {
                     break outcome;
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
+                    lagged_events += 1;
+                    lagged_dropped_frames += n;
                     warn!(lagged = n, "Stream relay lagged, some events dropped");
                 }
             }
