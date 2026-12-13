@@ -10,8 +10,10 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
+use dashmap::DashMap;
 use tokio::io::AsyncReadExt;
 use tokio::process::Child;
 use tokio::sync::{Mutex, watch};
@@ -20,6 +22,27 @@ use tracing::{info, warn};
 /// Default retained-output cap when the agent does not send
 /// `outputByteLimit` (protocol: truncate from the FRONT, at char boundary).
 pub const DEFAULT_OUTPUT_BYTE_LIMIT: u64 = 1024 * 1024;
+
+/// How long a running client terminal keeps counting as live background work
+/// (upstream #4399 / BUG-076). This window bounds two things at once:
+///
+/// - the turn claim is held while a delegated command runs, so the agent's
+///   trailing notifications are not attributed to the next turn;
+/// - the idle scanner is kept away from an agent that is still working.
+///
+/// It must stay in the same order of magnitude as the idle-reclaim threshold
+/// (`idle_scanner`), otherwise one leaked terminal would pin an agent for the
+/// life of the process. 30 minutes matches the default idle threshold.
+pub const LIVE_BACKGROUND_MAX_AGE: Duration = Duration::from_secs(30 * 60);
+
+/// A client terminal whose exit has not been published yet.
+struct RunningTerminal {
+    started_at: Instant,
+    /// The `live_background_tasks` probe runs on every drain poll (100 ms) and
+    /// every idle scan, so the "exceeded the window" warning must be emitted
+    /// once per terminal, not once per tick.
+    warned: AtomicBool,
+}
 
 /// Terminal command exit outcome (mirrors ACP `TerminalExitStatus`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +117,12 @@ pub struct TerminalRegistry {
     /// failed with CONFIG_ENV_MISSING. Only this filtered set is inherited;
     /// provider keys and other spawn env never reach a terminal.
     inherited_env: Vec<(String, String)>,
+    /// Synchronous mirror of the entries whose exit has not been published.
+    /// [`Self::running_count`] is called from `IAgentTask::live_background_tasks`,
+    /// a sync trait method polled every 100 ms, so it cannot await the
+    /// `entries` mutex. Keyed by terminal id; removals are idempotent so the
+    /// reaper, `kill` and `release` may all observe the same exit.
+    running: Arc<DashMap<String, RunningTerminal>>,
 }
 
 impl TerminalRegistry {
@@ -178,6 +207,16 @@ impl TerminalRegistry {
         let mut child = builder.spawn().map_err(|e| format!("spawn failed: {e}"))?;
 
         let id = format!("aionui-term-{}", NEXT_TERMINAL_SEQ.fetch_add(1, Ordering::Relaxed) + 1);
+        // Register for the sync live-background probe BEFORE the reaper task
+        // starts: the reaper removes this entry when the child exits, and a
+        // removal racing ahead of the insert would leave a stale entry behind.
+        self.running.insert(
+            id.clone(),
+            RunningTerminal {
+                started_at: Instant::now(),
+                warned: AtomicBool::new(false),
+            },
+        );
         let command_line = std::iter::once(params.command.as_str())
             .chain(params.args.iter().map(String::as_str))
             .collect::<Vec<_>>()
@@ -238,6 +277,7 @@ impl TerminalRegistry {
         let reap_child = Arc::clone(&child);
         let reap_tx = exit_tx.clone();
         let reap_id = id.clone();
+        let reap_running = Arc::clone(&self.running);
         tokio::spawn(async move {
             loop {
                 {
@@ -253,6 +293,7 @@ impl TerminalRegistry {
                                 };
                                 #[cfg(not(unix))]
                                 let signaled = false;
+                                reap_running.remove(&reap_id);
                                 let _ = reap_tx.send(Some(TerminalExit {
                                     exit_code: status.code().map(|c| c as u32),
                                     signaled,
@@ -263,6 +304,7 @@ impl TerminalRegistry {
                             Err(e) => {
                                 warn!(terminal_id = %reap_id, error = %e, "terminal wait failed");
                                 *guard = None;
+                                reap_running.remove(&reap_id);
                                 let _ = reap_tx.send(Some(TerminalExit {
                                     exit_code: None,
                                     signaled: false,
@@ -352,6 +394,9 @@ impl TerminalRegistry {
                 signaled: true,
             }));
         }
+        // A kill publishes the exit itself, so the terminal is no longer
+        // "running" even though it stays queryable until `release`.
+        self.running.remove(terminal_id);
         true
     }
 
@@ -359,6 +404,7 @@ impl TerminalRegistry {
     /// `terminal/release`).
     pub async fn release(&self, terminal_id: &str) -> bool {
         let entry = self.entries.lock().await.remove(terminal_id);
+        self.running.remove(terminal_id);
         match entry {
             Some(entry) => {
                 let mut guard = entry.child.lock().await;
@@ -390,6 +436,38 @@ impl TerminalRegistry {
     /// Ids of all live (not yet released) terminals.
     pub async fn ids(&self) -> Vec<String> {
         self.entries.lock().await.keys().cloned().collect()
+    }
+
+    /// Number of terminals still running (exit not published yet) and started
+    /// within [`LIVE_BACKGROUND_MAX_AGE`].
+    ///
+    /// This is the ACP backend's `IAgentTask::live_background_tasks` signal:
+    /// while a client-hosted command runs, the trailing turn must keep its
+    /// claim and the idle scanner must not reap the agent (upstream #4399 /
+    /// BUG-076). Terminals older than the window are excluded and warned
+    /// about exactly once — a leaked terminal must not pin the agent forever.
+    ///
+    /// Synchronous by design: it is called from a 100 ms poll loop. Known
+    /// blind spot (protocol boundary, not fixable here): `sh -c 'sleep 30 &'`
+    /// exits its direct child immediately, so the backgrounded grandchild is
+    /// invisible to this count.
+    pub fn running_count(&self) -> usize {
+        let now = Instant::now();
+        let mut count = 0;
+        for entry in self.running.iter() {
+            let age = now.saturating_duration_since(entry.started_at);
+            if age <= LIVE_BACKGROUND_MAX_AGE {
+                count += 1;
+            } else if !entry.warned.swap(true, Ordering::Relaxed) {
+                warn!(
+                    conversation_id = %self.label,
+                    terminal_id = %entry.key(),
+                    age_secs = age.as_secs(),
+                    "client terminal exceeded the live-background window; no longer counted"
+                );
+            }
+        }
+        count
     }
 }
 
@@ -481,6 +559,58 @@ mod tests {
         assert!(reg.wait_for_exit("nope").await.is_none());
         assert!(!reg.kill("nope", "test").await);
         assert!(!reg.release("nope").await);
+    }
+
+    // Upstream #4399 / BUG-076: `running_count` is the ACP backend's
+    // live-background signal. It must track running terminals, drop them the
+    // moment their exit is published, and stop counting them past the window
+    // so a leaked terminal cannot pin the agent forever.
+
+    #[tokio::test]
+    async fn running_count_tracks_running_terminals_until_release() {
+        let reg = TerminalRegistry::new("conv-t", None);
+        assert_eq!(reg.running_count(), 0);
+        let id = reg.create(params("sleep", &["30"])).await.unwrap();
+        assert_eq!(reg.running_count(), 1);
+        assert!(reg.release(&id).await);
+        assert_eq!(reg.running_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn running_count_drops_once_the_exit_is_published() {
+        let reg = TerminalRegistry::new("conv-t", None);
+        let id = reg.create(params("true", &[])).await.unwrap();
+        reg.wait_for_exit(&id).await.unwrap();
+        // The reaper removes the running entry before publishing the exit, so
+        // this is deterministic once `wait_for_exit` returns.
+        assert_eq!(reg.running_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn running_count_drops_after_kill_while_terminal_stays_queryable() {
+        let reg = TerminalRegistry::new("conv-t", None);
+        let id = reg.create(params("sleep", &["30"])).await.unwrap();
+        assert!(reg.kill(&id, "test").await);
+        assert_eq!(reg.running_count(), 0);
+        // A killed terminal stays registered for output/exit queries.
+        assert!(reg.output(&id).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn running_count_ignores_terminals_past_the_window_and_warns_once() {
+        let reg = TerminalRegistry::new("conv-t", None);
+        // A plain `sleep 30` would finish long before the 30-minute window, so
+        // age the entry directly instead of waiting.
+        let id = reg.create(params("sleep", &["30"])).await.unwrap();
+        {
+            let mut entry = reg.running.get_mut(&id).unwrap();
+            entry.started_at = Instant::now() - LIVE_BACKGROUND_MAX_AGE - Duration::from_secs(1);
+        }
+        assert_eq!(reg.running_count(), 0);
+        assert!(reg.running.get(&id).unwrap().warned.load(Ordering::Relaxed));
+        // The warning is once-per-terminal: a second probe stays silent but
+        // still excludes the entry.
+        assert_eq!(reg.running_count(), 0);
     }
 
     #[tokio::test]

@@ -1478,6 +1478,17 @@ impl crate::agent_task::IAgentTask for AcpAgentManager {
         self.runtime.last_activity_at()
     }
 
+    /// Upstream #4399 / BUG-076: legacy ACP agents were reported as having no
+    /// background work, so the turn claim was released (and the idle scanner
+    /// could reap the process) while a delegated `terminal/*` command was
+    /// still running. Client-hosted terminals are the one background signal
+    /// the ACP wire protocol actually exposes here; everything the agent does
+    /// internally (subagents, workflows) is invisible. See
+    /// `TerminalRegistry::running_count` for the window and blind spots.
+    fn live_background_tasks(&self) -> usize {
+        self.protocol.terminal_registry().running_count()
+    }
+
     fn subscribe(&self) -> broadcast::Receiver<AgentStreamEvent> {
         self.runtime.subscribe()
     }
