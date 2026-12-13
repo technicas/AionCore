@@ -91,11 +91,6 @@ pub struct TurnAttemptSummary {
     pub persisted_assistant_output: bool,
     pub terminal_error: Option<ErrorEventData>,
     pub terminal_error_deferred: bool,
-    /// The turn ended benignly (a Finish, not an Error) but the agent signalled
-    /// that it needs sign-in — an `ACP_EMPTY_TURN_NEEDS_AUTH` tip. Lets the turn
-    /// orchestrator reflect "needs auth" into the agent's availability even
-    /// though the turn itself is not an error.
-    pub needs_auth: bool,
 }
 
 impl TurnAttemptSummary {
@@ -107,7 +102,6 @@ impl TurnAttemptSummary {
         self.saw_visible_output |= other.saw_visible_output;
         self.saw_tool_or_side_effect |= other.saw_tool_or_side_effect;
         self.persisted_assistant_output |= other.persisted_assistant_output;
-        self.needs_auth |= other.needs_auth;
         if other.terminal_error.is_some() {
             self.terminal_error = other.terminal_error.clone();
         }
@@ -747,9 +741,14 @@ impl StreamRelay {
                             if matches!(data.tip_type, TipType::Success) {
                                 attempt.saw_visible_output = true;
                             }
-                            if data.code.as_deref() == Some("ACP_EMPTY_TURN_NEEDS_AUTH") {
-                                attempt.needs_auth = true;
-                            }
+                            // NOTE (upstream #4399): `ACP_EMPTY_TURN_NEEDS_AUTH`
+                            // is only a *possible* auth hint — it is emitted from
+                            // the agent's advertised authMethods, without any real
+                            // `-32000 AuthRequired` signal. Treating it as
+                            // confirmation flipped the agent to unavailable and
+                            // fed the "not signed in" state back into the next
+                            // turn. Only explicit error codes may do that; see
+                            // `terminal_is_auth_failure`.
                             // A card that supersedes itself gets this turn's
                             // running totals before it goes anywhere, so the
                             // live frame and the persisted row agree.
@@ -1515,12 +1514,18 @@ mod tests {
         );
     }
 
+    // upstream #4399: an `ACP_EMPTY_TURN_NEEDS_AUTH` tip is a *possible* auth
+    // hint, not a confirmed failure. It must still reach the user (soft copy on
+    // the frontend) and must stay a benign Finish, but it may no longer be
+    // upgraded into a summary-level auth signal — that self-reinforcing path
+    // marked the agent unavailable and fed the state into later turns.
     #[tokio::test]
-    async fn needs_auth_tip_sets_summary_flag_on_finish() {
+    async fn needs_auth_tip_is_forwarded_without_upgrading_the_turn() {
         use aionui_ai_agent::protocol::events::{TipType, TipsEventData};
 
         let repo = Arc::new(RecordingRepo::new());
         let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
+        let mut ws_rx = bus.subscribe();
         let (tx, _) = broadcast::channel(64);
         let relay = StreamRelay::new(
             "conv-1".into(),
@@ -1532,9 +1537,6 @@ mod tests {
         );
         let rx = tx.subscribe();
 
-        // An agent that connected but isn't signed in: needs-auth tip, then a
-        // benign end_turn (Finish). Terminal stays non-error, but the summary
-        // must flag needs_auth so the orchestrator can reflect it into availability.
         tx.send(AgentStreamEvent::Tips(TipsEventData {
             content: String::new(),
             tip_type: TipType::Info,
@@ -1549,13 +1551,30 @@ mod tests {
         assert_eq!(
             outcome.terminal,
             RelayTerminal::Finish,
-            "needs-auth empty turn is a benign finish"
+            "the hint is a benign finish, not an auth error"
         );
-        assert!(outcome.attempt.needs_auth, "needs-auth tip must set the summary flag");
+        assert!(
+            !outcome.attempt.saw_visible_output && !outcome.attempt.saw_tool_or_side_effect,
+            "an informational hint is neither visible output nor a side effect"
+        );
+
+        let mut saw_tip = false;
+        while let Ok(evt) = ws_rx.try_recv() {
+            if evt.name == "message.stream"
+                && evt.data["type"] == "tips"
+                && evt.data["data"]["code"] == "ACP_EMPTY_TURN_NEEDS_AUTH"
+            {
+                saw_tip = true;
+            }
+        }
+        assert!(
+            saw_tip,
+            "the hint must still be forwarded so the user sees the soft copy"
+        );
     }
 
     #[tokio::test]
-    async fn plain_empty_turn_tip_does_not_set_needs_auth() {
+    async fn plain_empty_turn_tip_is_a_benign_finish() {
         use aionui_ai_agent::protocol::events::{TipType, TipsEventData};
 
         let repo = Arc::new(RecordingRepo::new());
@@ -1582,18 +1601,16 @@ mod tests {
         tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
 
         let outcome = relay.consume(rx).await;
-        assert!(
-            !outcome.attempt.needs_auth,
-            "a plain empty turn must NOT be treated as needs-auth"
-        );
+        assert_eq!(outcome.terminal, RelayTerminal::Finish);
+        assert!(!outcome.attempt.saw_visible_output);
+        assert!(!outcome.attempt.saw_tool_or_side_effect);
     }
 
     // issue 136586749 (F4): the new ACP_EMPTY_TURN_TOKEN_LIMIT tip is a
-    // token/context-class outcome. It must NOT reflect needs-auth (which would
-    // wrongly mark the agent unavailable), yet must still be forwarded + persisted
-    // like any other Info tip. Guards the relay's needs-auth attribution.
+    // token/context-class outcome. It must still be forwarded + persisted like
+    // any other Info tip, and it must remain a benign Finish.
     #[tokio::test]
-    async fn token_limit_tip_does_not_set_needs_auth_and_is_forwarded() {
+    async fn token_limit_tip_is_forwarded() {
         use aionui_ai_agent::protocol::events::{TipType, TipsEventData};
 
         let repo = Arc::new(RecordingRepo::new());
@@ -1622,10 +1639,6 @@ mod tests {
 
         let outcome = relay.consume(rx).await;
         assert_eq!(outcome.terminal, RelayTerminal::Finish);
-        assert!(
-            !outcome.attempt.needs_auth,
-            "a token-limit tip must NOT be reflected as needs-auth (contrast ACP_EMPTY_TURN_NEEDS_AUTH)"
-        );
 
         let inserts = repo.take_inserts();
         assert!(

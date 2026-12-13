@@ -768,17 +768,18 @@ fn availability_agent_id(options: &BuildTaskOptions) -> Option<String> {
 }
 
 /// True when the turn's terminal is an explicit authentication signal: an
-/// `ACP_EMPTY_TURN_NEEDS_AUTH` benign tip (the agent connected but isn't signed
-/// in and returned an empty end_turn), or an Error terminal carrying an
-/// auth/login error code. Used to reflect "needs sign-in" into the agent's
-/// availability even when detection (initialize + session/new, no prompt)
-/// showed it online. Non-auth outcomes — generic empty turns, billing,
-/// rate-limit, context, network — are deliberately excluded so we don't flip an
-/// agent to unavailable for transient or unrelated failures.
+/// Error terminal carrying an auth/login error code. Used to reflect "needs
+/// sign-in" into the agent's availability even when detection (initialize +
+/// session/new, no prompt) showed it online.
+///
+/// Upstream #4399: the `ACP_EMPTY_TURN_NEEDS_AUTH` empty-turn tip is NOT an
+/// auth signal. It is derived from the agent's advertised `authMethods` without
+/// any real `-32000 AuthRequired` error, and treating it as confirmation marked
+/// a healthy agent unavailable, which then fed the "not signed in" state back
+/// into subsequent turns (a self-reinforcing loop). Non-auth outcomes — generic
+/// empty turns, billing, rate-limit, context, network — stay excluded so we
+/// don't flip an agent to unavailable for transient or unrelated failures.
 fn terminal_is_auth_failure(outcome: &RelayOutcome) -> bool {
-    if outcome.attempt.needs_auth {
-        return true;
-    }
     matches!(
         outcome.terminal.code(),
         Some(
@@ -954,14 +955,11 @@ mod tests {
     use super::*;
     use crate::stream_relay::RelayTerminal;
 
-    fn finish_outcome(needs_auth: bool) -> RelayOutcome {
+    fn finish_outcome() -> RelayOutcome {
         RelayOutcome {
             system_responses: vec![],
             terminal: RelayTerminal::Finish,
-            attempt: TurnAttemptSummary {
-                needs_auth,
-                ..Default::default()
-            },
+            attempt: TurnAttemptSummary::default(),
         }
     }
 
@@ -1044,14 +1042,17 @@ mod tests {
     }
 
     #[test]
-    fn needs_auth_empty_turn_is_auth_failure() {
-        assert!(terminal_is_auth_failure(&finish_outcome(true)));
+    fn empty_turn_hint_is_not_auth_failure() {
+        // upstream #4399: the `ACP_EMPTY_TURN_NEEDS_AUTH` tip is only a
+        // *possible* auth hint. An empty Finish must not flip availability —
+        // that is what created the self-reinforcing "not signed in" loop.
+        assert!(!terminal_is_auth_failure(&finish_outcome()));
     }
 
     #[test]
     fn plain_finish_is_not_auth_failure() {
         // A generic empty turn (or any normal finish) must NOT flip availability.
-        assert!(!terminal_is_auth_failure(&finish_outcome(false)));
+        assert!(!terminal_is_auth_failure(&finish_outcome()));
     }
 
     #[test]
