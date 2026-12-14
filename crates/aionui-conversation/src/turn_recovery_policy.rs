@@ -37,7 +37,7 @@ impl TurnRecoveryPolicy {
         let session_recovery_signal = classify_session_recovery_signal(outcome);
 
         let decision = if lifecycle == RuntimeLifecycleState::Active
-            && agent_type == AgentType::Acp
+            && matches!(agent_type, AgentType::Acp | AgentType::Antigravity)
             && outcome.terminal.is_error()
             && retryable == Some(true)
             && error_code != Some(AgentErrorCode::UserLlmProviderModelNotFound)
@@ -371,5 +371,157 @@ mod tests {
             TurnRecoveryPolicy::decide(AgentType::Aionrs, None, &outcome, RuntimeLifecycleState::Active, false);
 
         assert_eq!(decision, TurnRecoveryDecision::None);
+    }
+
+    // BUG-130: Antigravity joins ACP in the clean-turn auto-replay policy.
+    #[test]
+    fn antigravity_clean_retryable_error_auto_replays_once_only() {
+        let outcome = retryable_clean_error();
+        let first = TurnRecoveryPolicy::decide(
+            AgentType::Antigravity,
+            Some("antigravity"),
+            &outcome,
+            RuntimeLifecycleState::Active,
+            false,
+        );
+        assert!(matches!(first, TurnRecoveryDecision::AutoReplayOnce { .. }));
+
+        let second = TurnRecoveryPolicy::decide(
+            AgentType::Antigravity,
+            Some("antigravity"),
+            &outcome,
+            RuntimeLifecycleState::Active,
+            true,
+        );
+        assert_eq!(second, TurnRecoveryDecision::None);
+
+        let mut dirty = retryable_clean_error();
+        dirty.attempt.saw_visible_output = true;
+        assert_eq!(
+            TurnRecoveryPolicy::decide(
+                AgentType::Antigravity,
+                Some("antigravity"),
+                &dirty,
+                RuntimeLifecycleState::Active,
+                false,
+            ),
+            TurnRecoveryDecision::None
+        );
+
+        let mut with_side_effect = retryable_clean_error();
+        with_side_effect.attempt.saw_tool_or_side_effect = true;
+        assert_eq!(
+            TurnRecoveryPolicy::decide(
+                AgentType::Antigravity,
+                Some("antigravity"),
+                &with_side_effect,
+                RuntimeLifecycleState::Active,
+                false,
+            ),
+            TurnRecoveryDecision::None
+        );
+    }
+
+    #[test]
+    fn antigravity_persisted_output_blocks_auto_replay() {
+        let mut outcome = retryable_clean_error();
+        outcome.attempt.persisted_assistant_output = true;
+        assert_eq!(
+            TurnRecoveryPolicy::decide(
+                AgentType::Antigravity,
+                Some("antigravity"),
+                &outcome,
+                RuntimeLifecycleState::Active,
+                false,
+            ),
+            TurnRecoveryDecision::None
+        );
+    }
+
+    #[test]
+    fn antigravity_non_retryable_error_does_not_auto_replay() {
+        let outcome = RelayOutcome {
+            terminal: RelayTerminal::Error {
+                code: Some(AgentErrorCode::UserLlmProviderAuthFailed),
+                retryable: Some(false),
+            },
+            attempt: TurnAttemptSummary::default(),
+            ..RelayOutcome::default()
+        };
+        assert_eq!(
+            TurnRecoveryPolicy::decide(
+                AgentType::Antigravity,
+                Some("antigravity"),
+                &outcome,
+                RuntimeLifecycleState::Active,
+                false,
+            ),
+            TurnRecoveryDecision::None
+        );
+    }
+
+    #[test]
+    fn antigravity_model_not_found_does_not_auto_replay() {
+        let outcome = RelayOutcome {
+            terminal: RelayTerminal::Error {
+                code: Some(AgentErrorCode::UserLlmProviderModelNotFound),
+                retryable: Some(true),
+            },
+            attempt: TurnAttemptSummary::default(),
+            ..RelayOutcome::default()
+        };
+        assert_eq!(
+            TurnRecoveryPolicy::decide(
+                AgentType::Antigravity,
+                Some("antigravity"),
+                &outcome,
+                RuntimeLifecycleState::Active,
+                false,
+            ),
+            TurnRecoveryDecision::None
+        );
+    }
+
+    #[test]
+    fn antigravity_provider_turn_error_does_not_auto_replay() {
+        let mut outcome = retryable_clean_error();
+        outcome.terminal = RelayTerminal::Error {
+            code: Some(AgentErrorCode::UserLlmProviderNetworkError),
+            retryable: Some(true),
+        };
+        outcome.attempt.terminal_error = Some(AgentStreamErrorData::classified(
+            "The model provider could not be reached",
+            AgentErrorCode::UserLlmProviderNetworkError,
+            AgentErrorOwnership::UserLlmProvider,
+            Some("error sending request for url (https://example.invalid/v1/responses)".into()),
+            true,
+            false,
+            None,
+        ));
+        assert_eq!(
+            TurnRecoveryPolicy::decide(
+                AgentType::Antigravity,
+                Some("antigravity"),
+                &outcome,
+                RuntimeLifecycleState::Active,
+                false,
+            ),
+            TurnRecoveryDecision::None
+        );
+    }
+
+    #[test]
+    fn antigravity_non_active_lifecycle_does_not_auto_replay() {
+        let outcome = retryable_clean_error();
+        for lifecycle in [
+            RuntimeLifecycleState::Deleting,
+            RuntimeLifecycleState::ShuttingDown,
+            RuntimeLifecycleState::Cancelling,
+        ] {
+            assert_eq!(
+                TurnRecoveryPolicy::decide(AgentType::Antigravity, Some("antigravity"), &outcome, lifecycle, false,),
+                TurnRecoveryDecision::None
+            );
+        }
     }
 }

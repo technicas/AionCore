@@ -1487,6 +1487,15 @@ fn make_create_req_with_backend(backend: &str) -> CreateConversationRequest {
     .unwrap()
 }
 
+fn make_create_req_antigravity() -> CreateConversationRequest {
+    let workspace = ensure_test_workspace_path();
+    serde_json::from_value(json!({
+        "type": "antigravity",
+        "extra": { "workspace": workspace }
+    }))
+    .unwrap()
+}
+
 fn ensure_test_workspace_path() -> String {
     let workspace = std::env::temp_dir().join("aionui-conversation-service-test-project");
     std::fs::create_dir_all(&workspace).unwrap();
@@ -10437,4 +10446,236 @@ async fn acp_build_options_attach_trusted_preserved_history_verdict() {
         ),
         _ => panic!("expected ACP build options"),
     }
+}
+
+// ── BUG-130 (#1061): Antigravity health eviction / clean-turn auto replay ──
+
+fn antigravity_retryable_error(message: &str) -> AgentStreamEvent {
+    AgentStreamEvent::Error(ErrorEventData {
+        message: message.into(),
+        code: Some(AgentErrorCode::UnknownUpstreamError),
+        ownership: None,
+        detail: None,
+        workspace_path: None,
+        retryable: Some(true),
+        feedback_recommended: None,
+        resolution: None,
+    })
+}
+
+#[tokio::test]
+async fn send_message_evicts_antigravity_task_after_terminal_error() {
+    let (svc, _broadcaster, _repo, _default_task_mgr) = make_service();
+    let task_mgr = Arc::new(MockTaskManager::new());
+    let conv = svc.create("user_1", make_create_req_antigravity()).await.unwrap();
+
+    let scripted_agent = Arc::new(
+        ScriptedAgent::new(
+            &conv.id,
+            vec![vec![AgentStreamEvent::Error(ErrorEventData {
+                message: "antigravity terminal error".into(),
+                code: Some(AgentErrorCode::UnknownUpstreamError),
+                ownership: None,
+                detail: None,
+                workspace_path: None,
+                retryable: Some(false),
+                feedback_recommended: None,
+                resolution: None,
+            })]],
+        )
+        .with_agent_type(AgentType::Antigravity),
+    );
+    task_mgr.insert_agent(&conv.id, AgentInstance::Mock(scripted_agent));
+
+    let task_mgr_dyn: Arc<dyn IWorkerTaskManager> = task_mgr.clone();
+    svc.send_message("user_1", &conv.id, make_send_req(), &task_mgr_dyn)
+        .await
+        .unwrap();
+    wait_for_turn_released(&svc, &conv.id).await;
+
+    assert_eq!(task_mgr.kill_count(), 1);
+    assert_eq!(
+        task_mgr.active_count(),
+        0,
+        "an unhealthy Antigravity task must be evicted"
+    );
+}
+
+#[tokio::test]
+async fn send_message_auto_replays_clean_retryable_antigravity_error_once() {
+    let (svc, _broadcaster, repo, _default_task_mgr) = make_service();
+    let conv = svc.create("user_1", make_create_req_antigravity()).await.unwrap();
+
+    let first = Arc::new(
+        ScriptedAgent::new(
+            &conv.id,
+            vec![vec![antigravity_retryable_error("temporary upstream failure")]],
+        )
+        .with_agent_type(AgentType::Antigravity),
+    );
+    let second = Arc::new(
+        ScriptedAgent::new(
+            &conv.id,
+            vec![vec![
+                AgentStreamEvent::Text(TextEventData { content: "done".into() }),
+                AgentStreamEvent::Finish(FinishEventData::default()),
+            ]],
+        )
+        .with_agent_type(AgentType::Antigravity),
+    );
+    let task_mgr = Arc::new(RebuildingScriptedTaskManager::new(vec![
+        AgentInstance::Mock(first.clone()),
+        AgentInstance::Mock(second.clone()),
+    ]));
+
+    let task_mgr_dyn: Arc<dyn IWorkerTaskManager> = task_mgr.clone();
+    svc.send_message("user_1", &conv.id, make_send_req(), &task_mgr_dyn)
+        .await
+        .unwrap();
+    wait_for_turn_released(&svc, &conv.id).await;
+
+    assert_eq!(task_mgr.build_count(), 2);
+    assert_eq!(task_mgr.kill_count(), 1);
+    assert_eq!(first.sent_contents(), vec!["Hello"]);
+    assert_eq!(second.sent_contents(), vec!["Hello"]);
+
+    let messages = repo_messages_asc(&repo, &conv.id, 20).await;
+    let users: Vec<_> = messages
+        .iter()
+        .filter(|msg| msg.r#type == "text" && msg.position.as_deref() == Some("right"))
+        .collect();
+    let assistants: Vec<_> = messages
+        .iter()
+        .filter(|msg| msg.r#type == "text" && msg.position.as_deref() == Some("left"))
+        .collect();
+    let tips: Vec<_> = messages.iter().filter(|msg| msg.r#type == "tips").collect();
+    assert_eq!(users.len(), 1, "auto replay must not insert the user message again");
+    assert_eq!(assistants.len(), 1);
+    assert_eq!(
+        tips.len(),
+        0,
+        "first clean retryable error stays hidden when replay succeeds"
+    );
+}
+
+#[tokio::test]
+async fn send_message_does_not_auto_replay_antigravity_after_visible_output() {
+    let (svc, _broadcaster, repo, _default_task_mgr) = make_service();
+    let conv = svc.create("user_1", make_create_req_antigravity()).await.unwrap();
+
+    let first = Arc::new(
+        ScriptedAgent::new(
+            &conv.id,
+            vec![vec![
+                AgentStreamEvent::Text(TextEventData {
+                    content: "partial".into(),
+                }),
+                antigravity_retryable_error("temporary upstream failure"),
+            ]],
+        )
+        .with_agent_type(AgentType::Antigravity),
+    );
+    let second = Arc::new(
+        ScriptedAgent::new(
+            &conv.id,
+            vec![vec![AgentStreamEvent::Finish(FinishEventData::default())]],
+        )
+        .with_agent_type(AgentType::Antigravity),
+    );
+    let task_mgr = Arc::new(RebuildingScriptedTaskManager::new(vec![
+        AgentInstance::Mock(first),
+        AgentInstance::Mock(second),
+    ]));
+
+    let task_mgr_dyn: Arc<dyn IWorkerTaskManager> = task_mgr.clone();
+    svc.send_message("user_1", &conv.id, make_send_req(), &task_mgr_dyn)
+        .await
+        .unwrap();
+    wait_for_turn_released(&svc, &conv.id).await;
+
+    assert_eq!(task_mgr.build_count(), 1);
+    assert_eq!(task_mgr.kill_count(), 1);
+    let messages = repo_messages_asc(&repo, &conv.id, 20).await;
+    let assistants: Vec<_> = messages
+        .iter()
+        .filter(|msg| msg.r#type == "text" && msg.position.as_deref() == Some("left"))
+        .collect();
+    assert_eq!(assistants.len(), 1);
+    assert!(assistants[0].content.contains("partial"));
+}
+
+#[tokio::test]
+async fn antigravity_terminal_error_clears_disowned_session_and_evicts() {
+    let acp_repo = Arc::new(StubAcpSessionRepo::with_session_id("sess-dead"));
+    let (svc, _b, _r, task_mgr) = make_service_with_resolver_and_acp_session_repo(
+        Arc::new(RecordingSkillResolver::new(Vec::new())),
+        acp_repo.clone(),
+    );
+    let outcome = crate::stream_relay::RelayOutcome {
+        system_responses: Vec::new(),
+        terminal: crate::stream_relay::RelayTerminal::Error {
+            code: Some(AgentErrorCode::UserAgentSessionNotFound),
+            retryable: Some(true),
+        },
+        attempt: Default::default(),
+    };
+
+    let evicted = svc
+        .evict_acp_task_after_terminal_error("user-1", "conv-1", AgentType::Antigravity, &outcome, &task_mgr)
+        .await;
+
+    assert!(evicted, "an Antigravity terminal error must evict the task");
+    assert!(
+        acp_repo.session_id.lock().unwrap().is_none(),
+        "a disowned session id must not survive an Antigravity eviction"
+    );
+}
+
+#[tokio::test]
+async fn antigravity_terminal_error_keeps_session_id_for_replay() {
+    let acp_repo = Arc::new(StubAcpSessionRepo::with_session_id("sess-live"));
+    let (svc, _b, _r, task_mgr) = make_service_with_resolver_and_acp_session_repo(
+        Arc::new(RecordingSkillResolver::new(Vec::new())),
+        acp_repo.clone(),
+    );
+    let outcome = crate::stream_relay::RelayOutcome {
+        system_responses: Vec::new(),
+        terminal: crate::stream_relay::RelayTerminal::Error {
+            code: Some(AgentErrorCode::UnknownUpstreamError),
+            retryable: Some(true),
+        },
+        attempt: Default::default(),
+    };
+
+    let evicted = svc
+        .evict_acp_task_after_terminal_error("user-1", "conv-1", AgentType::Antigravity, &outcome, &task_mgr)
+        .await;
+
+    assert!(evicted);
+    assert_eq!(
+        acp_repo.session_id.lock().unwrap().as_deref(),
+        Some("sess-live"),
+        "session id must survive so auto-replay can resume it"
+    );
+}
+
+#[tokio::test]
+async fn antigravity_clean_finish_leaves_session_id_alone() {
+    let acp_repo = Arc::new(StubAcpSessionRepo::with_session_id("live-session"));
+    let (svc, _b, _r, task_mgr) = make_service_with_resolver_and_acp_session_repo(
+        Arc::new(RecordingSkillResolver::new(Vec::new())),
+        acp_repo.clone(),
+    );
+    let outcome = crate::stream_relay::RelayOutcome {
+        system_responses: Vec::new(),
+        terminal: crate::stream_relay::RelayTerminal::Finish,
+        attempt: Default::default(),
+    };
+
+    let evicted = svc
+        .evict_acp_task_after_terminal_error("user-1", "conv-1", AgentType::Antigravity, &outcome, &task_mgr)
+        .await;
+
+    assert!(!evicted, "a clean finish must not evict");
+    assert_eq!(acp_repo.session_id.lock().unwrap().as_deref(), Some("live-session"));
 }

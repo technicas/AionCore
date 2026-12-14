@@ -28,7 +28,7 @@ impl AgentHealthPolicy {
         ) {
             return AgentHealthAction::Keep;
         }
-        if agent_type != AgentType::Acp || !outcome.terminal.is_error() {
+        if !matches!(agent_type, AgentType::Acp | AgentType::Antigravity) || !outcome.terminal.is_error() {
             return AgentHealthAction::Keep;
         }
 
@@ -129,5 +129,74 @@ mod tests {
             AgentHealthPolicy::decide(AgentType::Acp, &outcome, RuntimeLifecycleState::Deleting),
             AgentHealthAction::Keep
         );
+    }
+
+    // BUG-130: Antigravity joins ACP in the health-eviction policy.
+    #[test]
+    fn antigravity_terminal_error_evicts_task() {
+        let outcome = error_outcome(Some(AgentErrorCode::UnknownUpstreamError));
+        assert!(matches!(
+            AgentHealthPolicy::decide(AgentType::Antigravity, &outcome, RuntimeLifecycleState::Active),
+            AgentHealthAction::EvictAcpTask {
+                clear_model_seed: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn antigravity_finish_keeps_task() {
+        let outcome = RelayOutcome::default();
+        assert_eq!(
+            AgentHealthPolicy::decide(AgentType::Antigravity, &outcome, RuntimeLifecycleState::Active),
+            AgentHealthAction::Keep
+        );
+    }
+
+    #[test]
+    fn antigravity_channel_closed_keeps_task() {
+        let outcome = RelayOutcome {
+            terminal: RelayTerminal::ChannelClosed,
+            ..RelayOutcome::default()
+        };
+        assert_eq!(
+            AgentHealthPolicy::decide(AgentType::Antigravity, &outcome, RuntimeLifecycleState::Active),
+            AgentHealthAction::Keep
+        );
+    }
+
+    #[test]
+    fn antigravity_cancelling_terminal_error_evicts_task() {
+        let outcome = error_outcome(Some(AgentErrorCode::UnknownUpstreamError));
+        assert!(matches!(
+            AgentHealthPolicy::decide(AgentType::Antigravity, &outcome, RuntimeLifecycleState::Cancelling),
+            AgentHealthAction::EvictAcpTask {
+                clear_model_seed: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn antigravity_deleting_and_shutting_down_keep_task() {
+        let outcome = error_outcome(Some(AgentErrorCode::UnknownUpstreamError));
+        for lifecycle in [RuntimeLifecycleState::Deleting, RuntimeLifecycleState::ShuttingDown] {
+            assert_eq!(
+                AgentHealthPolicy::decide(AgentType::Antigravity, &outcome, lifecycle),
+                AgentHealthAction::Keep
+            );
+        }
+    }
+
+    #[test]
+    fn antigravity_model_not_found_requests_model_seed_cleanup() {
+        let outcome = error_outcome(Some(AgentErrorCode::UserLlmProviderModelNotFound));
+        assert!(matches!(
+            AgentHealthPolicy::decide(AgentType::Antigravity, &outcome, RuntimeLifecycleState::Active),
+            AgentHealthAction::EvictAcpTask {
+                clear_model_seed: true,
+                ..
+            }
+        ));
     }
 }
