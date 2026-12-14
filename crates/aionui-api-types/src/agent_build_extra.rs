@@ -99,6 +99,13 @@ pub struct AcpBuildExtra {
     /// the first session open when no backend session id is bound yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork: Option<ForkSpec>,
+    /// BUG-119: trusted runtime-only verdict on whether this conversation has
+    /// any preserved history, computed by `ConversationService` while building
+    /// task options. `Some(true)` = history exists, `Some(false)` = empty,
+    /// `None` = unknown (fail closed: refuse session rebuilds). Never
+    /// deserialized from client/persisted `extra` JSON.
+    #[serde(skip)]
+    pub conversation_has_preserved_history: Option<bool>,
 }
 
 /// Aionrs-specific fields extracted from `extra` in build task options.
@@ -219,6 +226,24 @@ mod tests {
         assert!(
             serialized.get("max_tokens").is_none(),
             "legacy max_tokens must be ignored, not re-serialized"
+        );
+    }
+
+    #[test]
+    fn acp_build_extra_never_accepts_a_preserved_history_verdict_from_json() {
+        let parsed: AcpBuildExtra = serde_json::from_value(serde_json::json!({
+            "backend": "cursor",
+            "conversation_has_preserved_history": false
+        }))
+        .unwrap();
+        assert_eq!(
+            parsed.conversation_has_preserved_history, None,
+            "BUG-119: persisted/client extra must not supply the trusted history verdict"
+        );
+        let serialized = serde_json::to_value(&parsed).unwrap();
+        assert!(
+            serialized.get("conversation_has_preserved_history").is_none(),
+            "the runtime-only verdict must not be serialized into extra"
         );
     }
 }

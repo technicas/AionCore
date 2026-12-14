@@ -41,6 +41,9 @@ pub struct AgentFactoryDeps {
     /// inject enabled servers into `session/new` (ELECTRON-1JG fix).
     /// `None` for tests/composition paths that do not need MCP injection.
     pub mcp_server_repo: Option<Arc<dyn IMcpServerRepository>>,
+    /// BUG-119: conversation repository used as the owner-scoped empty-history
+    /// probe that guards destructive ACP session rebuilds. `None` fails closed.
+    pub conversation_repo: Option<Arc<dyn aionui_db::IConversationRepository>>,
     /// Subprocess spawner for the clean-slate session model. claude/codex always
     /// run through `SessionAgentTask` (direct-CLI) instead of the ACP manager, so
     /// the spawner is unconditionally wired — there is no fallback to the ACP path.

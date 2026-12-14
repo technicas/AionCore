@@ -281,7 +281,8 @@ pub(super) async fn build(
             deps.data_dir.clone(),
             deps.dump_prompts,
         )
-        .await,
+        .await
+        .attach_history_probe_from_repo(deps.conversation_repo.as_ref()),
     );
 
     let skill_mgr = deps.skill_manager.clone();

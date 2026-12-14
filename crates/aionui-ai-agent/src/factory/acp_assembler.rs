@@ -4,6 +4,30 @@ use aionui_api_types::AgentMetadata;
 use aionui_api_types::{AcpBuildExtra, TEAM_MCP_SERVER_NAME, TeamMcpStdioConfig};
 use aionui_common::CommandSpec;
 use std::path::PathBuf;
+use std::sync::Arc;
+
+/// BUG-119: owner-scoped, runtime-only probe for whether a conversation has
+/// any persisted messages (including hidden messages and system artifacts).
+/// Injected by the composition layer; never derived from client/persisted
+/// `extra` JSON. Errors are treated as "has history" (fail closed).
+#[async_trait::async_trait]
+pub trait ConversationHistoryProbe: Send + Sync {
+    async fn has_any_messages(&self, user_id: &str, conversation_id: &str) -> Result<bool, String>;
+}
+
+struct RepoConversationHistoryProbe {
+    repo: Arc<dyn aionui_db::IConversationRepository>,
+}
+
+#[async_trait::async_trait]
+impl ConversationHistoryProbe for RepoConversationHistoryProbe {
+    async fn has_any_messages(&self, user_id: &str, conversation_id: &str) -> Result<bool, String> {
+        self.repo
+            .has_any_messages_for_user(user_id, conversation_id)
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
 
 /// Pre-computed workspace information.
 #[derive(Debug, Clone)]
@@ -18,7 +42,7 @@ pub struct WorkspaceInfo {
 /// `AcpAgentManager` reads from this but never mutates it. By front-loading
 /// the decision logic (which MCP servers to inject, what preset context to
 /// compose) we keep the manager focused on execution + state.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AcpSessionParams {
     pub conversation_id: String,
     pub user_id: String,
@@ -34,6 +58,42 @@ pub struct AcpSessionParams {
     pub data_dir: PathBuf,
     /// Whether prompt diagnostics should be dumped under `data_dir/prompt-dumps`.
     pub dump_prompts: bool,
+    /// BUG-119: runtime-only history probe for the empty-history reset gate.
+    /// `None` fails closed (no reset allowed).
+    pub history_probe: Option<Arc<dyn ConversationHistoryProbe>>,
+}
+
+impl std::fmt::Debug for AcpSessionParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AcpSessionParams")
+            .field("conversation_id", &self.conversation_id)
+            .field("user_id", &self.user_id)
+            .field("workspace", &self.workspace)
+            .field("metadata", &self.metadata)
+            .field("command_spec", &self.command_spec)
+            .field("config", &self.config)
+            .field("mcp_servers", &self.mcp_servers)
+            .field("preset_context", &self.preset_context)
+            .field("session_snapshot", &self.session_snapshot)
+            .field("data_dir", &self.data_dir)
+            .field("dump_prompts", &self.dump_prompts)
+            .field("history_probe", &self.history_probe.as_ref().map(|_| "configured"))
+            .finish()
+    }
+}
+
+impl AcpSessionParams {
+    /// Wire the owner-scoped conversation repository as this session's
+    /// history probe. `None` leaves the probe unset (fail closed).
+    pub(crate) fn attach_history_probe_from_repo(
+        mut self,
+        repo: Option<&Arc<dyn aionui_db::IConversationRepository>>,
+    ) -> Self {
+        self.history_probe = repo.map(|repo| {
+            Arc::new(RepoConversationHistoryProbe { repo: Arc::clone(repo) }) as Arc<dyn ConversationHistoryProbe>
+        });
+        self
+    }
 }
 
 impl AcpSessionParams {
@@ -85,6 +145,7 @@ pub async fn assemble_acp_params(
         session_snapshot,
         data_dir,
         dump_prompts,
+        history_probe: None,
     }
 }
 

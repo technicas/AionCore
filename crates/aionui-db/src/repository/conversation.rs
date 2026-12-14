@@ -170,6 +170,16 @@ pub trait IConversationRepository: Send + Sync {
         params: &MessagePageParams,
     ) -> Result<MessagePageResult, DbError>;
 
+    /// BUG-119: owner-scoped "does this conversation have any persisted
+    /// messages?" probe used to guard destructive ACP session rebuilds.
+    /// Deliberately unfiltered: hidden messages and system artifacts
+    /// (`cron_trigger`, `skill_suggest`, ...) all count as preserved history.
+    /// Defaults to `true` (fail closed) so lightweight test repositories and
+    /// un-migrated implementations never authorize a session reset.
+    async fn has_any_messages_for_user(&self, _user_id: &str, _conversation_id: &str) -> Result<bool, DbError> {
+        Ok(true)
+    }
+
     /// Returns a single message scoped to a conversation.
     async fn get_message(
         &self,

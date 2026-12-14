@@ -138,6 +138,13 @@ pub enum AcpError {
     /// Invalid request parameters.
     InvalidParams { message: String },
 
+    /// BUG-119 / upstream #1059: Cursor reports a missing persisted session on
+    /// `session/load` as `-32602 InvalidParams` with
+    /// `data.message = Session "<id>" not found`. Kept distinct from
+    /// [`Self::SessionNotFound`] so only the Cursor resume path can act on it
+    /// (and only after the empty-history gate).
+    InvalidParamsSessionNotFound { session_id: String, detail: String },
+
     /// Agent reported an internal error. `data` carries the optional JSON-RPC
     /// `error.data` payload from the agent — see the [`Display`] impl for how
     /// it is rendered.
@@ -232,6 +239,9 @@ impl std::fmt::Display for AcpError {
             AcpError::InvalidParams { message } => {
                 write!(f, "Invalid parameters: {message}")
             }
+            AcpError::InvalidParamsSessionNotFound { session_id, detail } => {
+                write!(f, "ACP session '{session_id}' not found: {detail}")
+            }
             AcpError::AgentInternal { message, code, data } => {
                 let trimmed = message.trim();
                 let is_default =
@@ -318,6 +328,13 @@ impl AcpError {
             ErrorCode::InvalidParams => {
                 if let Some(sid) = extract_session_not_found(err.data.as_ref()) {
                     AcpError::SessionNotFound { session_id: sid }
+                } else if is_session_load_method(context)
+                    && let Some((sid, detail)) = extract_invalid_params_session_not_found(err.data.as_ref())
+                {
+                    AcpError::InvalidParamsSessionNotFound {
+                        session_id: sid,
+                        detail,
+                    }
                 } else {
                     AcpError::InvalidParams { message: err.message }
                 }
@@ -386,6 +403,23 @@ fn extract_session_not_found(data: Option<&serde_json::Value>) -> Option<String>
     obj.as_object()?.values().filter_map(|v| v.as_str()).find_map(|msg| {
         let sid = msg.strip_prefix(prefix)?.trim();
         (!sid.is_empty()).then(|| sid.to_owned())
+    })
+}
+
+/// Cursor's missing-session shape on `session/load` (`#1059`):
+/// `{"message": "Session \"<id>\" not found"}`. Only an exact whole-string
+/// match is accepted, and only the caller restricts this to `session/load`
+/// (non-load calls keep plain `InvalidParams`). Returns `(session_id, detail)`.
+fn extract_invalid_params_session_not_found(data: Option<&serde_json::Value>) -> Option<(String, String)> {
+    let value = data?;
+    let obj = match value {
+        serde_json::Value::Object(_) => value.clone(),
+        serde_json::Value::String(s) => serde_json::from_str(s).ok()?,
+        _ => return None,
+    };
+    obj.as_object()?.values().filter_map(|v| v.as_str()).find_map(|msg| {
+        let sid = msg.strip_prefix("Session \"")?.strip_suffix("\" not found")?;
+        (!sid.is_empty() && !sid.contains('"')).then(|| (sid.to_owned(), msg.to_owned()))
     })
 }
 
@@ -729,6 +763,91 @@ mod tests {
         }));
         let acp = AcpError::from_sdk(sdk_err, "ctx");
         assert!(matches!(acp, AcpError::InvalidParams { .. }));
+    }
+
+    #[test]
+    fn from_sdk_session_load_cursor_session_not_found_is_classified_exactly() {
+        let detail = r#"Session "abc" not found"#;
+        let sdk_err = SdkError::invalid_params().data(serde_json::json!({ "message": detail }));
+        let acp = AcpError::from_sdk(sdk_err, "session/load");
+        match acp {
+            AcpError::InvalidParamsSessionNotFound {
+                session_id,
+                detail: kept,
+            } => {
+                assert_eq!(session_id, "abc");
+                assert_eq!(kept, detail, "the original data.message must be preserved");
+            }
+            other => panic!("expected InvalidParamsSessionNotFound, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn from_sdk_cursor_session_not_found_outside_session_load_stays_invalid_params() {
+        for context in ["session/prompt", "session/new", "session/set_mode"] {
+            let sdk_err =
+                SdkError::invalid_params().data(serde_json::json!({ "message": r#"Session "abc" not found"# }));
+            let acp = AcpError::from_sdk(sdk_err, context);
+            assert!(
+                matches!(acp, AcpError::InvalidParams { .. }),
+                "{context} must not be classified as a missing resumed session: {acp:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_sdk_cursor_session_not_found_requires_an_exact_whole_string() {
+        let near_misses = [
+            r#"prefix Session "abc" not found"#,
+            r#"Session "abc" not found suffix"#,
+            r#"Session 'abc' not found"#,
+            r#"Session "" not found"#,
+            r#"Session "a"b" not found"#,
+            r#"session "abc" not found"#,
+        ];
+        for message in near_misses {
+            let sdk_err = SdkError::invalid_params().data(serde_json::json!({ "message": message }));
+            let acp = AcpError::from_sdk(sdk_err, "session/load");
+            assert!(
+                matches!(acp, AcpError::InvalidParams { .. }),
+                "{message:?} must not be classified as session not found: {acp:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_sdk_cursor_session_not_found_accepts_json_string_data() {
+        let sdk_err = SdkError::invalid_params().data(serde_json::Value::String(
+            r#"{"message":"Session \"json-sid\" not found"}"#.to_owned(),
+        ));
+        let acp = AcpError::from_sdk(sdk_err, "session/load");
+        match acp {
+            AcpError::InvalidParamsSessionNotFound { session_id, .. } => {
+                assert_eq!(session_id, "json-sid");
+            }
+            other => panic!("expected InvalidParamsSessionNotFound, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn from_sdk_non_cursor_invalid_params_on_session_load_stays_invalid_params() {
+        let sdk_err = SdkError::invalid_params().data(serde_json::json!({
+            "message": "Workspace path must be absolute"
+        }));
+        let acp = AcpError::from_sdk(sdk_err, "session/load");
+        assert!(matches!(acp, AcpError::InvalidParams { .. }));
+    }
+
+    #[test]
+    fn from_sdk_legacy_session_not_found_prefix_still_wins() {
+        let sdk_err = SdkError::invalid_params().data(serde_json::json!({
+            "message": "Session not found: legacy-sid"
+        }));
+        let acp = AcpError::from_sdk(sdk_err, "session/load");
+        match acp {
+            AcpError::SessionNotFound { session_id } => assert_eq!(session_id, "legacy-sid"),
+            other => panic!("expected legacy SessionNotFound, got {other:?}"),
+        }
     }
 
     #[test]

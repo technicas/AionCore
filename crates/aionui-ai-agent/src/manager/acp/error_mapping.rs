@@ -66,6 +66,27 @@ pub(super) fn is_acp_session_not_found(err: &AcpError) -> bool {
     matches!(err, AcpError::SessionNotFound { .. })
 }
 
+/// BUG-119: extract the requested session id from the Cursor-specific
+/// `InvalidParamsSessionNotFound` classification. Does not widen
+/// [`is_acp_session_not_found`].
+pub(super) fn invalid_params_session_not_found(err: &AcpError) -> Option<&str> {
+    match err {
+        AcpError::InvalidParamsSessionNotFound { session_id, .. } => Some(session_id.as_str()),
+        _ => None,
+    }
+}
+
+/// BUG-119: whether this `session/load` failure may enter the Cursor
+/// missing-session recovery path. Requires the Cursor backend AND an exact
+/// match between the error's session id and the id this request tried to load.
+pub(super) fn is_cursor_invalid_params_session_not_found(
+    backend: Option<&str>,
+    requested_session_id: &str,
+    err: &AcpError,
+) -> bool {
+    backend == Some("cursor") && invalid_params_session_not_found(err) == Some(requested_session_id)
+}
+
 pub(super) fn is_missing_resumed_session(err: &AcpError, resumed_session_id: &str) -> bool {
     is_acp_session_not_found(err)
         || matches!(

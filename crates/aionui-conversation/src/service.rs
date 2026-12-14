@@ -5156,9 +5156,12 @@ impl ConversationService {
     ) -> Result<BuildTaskOptions, ConversationError> {
         reject_deprecated_runtime_row(row)?;
         let seed = self.load_aionrs_permission_seed(row).await?;
-        SessionContextBuilder::new(&self.workspace_root, &self.agent_metadata_repo, &self.acp_session_repo)
-            .build_options(row, seed)
-            .await
+        let mut options =
+            SessionContextBuilder::new(&self.workspace_root, &self.agent_metadata_repo, &self.acp_session_repo)
+                .build_options(row, seed)
+                .await?;
+        self.attach_preserved_history_verdict(row, &mut options).await;
+        Ok(options)
     }
 
     pub async fn build_task_options_for_runtime(
@@ -5168,9 +5171,53 @@ impl ConversationService {
     ) -> Result<BuildTaskOptions, ConversationError> {
         reject_deprecated_runtime_row(row)?;
         let seed = self.load_aionrs_permission_seed(row).await?;
-        SessionContextBuilder::new(&self.workspace_root, &self.agent_metadata_repo, &self.acp_session_repo)
-            .build_options_with_workspace_override(row, workspace_override, seed)
+        let mut options =
+            SessionContextBuilder::new(&self.workspace_root, &self.agent_metadata_repo, &self.acp_session_repo)
+                .build_options_with_workspace_override(row, workspace_override, seed)
+                .await?;
+        self.attach_preserved_history_verdict(row, &mut options).await;
+        Ok(options)
+    }
+
+    /// BUG-119: compute the trusted, runtime-only preserved-history verdict for
+    /// an ACP build and store it on `AcpBuildExtra` (which is `#[serde(skip)]`
+    /// for this field, so client/persisted `extra` JSON can never supply it).
+    /// The transcript page includes hidden messages and excludes only the
+    /// `cron_trigger` / `skill_suggest` system artifacts; any lookup failure
+    /// leaves the verdict `None` (fail closed in the resume gate).
+    async fn attach_preserved_history_verdict(
+        &self,
+        row: &aionui_db::models::ConversationRow,
+        options: &mut BuildTaskOptions,
+    ) {
+        if !matches!(&options.context.kind, AgentSessionKind::Acp(_)) {
+            return;
+        }
+        let verdict = match self
+            .conversation_repo
+            .list_messages_page(
+                &row.user_id,
+                &row.id,
+                &aionui_db::MessagePageParams {
+                    limit: 1,
+                    direction: aionui_db::MessagePageDirection::InitialLatest,
+                },
+            )
             .await
+        {
+            Ok(page) => Some(!page.items.is_empty()),
+            Err(error) => {
+                warn!(
+                    conversation_id = %row.id,
+                    error = %error,
+                    "failed to determine preserved conversation history; ACP session rebuilds fail closed"
+                );
+                None
+            }
+        };
+        if let AgentSessionKind::Acp(context) = &mut options.context.kind {
+            context.config.conversation_has_preserved_history = verdict;
+        }
     }
 
     /// Re-read the persisted resume anchor into a turn's `BuildTaskOptions`

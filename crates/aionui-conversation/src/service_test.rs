@@ -10351,3 +10351,90 @@ fn fork_rule_content_prefers_the_latest_parent_extra_copy() {
         ""
     );
 }
+
+/// BUG-119: the ACP build context carries a trusted, runtime-only preserved
+/// history verdict computed from persisted messages (hidden included,
+/// cron_trigger/skill_suggest excluded because list_messages_page omits them).
+#[tokio::test]
+async fn acp_build_options_attach_trusted_preserved_history_verdict() {
+    let (svc, _broadcaster, repo, _task_mgr) = make_service();
+    let dir = tempfile::tempdir().unwrap();
+    let row = ConversationRow {
+        id: "conv-bug119-history".to_owned(),
+        user_id: "user_1".to_owned(),
+        name: "History verdict".to_owned(),
+        r#type: AgentType::Acp.serde_name().to_owned(),
+        extra: json!({"workspace": dir.path().to_string_lossy()}).to_string(),
+        model: None,
+        status: Some("finished".into()),
+        source: Some("aionui".into()),
+        channel_chat_id: None,
+        pinned: false,
+        pinned_at: None,
+        created_at: 1,
+        updated_at: 1,
+        project_id: None,
+        folder_id: None,
+        name_source: None,
+    };
+    repo.create(&row).await.unwrap();
+
+    let empty = svc.build_task_options(&row).await.unwrap();
+    match empty.context.kind {
+        AgentSessionKind::Acp(ctx) => assert_eq!(
+            ctx.config.conversation_has_preserved_history,
+            Some(false),
+            "an empty conversation yields a trusted empty verdict"
+        ),
+        _ => panic!("expected ACP build options"),
+    }
+
+    repo.messages.lock().unwrap().push(MessageRow {
+        id: "msg-hidden-history".to_owned(),
+        conversation_id: row.id.clone(),
+        msg_id: None,
+        r#type: "text".to_owned(),
+        content: "{}".to_owned(),
+        position: Some("right".into()),
+        status: Some("finish".into()),
+        hidden: true,
+        created_at: 10,
+        backend_turn_id: None,
+    });
+    let has_hidden = svc.build_task_options(&row).await.unwrap();
+    match has_hidden.context.kind {
+        AgentSessionKind::Acp(ctx) => assert_eq!(
+            ctx.config.conversation_has_preserved_history,
+            Some(true),
+            "hidden messages count as preserved history"
+        ),
+        _ => panic!("expected ACP build options"),
+    }
+
+    let system_row = ConversationRow {
+        id: "conv-bug119-system-only".to_owned(),
+        ..row.clone()
+    };
+    repo.create(&system_row).await.unwrap();
+    repo.messages.lock().unwrap().push(MessageRow {
+        id: "msg-cron-only".to_owned(),
+        conversation_id: system_row.id.clone(),
+        msg_id: None,
+        r#type: "cron_trigger".to_owned(),
+        content: "{}".to_owned(),
+        position: Some("right".into()),
+        status: Some("finish".into()),
+        hidden: false,
+        created_at: 11,
+        backend_turn_id: None,
+    });
+    let system_only = svc.build_task_options(&system_row).await.unwrap();
+    match system_only.context.kind {
+        AgentSessionKind::Acp(ctx) => assert_eq!(
+            ctx.config.conversation_has_preserved_history,
+            Some(false),
+            "list_messages_page excludes cron_trigger rows; the runtime probe still refuses the reset"
+        ),
+        _ => panic!("expected ACP build options"),
+    }
+}

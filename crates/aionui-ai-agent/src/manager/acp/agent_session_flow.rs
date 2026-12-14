@@ -19,8 +19,11 @@ use tokio::sync::broadcast::error::TryRecvError;
 
 use super::agent::sdk_to_snake_value;
 use super::agent_close::STDERR_PEEK_LINES;
-use super::error_mapping::{AcpSendFailure, is_acp_session_not_found, is_missing_resumed_session};
+use super::error_mapping::{
+    AcpSendFailure, is_acp_session_not_found, is_cursor_invalid_params_session_not_found, is_missing_resumed_session,
+};
 use super::legacy_session_model::LegacySessionModelState;
+use crate::factory::acp_assembler::ConversationHistoryProbe;
 use tracing::warn;
 
 #[derive(Debug)]
@@ -30,6 +33,34 @@ pub(super) enum PromptOutcome {
     TerminalError { session_id: String, error: ErrorEventData },
     InfoTip { session_id: String, tips: TipsEventData },
     WarningTip { session_id: String, tips: TipsEventData },
+}
+
+/// BUG-119: trusted empty-history gate for destructive ACP session rebuilds.
+///
+/// Both the build-time verdict (`ConversationService`, computed from persisted
+/// messages) and the runtime owner-scoped probe must confirm the conversation
+/// has no preserved history. Unknown verdicts, missing probes, probe errors
+/// and any history all fail closed with an actionable reason string.
+pub(super) async fn conversation_allows_session_rebuild(
+    recorded_verdict: Option<bool>,
+    history_probe: Option<&dyn ConversationHistoryProbe>,
+    user_id: &str,
+    conversation_id: &str,
+) -> Result<(), String> {
+    if recorded_verdict != Some(false) {
+        return Err(match recorded_verdict {
+            Some(true) => "conversation has preserved history".to_owned(),
+            _ => "conversation history verdict is unknown".to_owned(),
+        });
+    }
+    let Some(probe) = history_probe else {
+        return Err("conversation history probe is not configured".to_owned());
+    };
+    match probe.has_any_messages(user_id, conversation_id).await {
+        Ok(false) => Ok(()),
+        Ok(true) => Err("conversation has persisted messages".to_owned()),
+        Err(error) => Err(format!("conversation history probe failed: {error}")),
+    }
 }
 
 impl AcpAgentManager {
@@ -80,15 +111,63 @@ impl AcpAgentManager {
         Ok(sid)
     }
 
+    /// BUG-119: trusted empty-history gate for destructive session rebuilds.
+    /// Both the build-time verdict (computed by `ConversationService`) and the
+    /// runtime owner-scoped probe must confirm there is no preserved history;
+    /// `None`, `true`, or a probe error all refuse the reset (fail closed).
+    async fn ensure_empty_history_for_session_rebuild(&self) -> Result<(), String> {
+        conversation_allows_session_rebuild(
+            self.params.config.conversation_has_preserved_history,
+            self.params.history_probe.as_deref(),
+            &self.params.user_id,
+            &self.params.conversation_id,
+        )
+        .await
+    }
+
     /// Drop the in-aggregate session id and re-run `open_session_new`.
     /// Used as the rescue path when resume helpers see `SessionNotFound`.
     /// Emits a `warn!` so ops can still see the original failure that
     /// triggered the rebuild.
     async fn rebuild_after_session_not_found(&self, stale_sid: &str, err: &AcpError) -> Result<String, AgentError> {
+        self.rebuild_with_recovery_action(stale_sid, err, "clear_persisted_session_id_and_session_new")
+            .await
+    }
+
+    async fn rebuild_after_cursor_invalid_params_session_not_found(
+        &self,
+        stale_sid: &str,
+        err: &AcpError,
+    ) -> Result<String, AgentError> {
+        self.rebuild_with_recovery_action(stale_sid, err, "cursor_invalid_params_empty_history")
+            .await
+    }
+
+    async fn rebuild_with_recovery_action(
+        &self,
+        stale_sid: &str,
+        err: &AcpError,
+        recovery_action: &'static str,
+    ) -> Result<String, AgentError> {
+        if let Err(reason) = self.ensure_empty_history_for_session_rebuild().await {
+            warn!(
+                conversation_id = %self.params.conversation_id,
+                stale_session_id = %stale_sid,
+                backend = self.params.metadata.backend.as_deref().unwrap_or("-"),
+                recovery_action = "refuse_session_reset_with_history",
+                reason = %reason,
+                error = %err,
+                "open_session_resume: refusing to reset the ACP session because conversation history is present or unconfirmed"
+            );
+            let backend = self.params.metadata.backend.as_deref().unwrap_or("ACP");
+            return Err(AgentError::Conflict(format!(
+                "{backend} session {stale_sid} no longer exists but the conversation has preserved history or its history could not be verified; refusing to reset the session ({reason})"
+            )));
+        }
         warn!(
             conversation_id = %self.params.conversation_id,
             stale_session_id = %stale_sid,
-            recovery_action = "clear_persisted_session_id_and_session_new",
+            recovery_action,
             error = %err,
             "open_session_resume: stale session id rejected by CLI; clearing persisted session id and rebuilding via session/new"
         );
@@ -191,7 +270,18 @@ impl AcpAgentManager {
                 Err(e) if is_acp_session_not_found(&e) => {
                     return self.rebuild_after_acp_session_not_found(session_id, e).await;
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    if is_cursor_invalid_params_session_not_found(
+                        self.params.metadata.backend.as_deref(),
+                        session_id,
+                        &e,
+                    ) {
+                        return self
+                            .rebuild_after_cursor_invalid_params_session_not_found(session_id, &e)
+                            .await;
+                    }
+                    return Err(e.into());
+                }
             };
 
             {
@@ -822,7 +912,10 @@ mod tests {
         AgentCapabilities, ContentBlock, Cost, PromptResponse, Usage, UsageUpdate,
     };
 
-    use super::{end_turn_usage_frame, end_turn_usage_frame_from_response, preserve_known_window};
+    use super::{
+        ConversationHistoryProbe, conversation_allows_session_rebuild, end_turn_usage_frame,
+        end_turn_usage_frame_from_response, preserve_known_window,
+    };
 
     /// The end-of-turn usage frame must stay deserializable as `UsageUpdate` —
     /// that is the contract with `agent_event_tracker`, which persists the
@@ -1693,5 +1786,104 @@ mod tests {
             ContentBlock::Text(text) => assert_eq!(text.text, content),
             other => panic!("expected text block, got {other:?}"),
         }
+    }
+
+    struct StubHistoryProbe {
+        result: Result<bool, String>,
+    }
+
+    #[async_trait::async_trait]
+    impl ConversationHistoryProbe for StubHistoryProbe {
+        async fn has_any_messages(&self, _user_id: &str, _conversation_id: &str) -> Result<bool, String> {
+            self.result.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn session_rebuild_gate_requires_trusted_empty_history() {
+        let empty = StubHistoryProbe { result: Ok(false) };
+        assert!(
+            conversation_allows_session_rebuild(Some(false), Some(&empty), "u", "c")
+                .await
+                .is_ok(),
+            "trusted empty verdict + empty probe allows rebuild"
+        );
+
+        assert!(
+            conversation_allows_session_rebuild(Some(true), Some(&empty), "u", "c")
+                .await
+                .is_err(),
+            "preserved history must refuse rebuild"
+        );
+        assert!(
+            conversation_allows_session_rebuild(None, Some(&empty), "u", "c")
+                .await
+                .is_err(),
+            "unknown build-time verdict must fail closed"
+        );
+        assert!(
+            conversation_allows_session_rebuild(Some(false), None, "u", "c")
+                .await
+                .is_err(),
+            "missing runtime probe must fail closed"
+        );
+
+        let has_history = StubHistoryProbe { result: Ok(true) };
+        assert!(
+            conversation_allows_session_rebuild(Some(false), Some(&has_history), "u", "c")
+                .await
+                .is_err(),
+            "runtime probe seeing persisted messages (hidden/system rows) must refuse"
+        );
+        let failed = StubHistoryProbe {
+            result: Err("db unavailable".into()),
+        };
+        assert!(
+            conversation_allows_session_rebuild(Some(false), Some(&failed), "u", "c")
+                .await
+                .is_err(),
+            "probe errors must fail closed"
+        );
+    }
+
+    #[test]
+    fn cursor_invalid_params_recovery_requires_cursor_backend_and_exact_sid() {
+        use crate::manager::acp::error_mapping::is_cursor_invalid_params_session_not_found;
+
+        let cursor_err = AcpError::InvalidParamsSessionNotFound {
+            session_id: "abc".into(),
+            detail: r#"Session "abc" not found"#.into(),
+        };
+        assert!(is_cursor_invalid_params_session_not_found(
+            Some("cursor"),
+            "abc",
+            &cursor_err
+        ));
+        assert!(
+            !is_cursor_invalid_params_session_not_found(Some("cursor"), "different", &cursor_err),
+            "a mismatched session id must not enter recovery"
+        );
+        assert!(
+            !is_cursor_invalid_params_session_not_found(Some("codex"), "abc", &cursor_err),
+            "only the cursor backend may enter this recovery path"
+        );
+        assert!(!is_cursor_invalid_params_session_not_found(None, "abc", &cursor_err));
+
+        let plain_invalid = AcpError::InvalidParams {
+            message: "Invalid params".into(),
+        };
+        assert!(!is_cursor_invalid_params_session_not_found(
+            Some("cursor"),
+            "abc",
+            &plain_invalid
+        ));
+
+        let session_not_found = AcpError::SessionNotFound {
+            session_id: "abc".into(),
+        };
+        assert!(
+            !is_cursor_invalid_params_session_not_found(Some("cursor"), "abc", &session_not_found),
+            "SessionNotFound keeps its own recovery path"
+        );
     }
 }

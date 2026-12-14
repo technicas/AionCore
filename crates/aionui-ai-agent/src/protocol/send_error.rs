@@ -342,6 +342,15 @@ impl AgentSendError {
                 false,
                 None,
             ),
+            AcpError::InvalidParamsSessionNotFound { .. } => Self::new(
+                "The Agent session was not found",
+                AgentErrorCode::UserAgentSessionNotFound,
+                AgentErrorOwnership::UserAgent,
+                Some(detail),
+                true,
+                false,
+                None,
+            ),
             AcpError::NotConnected => Self::new(
                 "AionUI lost its Agent protocol connection",
                 AgentErrorCode::UserAgentDisconnected,

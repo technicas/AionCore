@@ -1005,6 +1005,24 @@ impl IConversationRepository for SqliteConversationRepository {
         self.page_with_flags(user_id, conv_id, rows).await
     }
 
+    async fn has_any_messages_for_user(&self, user_id: &str, conversation_id: &str) -> Result<bool, DbError> {
+        // Owner-scoped: a conversation belonging to another user reports false.
+        // No hidden/type filters: every persisted message counts as history.
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                 SELECT 1 FROM messages m \
+                 INNER JOIN conversations c ON c.id = m.conversation_id \
+                 WHERE c.id = ? AND c.user_id = ? AND m.conversation_id = ? \
+             )",
+        )
+        .bind(conversation_id)
+        .bind(user_id)
+        .bind(conversation_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(exists)
+    }
+
     async fn get_message(&self, user_id: &str, conv_id: &str, message_id: &str) -> Result<Option<MessageRow>, DbError> {
         let row = sqlx::query_as::<_, MessageRow>(
             "SELECT m.* FROM messages m \
@@ -2813,5 +2831,73 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(f.effective_limit(), 50);
+    }
+
+    // ── BUG-119 history probe ───────────────────────────────────────
+
+    #[tokio::test]
+    async fn has_any_messages_for_user_counts_hidden_and_system_rows() {
+        let (repo, _db) = setup().await;
+        let conv = sample_conversation(SYSTEM_USER_ID);
+        repo.create(&conv).await.unwrap();
+
+        assert!(
+            !repo.has_any_messages_for_user(SYSTEM_USER_ID, &conv.id).await.unwrap(),
+            "a fresh conversation has no history"
+        );
+
+        let mut hidden = sample_message(&conv.id);
+        hidden.hidden = true;
+        repo.insert_message(SYSTEM_USER_ID, &hidden).await.unwrap();
+        assert!(
+            repo.has_any_messages_for_user(SYSTEM_USER_ID, &conv.id).await.unwrap(),
+            "hidden messages must count as preserved history"
+        );
+
+        let other = sample_conversation(SYSTEM_USER_ID);
+        repo.create(&other).await.unwrap();
+        let mut system = sample_message(&other.id);
+        system.r#type = "cron_trigger".to_string();
+        repo.insert_message(SYSTEM_USER_ID, &system).await.unwrap();
+        assert!(
+            repo.has_any_messages_for_user(SYSTEM_USER_ID, &other.id).await.unwrap(),
+            "system artifacts must count as preserved history"
+        );
+
+        let skill = sample_conversation(SYSTEM_USER_ID);
+        repo.create(&skill).await.unwrap();
+        let mut artifact = sample_message(&skill.id);
+        artifact.r#type = "skill_suggest".to_string();
+        repo.insert_message(SYSTEM_USER_ID, &artifact).await.unwrap();
+        assert!(
+            repo.has_any_messages_for_user(SYSTEM_USER_ID, &skill.id).await.unwrap(),
+            "skill_suggest artifacts must count as preserved history"
+        );
+    }
+
+    #[tokio::test]
+    async fn has_any_messages_for_user_is_owner_scoped() {
+        let (repo, _db) = setup().await;
+        let conv = sample_conversation(SYSTEM_USER_ID);
+        repo.create(&conv).await.unwrap();
+        repo.insert_message(SYSTEM_USER_ID, &sample_message(&conv.id))
+            .await
+            .unwrap();
+
+        assert!(
+            repo.has_any_messages_for_user(SYSTEM_USER_ID, &conv.id).await.unwrap(),
+            "the owner sees the conversation's history"
+        );
+        assert!(
+            !repo.has_any_messages_for_user("another_user", &conv.id).await.unwrap(),
+            "a non-owner must not learn or use another user's history"
+        );
+        assert!(
+            !repo
+                .has_any_messages_for_user(SYSTEM_USER_ID, "missing-conversation")
+                .await
+                .unwrap(),
+            "an unknown conversation reports no history"
+        );
     }
 }
