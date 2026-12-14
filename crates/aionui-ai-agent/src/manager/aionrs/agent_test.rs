@@ -344,3 +344,142 @@ async fn runtime_can_emit_error_and_finish() {
         other => panic!("Expected Finish, got {:?}", other),
     }
 }
+
+/// BUG-052 / BUG-037: an Aionrs turn must report the engine's *current context
+/// occupancy* (`engine.context_status()`) as `AcpContextUsage` BEFORE the
+/// terminal `Finish`, and it must still emit that frame when the provider
+/// reported zero tokens (the `/compact` command turn reports zero usage).
+fn compact_turn_data(conversation: &str) -> SendMessageData {
+    SendMessageData {
+        content: "/compact".into(),
+        msg_id: format!("msg-{conversation}"),
+        turn_id: Some(format!("turn-{conversation}")),
+        files: Vec::new(),
+        inject_skills: Vec::new(),
+    }
+}
+
+fn drain_events(rx: &mut tokio::sync::broadcast::Receiver<AgentStreamEvent>) -> Vec<AgentStreamEvent> {
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(event);
+    }
+    events
+}
+
+fn assert_usage_before_finish(events: &[AgentStreamEvent]) -> serde_json::Value {
+    let usage_pos = events
+        .iter()
+        .position(|e| matches!(e, AgentStreamEvent::AcpContextUsage(_)))
+        .unwrap_or_else(|| panic!("turn must emit AcpContextUsage, got {events:?}"));
+    let finish_pos = events
+        .iter()
+        .position(|e| matches!(e, AgentStreamEvent::Finish(_)))
+        .unwrap_or_else(|| panic!("turn must emit Finish, got {events:?}"));
+    assert!(
+        usage_pos < finish_pos,
+        "AcpContextUsage must precede Finish (usage at {usage_pos}, finish at {finish_pos}): {events:?}"
+    );
+    let AgentStreamEvent::AcpContextUsage(frame) = &events[usage_pos] else {
+        unreachable!("position() matched AcpContextUsage")
+    };
+    frame.clone()
+}
+
+#[tokio::test]
+async fn compact_turn_emits_context_status_usage_frame_before_finish() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = make_test_config();
+    config.session_directory = tmp.path().to_path_buf();
+    let agent = AionrsAgentManager::new(
+        "conv-compact-usage".into(),
+        tmp.path().to_string_lossy().into_owned(),
+        config,
+        None,
+    )
+    .await
+    .unwrap();
+    let mut rx = agent.subscribe();
+
+    let status = {
+        let engine = agent.engine.lock().await;
+        engine.context_status()
+    };
+    assert!(
+        status.context_usage > 0,
+        "a fresh engine must have a local occupancy estimate, got {status:?}"
+    );
+    assert!(
+        status.context_usage < status.context_window,
+        "local estimate {} must sit below the window {}",
+        status.context_usage,
+        status.context_window
+    );
+
+    agent
+        .send_message(compact_turn_data("conv-compact-usage"))
+        .await
+        .expect("the /compact command turn must complete");
+    let events = drain_events(&mut rx);
+    let frame = assert_usage_before_finish(&events);
+
+    assert_eq!(
+        frame["used"],
+        serde_json::json!(status.context_usage),
+        "used must be the engine's context occupancy, not cumulative tokens: {frame}"
+    );
+    assert_eq!(
+        frame["size"],
+        serde_json::json!(status.context_window),
+        "size must be the engine's context window: {frame}"
+    );
+    // The /compact command result carries zero provider tokens; the frame must
+    // still be emitted from the occupancy estimate (not suppressed by the old
+    // zero-usage gate) and must not fabricate a cache breakdown.
+    assert_eq!(frame["input_tokens"], serde_json::json!(0), "{frame}");
+    assert_eq!(frame["output_tokens"], serde_json::json!(0), "{frame}");
+    assert!(
+        frame.get("_meta").is_none(),
+        "zero provider token counts must not attach a cache _meta block: {frame}"
+    );
+}
+
+#[tokio::test]
+async fn compact_turn_reports_provider_context_limit_as_usage_window() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = make_test_config();
+    config.context_limit = Some(64_000);
+    config.session_directory = tmp.path().to_path_buf();
+    let agent = AionrsAgentManager::new(
+        "conv-compact-window".into(),
+        tmp.path().to_string_lossy().into_owned(),
+        config,
+        None,
+    )
+    .await
+    .unwrap();
+    let mut rx = agent.subscribe();
+
+    let status = {
+        let engine = agent.engine.lock().await;
+        engine.context_status()
+    };
+    assert_eq!(
+        status.context_window, 64_000,
+        "the provider's context_limit must size the engine's reported window"
+    );
+    assert!(status.context_usage > 0 && status.context_usage < 64_000, "{status:?}");
+
+    agent
+        .send_message(compact_turn_data("conv-compact-window"))
+        .await
+        .expect("the /compact command turn must complete");
+    let events = drain_events(&mut rx);
+    let frame = assert_usage_before_finish(&events);
+    assert_eq!(frame["used"], serde_json::json!(status.context_usage), "{frame}");
+    assert_eq!(
+        frame["size"],
+        serde_json::json!(64_000),
+        "the frame must carry the provider-sized window: {frame}"
+    );
+}
