@@ -447,3 +447,99 @@ async fn csrf_cookie_set_on_first_get() {
     assert!(csrf.is_some(), "CSRF cookie should be set on first request");
     assert_eq!(csrf.unwrap().len(), 64, "CSRF token should be 64 hex chars");
 }
+
+// ===========================================================================
+// BUG-145 Phase 1 — bootstrap reset-password CSRF exemption + Origin guard
+// ===========================================================================
+
+#[tokio::test]
+async fn reset_password_bootstrap_is_csrf_exempt_and_origin_guarded() {
+    let db = aionui_db::init_database_memory().await.unwrap();
+    let config = aionui_app::AppConfig {
+        bootstrap_secret: Some("bootstrap-secret".to_owned()),
+        ..Default::default()
+    };
+    let services = aionui_app::AppServices::from_config(db, &config).await.unwrap();
+    let router = aionui_app::create_router(&services).await.expect("build router");
+
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/webui/reset-password")
+                .header("content-type", "application/json")
+                .header("x-aioncore-bootstrap-secret", "bootstrap-secret")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "valid bootstrap secret reaches reset-password without a CSRF token"
+    );
+    let json = body_json(resp).await;
+    assert!(json["data"]["new_password"].is_string());
+    assert_eq!(json["data"]["username"], "admin");
+
+    let cross = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/webui/reset-password")
+                .header("host", "webui.example:25808")
+                .header("origin", "http://evil.example:25808")
+                .header("content-type", "application/json")
+                .header("x-aioncore-bootstrap-secret", "bootstrap-secret")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        cross.status(),
+        StatusCode::FORBIDDEN,
+        "cross-origin reset-password must be rejected by the Origin guard"
+    );
+
+    // WebSocket upgrades in non-local mode also enforce the Origin guard.
+    let ws_cross = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/ws")
+                .header("host", "webui.example:25808")
+                .header("origin", "http://evil.example:25808")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ws_cross.status(),
+        StatusCode::FORBIDDEN,
+        "cross-origin WS upgrade must be rejected before upgrade"
+    );
+
+    // Default non-local CORS is same-origin: an arbitrary Origin must not be
+    // reflected with credentials.
+    let cors_check = router
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .header("host", "webui.example:25808")
+                .header("origin", "http://evil.example:25808")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        cors_check.headers().get("access-control-allow-origin").is_none(),
+        "non-local CORS must not mirror arbitrary origins"
+    );
+    services.database.close().await;
+}

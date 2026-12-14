@@ -15,10 +15,9 @@
 //! outcome. No account business logic (validation, hashing, seed-vs-named-user
 //! resolution) lives here.
 //!
-//! `set-password` does NOT bump `session_generation`, so changing a password
-//! while a server is running will not revoke live sessions — restart the
-//! server after a hot change. For fresh bootstrap (server not yet started)
-//! this is irrelevant.
+//! `set-password` bumps `session_generation` for existing accounts since
+//! BUG-145 Phase 1, so it can be used as an offline resetpass/bootstrap path
+//! that revokes live sessions.
 
 use std::io::{self, IsTerminal};
 use std::process::ExitCode;

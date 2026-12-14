@@ -174,3 +174,37 @@ async fn create_local_user_rejects_invalid_input_without_writing() {
         "no user may be created when validation fails"
     );
 }
+
+// BUG-145 Phase 1: the offline set-password path acts as a resetpass
+// alternative and must revoke existing sessions by bumping session_generation
+// for an existing account while leaving a fresh account at generation 0.
+#[tokio::test]
+async fn set_password_bumps_generation_for_existing_accounts() {
+    let db = init_database_memory().await.unwrap();
+    let repo = SqliteUserRepository::new(db.pool().clone());
+
+    let before = repo
+        .get_system_user()
+        .await
+        .unwrap()
+        .expect("seed user")
+        .session_generation;
+    set_local_password(&repo, None, "StrongP@ss1").await.unwrap();
+    let after = repo
+        .get_system_user()
+        .await
+        .unwrap()
+        .expect("seed user")
+        .session_generation;
+    assert!(after > before, "default-user set-password must bump generation");
+
+    let created = set_local_password(&repo, Some("bob"), "StrongP@ss1").await.unwrap();
+    let id = match created {
+        PasswordOutcome::Created { id, .. } => id,
+        other => panic!("expected Created, got {other:?}"),
+    };
+    let created_gen = repo.find_by_id(&id).await.unwrap().unwrap().session_generation;
+    set_local_password(&repo, Some("bob"), "An0ther#Pass").await.unwrap();
+    let updated_gen = repo.find_by_id(&id).await.unwrap().unwrap().session_generation;
+    assert!(updated_gen > created_gen, "updated named user must bump generation");
+}

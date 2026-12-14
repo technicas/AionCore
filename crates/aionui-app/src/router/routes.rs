@@ -6,8 +6,8 @@ use std::time::Instant;
 use axum::Json;
 use axum::extract::DefaultBodyLimit;
 use axum::extract::Request;
-use axum::http::{HeaderName, Method, StatusCode, header};
-use axum::middleware::{Next, from_fn_with_state};
+use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Router, middleware};
@@ -20,8 +20,9 @@ use aionui_api_types::{ErrorResponse, WebSocketMessage};
 use aionui_assets::{AssetRouterState, asset_routes};
 use aionui_assistant::assistant_routes;
 use aionui_auth::{
-    AuthIdentityMode, AuthRouterState, AuthState, IRuntimeTokenVerifier, RefreshCoalescer,
-    SystemDefaultFilesystemAdopter, auth_middleware, auth_routes, csrf_middleware, security_headers_middleware,
+    AuthIdentityMode, AuthRouterState, AuthState, CORS_ORIGINS_ENV, IRuntimeTokenVerifier, OriginCheckState,
+    RefreshCoalescer, SystemDefaultFilesystemAdopter, auth_middleware, auth_phase_header_middleware, auth_routes,
+    csrf_middleware, origin_check_middleware, parse_allowed_origins, security_headers_middleware,
 };
 use aionui_channel::channel_routes;
 #[cfg(feature = "weixin")]
@@ -240,6 +241,8 @@ pub fn create_router_with_states(services: &AppServices, states: ModuleStates) -
 pub fn create_router_with_all_state(services: &AppServices, states: ModuleStates, ws_state: WsHandlerState) -> Router {
     let boot = Instant::now();
     tracing::info!("startup: route tree build with states started");
+    // BUG-145 R1: explicit Origin allowlist for non-local CORS/CSRF guards.
+    let allowed_origins = Arc::new(parse_allowed_origins(std::env::var(CORS_ORIGINS_ENV).ok().as_deref()));
 
     let auth_state = AuthRouterState {
         jwt_service: services.jwt_service.clone(),
@@ -394,8 +397,21 @@ pub fn create_router_with_all_state(services: &AppServices, states: ModuleStates
     let public_assets = asset_routes(AssetRouterState::default());
 
     // WebSocket upgrade route — exempt from CSRF (no cookie-based
-    // double-submit) but still gets security response headers.
+    // double-submit) but still gets security response headers. Non-local
+    // modes additionally validate the upgrade request's Origin against Host /
+    // the explicit allowlist (BUG-145 R1/R5); local stays untouched.
     let ws_routes = Router::new().route("/ws", get(ws_upgrade_handler)).with_state(ws_state);
+    let ws_routes = if services.local {
+        ws_routes
+    } else {
+        ws_routes.layer(from_fn_with_state(
+            OriginCheckState {
+                allowed_origins: Arc::clone(&allowed_origins),
+                check_all_methods: true,
+            },
+            origin_check_middleware,
+        ))
+    };
     let runtime_team_tools = runtime_team_tools_routes(RuntimeTeamToolsState {
         team_service: states.team.service.clone(),
         runtime_token_service: services.runtime_token_service.clone(),
@@ -460,10 +476,15 @@ pub fn create_router_with_all_state(services: &AppServices, states: ModuleStates
     let router = if services.identity_mode.is_local() {
         router
     } else {
-        router.layer(middleware::from_fn_with_state(
-            services.cookie_config.clone(),
-            csrf_middleware,
-        ))
+        router
+            .layer(from_fn_with_state(services.cookie_config.clone(), csrf_middleware))
+            .layer(from_fn_with_state(
+                OriginCheckState {
+                    allowed_origins: Arc::clone(&allowed_origins),
+                    check_all_methods: false,
+                },
+                origin_check_middleware,
+            ))
     }
     .merge(ws_routes)
     .merge(runtime_team_tools)
@@ -472,6 +493,14 @@ pub fn create_router_with_all_state(services: &AppServices, states: ModuleStates
     .merge(office_proxy)
     .merge(public_assets)
     .layer(middleware::from_fn(security_headers_middleware));
+
+    // BUG-145 Phase 1 capability header: non-local modes advertise that this
+    // build carries the P1 auth hardening (used by AionUi's remote-bind probe).
+    let router = if services.identity_mode.is_local() {
+        router
+    } else {
+        router.layer(from_fn(auth_phase_header_middleware))
+    };
 
     // Raise the default request body limit from axum's 2MB default to
     // `BODY_LIMIT` (10MB). Routes that need a larger cap (e.g. `/api/fs/upload`)
@@ -499,29 +528,34 @@ pub fn create_router_with_all_state(services: &AppServices, states: ModuleStates
             .allow_headers(Any);
         router.layer(cors)
     } else {
-        // Non-local (external identity) mode: the desktop renderer is a
-        // cross-origin browser context (localhost:5173 in dev, file:// when
-        // packaged) authenticating with the session cookie, so responses must
-        // opt in to credentialed CORS. Credentialed mode forbids wildcards:
-        // reflect the request origin and enumerate headers explicitly
-        // (x-csrf-token is required by the CSRF double-submit middleware).
-        let cors = CorsLayer::new()
-            .allow_origin(AllowOrigin::mirror_request())
-            .allow_credentials(true)
-            .allow_methods([
-                Method::GET,
-                Method::POST,
-                Method::PUT,
-                Method::PATCH,
-                Method::DELETE,
-                Method::OPTIONS,
-            ])
-            .allow_headers([
-                header::CONTENT_TYPE,
-                header::AUTHORIZATION,
-                HeaderName::from_static("x-csrf-token"),
-            ]);
-        router.layer(cors)
+        // BUG-145 R1: non-local modes are same-origin by default. Cross-origin
+        // credentialed access is only enabled for the explicit
+        // AIONUI_CORS_ORIGINS allowlist (never reflect arbitrary Origins).
+        let origins: Vec<HeaderValue> = allowed_origins
+            .iter()
+            .filter_map(|origin| HeaderValue::from_str(origin).ok())
+            .collect();
+        if origins.is_empty() {
+            router
+        } else {
+            let cors = CorsLayer::new()
+                .allow_origin(AllowOrigin::list(origins))
+                .allow_credentials(true)
+                .allow_methods([
+                    Method::GET,
+                    Method::POST,
+                    Method::PUT,
+                    Method::PATCH,
+                    Method::DELETE,
+                    Method::OPTIONS,
+                ])
+                .allow_headers([
+                    header::CONTENT_TYPE,
+                    header::AUTHORIZATION,
+                    HeaderName::from_static("x-csrf-token"),
+                ]);
+            router.layer(cors)
+        }
     }
 }
 

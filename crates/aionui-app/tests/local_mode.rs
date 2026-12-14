@@ -91,3 +91,58 @@ async fn test_local_mode_aionpro_requires_session_and_allows_bootstrap_provision
 
     services.database.close().await;
 }
+
+#[tokio::test]
+async fn local_mode_omits_auth_phase_header() {
+    let db = aionui_db::init_database_memory().await.unwrap();
+    let config = aionui_app::AppConfig {
+        local: true,
+        ..Default::default()
+    };
+    let services = aionui_app::AppServices::from_config(db, &config).await.unwrap();
+    let router = aionui_app::create_router(&services).await.expect("build router");
+
+    let response = router
+        .oneshot(Request::builder().uri("/api/settings").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert!(
+        response.headers().get("x-aioncore-auth-phase").is_none(),
+        "local mode must not advertise the non-local auth phase capability"
+    );
+    services.database.close().await;
+}
+
+#[tokio::test]
+async fn non_local_modes_advertise_auth_phase_header() {
+    for identity_mode in [aionui_app::IdentityMode::WebUi, aionui_app::IdentityMode::AionPro] {
+        let db = aionui_db::init_database_memory().await.unwrap();
+        let config = aionui_app::AppConfig {
+            identity_mode,
+            bootstrap_secret: Some("bootstrap-secret".to_owned()),
+            ..Default::default()
+        };
+        let services = aionui_app::AppServices::from_config(db, &config).await.unwrap();
+        let router = aionui_app::create_router(&services).await.expect("build router");
+
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/settings/client")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response
+                .headers()
+                .get("x-aioncore-auth-phase")
+                .and_then(|value| value.to_str().ok()),
+            Some("1"),
+            "anonymous non-local 401 responses must expose the Phase 1 capability header"
+        );
+        services.database.close().await;
+    }
+}

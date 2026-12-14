@@ -664,11 +664,11 @@ async fn t8_7_change_password_missing_fields() {
 
 #[tokio::test]
 async fn t9_1_refresh_token_success() {
-    let (mut app, ctx) = test_app().await;
+    let (app, ctx) = test_app().await;
     create_test_user(&ctx, "admin", "StrongP@ss1").await;
-    let (token, _) = login(&mut app, "admin", "StrongP@ss1").await;
+    let refresh = ctx.jwt_service.sign_refresh("system_default_user", "admin", 0).unwrap();
 
-    let body = format!(r#"{{"token":"{token}"}}"#);
+    let body = format!(r#"{{"token":"{refresh}"}}"#);
     let req = json_post("/api/auth/refresh", &body);
     let resp = app.oneshot(req).await.unwrap();
 
@@ -679,7 +679,23 @@ async fn t9_1_refresh_token_success() {
 
     // New token should be valid
     let new_token = json["token"].as_str().unwrap();
-    assert!(ctx.jwt_service.verify(new_token).is_ok());
+    assert!(ctx.jwt_service.verify_access(new_token).is_ok());
+}
+
+/// BUG-145: the legacy body path must not exchange an access token for a
+/// fresh token pair.
+#[tokio::test]
+async fn t9_1_refresh_body_rejects_access_token() {
+    let (mut app, ctx) = test_app().await;
+    create_test_user(&ctx, "admin", "StrongP@ss1").await;
+    let (access_token, _) = login(&mut app, "admin", "StrongP@ss1").await;
+
+    let body = format!(r#"{{"token":"{access_token}"}}"#);
+    let resp = app.oneshot(json_post("/api/auth/refresh", &body)).await.unwrap();
+
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let json = body_json(resp).await;
+    assert_eq!(json["code"], "UNAUTHORIZED");
 }
 
 #[tokio::test]
@@ -709,7 +725,7 @@ async fn refresh_rejects_local_user_token_in_aionpro_mode() {
     let (app, ctx) = test_app_with_options_and_hook(false, Some("bootstrap-secret"), true, None).await;
     let token = ctx
         .jwt_service
-        .sign_with_session_generation("system_default_user", "system_default_user", 0)
+        .sign_refresh("system_default_user", "system_default_user", 0)
         .unwrap();
 
     let body = format!(r#"{{"token":"{token}"}}"#);
@@ -1299,4 +1315,174 @@ async fn t12_2_internal_user_routes_work_in_local_mode() {
     let renamed_json = body_json(renamed_resp).await;
     assert_eq!(renamed_json["data"]["id"], user_id);
     assert_eq!(renamed_json["data"]["username"], "renamed-admin");
+}
+
+// ===========================================================================
+// BUG-145 Phase 1 — bootstrap secret gate / reset revocation / logout bump
+// ===========================================================================
+
+#[tokio::test]
+async fn reset_password_local_mode_returns_username_and_revokes_sessions() {
+    let (mut app, ctx) = test_app_with_local(true).await;
+    create_test_user(&ctx, "admin", "StrongP@ss1").await;
+    let (token, _) = login(&mut app, "admin", "StrongP@ss1").await;
+    let generation_before = ctx
+        .user_repo
+        .find_by_id("system_default_user")
+        .await
+        .unwrap()
+        .unwrap()
+        .session_generation;
+
+    let resp = app
+        .clone()
+        .oneshot(json_post("/api/webui/reset-password", "{}"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp).await;
+    assert!(json["data"]["new_password"].is_string());
+    assert_eq!(json["data"]["username"], "admin");
+
+    let generation_after = ctx
+        .user_repo
+        .find_by_id("system_default_user")
+        .await
+        .unwrap()
+        .unwrap()
+        .session_generation;
+    assert!(
+        generation_after > generation_before,
+        "reset-password must bump session_generation"
+    );
+    let user_resp = app.oneshot(get_with_token("/api/auth/user", &token)).await.unwrap();
+    assert_eq!(user_resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn reset_password_non_local_requires_bootstrap_secret() {
+    let (app, _ctx) = test_app().await;
+    let resp = app.oneshot(json_post("/api/webui/reset-password", "{}")).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let json = body_json(resp).await;
+    assert_eq!(json["code"], "BOOTSTRAP_SECRET_REQUIRED");
+}
+
+#[tokio::test]
+async fn reset_password_non_local_rejects_wrong_bootstrap_secret() {
+    let (app, _ctx) = test_app_with_options(false, Some("expected-secret")).await;
+    let resp = app
+        .oneshot(json_post_with_bootstrap_secret(
+            "/api/webui/reset-password",
+            "{}",
+            "wrong-secret",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let json = body_json(resp).await;
+    assert_eq!(json["code"], "INVALID_BOOTSTRAP_SECRET");
+}
+
+#[tokio::test]
+async fn reset_password_non_local_accepts_bootstrap_secret_and_revokes_sessions() {
+    let (mut app, ctx) = test_app_with_options(false, Some("bootstrap-secret")).await;
+    create_test_user(&ctx, "admin", "StrongP@ss1").await;
+    let (access_token, _) = login(&mut app, "admin", "StrongP@ss1").await;
+
+    let resp = app
+        .clone()
+        .oneshot(json_post_with_bootstrap_secret(
+            "/api/webui/reset-password",
+            "{}",
+            "bootstrap-secret",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp).await;
+    let new_password = json["data"]["new_password"].as_str().unwrap().to_owned();
+    assert_eq!(json["data"]["username"], "admin");
+
+    let old_token_resp = app
+        .clone()
+        .oneshot(get_with_token("/api/auth/user", &access_token))
+        .await
+        .unwrap();
+    assert_eq!(old_token_resp.status(), StatusCode::UNAUTHORIZED);
+
+    let login_resp = app
+        .oneshot(json_post(
+            "/login",
+            &format!(r#"{{"username":"admin","password":"{new_password}"}}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), StatusCode::OK, "new password must work");
+}
+
+#[tokio::test]
+async fn logout_revokes_other_sessions_via_session_generation() {
+    let (app, ctx) = test_app().await;
+    create_test_user(&ctx, "admin", "StrongP@ss1").await;
+    let login_resp = app
+        .clone()
+        .oneshot(json_post("/login", r#"{"username":"admin","password":"StrongP@ss1"}"#))
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), StatusCode::OK);
+    let refresh_cookie = extract_refresh_token(&login_resp).expect("refresh cookie");
+    let login_json = body_json(login_resp).await;
+    let access_token = login_json["token"].as_str().unwrap().to_owned();
+    let generation_before = ctx
+        .user_repo
+        .find_by_id("system_default_user")
+        .await
+        .unwrap()
+        .unwrap()
+        .session_generation;
+
+    let resp = app
+        .clone()
+        .oneshot(json_post_with_token("/logout", "{}", &access_token))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let generation_after = ctx
+        .user_repo
+        .find_by_id("system_default_user")
+        .await
+        .unwrap()
+        .unwrap()
+        .session_generation;
+    assert!(
+        generation_after > generation_before,
+        "logout must bump session_generation"
+    );
+
+    let refresh_resp = app
+        .clone()
+        .oneshot(post_with_cookie(
+            "/api/auth/refresh",
+            &format!("aionui-refresh={refresh_cookie}"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        refresh_resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "refresh token from the logged-out session must be rejected"
+    );
+
+    // A separately minted access token at the old generation must also fail.
+    let other_access = ctx
+        .jwt_service
+        .sign_with_session_generation("system_default_user", "admin", generation_before)
+        .unwrap();
+    let other_resp = app
+        .oneshot(get_with_token("/api/auth/user", &other_access))
+        .await
+        .unwrap();
+    assert_eq!(other_resp.status(), StatusCode::UNAUTHORIZED);
 }

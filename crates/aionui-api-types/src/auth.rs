@@ -191,6 +191,11 @@ pub struct WebuiChangeUsernameResponse {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct WebuiResetPasswordResponse {
     pub new_password: String,
+    /// BUG-145: optional username of the reset account so non-local callers do
+    /// not depend on the local-only internal users endpoint. Older callers
+    /// ignore unknown fields; `None` is omitted for wire compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
 }
 
 /// Response for `POST /api/webui/generate-qr-token`.

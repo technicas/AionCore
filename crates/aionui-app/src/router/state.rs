@@ -1178,7 +1178,7 @@ pub fn build_ws_state(services: &AppServices, router: Arc<dyn MessageRouter>) ->
     }
 
     let jwt_service = services.jwt_service.clone();
-    let token_validator = Arc::new(move |token: &str| jwt_service.verify(token).is_ok());
+    let token_validator = Arc::new(move |token: &str| jwt_service.verify_access(token).is_ok());
     let jwt_service = services.jwt_service.clone();
     let user_repo = services.user_repo.clone();
     let identity_mode = services.identity_mode;
@@ -1186,7 +1186,7 @@ pub fn build_ws_state(services: &AppServices, router: Arc<dyn MessageRouter>) ->
         let jwt_service = jwt_service.clone();
         let user_repo = user_repo.clone();
         Box::pin(async move {
-            let payload = jwt_service.verify(&token).ok()?;
+            let payload = jwt_service.verify_access(&token).ok()?;
             let user = user_repo.find_active_by_id(&payload.user_id).await.ok()??;
             if identity_mode == IdentityMode::AionPro && user.user_type != aionui_db::UserType::Aionpro {
                 return None;
@@ -1392,6 +1392,40 @@ mod tests {
         let resolved = (ws_state.token_user_resolver)(token).await;
         assert_eq!(resolved, None);
 
+        services.database.close().await;
+    }
+
+    #[tokio::test]
+    async fn build_ws_state_rejects_refresh_tokens_for_ws_auth() {
+        let db = aionui_db::init_database_memory().await.unwrap();
+        let services = AppServices::from_config(db, &AppConfig::default()).await.unwrap();
+        let ws_state = build_ws_state(&services, std::sync::Arc::new(aionui_realtime::NoopMessageRouter));
+        let access = services
+            .jwt_service
+            .sign_with_session_generation("system_default_user", "admin", 0)
+            .unwrap();
+        let refresh = services
+            .jwt_service
+            .sign_refresh("system_default_user", "admin", 0)
+            .unwrap();
+
+        assert!(
+            (ws_state.token_validator)(&access),
+            "access tokens must still be accepted"
+        );
+        assert!(
+            !(ws_state.token_validator)(&refresh),
+            "refresh tokens must not pass WS token validation"
+        );
+        assert_eq!(
+            (ws_state.token_user_resolver)(refresh).await,
+            None,
+            "refresh tokens must not resolve a WS user"
+        );
+        assert_eq!(
+            (ws_state.token_user_resolver)(access).await.as_deref(),
+            Some("system_default_user")
+        );
         services.database.close().await;
     }
 

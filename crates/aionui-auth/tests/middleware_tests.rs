@@ -859,3 +859,138 @@ async fn csrf_exempts_requests_bearing_runtime_token_header() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 }
+
+// ============================================================
+// BUG-145 Phase 1 — reset-password CSRF exemption + Origin guard
+// ============================================================
+
+#[tokio::test]
+async fn reset_password_is_csrf_exempt_but_still_routable() {
+    let config = Arc::new(CookieConfig {
+        secure: false,
+        same_site: "Lax",
+    });
+    let app = Router::new()
+        .route("/api/webui/reset-password", post(|| async { "reset ok" }))
+        .layer(middleware::from_fn_with_state(config, csrf_middleware));
+    let resp = app
+        .oneshot(Request::post("/api/webui/reset-password").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "bootstrap reset-password must not be blocked by global CSRF"
+    );
+}
+
+fn origin_app(allowed: Vec<String>, check_all_methods: bool) -> Router {
+    Router::new()
+        .route("/api/test", post(|| async { "ok" }).get(|| async { "ok" }))
+        .layer(middleware::from_fn_with_state(
+            aionui_auth::OriginCheckState {
+                allowed_origins: Arc::new(allowed),
+                check_all_methods,
+            },
+            aionui_auth::origin_check_middleware,
+        ))
+}
+
+#[tokio::test]
+async fn origin_guard_allows_missing_origin_and_same_host() {
+    let app = origin_app(vec![], false);
+
+    let missing = app
+        .clone()
+        .oneshot(Request::post("/api/test").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::OK);
+
+    let same_host = app
+        .oneshot(
+            Request::post("/api/test")
+                .header("host", "webui.example:25808")
+                .header("origin", "http://webui.example:25808")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(same_host.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn origin_guard_rejects_cross_origin_and_null_origin() {
+    let app = origin_app(vec![], false);
+
+    let cross = app
+        .clone()
+        .oneshot(
+            Request::post("/api/test")
+                .header("host", "webui.example:25808")
+                .header("origin", "http://evil.example:25808")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross.status(), StatusCode::FORBIDDEN);
+
+    let null_origin = app
+        .oneshot(
+            Request::post("/api/test")
+                .header("host", "webui.example:25808")
+                .header("origin", "null")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(null_origin.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn origin_guard_accepts_explicit_allowlist_entries() {
+    let app = origin_app(vec!["http://dev.example:5173".to_owned()], false);
+    let resp = app
+        .oneshot(
+            Request::post("/api/test")
+                .header("host", "webui.example:25808")
+                .header("origin", "http://dev.example:5173")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn origin_guard_validates_get_for_ws_mode_but_not_http_mode() {
+    let ws_mode = origin_app(vec![], true);
+    let resp = ws_mode
+        .oneshot(
+            Request::get("/api/test")
+                .header("host", "webui.example:25808")
+                .header("origin", "http://evil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    let http_mode = origin_app(vec![], false);
+    let resp = http_mode
+        .oneshot(
+            Request::get("/api/test")
+                .header("host", "webui.example:25808")
+                .header("origin", "http://evil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "GET is not state-changing");
+}

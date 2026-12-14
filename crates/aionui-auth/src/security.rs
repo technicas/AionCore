@@ -5,6 +5,22 @@ use axum::http::header::{
 use axum::middleware::Next;
 use axum::response::Response;
 
+/// BUG-145 Phase 1 capability header: non-local modes advertise that this
+/// build carries the P1 auth hardening so AionUi's remote-bind probe can
+/// distinguish it from an old Core without these protections.
+pub const AUTH_PHASE_HEADER: &str = "x-aioncore-auth-phase";
+pub const AUTH_PHASE_VALUE: &str = "1";
+
+/// Middleware adding `x-aioncore-auth-phase: 1` to every non-local response
+/// (including 401/403 error responses). Mounted only in non-local modes.
+pub async fn auth_phase_header_middleware(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    response
+        .headers_mut()
+        .insert(AUTH_PHASE_HEADER, HeaderValue::from_static(AUTH_PHASE_VALUE));
+    response
+}
+
 fn allows_embedding(path: &str) -> bool {
     let mut segments = path.trim_start_matches('/').split('/');
     matches!(
@@ -134,6 +150,40 @@ mod tests {
             );
             assert_eq!(response.headers().get("x-content-type-options").unwrap(), "nosniff");
         }
+    }
+
+    #[test]
+    fn auth_phase_header_is_added_on_success_and_error_responses() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let app = Router::new()
+            .route("/ok", get(|| async { "ok" }))
+            .route("/err", get(|| async { axum::http::StatusCode::UNAUTHORIZED }))
+            .layer(axum::middleware::from_fn(auth_phase_header_middleware));
+
+        rt.block_on(async {
+            let ok = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/ok")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(ok.headers().get(AUTH_PHASE_HEADER).unwrap(), AUTH_PHASE_VALUE);
+            let err = app
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/err")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(err.status(), axum::http::StatusCode::UNAUTHORIZED);
+            assert_eq!(err.headers().get(AUTH_PHASE_HEADER).unwrap(), AUTH_PHASE_VALUE);
+        });
     }
 
     #[tokio::test]

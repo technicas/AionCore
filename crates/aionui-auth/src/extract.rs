@@ -1,12 +1,53 @@
+use std::net::SocketAddr;
+
+use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, Request, header};
 
 use aionui_common::constants::COOKIE_NAME;
 
-/// Extract the client IP address from request headers.
+/// Extract the client IP address from a request.
 ///
-/// Priority: `X-Forwarded-For` (first IP) > `X-Real-IP` > `"unknown"`.
+/// BUG-145 R3: when the transport provides a peer address (production
+/// `into_make_service_with_connect_info`), forwarded headers are only trusted
+/// from a loopback peer (the local WebUI static-server proxy); a non-loopback
+/// peer's claimed `X-Forwarded-For` / `X-Real-IP` is ignored and its socket IP
+/// is used instead. Requests without peer info (e.g. `oneshot` tests) keep the
+/// legacy header-only behavior.
 pub fn extract_client_ip<B>(request: &Request<B>) -> String {
-    extract_client_ip_from_headers(request.headers())
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|connect_info| connect_info.0);
+    client_ip_from_parts(peer, request.headers())
+}
+
+fn client_ip_from_parts(peer: Option<SocketAddr>, headers: &HeaderMap) -> String {
+    let Some(peer) = peer else {
+        return extract_client_ip_from_headers(headers);
+    };
+    if !peer.ip().to_canonical().is_loopback() {
+        return peer.ip().to_string();
+    }
+    if let Some(ip) = forwarded_header_ip(headers, "x-forwarded-for") {
+        return ip;
+    }
+    if let Some(ip) = forwarded_header_ip(headers, "x-real-ip") {
+        return ip;
+    }
+    peer.ip().to_string()
+}
+
+fn forwarded_header_ip(headers: &HeaderMap, name: &'static str) -> Option<String> {
+    let value = headers.get(name)?.to_str().ok()?;
+    let candidate = if name == "x-forwarded-for" {
+        value.split(',').next()?.trim()
+    } else {
+        value.trim()
+    };
+    if candidate.is_empty() {
+        return None;
+    }
+    candidate.parse::<std::net::IpAddr>().ok().map(|ip| ip.to_string())
 }
 
 /// Extract client IP from a `HeaderMap` directly.
@@ -128,6 +169,50 @@ mod tests {
     fn ip_fallback_to_unknown() {
         let headers = HeaderMap::new();
         assert_eq!(extract_client_ip_from_headers(&headers), "unknown");
+    }
+
+    fn request_with_peer(peer: Option<SocketAddr>, headers: HeaderMap) -> Request<axum::body::Body> {
+        let mut request = Request::builder().body(axum::body::Body::empty()).unwrap();
+        *request.headers_mut() = headers;
+        if let Some(peer) = peer {
+            request.extensions_mut().insert(ConnectInfo(peer));
+        }
+        request
+    }
+
+    #[test]
+    fn loopback_peer_trusts_forwarded_headers() {
+        let headers = headers_with(&[("x-forwarded-for", "203.0.113.7, 10.0.0.1")]);
+        let request = request_with_peer(Some("127.0.0.1:5555".parse().unwrap()), headers);
+        assert_eq!(extract_client_ip(&request), "203.0.113.7");
+    }
+
+    #[test]
+    fn loopback_peer_rejects_invalid_forwarded_ip_and_falls_back_to_peer() {
+        let headers = headers_with(&[("x-forwarded-for", "not-an-ip")]);
+        let request = request_with_peer(Some("127.0.0.1:5555".parse().unwrap()), headers);
+        assert_eq!(extract_client_ip(&request), "127.0.0.1");
+    }
+
+    #[test]
+    fn ipv4_mapped_loopback_peer_is_treated_as_loopback() {
+        let headers = headers_with(&[("x-forwarded-for", "198.51.100.9")]);
+        let request = request_with_peer(Some("[::ffff:127.0.0.1]:5555".parse().unwrap()), headers);
+        assert_eq!(extract_client_ip(&request), "198.51.100.9");
+    }
+
+    #[test]
+    fn non_loopback_peer_ignores_forwarded_headers() {
+        let headers = headers_with(&[("x-forwarded-for", "203.0.113.7"), ("x-real-ip", "198.51.100.8")]);
+        let request = request_with_peer(Some("10.0.0.5:5555".parse().unwrap()), headers);
+        assert_eq!(extract_client_ip(&request), "10.0.0.5");
+    }
+
+    #[test]
+    fn missing_connect_info_falls_back_to_header_behavior() {
+        let headers = headers_with(&[("x-forwarded-for", "203.0.113.7")]);
+        let request = request_with_peer(None, headers);
+        assert_eq!(extract_client_ip(&request), "203.0.113.7");
     }
 
     // --- extract_token_from_headers ---

@@ -59,6 +59,7 @@ pub async fn csrf_middleware(
     let is_antigravity_hook = path.starts_with("/internal/antigravity-hook/");
     let is_exempt = path == "/login"
         || path == "/api/auth/qr-login"
+        || path == "/api/webui/reset-password"
         || path.starts_with("/api/auth/internal/external-users/")
         || path.starts_with("/api/auth/internal/external-sessions")
         || is_antigravity_hook
@@ -95,6 +96,80 @@ pub async fn csrf_middleware(
     Ok(response)
 }
 
+/// Environment variable holding the comma-separated explicit CORS/Origin
+/// allowlist for non-local deployments (BUG-145 R1).
+pub const CORS_ORIGINS_ENV: &str = "AIONUI_CORS_ORIGINS";
+
+/// Parse the explicit origin allowlist from `AIONUI_CORS_ORIGINS`
+/// (comma-separated, trimmed, trailing slash normalized away).
+pub fn parse_allowed_origins(raw: Option<&str>) -> Vec<String> {
+    raw.unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|origin| !origin.is_empty())
+        .map(|origin| origin.trim_end_matches('/').to_owned())
+        .collect()
+}
+
+/// Shared state for the Origin/Host guard middleware (BUG-145 R1).
+#[derive(Clone)]
+pub struct OriginCheckState {
+    pub allowed_origins: Arc<Vec<String>>,
+    /// `true` for the WebSocket route (validate every request carrying an
+    /// Origin); `false` for the HTTP router (validate only state-changing
+    /// methods, like CSRF).
+    pub check_all_methods: bool,
+}
+
+/// Reject cross-origin state-changing requests (and WS upgrades) using the
+/// `Origin`/`Host` headers. Missing `Origin` is allowed (CLI/Node clients);
+/// `Origin: null` is rejected; an origin matching the explicit allowlist or
+/// whose authority equals `Host` is allowed.
+pub async fn origin_check_middleware(
+    State(state): State<OriginCheckState>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    let method = request.method();
+    let is_state_changing = matches!(*method, Method::POST | Method::PUT | Method::DELETE | Method::PATCH);
+    if (state.check_all_methods || is_state_changing) && !origin_allowed(request.headers(), &state.allowed_origins) {
+        return Err(ApiError::CsrfInvalid("Cross-origin request rejected".into()));
+    }
+    Ok(next.run(request).await)
+}
+
+/// Whether a request's `Origin` header (if any) is acceptable.
+pub fn origin_allowed(headers: &axum::http::HeaderMap, allowed_origins: &[String]) -> bool {
+    let Some(origin) = headers.get(axum::http::header::ORIGIN) else {
+        return true;
+    };
+    let Ok(origin) = origin.to_str() else {
+        return false;
+    };
+    let origin = origin.trim();
+    if origin.is_empty() || origin.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    if allowed_origins
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(origin.trim_end_matches('/')))
+    {
+        return true;
+    }
+    let Some(host) = headers
+        .get(axum::http::header::HOST)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let authority = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+        .unwrap_or(origin)
+        .trim_end_matches('/');
+    authority.eq_ignore_ascii_case(host.trim())
+}
+
 /// Generate a cryptographically random 32-byte CSRF token as a hex string.
 fn generate_csrf_token() -> String {
     let mut buf = [0u8; 32];
@@ -122,5 +197,42 @@ mod tests {
         let t1 = generate_csrf_token();
         let t2 = generate_csrf_token();
         assert_ne!(t1, t2);
+    }
+
+    #[test]
+    fn allowed_origins_parse_trims_and_skips_empty_entries() {
+        assert_eq!(
+            parse_allowed_origins(Some(" https://a.example , ,http://b.example:3000/ ")),
+            vec!["https://a.example".to_owned(), "http://b.example:3000".to_owned()]
+        );
+        assert!(parse_allowed_origins(None).is_empty());
+        assert!(parse_allowed_origins(Some(" , ")).is_empty());
+    }
+
+    #[test]
+    fn origin_allowed_requires_same_host_or_explicit_allowlist() {
+        let mut headers = axum::http::HeaderMap::new();
+        assert!(origin_allowed(&headers, &[]), "missing Origin is allowed");
+
+        headers.insert(header::HOST, HeaderValue::from_static("example.test:25808"));
+        headers.insert(header::ORIGIN, HeaderValue::from_static("http://example.test:25808"));
+        assert!(origin_allowed(&headers, &[]));
+
+        headers.insert(header::ORIGIN, HeaderValue::from_static("https://example.test:25808"));
+        assert!(
+            origin_allowed(&headers, &[]),
+            "scheme is invisible behind TLS proxies; authority match is enough"
+        );
+
+        headers.insert(header::ORIGIN, HeaderValue::from_static("http://evil.test:25808"));
+        assert!(!origin_allowed(&headers, &[]));
+        assert!(origin_allowed(&headers, &["http://evil.test:25808".to_owned()]));
+
+        headers.insert(header::ORIGIN, HeaderValue::from_static("null"));
+        assert!(!origin_allowed(&headers, &[]));
+
+        headers.remove(header::HOST);
+        headers.insert(header::ORIGIN, HeaderValue::from_static("http://example.test"));
+        assert!(!origin_allowed(&headers, &[]), "missing Host rejects Origin");
     }
 }

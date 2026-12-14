@@ -162,6 +162,16 @@ fn ensure_local_mode(local: bool) -> Result<(), ApiError> {
     ))
 }
 
+/// BUG-145 P1: bootstrap endpoints accept local mode or a valid per-launch
+/// bootstrap secret (sent in `x-aioncore-bootstrap-secret`). Missing secret
+/// configuration fails closed with 401.
+fn ensure_local_or_bootstrap_secret(state: &AuthRouterState, headers: &HeaderMap) -> Result<(), ApiError> {
+    if state.local {
+        return Ok(());
+    }
+    require_bootstrap_secret(headers, state.bootstrap_secret.as_deref().map(AsRef::as_ref))
+}
+
 fn require_bootstrap_secret(headers: &HeaderMap, expected: Option<&str>) -> Result<(), ApiError> {
     let Some(expected) = expected else {
         return Err(ApiError::coded(
@@ -559,15 +569,29 @@ async fn login_handler(
 // POST /logout
 // ---------------------------------------------------------------------------
 
-async fn logout_handler(State(state): State<AuthRouterState>, headers: HeaderMap) -> Result<Response, ApiError> {
+async fn logout_handler(
+    State(state): State<AuthRouterState>,
+    Extension(current_user): Extension<CurrentUser>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
     if let Some(token) = extract_token_from_headers(&headers) {
         state.jwt_service.blacklist_token(&token);
     }
 
-    // Clear both credential cookies. The refresh cookie is path-scoped to the
-    // refresh endpoint, so the browser does not send it here to be blacklisted;
-    // clearing it drops it client-side, and full server-side revocation is via
-    // the user's session generation (password change / session revoke).
+    // Lead decision (BUG-145): logout revokes all sessions for this user.
+    // Bumping session_generation invalidates every other access/refresh/WS
+    // token; the refresh cookie is path-scoped away from this endpoint, so
+    // clearing it client-side plus the generation bump is the durable part.
+    if !state.local {
+        if let Err(error) = state.user_repo.increment_session_generation(&current_user.id).await {
+            tracing::warn!(error = %error, "logout: failed to bump session generation");
+        }
+        if let Some(hook) = state.session_revoked_hook.as_ref() {
+            hook(&current_user.id);
+        }
+    }
+
+    // Clear both credential cookies.
     let session_cookie = state.cookie_config.clear_session_cookie();
     let refresh_cookie = state.cookie_config.clear_refresh_cookie();
     let resp = ApiResponse::message("Logged out successfully");
@@ -804,6 +828,14 @@ async fn change_password_handler(
         .await
         .map_err(|e| ApiError::Internal(format!("Database error: {e}")))?;
 
+    // Durable revocation (BUG-145): bump session_generation even when a
+    // fixed JWT_SECRET env makes the in-memory secret rotation non-durable.
+    state
+        .user_repo
+        .increment_session_generation(&current_user.id)
+        .await
+        .map_err(|e| ApiError::Internal(format!("Database error: {e}")))?;
+
     // Rotate JWT secret to invalidate all sessions
     let new_secret = state
         .jwt_service
@@ -816,6 +848,12 @@ async fn change_password_handler(
         .update_jwt_secret(&current_user.id, &new_secret)
         .await
         .map_err(|e| ApiError::Internal(format!("Database error: {e}")))?;
+
+    if !state.local
+        && let Some(hook) = state.session_revoked_hook.as_ref()
+    {
+        hook(&current_user.id);
+    }
 
     Ok(Json(ApiResponse::message("Password changed successfully")))
 }
@@ -831,11 +869,11 @@ async fn refresh_handler(
 ) -> Result<Response, ApiError> {
     // Prefer the HttpOnly refresh cookie; fall back to the request body for
     // legacy clients that posted the token explicitly.
-    let (raw_token, from_cookie) = match extract_cookie_value(&headers, REFRESH_COOKIE_NAME) {
-        Some(cookie_token) => (cookie_token, true),
+    let raw_token = match extract_cookie_value(&headers, REFRESH_COOKIE_NAME) {
+        Some(cookie_token) => cookie_token,
         None => {
             let Json(req) = body.map_err(ApiError::from)?;
-            (req.token, false)
+            req.token
         }
     };
 
@@ -845,7 +883,7 @@ async fn refresh_handler(
     // auth path. Same token -> one execution, shared result.
     let tokens = state
         .refresh_coalescer
-        .run(&raw_token, || refresh_tokens(&state, &raw_token, from_cookie))
+        .run(&raw_token, || refresh_tokens(&state, &raw_token))
         .await?;
 
     let session_cookie = state.cookie_config.build_session_cookie(&tokens.access);
@@ -866,23 +904,18 @@ async fn refresh_handler(
 
 /// Verify a refresh request and mint a fresh access + refresh token pair.
 ///
-/// A cookie-borne token must be a refresh token (`verify_refresh`); the legacy
-/// body path stays lenient (`verify`) because older clients posted their access
-/// session token here. Runs behind [`RefreshCoalescer`] so an expiry storm
-/// collapses into a single execution — hence the crate-owned [`RefreshError`]:
-/// it is `Clone`, so one execution's outcome (success *or* failure) can be
-/// shared by every coalesced caller, and the route layer maps it to `ApiError`.
-async fn refresh_tokens(
-    state: &AuthRouterState,
-    raw_token: &str,
-    from_cookie: bool,
-) -> Result<RefreshedTokens, RefreshError> {
-    let payload = if from_cookie {
-        state.jwt_service.verify_refresh(raw_token)
-    } else {
-        state.jwt_service.verify(raw_token)
-    }
-    .map_err(|_| RefreshError::Unauthorized("Invalid or expired token"))?;
+/// BUG-145: both the HttpOnly refresh cookie and the legacy body token must be
+/// refresh tokens (`verify_refresh`), so an access token cannot be exchanged
+/// for a fresh pair through the body path. Runs behind [`RefreshCoalescer`] so
+/// an expiry storm collapses into a single execution — hence the crate-owned
+/// [`RefreshError`]: it is `Clone`, so one execution's outcome (success *or*
+/// failure) can be shared by every coalesced caller, and the route layer maps
+/// it to `ApiError`.
+async fn refresh_tokens(state: &AuthRouterState, raw_token: &str) -> Result<RefreshedTokens, RefreshError> {
+    let payload = state
+        .jwt_service
+        .verify_refresh(raw_token)
+        .map_err(|_| RefreshError::Unauthorized("Invalid or expired token"))?;
 
     let user = state
         .user_repo
@@ -1167,10 +1200,12 @@ async fn webui_change_username_handler(
 
 async fn webui_reset_password_handler(
     State(state): State<AuthRouterState>,
+    headers: HeaderMap,
 ) -> Result<Json<ApiResponse<WebuiResetPasswordResponse>>, ApiError> {
-    ensure_local_mode(state.local)?;
+    ensure_local_or_bootstrap_secret(&state, &headers)?;
 
     let user = resolve_webui_admin(&*state.user_repo).await?;
+    let username = user.username.clone();
 
     let new_password = generate_password(RESET_PASSWORD_LEN);
     let password_for_hash = new_password.clone();
@@ -1184,7 +1219,35 @@ async fn webui_reset_password_handler(
         .await
         .map_err(|e| ApiError::Internal(format!("Database error: {e}")))?;
 
-    Ok(Json(ApiResponse::ok(WebuiResetPasswordResponse { new_password })))
+    // BUG-145 C5: resetting the password must invalidate every existing
+    // session (access, refresh, and WS). Bump session_generation durably and
+    // rotate the JWT secret, mirroring change_password_handler.
+    state
+        .user_repo
+        .increment_session_generation(&user.id)
+        .await
+        .map_err(|e| ApiError::Internal(format!("Database error: {e}")))?;
+
+    let new_secret = state
+        .jwt_service
+        .rotate_secret()
+        .map_err(|e| ApiError::Internal(format!("Secret rotation error: {e}")))?;
+    state
+        .user_repo
+        .update_jwt_secret(&user.id, &new_secret)
+        .await
+        .map_err(|e| ApiError::Internal(format!("Database error: {e}")))?;
+
+    if !state.local
+        && let Some(hook) = state.session_revoked_hook.as_ref()
+    {
+        hook(&user.id);
+    }
+
+    Ok(Json(ApiResponse::ok(WebuiResetPasswordResponse {
+        new_password,
+        username,
+    })))
 }
 
 // ---------------------------------------------------------------------------

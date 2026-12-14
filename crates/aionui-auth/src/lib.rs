@@ -56,11 +56,13 @@ pub use extract::{
 // Cookie configuration
 pub use cookie::CookieConfig;
 
-// Security headers
-pub use security::security_headers_middleware;
+// Security headers and auth capability header
+pub use security::{AUTH_PHASE_HEADER, AUTH_PHASE_VALUE, auth_phase_header_middleware, security_headers_middleware};
 
-// CSRF protection
-pub use csrf::csrf_middleware;
+// CSRF / Origin protection
+pub use csrf::{
+    CORS_ORIGINS_ENV, OriginCheckState, csrf_middleware, origin_allowed, origin_check_middleware, parse_allowed_origins,
+};
 
 // Auth middleware
 pub use middleware::{

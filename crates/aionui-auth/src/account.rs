@@ -67,9 +67,10 @@ pub enum AccountError {
 /// with bcrypt on a blocking thread (CPU-bound; kept off the async reactor)
 /// before touching the database.
 ///
-/// Does NOT bump `session_generation`: changing a password while a server is
-/// running will not revoke live sessions — restart after a hot change. For
-/// fresh bootstrap (server not yet started) this is irrelevant.
+/// BUG-145 Phase 1: the offline set-password path can serve as a resetpass /
+/// bootstrap alternative, so it bumps `session_generation` for an existing
+/// user (default or updated) to revoke live sessions; creating a new user
+/// starts at generation 0.
 pub async fn set_local_password(
     repo: &dyn IUserRepository,
     username: Option<&str>,
@@ -109,6 +110,17 @@ pub async fn set_local_password(
             }
         },
     };
+
+    // BUG-145: revoke existing sessions for the account whose password changed.
+    match &outcome {
+        PasswordOutcome::DefaultUser => {
+            repo.increment_session_generation(SYSTEM_DEFAULT_USER_ID).await?;
+        }
+        PasswordOutcome::UpdatedExisting { id, .. } => {
+            repo.increment_session_generation(id).await?;
+        }
+        PasswordOutcome::Created { .. } => {}
+    }
 
     // Non-sensitive: logs the affected user's id/username, never the password.
     tracing::info!(outcome = ?outcome, "local account password set");
