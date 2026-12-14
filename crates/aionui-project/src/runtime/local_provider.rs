@@ -108,6 +108,11 @@ fn rename_no_replace_with_ops(
         match std::fs::hard_link(src, dst) {
             Ok(()) => match remove_source(src) {
                 Ok(()) => return Ok(()),
+                // BUG-124 L1: the source vanished concurrently after our
+                // hard_link succeeded. `dst` may now be the only link to the
+                // data, so rolling it back would destroy the file; leave the
+                // destination in place and report the source as not found.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(map_io(from_uri, &e)),
                 Err(e) => {
                     // The destination link was created by us just above; undo
                     // it so a failed rename leaves exactly one entry. On Unix

@@ -734,3 +734,50 @@ async fn search_cancelled_before_start_emits_nothing() {
     // The very first stride check (index 0) sees the cancel and returns.
     assert!(collect.hits().is_empty());
 }
+
+fn remove_source_concurrently_deleted(path: &Path) -> std::io::Result<()> {
+    // Simulate an external process deleting the source after `hard_link`
+    // succeeded but before our `remove_file(src)` call.
+    let _ = std::fs::remove_file(path);
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "simulated concurrent source removal",
+    ))
+}
+
+#[test]
+fn rename_hard_link_source_already_gone_keeps_destination_and_skips_rollback() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static ROLLBACK_CALLED: AtomicBool = AtomicBool::new(false);
+    fn track_rollback(_: &Path, _: &std::fs::Metadata) -> std::io::Result<()> {
+        ROLLBACK_CALLED.store(true, Ordering::SeqCst);
+        Err(std::io::Error::other("rollback must not run when source is gone"))
+    }
+
+    let dir = tempdir().unwrap();
+    let from = dir.path().join("old.txt");
+    let to = dir.path().join("new.txt");
+    std::fs::write(&from, b"data").unwrap();
+
+    let err = rename_no_replace_with_ops(
+        &from,
+        &to,
+        &uri(&from),
+        &uri(&to),
+        remove_source_concurrently_deleted,
+        track_rollback,
+    )
+    .unwrap_err();
+
+    assert!(matches!(err, FsError::NotFound { .. }), "got {err:?}");
+    assert!(!from.exists(), "source is gone (simulated concurrent removal)");
+    assert_eq!(
+        std::fs::read(&to).unwrap(),
+        b"data",
+        "destination is the only remaining link and must keep the data"
+    );
+    assert!(
+        !ROLLBACK_CALLED.load(Ordering::SeqCst),
+        "a NotFound source removal must not roll back / delete the destination"
+    );
+}
