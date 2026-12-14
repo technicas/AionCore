@@ -33,6 +33,7 @@
 //!   Adding a backend = a new `SessionBackend` impl; reducer/FSM/oracle change 0 lines.
 
 mod adapter;
+pub mod auto_retry;
 mod backend;
 mod capability;
 mod error;

@@ -349,11 +349,15 @@ impl AcpAgentManager {
         // earlier turn cannot override a later benign empty turn.
         self.process.clear_stderr().await;
 
-        let prompt_response = self
+        let prompt_result = self
             .protocol
             .prompt(PromptRequest::new(SessionId::new(sid), prompt_blocks))
-            .await
-            .map_err(AcpSendFailure::from)?;
+            .await;
+        // Upstream #4259 / BUG-063: release any text held by the auto-retry
+        // filter before ANY terminal frame (success or error) so a held
+        // normal-text prefix is never dropped.
+        self.protocol.flush_auto_retry_text(&self.runtime.event_sender()).await;
+        let prompt_response = prompt_result.map_err(AcpSendFailure::from)?;
 
         // End-of-turn usage: agents that never emit UsageUpdate notifications
         // report token usage on the prompt response instead — either via the

@@ -1023,6 +1023,10 @@ async fn reader_task(ctx: ReaderCtx) {
     };
 
     let mut lines = BufReader::new(stdout).lines();
+    // Stateful filter for ACP `agent_message_chunk` text: pi-acp emits API
+    // retry status lines as assistant text (upstream #4259 / BUG-063). A retry
+    // line becomes a superseding Notice instead of a persisted text delta.
+    let mut auto_retry_filter = AutoRetryTextFilter::default();
     loop {
         match lines.next_line().await {
             Ok(Some(line)) => {
@@ -1084,8 +1088,17 @@ async fn reader_task(ctx: ReaderCtx) {
                             let events = map_update(params, &current_model, &discovered).await;
                             if !replaying {
                                 for ev in events {
-                                    emit(&event_tx, &session_id, cur, ev);
+                                    for out in auto_retry_filter.push_event(ev) {
+                                        emit(&event_tx, &session_id, cur, out);
+                                    }
                                 }
+                            }
+                        } else {
+                            // Any other notification is a natural boundary: release
+                            // held text so a partial "Retrying..." prefix cannot
+                            // linger past unrelated frames.
+                            for out in auto_retry_filter.flush() {
+                                emit(&event_tx, &session_id, cur, out);
                             }
                         }
                         // Other notifications are FSM-orthogonal / unknown → opaque.
@@ -1229,6 +1242,11 @@ async fn reader_task(ctx: ReaderCtx) {
                             // F-4: the prompt-response terminal ends the turn → clear
                             // the turn-active flag so the idle timer may suspend.
                             turn_in_flight.store(false, Ordering::SeqCst);
+                            // Release any text still held by the auto-retry filter
+                            // BEFORE the terminal so it stays in this turn.
+                            for out in auto_retry_filter.flush() {
+                                emit(&event_tx, &session_id, pending.turn_gen, out);
+                            }
                             // G1-B: only peek stderr for an ERROR terminal (the cause
                             // of a generic JSON-RPC error lives there); a success
                             // response never needs it — avoids a peek every turn.
@@ -1259,6 +1277,9 @@ async fn reader_task(ctx: ReaderCtx) {
 
     // F-4: the reader loop ended (process exited / stdout EOF) → any in-flight turn
     // is terminal. Clear the turn-active flag so the idle timer is unblocked.
+    for out in auto_retry_filter.flush() {
+        emit(&event_tx, &session_id, turn_gen.load(Ordering::SeqCst), out);
+    }
     turn_in_flight.store(false, Ordering::SeqCst);
 
     // Backend session gone (process exited / stdout EOF): signal the live binding
@@ -1700,6 +1721,55 @@ async fn write_reverse_error(
     let _ = write_frame_to(stdin, frame).await;
 }
 
+/// Adapts the shared exact-shape retry filter (upstream #4259 / BUG-063) to
+/// `SessionEvent`s: a complete pi-acp retry-status line becomes a superseding
+/// Info `Notice` instead of a `MessageDelta`, so it never reaches the
+/// persisted assistant `text` rows. Normal text is forwarded unchanged.
+#[derive(Default)]
+struct AutoRetryTextFilter {
+    inner: crate::auto_retry::AutoRetryTextFilter,
+}
+
+impl AutoRetryTextFilter {
+    /// Feed one translated event; returns the events to emit now (possibly none
+    /// while a retry-looking prefix is held back).
+    fn push_event(&mut self, event: SessionEvent) -> Vec<SessionEvent> {
+        match event {
+            SessionEvent::MessageDelta { item_id, text } if item_id == "acp:text" => match self.inner.push(&text) {
+                crate::auto_retry::AutoRetryTextOutcome::Hold => Vec::new(),
+                crate::auto_retry::AutoRetryTextOutcome::Retry(message) => vec![SessionEvent::Notice {
+                    level: crate::event::NoticeLevel::Info,
+                    message,
+                    localized: None,
+                    supersedes_key: Some(crate::auto_retry::ACP_AUTO_RETRY_NOTICE_KEY.to_owned()),
+                }],
+                crate::auto_retry::AutoRetryTextOutcome::Text(text) => vec![SessionEvent::MessageDelta {
+                    item_id: "acp:text".into(),
+                    text,
+                }],
+            },
+            other => {
+                let mut out = self.flush();
+                out.push(other);
+                out
+            }
+        }
+    }
+
+    /// Release any buffered text as a normal delta (turn terminal, EOF, or a
+    /// non-text event).
+    fn flush(&mut self) -> Vec<SessionEvent> {
+        self.inner
+            .flush()
+            .map(|text| {
+                vec![SessionEvent::MessageDelta {
+                    item_id: "acp:text".into(),
+                    text,
+                }]
+            })
+            .unwrap_or_default()
+    }
+}
 /// Map an ACP `session/update` notification `params` → canonical SessionEvent(s).
 /// A1 anti-panic: match on the `sessionUpdate` STRING, never deserialize a closed
 /// enum. Unknown `sessionUpdate` → `AdapterSpecific`. `update` shapes verified
@@ -4125,6 +4195,181 @@ mod tests {
             cmds.iter().any(|c| c.name == "compact"),
             "replayed available_commands_update must still fill discovered.slash_commands \
              (suppression is UI-only), got {cmds:?}"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // BUG-063 / upstream #4259: pi-acp emits API-retry status lines as
+    // `agent_message_chunk` assistant text. They must not become persisted
+    // assistant text; they surface as one superseding Notice instead.
+    // ------------------------------------------------------------------
+
+    fn acp_text_chunk_frame(text: &str) -> String {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": text }
+                }
+            }
+        })
+        .to_string()
+    }
+
+    fn acp_thought_chunk_frame(text: &str) -> String {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s",
+                "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": { "type": "text", "text": text }
+                }
+            }
+        })
+        .to_string()
+    }
+
+    fn text_delta(text: &str) -> SessionEvent {
+        SessionEvent::MessageDelta {
+            item_id: "acp:text".into(),
+            text: text.to_owned(),
+        }
+    }
+
+    #[test]
+    fn auto_retry_filter_turns_status_lines_into_notices_and_keeps_normal_text() {
+        let mut filter = AutoRetryTextFilter::default();
+
+        // Complete retry line → one Info Notice, no text delta.
+        let out = filter.push_event(text_delta("Retrying (attempt 1/3, waiting 2s)..."));
+        assert_eq!(out.len(), 1, "exactly one event, got {out:?}");
+        match &out[0] {
+            SessionEvent::Notice {
+                level,
+                message,
+                supersedes_key,
+                ..
+            } => {
+                assert!(matches!(level, crate::event::NoticeLevel::Info));
+                assert_eq!(message, "Retrying (attempt 1/3, waiting 2s)...");
+                assert_eq!(
+                    supersedes_key.as_deref(),
+                    Some(crate::auto_retry::ACP_AUTO_RETRY_NOTICE_KEY)
+                );
+            }
+            other => panic!("a retry line must become a Notice, got {other:?}"),
+        }
+
+        // A normal reply starting with "Retrying " is held one chunk, then
+        // flushed whole — nothing is clipped.
+        assert!(
+            filter.push_event(text_delta("Retrying ")).is_empty(),
+            "a possible retry prefix is buffered, not emitted yet"
+        );
+        let out = filter.push_event(text_delta("is normal text."));
+        assert!(
+            matches!(out.as_slice(), [SessionEvent::MessageDelta { text, .. }] if text == "Retrying is normal text."),
+            "diverged text must flush intact, got {out:?}"
+        );
+
+        // Diverging speculatively on the very first chunk flushes immediately.
+        let out = filter.push_event(text_delta("Retrying (this is my code)"));
+        assert!(
+            matches!(out.as_slice(), [SessionEvent::MessageDelta { text, .. }] if text == "Retrying (this is my code)"),
+            "normal prose must not be held or clipped, got {out:?}"
+        );
+
+        // A held prefix at turn end is released by flush(), not lost.
+        assert!(filter.push_event(text_delta("Retry finished")).is_empty());
+        let out = filter.flush();
+        assert!(
+            matches!(out.as_slice(), [SessionEvent::MessageDelta { text, .. }] if text == "Retry finished"),
+            "flush must release a held prefix, got {out:?}"
+        );
+        assert!(filter.flush().is_empty(), "flush is idempotent once empty");
+    }
+
+    #[tokio::test]
+    async fn acp_reader_filters_pi_auto_retry_chunks_and_preserves_normal_text() {
+        use futures_util::StreamExt as _;
+
+        let tail = [
+            acp_text_chunk_frame("Retrying (attempt 1/3, waiting 2s)..."),
+            // Same retry line split across three chunks (incremental stream).
+            acp_text_chunk_frame("Retrying (attempt 2"),
+            acp_text_chunk_frame("/3, wait"),
+            acp_text_chunk_frame("ing 4s)..."),
+            acp_text_chunk_frame("Retry finished, resuming."),
+            // Normal prose that starts like the retry line.
+            acp_text_chunk_frame("Retrying "),
+            acp_text_chunk_frame("is my code."),
+            acp_text_chunk_frame("Retrying (this is my code)"),
+            acp_text_chunk_frame("Retry finished, resuming. Then more"),
+            acp_thought_chunk_frame("SENTINEL"),
+        ]
+        .join("\n")
+            + "\n";
+        let fake = FakeAgentIo::never_exits(Vec::new()).with_gated_tail(tail.into_bytes());
+        let release = fake.stdout_releaser();
+        let backend = AcpSessionBackend::build_with_io("s", Box::new(fake)).await;
+        let mut events = backend.events();
+        release();
+
+        let mut deltas: Vec<String> = Vec::new();
+        let mut notices: Vec<(String, Option<String>)> = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(env) = events.next().await {
+                match env.event {
+                    SessionEvent::MessageDelta { text, .. } => deltas.push(text),
+                    SessionEvent::Notice {
+                        message,
+                        supersedes_key,
+                        ..
+                    } => notices.push((message, supersedes_key)),
+                    SessionEvent::ThoughtDelta { text, .. } if text == "SENTINEL" => break,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("must not hang; the sentinel thought event must arrive");
+
+        let notice_messages: Vec<&str> = notices.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(
+            notice_messages,
+            vec![
+                "Retrying (attempt 1/3, waiting 2s)...",
+                "Retrying (attempt 2/3, waiting 4s)...",
+                "Retry finished, resuming."
+            ],
+            "each retry status line must surface once as a Notice"
+        );
+        assert!(
+            notices
+                .iter()
+                .all(|(_, k)| k.as_deref() == Some(crate::auto_retry::ACP_AUTO_RETRY_NOTICE_KEY)),
+            "all retry notices share one superseding key, got {notices:?}"
+        );
+
+        assert_eq!(
+            deltas,
+            vec![
+                "Retrying is my code.".to_owned(),
+                "Retrying (this is my code)".to_owned(),
+                "Retry finished, resuming. Then more".to_owned(),
+            ],
+            "normal text must reach the stream intact and no retry line may leak as text"
+        );
+        assert!(
+            !deltas
+                .iter()
+                .any(|t| t.contains("(attempt") || t == "Retry finished, resuming."),
+            "retry status text must never be emitted as MessageDelta, got {deltas:?}"
         );
     }
 }

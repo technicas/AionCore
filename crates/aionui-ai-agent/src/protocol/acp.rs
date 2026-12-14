@@ -49,7 +49,7 @@ use tracing::{debug, info, warn};
 use crate::protocol::acp_dialect;
 use crate::protocol::acp_init_budget::InitBudget;
 use crate::protocol::error::AcpError;
-use crate::protocol::events::{self as stream_event, AgentStreamEvent};
+use crate::protocol::events::{self as stream_event, AgentStreamEvent, TextEventData, TipType, TipsEventData};
 
 use agent_client_protocol::schema::v1::{
     AgentCapabilities, AuthMethod, AuthenticateRequest, CancelNotification, CloseSessionRequest, ExtNotification,
@@ -160,6 +160,9 @@ pub struct AcpProtocol {
     /// Shared with the SDK background task's request handlers; torn down
     /// (all processes killed) when the protocol drops.
     terminal_registry: Arc<crate::terminal::TerminalRegistry>,
+    /// Upstream #4259 / BUG-063: filters pi-acp's retry-status text chunks so
+    /// they surface as a superseding Info Tip instead of assistant text.
+    auto_retry_filter: Arc<tokio::sync::Mutex<AcpAutoRetryTextFilter>>,
 }
 
 #[allow(dead_code)] // Full ACP method set; some methods await wiring (fork, close, list, auth, ext).
@@ -197,6 +200,7 @@ impl AcpProtocol {
             terminal_cwd,
             terminal_env,
         ));
+        let auto_retry_filter = Arc::new(tokio::sync::Mutex::new(AcpAutoRetryTextFilter::default()));
         let started_at = std::time::Instant::now();
         log_acp_initialize_start(init_budget);
 
@@ -224,6 +228,7 @@ impl AcpProtocol {
             Arc::clone(&replay_suppression),
             Arc::clone(&terminal_registry),
             image_store,
+            Arc::clone(&auto_retry_filter),
         ));
 
         // Wait for init to complete with timeout.
@@ -262,6 +267,7 @@ impl AcpProtocol {
             initialize_response: Arc::new(RwLock::new(Some(init_response))),
             replay_suppression,
             terminal_registry,
+            auto_retry_filter,
         })
     }
 
@@ -272,6 +278,16 @@ impl AcpProtocol {
     /// Client-hosted terminals of this connection (for UI queries / kill).
     pub fn terminal_registry(&self) -> Arc<crate::terminal::TerminalRegistry> {
         Arc::clone(&self.terminal_registry)
+    }
+
+    /// Release any text held by the auto-retry chunk filter as a `Text` frame
+    /// (turn end / error). Must be called before the turn's terminal event so
+    /// a held normal-text prefix is not lost.
+    pub async fn flush_auto_retry_text(&self, event_tx: &broadcast::Sender<AgentStreamEvent>) {
+        let mut filter = self.auto_retry_filter.lock().await;
+        for event in filter.flush() {
+            let _ = event_tx.send(event);
+        }
     }
 
     pub fn agent_capabilities(&self) -> Option<AgentCapabilities> {
@@ -631,6 +647,7 @@ async fn run_sdk_background(
     replay_suppression: Arc<AtomicBool>,
     terminal_registry: Arc<crate::terminal::TerminalRegistry>,
     image_store: Option<crate::tool_images::ToolImageStore>,
+    auto_retry_filter: Arc<tokio::sync::Mutex<AcpAutoRetryTextFilter>>,
 ) {
     // Tolerant transport: intercept incoming lines *before* the SDK parses them
     // so CodeBuddy's non-standard dialect notifications (`session_end` /
@@ -692,6 +709,7 @@ async fn run_sdk_background(
                 let replay_suppression = Arc::clone(&replay_suppression);
                 let todo_tool_call_ids = Arc::clone(&todo_tool_call_ids);
                 let image_store = image_store.clone();
+                let auto_retry_filter = Arc::clone(&auto_retry_filter);
                 async move |notification: SessionNotification, _cx: ConnectionTo<Agent>| {
                     // Fan out the raw SDK notification to the manager's apply-loop
                     // FIRST, so session state is consistent by the time the UI
@@ -707,8 +725,14 @@ async fn run_sdk_background(
                     // notification_tx (event_tracker still needs metadata like
                     // available_commands_update), but skip the UI broadcast.
                     if !replay_suppression.load(Ordering::Acquire) {
-                        handle_session_notification(notification, &event_tx, &todo_tool_call_ids, image_store.as_ref())
-                            .await;
+                        handle_session_notification(
+                            notification,
+                            &event_tx,
+                            &todo_tool_call_ids,
+                            image_store.as_ref(),
+                            &auto_retry_filter,
+                        )
+                        .await;
                     }
                     Ok(())
                 }
@@ -831,12 +855,58 @@ async fn run_sdk_background(
     }
 }
 
+/// Adapts the shared exact-shape retry filter (aionui-session) to
+/// `AgentStreamEvent`s. pi-acp emits API-retry status lines as ordinary
+/// `agent_message_chunk` text (upstream #4259 / BUG-063); a complete line
+/// becomes a superseding Info `Tips` frame instead of a `Text` delta, so it
+/// never lands as a persisted assistant `text` message. Normal text — even
+/// prose that merely starts with "Retrying" — passes through unchanged.
+#[derive(Default)]
+pub(crate) struct AcpAutoRetryTextFilter {
+    inner: aionui_session::auto_retry::AutoRetryTextFilter,
+}
+
+impl AcpAutoRetryTextFilter {
+    pub(crate) fn push_event(&mut self, event: AgentStreamEvent) -> Vec<AgentStreamEvent> {
+        match event {
+            AgentStreamEvent::Text(TextEventData { content }) => match self.inner.push(&content) {
+                aionui_session::auto_retry::AutoRetryTextOutcome::Hold => Vec::new(),
+                aionui_session::auto_retry::AutoRetryTextOutcome::Retry(message) => {
+                    vec![AgentStreamEvent::Tips(TipsEventData {
+                        content: message,
+                        tip_type: TipType::Info,
+                        code: None,
+                        params: None,
+                        supersedes_key: Some(aionui_session::auto_retry::ACP_AUTO_RETRY_NOTICE_KEY.to_owned()),
+                    })]
+                }
+                aionui_session::auto_retry::AutoRetryTextOutcome::Text(content) => {
+                    vec![AgentStreamEvent::Text(TextEventData { content })]
+                }
+            },
+            other => {
+                let mut out = self.flush();
+                out.push(other);
+                out
+            }
+        }
+    }
+
+    pub(crate) fn flush(&mut self) -> Vec<AgentStreamEvent> {
+        self.inner
+            .flush()
+            .map(|content| vec![AgentStreamEvent::Text(TextEventData { content })])
+            .unwrap_or_default()
+    }
+}
+
 /// Fan out a CLI session notification to the event broadcast channel.
 async fn handle_session_notification(
     notification: SessionNotification,
     event_tx: &broadcast::Sender<AgentStreamEvent>,
     todo_tool_call_ids: &Arc<tokio::sync::Mutex<std::collections::HashSet<String>>>,
     images: Option<&crate::tool_images::ToolImageStore>,
+    auto_retry_filter: &Arc<tokio::sync::Mutex<AcpAutoRetryTextFilter>>,
 ) {
     log_agent_notify("session/update", &json_str(&notification));
 
@@ -844,12 +914,15 @@ async fn handle_session_notification(
         let mut todo_tool_call_ids = todo_tool_call_ids.lock().await;
         stream_event::session_notification_to_events_with_todo_ids(&notification, &mut todo_tool_call_ids, images)
     };
+    let mut filter = auto_retry_filter.lock().await;
     for event in events {
-        if let Err(e) = event_tx.send(event) {
-            // broadcast::SendError means no active receivers — expected when
-            // no subscribers are attached to this agent. Log at debug so it
-            // doesn't spam after a turn finishes.
-            debug!(error = %e, "Dropping ACP event: no active broadcast receivers");
+        for out in filter.push_event(event) {
+            if let Err(e) = event_tx.send(out) {
+                // broadcast::SendError means no active receivers — expected when
+                // no subscribers are attached to this agent. Log at debug so it
+                // doesn't spam after a turn finishes.
+                debug!(error = %e, "Dropping ACP event: no active broadcast receivers");
+            }
         }
     }
 }
@@ -1626,5 +1699,128 @@ mod tests {
         // fs stays undeclared in P1 (read service is P2).
         assert_eq!(v["clientCapabilities"]["fs"]["readTextFile"], serde_json::json!(false));
         assert_eq!(v["clientCapabilities"]["fs"]["writeTextFile"], serde_json::json!(false));
+    }
+
+    // ------------------------------------------------------------------
+    // BUG-063 / upstream #4259: pi-acp emits API-retry status lines as
+    // `agent_message_chunk` assistant text. The ACP manager's notification
+    // path must turn them into a superseding Info Tip, never a `Text` delta.
+    // ------------------------------------------------------------------
+
+    fn text_chunk_notification(text: &str) -> SessionNotification {
+        serde_json::from_value(serde_json::json!({
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": text }
+            }
+        }))
+        .expect("agent_message_chunk notification deserializes")
+    }
+
+    async fn drain_events(rx: &mut broadcast::Receiver<AgentStreamEvent>) -> Vec<AgentStreamEvent> {
+        let mut out = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            out.push(ev);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn acp_auto_retry_chunks_become_info_tip_not_text() {
+        let (tx, mut rx) = broadcast::channel(64);
+        let todo_ids = Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new()));
+        let filter = Arc::new(tokio::sync::Mutex::new(AcpAutoRetryTextFilter::default()));
+
+        // Complete retry line → one Info Tip with the superseding key.
+        handle_session_notification(
+            text_chunk_notification("Retrying (attempt 1/3, waiting 2s)..."),
+            &tx,
+            &todo_ids,
+            None,
+            &filter,
+        )
+        .await;
+        let events = drain_events(&mut rx).await;
+        assert_eq!(events.len(), 1, "expected one Tip, got {events:?}");
+        match &events[0] {
+            AgentStreamEvent::Tips(tip) => {
+                assert_eq!(tip.tip_type, TipType::Info);
+                assert_eq!(tip.content, "Retrying (attempt 1/3, waiting 2s)...");
+                assert_eq!(
+                    tip.supersedes_key.as_deref(),
+                    Some(aionui_session::auto_retry::ACP_AUTO_RETRY_NOTICE_KEY)
+                );
+            }
+            other => panic!("retry status must be a Tips frame, got {other:?}"),
+        }
+
+        // Split across three chunks → still one Tip after the last chunk.
+        for chunk in ["Retrying (attempt 2", "/3, wait", "ing 4s)..."] {
+            handle_session_notification(text_chunk_notification(chunk), &tx, &todo_ids, None, &filter).await;
+        }
+        let events = drain_events(&mut rx).await;
+        assert_eq!(
+            events.len(),
+            1,
+            "split retry chunk must produce one Tip, got {events:?}"
+        );
+        assert!(
+            matches!(&events[0], AgentStreamEvent::Tips(tip) if tip.content == "Retrying (attempt 2/3, waiting 4s)...")
+        );
+
+        // Retry-finished line is a Tip too.
+        handle_session_notification(
+            text_chunk_notification("Retry finished, resuming."),
+            &tx,
+            &todo_ids,
+            None,
+            &filter,
+        )
+        .await;
+        let events = drain_events(&mut rx).await;
+        assert!(
+            matches!(events.as_slice(), [AgentStreamEvent::Tips(tip)] if tip.content == "Retry finished, resuming.")
+        );
+
+        // Normal prose that starts like the retry line is preserved verbatim.
+        handle_session_notification(text_chunk_notification("Retrying "), &tx, &todo_ids, None, &filter).await;
+        assert!(
+            drain_events(&mut rx).await.is_empty(),
+            "prefix is held, not emitted yet"
+        );
+        handle_session_notification(text_chunk_notification("is my code."), &tx, &todo_ids, None, &filter).await;
+        let events = drain_events(&mut rx).await;
+        assert!(
+            matches!(events.as_slice(), [AgentStreamEvent::Text(text)] if text.content == "Retrying is my code."),
+            "diverged prose must be emitted intact, got {events:?}"
+        );
+
+        handle_session_notification(
+            text_chunk_notification("Retrying (this is my code)"),
+            &tx,
+            &todo_ids,
+            None,
+            &filter,
+        )
+        .await;
+        let events = drain_events(&mut rx).await;
+        assert!(
+            matches!(events.as_slice(), [AgentStreamEvent::Text(text)] if text.content == "Retrying (this is my code)"),
+            "plain text must pass through unchanged, got {events:?}"
+        );
+
+        // A held prefix at turn end is released by the flush used before the
+        // terminal frame.
+        handle_session_notification(text_chunk_notification("Retry finished"), &tx, &todo_ids, None, &filter).await;
+        assert!(drain_events(&mut rx).await.is_empty());
+        for ev in filter.lock().await.flush() {
+            let _ = tx.send(ev);
+        }
+        let events = drain_events(&mut rx).await;
+        assert!(
+            matches!(events.as_slice(), [AgentStreamEvent::Text(text)] if text.content == "Retry finished"),
+            "flush must release a held prefix, got {events:?}"
+        );
     }
 }
