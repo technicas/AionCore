@@ -38,8 +38,12 @@ struct TestApp {
 }
 
 async fn start_app() -> TestApp {
+    start_app_with_config(AppConfig::default()).await
+}
+
+async fn start_app_with_config(config: AppConfig) -> TestApp {
     let db = aionui_db::init_database_memory().await.unwrap();
-    let services = AppServices::from_config(db, &AppConfig::default()).await.unwrap();
+    let services = AppServices::from_config(db, &config).await.unwrap();
     let router = create_router(&services).await.expect("build router");
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -72,6 +76,14 @@ async fn seed_stt_prefs(app: &TestApp, config: Value) {
 type ClientWs = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 fn upgrade_request(addr: SocketAddr, token: Option<&str>) -> tungstenite::http::Request<()> {
+    upgrade_request_with_origin(addr, token, None)
+}
+
+fn upgrade_request_with_origin(
+    addr: SocketAddr,
+    token: Option<&str>,
+    origin: Option<&str>,
+) -> tungstenite::http::Request<()> {
     let mut builder = tungstenite::http::Request::builder()
         .uri(format!("ws://{addr}/api/stt/stream"))
         .header("Host", addr.to_string())
@@ -81,6 +93,9 @@ fn upgrade_request(addr: SocketAddr, token: Option<&str>) -> tungstenite::http::
         .header("Sec-WebSocket-Key", tungstenite::handshake::client::generate_key());
     if let Some(token) = token {
         builder = builder.header("Authorization", format!("Bearer {token}"));
+    }
+    if let Some(origin) = origin {
+        builder = builder.header("Origin", origin);
     }
     builder.body(()).unwrap()
 }
@@ -272,5 +287,72 @@ async fn binary_first_frame_is_protocol_error() {
     assert_eq!(frame["type"], "error");
     assert_eq!(frame["code"], "STT_STREAM_PROTOCOL");
 
+    read_until_close(&mut ws).await;
+}
+
+// 5. Non-local STT WebSocket upgrades are subject to the Origin guard: a
+//    cross-origin browser handshake is rejected before upgrade.
+#[tokio::test]
+async fn non_local_cross_origin_stt_stream_upgrade_is_rejected() {
+    let app = start_app().await;
+    let token = sign_token(&app);
+
+    let err = within(tokio_tungstenite::connect_async(upgrade_request_with_origin(
+        app.addr,
+        Some(&token),
+        Some("http://evil.example:25808"),
+    )))
+    .await
+    .expect_err("cross-origin STT websocket handshake must be rejected");
+    match err {
+        tungstenite::Error::Http(response) => assert_eq!(response.status(), 403),
+        other => panic!("expected HTTP rejection, got {other:?}"),
+    }
+}
+
+// 6. Same-origin Origin passes the guard and the session still works.
+#[tokio::test]
+async fn non_local_same_origin_stt_stream_upgrade_is_allowed() {
+    let app = start_app().await;
+    seed_stt_prefs(&app, json!({ "enabled": false, "provider": "openai" })).await;
+    let token = sign_token(&app);
+    let origin = format!("http://{}", app.addr);
+
+    let (mut ws, _) = within(tokio_tungstenite::connect_async(upgrade_request_with_origin(
+        app.addr,
+        Some(&token),
+        Some(&origin),
+    )))
+    .await
+    .expect("same-origin STT websocket handshake should pass the Origin guard");
+    within(ws.send(start_frame())).await.unwrap();
+    let frame = read_frame(&mut ws).await;
+    assert_eq!(frame["type"], "error");
+    assert_eq!(frame["code"], "STT_DISABLED");
+    read_until_close(&mut ws).await;
+}
+
+// 7. Local mode stays untouched: the Origin guard is not installed, so an
+//    arbitrary Origin can still connect (desktop embedded client).
+#[tokio::test]
+async fn local_mode_stt_stream_ignores_origin_guard() {
+    let app = start_app_with_config(AppConfig {
+        local: true,
+        ..Default::default()
+    })
+    .await;
+    seed_stt_prefs(&app, json!({ "enabled": false, "provider": "openai" })).await;
+
+    let (mut ws, _) = within(tokio_tungstenite::connect_async(upgrade_request_with_origin(
+        app.addr,
+        None,
+        Some("http://evil.example:25808"),
+    )))
+    .await
+    .expect("local mode must not apply the non-local Origin guard");
+    within(ws.send(start_frame())).await.unwrap();
+    let frame = read_frame(&mut ws).await;
+    assert_eq!(frame["type"], "error");
+    assert_eq!(frame["code"], "STT_DISABLED");
     read_until_close(&mut ws).await;
 }

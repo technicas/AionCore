@@ -173,7 +173,7 @@ fn ensure_local_or_bootstrap_secret(state: &AuthRouterState, headers: &HeaderMap
 }
 
 fn require_bootstrap_secret(headers: &HeaderMap, expected: Option<&str>) -> Result<(), ApiError> {
-    let Some(expected) = expected else {
+    let Some(expected) = expected.filter(|secret| !secret.is_empty()) else {
         return Err(ApiError::coded(
             StatusCode::UNAUTHORIZED,
             "BOOTSTRAP_SECRET_REQUIRED",
@@ -256,7 +256,7 @@ fn user_context_required() -> ApiError {
 /// - `GET /qr-login`
 /// - `POST /api/webui/change-password` (local-only)
 /// - `POST /api/webui/change-username` (local-only)
-/// - `POST /api/webui/reset-password` (local-only)
+/// - `POST /api/webui/reset-password` (local or `x-aioncore-bootstrap-secret`)
 /// - `POST /api/webui/generate-qr-token` (local-only)
 pub fn auth_routes(state: AuthRouterState) -> Router {
     let auth_limiter = Arc::new(RateLimiter::auth());
@@ -272,7 +272,12 @@ pub fn auth_routes(state: AuthRouterState) -> Router {
     let auth_state = AuthState {
         jwt_service: state.jwt_service.clone(),
         user_repo: state.user_repo.clone(),
-        identity_mode: if state.aionpro_mode {
+        // Local mode takes precedence so embedded desktop sessions resolve
+        // `/api/auth/user` to the injected default user (200) instead of
+        // falling through to JWT verification (401).
+        identity_mode: if state.local {
+            AuthIdentityMode::Local
+        } else if state.aionpro_mode {
             AuthIdentityMode::AionPro
         } else {
             AuthIdentityMode::UserSession

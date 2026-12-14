@@ -146,3 +146,45 @@ async fn non_local_modes_advertise_auth_phase_header() {
         services.database.close().await;
     }
 }
+
+#[tokio::test]
+async fn local_mode_auth_user_returns_local_default_user() {
+    let db = aionui_db::init_database_memory().await.unwrap();
+    let config = aionui_app::AppConfig {
+        local: true,
+        ..Default::default()
+    };
+    let services = aionui_app::AppServices::from_config(db, &config).await.unwrap();
+    let router = aionui_app::create_router(&services).await.expect("build router");
+
+    let response = router
+        .oneshot(Request::builder().uri("/api/auth/user").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["success"], true);
+    assert_eq!(json["user"]["id"], "system_default_user");
+    assert_eq!(json["user"]["username"], "system_default_user");
+    services.database.close().await;
+}
+
+#[tokio::test]
+async fn non_local_mode_auth_user_requires_auth() {
+    let db = aionui_db::init_database_memory().await.unwrap();
+    let services = aionui_app::AppServices::from_config(db, &aionui_app::AppConfig::default())
+        .await
+        .unwrap();
+    let router = aionui_app::create_router(&services).await.expect("build router");
+
+    let response = router
+        .oneshot(Request::builder().uri("/api/auth/user").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["code"], "UNAUTHORIZED");
+    services.database.close().await;
+}

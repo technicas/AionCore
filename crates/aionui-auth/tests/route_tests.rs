@@ -1355,8 +1355,17 @@ async fn reset_password_local_mode_returns_username_and_revokes_sessions() {
         generation_after > generation_before,
         "reset-password must bump session_generation"
     );
-    let user_resp = app.oneshot(get_with_token("/api/auth/user", &token)).await.unwrap();
-    assert_eq!(user_resp.status(), StatusCode::UNAUTHORIZED);
+    // Local mode does not authenticate JWTs; the revoked session is observable
+    // through the rotated signing secret and the bumped generation.
+    assert!(
+        ctx.jwt_service.verify_access(&token).is_err(),
+        "reset-password must invalidate pre-reset access tokens"
+    );
+    let user_resp = app.oneshot(get_anonymous("/api/auth/user")).await.unwrap();
+    assert_eq!(user_resp.status(), StatusCode::OK);
+    let user_json = body_json(user_resp).await;
+    assert_eq!(user_json["user"]["id"], "system_default_user");
+    assert_eq!(user_json["user"]["username"], "system_default_user");
 }
 
 #[tokio::test]
@@ -1485,4 +1494,42 @@ async fn logout_revokes_other_sessions_via_session_generation() {
         .await
         .unwrap();
     assert_eq!(other_resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn get_user_local_mode_returns_default_user_without_token() {
+    let (app, _ctx) = test_app_with_local(true).await;
+
+    let resp = app.oneshot(get_anonymous("/api/auth/user")).await.unwrap();
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp).await;
+    assert_eq!(json["success"], true);
+    assert_eq!(json["user"]["id"], "system_default_user");
+    assert_eq!(json["user"]["username"], "system_default_user");
+}
+
+#[tokio::test]
+async fn get_user_aionpro_mode_requires_auth() {
+    let (app, _ctx) = test_app_with_options_and_hook(false, None, true, None).await;
+
+    let resp = app.oneshot(get_anonymous("/api/auth/user")).await.unwrap();
+
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let json = body_json(resp).await;
+    assert_eq!(json["code"], "UNAUTHORIZED");
+}
+
+#[tokio::test]
+async fn reset_password_rejects_empty_bootstrap_secret_configuration() {
+    let (app, _ctx) = test_app_with_options(false, Some("")).await;
+
+    let resp = app
+        .oneshot(json_post_with_bootstrap_secret("/api/webui/reset-password", "{}", ""))
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let json = body_json(resp).await;
+    assert_eq!(json["code"], "BOOTSTRAP_SECRET_REQUIRED");
 }

@@ -994,3 +994,49 @@ async fn origin_guard_validates_get_for_ws_mode_but_not_http_mode() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK, "GET is not state-changing");
 }
+
+#[tokio::test]
+async fn origin_guard_rejects_cross_origin_websocket_upgrade_in_http_mode() {
+    let app = origin_app(vec![], false);
+
+    let cross = app
+        .clone()
+        .oneshot(
+            Request::get("/api/test")
+                .header("host", "webui.example:25808")
+                .header("origin", "http://evil.example:25808")
+                .header("upgrade", "websocket")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross.status(), StatusCode::FORBIDDEN);
+
+    let same_origin = app
+        .clone()
+        .oneshot(
+            Request::get("/api/test")
+                .header("host", "webui.example:25808")
+                .header("origin", "http://webui.example:25808")
+                .header("upgrade", "websocket")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(same_origin.status(), StatusCode::OK);
+
+    let allowlisted = origin_app(vec!["http://dev.example:5173".to_owned()], false)
+        .oneshot(
+            Request::get("/api/test")
+                .header("host", "webui.example:25808")
+                .header("origin", "http://dev.example:5173")
+                .header("upgrade", "websocket")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(allowlisted.status(), StatusCode::OK);
+}

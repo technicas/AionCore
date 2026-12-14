@@ -115,9 +115,9 @@ pub fn parse_allowed_origins(raw: Option<&str>) -> Vec<String> {
 #[derive(Clone)]
 pub struct OriginCheckState {
     pub allowed_origins: Arc<Vec<String>>,
-    /// `true` for the WebSocket route (validate every request carrying an
-    /// Origin); `false` for the HTTP router (validate only state-changing
-    /// methods, like CSRF).
+    /// `true` for the dedicated WebSocket route (validate every request
+    /// carrying an Origin); `false` for the HTTP router (validate state-changing
+    /// methods and WebSocket upgrade requests, like CSRF).
     pub check_all_methods: bool,
 }
 
@@ -132,10 +132,27 @@ pub async fn origin_check_middleware(
 ) -> Result<Response, ApiError> {
     let method = request.method();
     let is_state_changing = matches!(*method, Method::POST | Method::PUT | Method::DELETE | Method::PATCH);
-    if (state.check_all_methods || is_state_changing) && !origin_allowed(request.headers(), &state.allowed_origins) {
+    // WebSocket upgrades are GET requests, so they need their own trigger even
+    // when `check_all_methods` is false (`/api/stt/stream` lives on the main
+    // router, which only checks state-changing methods by default).
+    let is_ws_upgrade = is_websocket_upgrade(request.headers());
+    if (state.check_all_methods || is_state_changing || is_ws_upgrade)
+        && !origin_allowed(request.headers(), &state.allowed_origins)
+    {
         return Err(ApiError::CsrfInvalid("Cross-origin request rejected".into()));
     }
     Ok(next.run(request).await)
+}
+
+fn is_websocket_upgrade(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get(header::UPGRADE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("websocket"))
+        })
 }
 
 /// Whether a request's `Origin` header (if any) is acceptable.
