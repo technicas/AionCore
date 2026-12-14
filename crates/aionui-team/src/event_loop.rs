@@ -235,6 +235,13 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
             callback_started.store(true, Ordering::SeqCst);
             match coordinator.mark_started(&batch, &started.turn_id) {
                 StartCommitResult::Accepted => {
+                    // BUG-146: the wake payload actually reached the backend
+                    // context; commit the task-board summary it carried so a
+                    // failed start re-sends the board on retry.
+                    session
+                        .scheduler()
+                        .commit_pending_task_board_summary(&batch.slot_id)
+                        .await;
                     // Promote tasks bound to this batch only once the turn
                     // really started; a failed/foreign id is warned inside and
                     // never affects delivery.

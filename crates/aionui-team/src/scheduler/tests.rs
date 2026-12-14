@@ -1753,3 +1753,52 @@ async fn notify_shutdown_rejected_noop_when_sender_is_lead() {
     let lead_msgs = mailbox.read_unread("t1", "lead-1").await.unwrap();
     assert!(lead_msgs.is_empty());
 }
+
+// -- BUG-146: idle notifications are signal-only --------------------------
+
+#[tokio::test]
+async fn mark_idle_coalesces_unread_idle_rows_per_sender() {
+    let agents = make_team_agents();
+    let repo = Arc::new(MockTeamRepo::new());
+    let mailbox = Arc::new(Mailbox::new(repo.clone()));
+    let task_board = Arc::new(TaskBoard::new(repo));
+    let broadcaster: Arc<dyn EventBroadcaster> = Arc::new(RecordingBroadcaster::new());
+    let mgr = TeammateManager::new(
+        "t1".into(),
+        "user-1".into(),
+        &agents,
+        mailbox.clone(),
+        task_board,
+        broadcaster,
+    );
+
+    mgr.set_status("worker-1", TeammateStatus::Working).await.unwrap();
+    mgr.mark_idle("worker-1", Some("first finish")).await.unwrap();
+    mgr.set_status("worker-1", TeammateStatus::Working).await.unwrap();
+    mgr.mark_idle("worker-1", Some("second finish")).await.unwrap();
+
+    let unread = mailbox.peek_unread("t1", "lead-1").await.unwrap();
+    assert_eq!(unread.len(), 1, "same-sender unread idle rows must coalesce");
+    assert_eq!(unread[0].msg_type, MailboxMessageType::IdleNotification);
+    assert_eq!(unread[0].from_agent_id, "worker-1");
+    assert_eq!(unread[0].summary.as_deref(), Some("second finish"));
+    assert_eq!(unread[0].content, "second finish");
+
+    let history = mailbox.get_history("t1", "lead-1", None).await.unwrap();
+    assert_eq!(history.len(), 2, "coalescing must keep the earlier row in history");
+
+    mgr.set_status("worker-2", TeammateStatus::Working).await.unwrap();
+    mgr.mark_idle("worker-2", Some("worker-2 finish")).await.unwrap();
+    let unread = mailbox.peek_unread("t1", "lead-1").await.unwrap();
+    assert_eq!(unread.len(), 2, "different senders keep one unread idle row each");
+    assert!(
+        unread
+            .iter()
+            .any(|m| m.from_agent_id == "worker-1" && m.summary.as_deref() == Some("second finish"))
+    );
+    assert!(
+        unread
+            .iter()
+            .any(|m| m.from_agent_id == "worker-2" && m.summary.as_deref() == Some("worker-2 finish"))
+    );
+}

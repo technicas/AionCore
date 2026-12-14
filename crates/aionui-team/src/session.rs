@@ -57,7 +57,10 @@ use crate::ports::{
     NoopNativeSlashCommandPort, SlashCommandRecognition, SteerTurnOutcome,
 };
 use crate::prompt_dump::{TeamPromptDumpConfig, TeamWakePromptDump, dump_team_wake_prompt};
-use crate::prompts::{build_lead_prompt_for_transport, build_teammate_prompt_for_transport, build_wake_payload};
+use crate::prompts::{
+    WakeTaskBoardMode, build_lead_prompt_for_transport, build_teammate_prompt_for_transport,
+    build_wake_payload_with_board, render_task_board_summary_for,
+};
 use crate::provisioning::PersistSpawnedAgentRequest;
 use crate::scheduler::{TeammateManager, normalize_name};
 use crate::service::TeamSessionService;
@@ -489,13 +492,23 @@ impl TeamSession {
         // cleanup. A concurrently committed intent may not appear in the snapshot,
         // but must remain claimable for the authoritative post-claim reread below.
         let stale_candidates = self.work_coordinator.mailbox_reconcile_candidates(slot_id);
-        let unread = self
+        let unread_all = self
             .mailbox
             .peek_unread(&self.team.id, slot_id)
             .await?
             .into_iter()
             .filter(|message| message.from_agent_id != slot_id)
             .collect::<Vec<_>>();
+        // BUG-146: `IdleNotification` rows are signal-only projections. They
+        // never become intents, never join a batch, and never reach a wake
+        // prompt; acknowledge them here so they cannot accumulate.
+        let (idle_rows, unread): (Vec<_>, Vec<_>) = unread_all
+            .into_iter()
+            .partition(|message| message.msg_type == MailboxMessageType::IdleNotification);
+        if !idle_rows.is_empty() {
+            let idle_ids = idle_rows.iter().map(|message| message.id.clone()).collect::<Vec<_>>();
+            self.mailbox.mark_read_batch(&self.team.id, &idle_ids).await?;
+        }
         let unread_ids = unread.iter().map(|message| message.id.clone()).collect::<Vec<_>>();
         self.work_coordinator.reconcile_mailbox_snapshot(
             slot_id,
@@ -570,8 +583,33 @@ impl TeamSession {
                         .unwrap_or_default();
                     (command, false)
                 } else {
-                    let wake_body = build_wake_payload(&agent, &tasks, &claimed_unread, &current_slot_ids);
                     let needs_role_prompt = self.scheduler.take_needs_role_prompt(slot_id).await;
+                    let wake_body = {
+                        // BUG-146: the task-board section is diffed against the
+                        // last summary committed to this slot's backend context.
+                        // It is resent in full on cold start/context reset, when
+                        // the rendered board changed, or when the wake carries a
+                        // task-assigned notice (the execution contract refers to
+                        // the board "listed above").
+                        let rendered = render_task_board_summary_for(&agent, &tasks, &current_slot_ids);
+                        let has_task_notice = claimed_unread
+                            .iter()
+                            .any(|message| parse_task_assignment_notice(&message.content).is_some());
+                        let force_full = needs_role_prompt || has_task_notice;
+                        let cached = self.scheduler.task_board_summary_cache(slot_id).await;
+                        let changed = cached.as_deref() != Some(rendered.as_str());
+                        let include_full = force_full || changed;
+                        let mode = if include_full {
+                            WakeTaskBoardMode::Full(&rendered)
+                        } else {
+                            WakeTaskBoardMode::Omitted
+                        };
+                        let body = build_wake_payload_with_board(&agent, &claimed_unread, mode);
+                        self.scheduler
+                            .set_pending_task_board_summary(slot_id, include_full.then(|| rendered.clone()))
+                            .await;
+                        body
+                    };
                     let first_message = if needs_role_prompt {
                         let tool_transport = self.team_tool_transport_for_agent(&agent).await?;
                         let role_prompt = match agent.role {
@@ -688,7 +726,11 @@ impl TeamSession {
         // working (e.g. shutdown_request). Mirrors Claude's useMailboxBridge:
         // when isLoading becomes false, poll mailbox and submit if non-empty.
         if wake_target.as_deref() != Some(&slot_id) {
-            let has_unread = self.mailbox.has_unread(&self.team.id, &slot_id).await.unwrap_or(false);
+            let has_unread = self
+                .mailbox
+                .has_driving_unread(&self.team.id, &slot_id)
+                .await
+                .unwrap_or(false);
             if has_unread {
                 return Ok(Some(slot_id));
             }
@@ -1438,13 +1480,21 @@ impl TeamSession {
                 .await?
                 .into_iter()
                 .filter(|message| message.from_agent_id != agent.slot_id)
-                .map(|message| message.id)
                 .collect::<Vec<_>>();
-            if unread.is_empty() {
+            // BUG-146: idle rows are signal-only; acknowledge them and only
+            // recover real messages.
+            let (idle_rows, driving_rows): (Vec<_>, Vec<_>) = unread
+                .into_iter()
+                .partition(|message| message.msg_type == MailboxMessageType::IdleNotification);
+            if !idle_rows.is_empty() {
+                let idle_ids = idle_rows.iter().map(|message| message.id.clone()).collect::<Vec<_>>();
+                self.mailbox.mark_read_batch(&self.team.id, &idle_ids).await?;
+            }
+            if driving_rows.is_empty() {
                 continue;
             }
-            for message_id in unread {
-                self.enqueue_system_work(&agent.slot_id, WorkSource::RecoveryDrain, Some(message_id), None)
+            for message in driving_rows {
+                self.enqueue_system_work(&agent.slot_id, WorkSource::RecoveryDrain, Some(message.id), None)
                     .await?;
             }
             recovered_slots.push(agent.slot_id);
@@ -1683,7 +1733,7 @@ impl TeamSession {
                     &self.team.id,
                     &lead_slot_id,
                     slot_id,
-                    MailboxMessageType::IdleNotification,
+                    MailboxMessageType::Message,
                     &content,
                     Some("Interrupted by user"),
                 )
@@ -1733,7 +1783,9 @@ impl TeamSession {
             .await?
             .into_iter()
             .rev()
-            .find(|message| message.from_agent_id == source_slot_id)
+            .find(|message| {
+                message.from_agent_id == source_slot_id && message.msg_type != MailboxMessageType::IdleNotification
+            })
             .map(|message| message.id);
         let Some(message_id) = message_id else {
             return Ok(());
@@ -2390,7 +2442,9 @@ impl TeamSession {
             .peek_unread(&self.team.id, slot_id)
             .await?
             .into_iter()
-            .filter(|message| message.from_agent_id != slot_id)
+            .filter(|message| {
+                message.from_agent_id != slot_id && message.msg_type != MailboxMessageType::IdleNotification
+            })
             .collect();
         Ok(AgentInboxPeek { messages, batch_id })
     }
@@ -3425,6 +3479,10 @@ mod tests {
 
         fn names(&self) -> Vec<String> {
             self.events.lock().unwrap().iter().map(|e| e.name.clone()).collect()
+        }
+
+        fn events(&self) -> Vec<WebSocketMessage<serde_json::Value>> {
+            self.events.lock().unwrap().clone()
         }
     }
 
@@ -6287,6 +6345,669 @@ mod tests {
             session.mailbox.peek_unread("t1", "worker-1").await.unwrap().is_empty(),
             "the escalated notice must finally be acknowledged"
         );
+        session.stop();
+    }
+
+    // -- BUG-146: idle notifications are signal-only --------------------------
+
+    #[tokio::test]
+    async fn prepare_next_batch_acks_idle_only_rows_without_claiming_a_turn() {
+        let repo = Arc::new(MockTeamRepo::new());
+        let repo_dyn: Arc<dyn ITeamRepository> = repo.clone();
+        let broadcaster = Arc::new(RecordingBroadcaster::new());
+        let broadcaster_dyn: Arc<dyn EventBroadcaster> = broadcaster.clone();
+        let session = Arc::new(
+            TeamSession::start(
+                make_team(),
+                repo_dyn,
+                broadcaster_dyn,
+                backend_path(),
+                empty_task_manager(),
+                noop_turn_port(),
+                noop_cancellation_port(),
+                noop_projection_store(),
+                "user-test".into(),
+                Weak::<TeamSessionService>::new(),
+            )
+            .await
+            .unwrap(),
+        );
+        register_test_event_loop(&session, "lead-1");
+        let idle = session
+            .mailbox
+            .write(
+                "t1",
+                "lead-1",
+                "worker-1",
+                MailboxMessageType::IdleNotification,
+                "worker idle",
+                Some("worker idle"),
+            )
+            .await
+            .unwrap();
+
+        let result = session.prepare_next_batch("lead-1").await.unwrap();
+        assert!(
+            !matches!(result, PrepareBatchResult::Execute { .. }),
+            "idle-only rows must not start a real turn"
+        );
+        assert!(
+            session.mailbox.peek_unread("t1", "lead-1").await.unwrap().is_empty(),
+            "idle rows must be acknowledged"
+        );
+        assert!(message_read(&repo, &idle.id), "idle row must be marked read");
+        let read_event = broadcaster
+            .events()
+            .into_iter()
+            .find(|event| event.name == "team.mailboxChanged" && event.data["change"] == "read");
+        let read_event = read_event.expect("acknowledging an idle row must broadcast a Read mailbox change");
+        assert_eq!(read_event.data["message"]["id"], idle.id);
+        assert_eq!(read_event.data["message"]["read"], true);
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn prepare_next_batch_drives_real_messages_and_skips_idle_rows() {
+        let (session, repo) = start_session_with(empty_task_manager()).await;
+        let session = Arc::new(session);
+        register_test_event_loop(&session, "lead-1");
+        let idle = session
+            .mailbox
+            .write(
+                "t1",
+                "lead-1",
+                "worker-1",
+                MailboxMessageType::IdleNotification,
+                "worker idle",
+                Some("worker idle"),
+            )
+            .await
+            .unwrap();
+        let real = session
+            .mailbox
+            .write(
+                "t1",
+                "lead-1",
+                "worker-1",
+                MailboxMessageType::Message,
+                "real message",
+                None,
+            )
+            .await
+            .unwrap();
+
+        let PrepareBatchResult::Execute { batch, input } = session.prepare_next_batch("lead-1").await.unwrap() else {
+            panic!("a real message must still drive a turn");
+        };
+        assert_eq!(batch.mailbox_message_ids, vec![real.id.clone()]);
+        assert_eq!(input.unread.len(), 1);
+        assert!(
+            !input.first_message.contains("[idle_notification]"),
+            "wake prompt must not carry idle rows: {}",
+            input.first_message
+        );
+        assert!(input.first_message.contains("real message"));
+        assert!(message_read(&repo, &idle.id), "idle row must be acknowledged");
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn recovery_scan_ignores_idle_only_rows() {
+        let (session, repo) = start_session_with(empty_task_manager()).await;
+        let session = Arc::new(session);
+        register_test_event_loop(&session, "lead-1");
+        let idle = session
+            .mailbox
+            .write(
+                "t1",
+                "lead-1",
+                "worker-1",
+                MailboxMessageType::IdleNotification,
+                "old idle",
+                Some("old idle"),
+            )
+            .await
+            .unwrap();
+
+        let recovered = session.try_start_recovery_drain("test_idle_only").await.unwrap();
+        assert!(
+            recovered.is_empty(),
+            "idle-only mailbox must not open recovery work: {recovered:?}"
+        );
+        assert!(session.mailbox.peek_unread("t1", "lead-1").await.unwrap().is_empty());
+        assert!(message_read(&repo, &idle.id));
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn recovery_scan_recovers_only_real_messages_when_mixed() {
+        let (session, repo) = start_session_with(empty_task_manager()).await;
+        let session = Arc::new(session);
+        register_test_event_loop(&session, "lead-1");
+        let idle = session
+            .mailbox
+            .write(
+                "t1",
+                "lead-1",
+                "worker-1",
+                MailboxMessageType::IdleNotification,
+                "old idle",
+                Some("old idle"),
+            )
+            .await
+            .unwrap();
+        let real = session
+            .mailbox
+            .write(
+                "t1",
+                "lead-1",
+                "worker-1",
+                MailboxMessageType::Message,
+                "recovered message",
+                None,
+            )
+            .await
+            .unwrap();
+
+        let recovered = session.try_start_recovery_drain("test_mixed").await.unwrap();
+        assert_eq!(recovered, vec!["lead-1".to_owned()]);
+        assert!(message_read(&repo, &idle.id), "idle row must be acknowledged");
+        let PrepareBatchResult::Execute { batch, .. } = session.prepare_next_batch("lead-1").await.unwrap() else {
+            panic!("the real message must be claimable");
+        };
+        assert_eq!(batch.mailbox_message_ids, vec![real.id.clone()]);
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn on_agent_finish_ignores_idle_only_unread_rows() {
+        let (session, _repo) = start_session_with(empty_task_manager()).await;
+        let session = Arc::new(session);
+        session
+            .mailbox
+            .write(
+                "t1",
+                "lead-1",
+                "worker-1",
+                MailboxMessageType::IdleNotification,
+                "worker idle",
+                Some("worker idle"),
+            )
+            .await
+            .unwrap();
+        session
+            .scheduler()
+            .set_status("lead-1", TeammateStatus::Working)
+            .await
+            .unwrap();
+        let wake = session.on_agent_finish("c1", false).await.unwrap();
+        assert_eq!(wake, None, "an idle-only mailbox must not re-wake the lead");
+
+        session
+            .mailbox
+            .write(
+                "t1",
+                "lead-1",
+                "worker-1",
+                MailboxMessageType::Message,
+                "real message",
+                None,
+            )
+            .await
+            .unwrap();
+        session
+            .scheduler()
+            .set_status("lead-1", TeammateStatus::Working)
+            .await
+            .unwrap();
+        let wake = session.on_agent_finish("c1", false).await.unwrap();
+        assert_eq!(wake.as_deref(), Some("lead-1"));
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn peek_agent_messages_excludes_idle_notifications() {
+        let (session, _repo) = start_session_with(empty_task_manager()).await;
+        let session = Arc::new(session);
+        session
+            .mailbox
+            .write(
+                "t1",
+                "lead-1",
+                "worker-1",
+                MailboxMessageType::IdleNotification,
+                "idle",
+                Some("idle"),
+            )
+            .await
+            .unwrap();
+        let real = session
+            .mailbox
+            .write("t1", "lead-1", "worker-1", MailboxMessageType::Message, "real", None)
+            .await
+            .unwrap();
+
+        let peeked = session.peek_agent_messages("lead-1").await.unwrap();
+        assert_eq!(
+            peeked
+                .messages
+                .iter()
+                .map(|message| message.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![real.id.as_str()]
+        );
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn wake_leader_after_recovery_message_binds_real_message_not_newer_idle_row() {
+        let (session, _repo) = start_session_with(empty_task_manager()).await;
+        let session = Arc::new(session);
+        register_test_event_loop(&session, "lead-1");
+        let real = session
+            .mailbox
+            .write(
+                "t1",
+                "lead-1",
+                "worker-1",
+                MailboxMessageType::Message,
+                "child failed",
+                None,
+            )
+            .await
+            .unwrap();
+        let idle = session
+            .mailbox
+            .write(
+                "t1",
+                "lead-1",
+                "worker-1",
+                MailboxMessageType::IdleNotification,
+                "idle",
+                Some("idle"),
+            )
+            .await
+            .unwrap();
+
+        session
+            .wake_leader_after_recovery_message("worker-1", WorkSource::SpawnAttachFailure)
+            .await
+            .unwrap();
+        let PrepareBatchResult::Execute { batch, input } = session.prepare_next_batch("lead-1").await.unwrap() else {
+            panic!("recovery message must wake the lead");
+        };
+        assert_eq!(batch.mailbox_message_ids, vec![real.id.clone()]);
+        assert!(!batch.mailbox_message_ids.contains(&idle.id));
+        assert!(input.first_message.contains("child failed"));
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn interrupted_child_notification_is_a_real_message_and_wakes_lead() {
+        let (session, _repo) = start_session_with(empty_task_manager()).await;
+        let session = Arc::new(session);
+        register_test_event_loop(&session, "lead-1");
+
+        session.notify_leader_child_interrupted("worker-1", None).await.unwrap();
+
+        let unread = session.mailbox.peek_unread("t1", "lead-1").await.unwrap();
+        assert_eq!(unread.len(), 1);
+        assert_eq!(unread[0].msg_type, MailboxMessageType::Message);
+        assert!(unread[0].content.contains("interrupted"), "got {}", unread[0].content);
+        let PrepareBatchResult::Execute { batch, input } = session.prepare_next_batch("lead-1").await.unwrap() else {
+            panic!("interrupted child notification must drive the lead turn");
+        };
+        assert_eq!(batch.mailbox_message_ids, vec![unread[0].id.clone()]);
+        assert!(input.first_message.contains("[message]"));
+        assert!(input.first_message.contains("interrupted"));
+        session.stop();
+    }
+
+    // -- BUG-146: task board summary diff ------------------------------------
+
+    struct FlakyTurnPort {
+        failures_remaining: std::sync::atomic::AtomicUsize,
+        requests: Mutex<Vec<crate::ports::AgentTurnRequest>>,
+    }
+
+    impl FlakyTurnPort {
+        fn new(failures: usize) -> Self {
+            Self {
+                failures_remaining: std::sync::atomic::AtomicUsize::new(failures),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn fail_next(&self, count: usize) {
+            self.failures_remaining
+                .store(count, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn request_count(&self) -> usize {
+            self.requests.lock().unwrap().len()
+        }
+
+        fn contents(&self) -> Vec<String> {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|request| request.content.clone())
+                .collect()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::ports::AgentTurnExecutionPort for FlakyTurnPort {
+        async fn run_agent_turn(
+            &self,
+            request: crate::ports::AgentTurnRequest,
+        ) -> Result<crate::ports::AgentTurnOutcome, crate::ports::AgentTurnExecutionError> {
+            let attempt = {
+                let mut requests = self.requests.lock().unwrap();
+                requests.push(request.clone());
+                requests.len()
+            };
+            let should_fail = self
+                .failures_remaining
+                .fetch_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |remaining| remaining.checked_sub(1),
+                )
+                .is_ok();
+            if should_fail {
+                return Err(crate::ports::AgentTurnExecutionError::Failed {
+                    reason: "forced start failure".into(),
+                });
+            }
+            let turn_id = format!("turn-board-{attempt}");
+            if let Some(on_started) = request.on_started.as_ref() {
+                on_started(crate::ports::AgentTurnStarted {
+                    team_run_id: request.team_run_id.clone(),
+                    slot_id: request.slot_id.clone(),
+                    role: request.role.clone(),
+                    conversation_id: request.conversation_id.clone(),
+                    turn_id: turn_id.clone(),
+                })
+                .await;
+            }
+            Ok(crate::ports::AgentTurnOutcome {
+                conversation_id: request.conversation_id,
+                turn_id,
+                status: crate::ports::AgentTurnStatus::Completed,
+                runtime: None,
+                saw_tool_or_side_effect: false,
+            })
+        }
+    }
+
+    struct CompactSlashPort;
+
+    #[async_trait::async_trait]
+    impl crate::ports::NativeSlashCommandPort for CompactSlashPort {
+        async fn recognize(&self, _conversation_id: &str, content: &str) -> crate::ports::SlashCommandRecognition {
+            if content.trim() == "/compact" {
+                crate::ports::SlashCommandRecognition::Recognized {
+                    command: "compact".into(),
+                    source: crate::ports::SlashCatalogSource::Static,
+                }
+            } else {
+                crate::ports::SlashCommandRecognition::NotCommand
+            }
+        }
+    }
+
+    async fn start_board_session_with(
+        failures: usize,
+        slash_port: Option<Arc<dyn crate::ports::NativeSlashCommandPort>>,
+    ) -> (Arc<TeamSession>, Arc<FlakyTurnPort>) {
+        let repo: Arc<dyn ITeamRepository> = Arc::new(MockTeamRepo::new());
+        let port = Arc::new(FlakyTurnPort::new(failures));
+        let session = TeamSession::start(
+            make_team(),
+            repo,
+            Arc::new(NullBroadcaster),
+            backend_path(),
+            empty_task_manager(),
+            port.clone(),
+            noop_cancellation_port(),
+            noop_projection_store(),
+            "user-test".into(),
+            Weak::<TeamSessionService>::new(),
+        )
+        .await
+        .unwrap();
+        let session = match slash_port {
+            Some(port) => session.with_slash_command_port(port),
+            None => session,
+        };
+        let session = Arc::new(session);
+        register_test_event_loop(&session, "lead-1");
+        (session, port)
+    }
+
+    async fn wait_for_slot_turns(session: &Arc<TeamSession>, port: &FlakyTurnPort, expected: usize, slot_id: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let ready = port.request_count() >= expected
+                && session
+                    .work_coordinator
+                    .slot_snapshot(slot_id)
+                    .is_some_and(|slot| slot.state == SlotPhase::Idle);
+            if ready {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {expected} turns on {slot_id}; got {} requests",
+                port.request_count()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn task_board_summary_is_full_on_first_wake_and_omitted_when_unchanged() {
+        let (session, port) = start_board_session_with(0, None).await;
+        session
+            .task_board
+            .create_task("t1", "Do the work", None, Some("lead-1"), &[])
+            .await
+            .unwrap();
+        session.send_message("wake one", None).await.unwrap();
+        wait_for_slot_turns(&session, &port, 1, "lead-1").await;
+        let first = port.contents()[0].clone();
+        assert!(
+            first.contains("Team: \"Test Team\""),
+            "first wake must carry the role prompt"
+        );
+        assert!(first.contains("## Current Task Board Summary"));
+        assert!(first.contains("Showing 1 of 1 tasks."));
+        assert!(first.contains("Do the work"));
+        assert!(first.contains("| ID | Subject | Status | Owner | Blocked By |"));
+
+        session.send_message("wake two", None).await.unwrap();
+        wait_for_slot_turns(&session, &port, 2, "lead-1").await;
+        let second = port.contents()[1].clone();
+        assert!(second.contains("New Messages"));
+        assert!(second.contains("wake two"));
+        assert!(second.contains("Task board unchanged since your last wake"));
+        assert!(second.contains("`team_task_list`"));
+        assert!(!second.contains("| ID | Subject | Status | Owner | Blocked By |"));
+        assert!(!second.contains("## Task Execution Contract"));
+        assert!(second.contains("You are **Lead**"));
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn task_board_summary_resends_full_when_board_changes() {
+        let (session, port) = start_board_session_with(0, None).await;
+        session
+            .task_board
+            .create_task("t1", "First task", None, Some("lead-1"), &[])
+            .await
+            .unwrap();
+        session.send_message("wake one", None).await.unwrap();
+        wait_for_slot_turns(&session, &port, 1, "lead-1").await;
+
+        session
+            .task_board
+            .create_task("t1", "Second task", None, Some("lead-1"), &[])
+            .await
+            .unwrap();
+        session.send_message("wake two", None).await.unwrap();
+        wait_for_slot_turns(&session, &port, 2, "lead-1").await;
+        let second = port.contents()[1].clone();
+        assert!(second.contains("## Current Task Board Summary"));
+        assert!(second.contains("Showing 2 of 2 tasks."));
+        assert!(second.contains("Second task"));
+        assert!(!second.contains("Task board unchanged"));
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn task_board_summary_is_forced_full_with_contract_for_task_notice() {
+        let (session, port) = start_board_session_with(0, None).await;
+        let task = session
+            .task_board
+            .create_task("t1", "Do the work", None, Some("lead-1"), &[])
+            .await
+            .unwrap();
+        session.send_message("wake one", None).await.unwrap();
+        wait_for_slot_turns(&session, &port, 1, "lead-1").await;
+
+        let notice = format!("📋 Task assigned to you (#{}): Do the work", task.id);
+        session
+            .send_agent_message_from_agent("worker-1", "lead-1", &notice, None, None)
+            .await
+            .unwrap();
+        wait_for_slot_turns(&session, &port, 2, "lead-1").await;
+        let second = port.contents()[1].clone();
+        assert!(second.contains("## Current Task Board Summary"));
+        assert!(
+            second.contains("| ID | Subject | Status | Owner | Blocked By |"),
+            "task notice must force the full board: {second}"
+        );
+        assert!(second.contains("## Task Execution Contract"));
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn context_reset_resends_role_prompt_and_full_task_board() {
+        let (session, port) = start_board_session_with(0, None).await;
+        session
+            .task_board
+            .create_task("t1", "Do the work", None, Some("lead-1"), &[])
+            .await
+            .unwrap();
+        session.send_message("wake one", None).await.unwrap();
+        wait_for_slot_turns(&session, &port, 1, "lead-1").await;
+
+        session.scheduler().require_role_prompt("lead-1").await.unwrap();
+        session.send_message("wake two", None).await.unwrap();
+        wait_for_slot_turns(&session, &port, 2, "lead-1").await;
+        let second = port.contents()[1].clone();
+        assert!(
+            second.contains("Team: \"Test Team\""),
+            "context reset must re-inject the role prompt"
+        );
+        assert!(second.contains("## Current Task Board Summary"));
+        assert!(
+            second.contains("| ID | Subject | Status | Owner | Blocked By |"),
+            "context reset must resend the full board"
+        );
+        assert!(!second.contains("Task board unchanged"));
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn failed_turn_start_does_not_commit_task_board_summary_cache() {
+        let (session, port) = start_board_session_with(0, None).await;
+        session.send_message("first wake", None).await.unwrap();
+        wait_for_slot_turns(&session, &port, 1, "lead-1").await;
+        assert!(port.contents()[0].contains("No tasks on the board."));
+
+        session
+            .task_board
+            .create_task("t1", "Changed board task", None, Some("lead-1"), &[])
+            .await
+            .unwrap();
+        port.fail_next(1);
+        session.send_message("second wake", None).await.unwrap();
+        wait_for_slot_turns(&session, &port, 3, "lead-1").await;
+        let contents = port.contents();
+        assert!(
+            contents[1].contains("Changed board task"),
+            "the failed attempt must request the changed board"
+        );
+        assert!(contents[2].contains("## Current Task Board Summary"));
+        assert!(
+            contents[2].contains("Changed board task"),
+            "a failed start must not commit the pending cache: {}",
+            contents[2]
+        );
+        assert!(!contents[2].contains("Task board unchanged"));
+
+        session.send_message("third wake", None).await.unwrap();
+        wait_for_slot_turns(&session, &port, 4, "lead-1").await;
+        assert!(port.contents()[3].contains("Task board unchanged since your last wake"));
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn command_batch_does_not_consume_role_prompt_or_touch_task_board_cache() {
+        let (session, port) = start_board_session_with(0, Some(Arc::new(CompactSlashPort))).await;
+        session
+            .task_board
+            .create_task("t1", "Do the work", None, Some("lead-1"), &[])
+            .await
+            .unwrap();
+        session.send_message("/compact", None).await.unwrap();
+        wait_for_slot_turns(&session, &port, 1, "lead-1").await;
+        let command_content = port.contents()[0].clone();
+        assert_eq!(command_content.trim(), "/compact", "command turn must be sent bare");
+        assert!(!command_content.contains("Current Task Board Summary"));
+
+        session.send_message("real wake", None).await.unwrap();
+        wait_for_slot_turns(&session, &port, 2, "lead-1").await;
+        let wake_content = port.contents()[1].clone();
+        assert!(
+            wake_content.contains("Team: \"Test Team\""),
+            "command must not consume the role prompt"
+        );
+        assert!(wake_content.contains("## Current Task Board Summary"));
+        assert!(wake_content.contains("| ID | Subject | Status | Owner | Blocked By |"));
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn task_board_summary_cache_is_independent_per_slot() {
+        let (session, port) = start_board_session_with(0, None).await;
+        register_test_event_loop(&session, "worker-1");
+        session
+            .task_board
+            .create_task("t1", "Lead task", None, Some("lead-1"), &[])
+            .await
+            .unwrap();
+
+        session.send_message("lead wake", None).await.unwrap();
+        wait_for_slot_turns(&session, &port, 1, "lead-1").await;
+        assert!(port.contents()[0].contains("Lead task"));
+
+        session
+            .send_message_to_agent("worker-1", "worker wake", None)
+            .await
+            .unwrap();
+        wait_for_slot_turns(&session, &port, 2, "worker-1").await;
+        let worker_content = port.requests.lock().unwrap()[1].content.clone();
+        assert!(worker_content.contains("## Current Task Board Summary"));
+        assert!(worker_content.contains("| ID | Subject | Status | Owner | Blocked By |"));
+        assert!(!worker_content.contains("Task board unchanged"));
+
+        session.send_message("lead wake two", None).await.unwrap();
+        wait_for_slot_turns(&session, &port, 3, "lead-1").await;
+        assert!(port.contents()[2].contains("Task board unchanged since your last wake"));
         session.stop();
     }
 }

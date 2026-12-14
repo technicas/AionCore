@@ -201,6 +201,16 @@ impl Mailbox {
         Ok(rows.iter().any(|r| !r.read))
     }
 
+    /// Like [`Self::has_unread`], but ignores signal-only `IdleNotification`
+    /// rows (BUG-146): an idle row is a state projection, never a turn driver.
+    pub async fn has_driving_unread(&self, team_id: &str, agent_id: &str) -> Result<bool, TeamError> {
+        Ok(self
+            .peek_unread(team_id, agent_id)
+            .await?
+            .into_iter()
+            .any(|message| message.msg_type != MailboxMessageType::IdleNotification))
+    }
+
     pub async fn delete_by_team(&self, team_id: &str) -> Result<(), TeamError> {
         let row = self
             .repo

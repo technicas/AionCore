@@ -21,6 +21,8 @@ impl TeammateManager {
             .ok_or_else(|| TeamError::AgentNotFound(slot_id.to_owned()))?;
         slot.agent.role = role;
         slot.needs_role_prompt = true;
+        slot.last_task_board_summary = None;
+        slot.pending_task_board_summary = None;
         Ok(slot.agent.clone())
     }
 
@@ -149,6 +151,22 @@ impl TeammateManager {
         if let Some(lead_slot_id) = self.find_lead_slot_id().await
             && lead_slot_id != slot_id
         {
+            // BUG-146: idle notifications are signal projections, so keep at
+            // most one unread row per sender (the latest). Older rows remain
+            // in history and are simply marked read.
+            let stale_idle_ids = self
+                .mailbox
+                .peek_unread(&self.team_id, &lead_slot_id)
+                .await?
+                .into_iter()
+                .filter(|message| {
+                    message.from_agent_id == slot_id && message.msg_type == MailboxMessageType::IdleNotification
+                })
+                .map(|message| message.id)
+                .collect::<Vec<_>>();
+            if !stale_idle_ids.is_empty() {
+                self.mailbox.mark_read_batch(&self.team_id, &stale_idle_ids).await?;
+            }
             self.mailbox
                 .write(
                     &self.team_id,
@@ -183,7 +201,37 @@ impl TeammateManager {
             .get_mut(slot_id)
             .ok_or_else(|| TeamError::AgentNotFound(slot_id.to_owned()))?;
         slot.needs_role_prompt = true;
+        // BUG-146: the backend context is fresh, so the next wake must resend
+        // the full task-board summary as well.
+        slot.last_task_board_summary = None;
+        slot.pending_task_board_summary = None;
         Ok(())
+    }
+
+    /// BUG-146: the last task-board summary committed to this slot's backend
+    /// context (`None` = cold start / reset, next wake must send it in full).
+    pub(crate) async fn task_board_summary_cache(&self, slot_id: &str) -> Option<String> {
+        let slots = self.slots.lock().await;
+        slots.get(slot_id).and_then(|slot| slot.last_task_board_summary.clone())
+    }
+
+    /// BUG-146: record the summary claimed by the in-flight batch. Pass `None`
+    /// when the board was omitted so the previous committed value is kept.
+    pub(crate) async fn set_pending_task_board_summary(&self, slot_id: &str, summary: Option<String>) {
+        let mut slots = self.slots.lock().await;
+        if let Some(slot) = slots.get_mut(slot_id) {
+            slot.pending_task_board_summary = summary;
+        }
+    }
+
+    /// BUG-146: promote the pending summary once the turn actually started.
+    pub(crate) async fn commit_pending_task_board_summary(&self, slot_id: &str) {
+        let mut slots = self.slots.lock().await;
+        if let Some(slot) = slots.get_mut(slot_id)
+            && let Some(summary) = slot.pending_task_board_summary.take()
+        {
+            slot.last_task_board_summary = Some(summary);
+        }
     }
 
     pub(crate) async fn maybe_wake_leader_when_all_idle(&self) -> Result<Option<String>, TeamError> {

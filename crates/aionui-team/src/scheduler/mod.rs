@@ -106,6 +106,12 @@ pub(crate) struct AgentSlot {
     pub(crate) status: TeammateStatus,
     /// True until the first wake completes — used to inject role prompt on cold start.
     pub(crate) needs_role_prompt: bool,
+    /// BUG-146: full rendered task-board summary last delivered (committed on
+    /// accepted turn start). `None` forces the next wake to include the board.
+    pub(crate) last_task_board_summary: Option<String>,
+    /// BUG-146: summary claimed for the in-flight batch; promoted to
+    /// `last_task_board_summary` once the turn starts successfully.
+    pub(crate) pending_task_board_summary: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -165,6 +171,8 @@ impl TeammateManager {
                     agent: a,
                     status: TeammateStatus::Idle,
                     needs_role_prompt: true,
+                    last_task_board_summary: None,
+                    pending_task_board_summary: None,
                 },
             );
         }

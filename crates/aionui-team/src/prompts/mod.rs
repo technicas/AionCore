@@ -110,11 +110,46 @@ pub fn build_teammate_prompt_for_transport(
     })
 }
 
+/// BUG-146: how a wake payload renders the task-board section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WakeTaskBoardMode<'a> {
+    /// Use this already-rendered full summary (the caller diffed it against
+    /// the last delivered summary for the slot).
+    Full(&'a str),
+    /// The rendered summary is unchanged since the slot's last wake; emit the
+    /// fixed short notice pointing at `team_task_list` instead of the table.
+    Omitted,
+}
+
+/// Fixed replacement for the task-board table when the rendered summary is
+/// identical to the one already delivered to this slot (BUG-146).
+pub(crate) const TASK_BOARD_UNCHANGED_NOTICE: &str = "## Current Task Board Summary\n\n\
+Task board unchanged since your last wake. Call `team_task_list` if you need the current board.\n\n";
+
+/// BUG-146: render the task-board summary for `agent` so the session layer can
+/// compare it against the last delivered summary before building the payload.
+pub(crate) fn render_task_board_summary_for(
+    agent: &TeamAgent,
+    tasks: &[TeamTask],
+    current_slot_ids: &HashSet<String>,
+) -> String {
+    wake_summary::render_task_board_summary(agent, tasks, current_slot_ids)
+}
+
 pub fn build_wake_payload(
     agent: &TeamAgent,
     tasks: &[TeamTask],
     unread_messages: &[MailboxMessage],
     current_slot_ids: &HashSet<String>,
+) -> String {
+    let summary = wake_summary::render_task_board_summary(agent, tasks, current_slot_ids);
+    build_wake_payload_with_board(agent, unread_messages, WakeTaskBoardMode::Full(&summary))
+}
+
+pub(crate) fn build_wake_payload_with_board(
+    agent: &TeamAgent,
+    unread_messages: &[MailboxMessage],
+    board: WakeTaskBoardMode<'_>,
 ) -> String {
     let mut payload = String::with_capacity(2048);
 
@@ -139,7 +174,10 @@ pub fn build_wake_payload(
         payload.push_str("## New Messages\n\nNo new messages.\n\n");
     }
 
-    payload.push_str(&wake_summary::render_task_board_summary(agent, tasks, current_slot_ids));
+    match board {
+        WakeTaskBoardMode::Full(summary) => payload.push_str(summary),
+        WakeTaskBoardMode::Omitted => payload.push_str(TASK_BOARD_UNCHANGED_NOTICE),
+    }
 
     // BUG-048: when this wake carries a task-assigned notice, state the
     // execution contract explicitly. The board summary lists the task, but a
