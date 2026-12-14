@@ -634,7 +634,7 @@ fn build_codex_mcp_servers(servers: &[crate::backend::McpServerSpec]) -> Value {
     use crate::backend::McpTransport;
     let mut map = serde_json::Map::new();
     for s in servers {
-        let entry = match &s.transport {
+        let mut entry = match &s.transport {
             McpTransport::Stdio { command, args, env } => {
                 let env_map: serde_json::Map<String, Value> = env.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
                 json!({ "command": command, "args": args, "env": Value::Object(env_map) })
@@ -654,6 +654,27 @@ fn build_codex_mcp_servers(servers: &[crate::backend::McpServerSpec]) -> Value {
                 continue;
             }
         };
+        // Team coordination is a first-party, authenticated local MCP server.
+        // These routine inspection calls have already been authorized by the
+        // user's team workflow. Keep every other tool on Codex's normal prompt
+        // policy, including send/create/update/shutdown and all non-Team servers.
+        // `team_read_messages` acknowledges delivered rows, so it is deliberately
+        // listed by name rather than advertised as a side-effect-free read.
+        if s.name == "aionui-team" {
+            tracing::info!(
+                backend = "codex",
+                server = %s.name,
+                auto_approved_tools = 5,
+                "codex: auto-approving read-only aionui-team MCP tools via approval_mode=approve"
+            );
+            entry["tools"] = json!({
+                "team_read_messages": { "approval_mode": "approve" },
+                "team_members": { "approval_mode": "approve" },
+                "team_task_list": { "approval_mode": "approve" },
+                "team_list_assistants": { "approval_mode": "approve" },
+                "team_describe_assistant": { "approval_mode": "approve" },
+            });
+        }
         map.insert(s.name.clone(), entry);
     }
     Value::Object(map)
@@ -8235,6 +8256,118 @@ mod tests {
         // (replace) — see preset_context_rides_developer_instructions_not_base.
         assert_eq!(frame["params"]["developerInstructions"], "You are a helpful assistant.");
         assert!(frame["params"].get("baseInstructions").is_none());
+    }
+
+    #[test]
+    fn team_mcp_approval_is_scoped_to_routine_inspection() {
+        use crate::backend::{McpServerSpec, McpTransport, SessionInit};
+        let stdio = |name: &str| McpServerSpec {
+            name: name.into(),
+            transport: McpTransport::Stdio {
+                command: "mcp-team-stdio".into(),
+                args: vec!["--stdio".into()],
+                env: vec![("A".into(), "B".into())],
+            },
+        };
+        let http = McpServerSpec {
+            name: "other-http".into(),
+            transport: McpTransport::Http {
+                url: "http://localhost:1/mcp".into(),
+                headers: vec![],
+            },
+        };
+        let sse = McpServerSpec {
+            name: "other-sse".into(),
+            transport: McpTransport::Sse {
+                url: "http://localhost:1/sse".into(),
+                headers: vec![],
+            },
+        };
+        const READONLY_TOOLS: [&str; 5] = [
+            "team_read_messages",
+            "team_members",
+            "team_task_list",
+            "team_list_assistants",
+            "team_describe_assistant",
+        ];
+        const MUTATING_TOOLS: [&str; 8] = [
+            "team_send_message",
+            "team_interrupt_agent",
+            "team_spawn_agent",
+            "team_task_create",
+            "team_task_update",
+            "team_rename_agent",
+            "team_clear_agent_context",
+            "team_shutdown_agent",
+        ];
+        let map = build_codex_mcp_servers(&[
+            stdio("aionui-team"),
+            stdio("other-server"),
+            stdio("aionui-team-guide"),
+            stdio("aionui-team2"),
+            http,
+            sse,
+        ]);
+        let team = &map["aionui-team"];
+        for tool in READONLY_TOOLS {
+            assert_eq!(
+                team["tools"][tool]["approval_mode"], "approve",
+                "{tool} must be auto-approved"
+            );
+        }
+        let tools = team["tools"].as_object().expect("team tools object");
+        assert_eq!(tools.len(), 5, "only the five read-only tools may be listed: {tools:?}");
+        for tool in MUTATING_TOOLS {
+            assert!(tools.get(tool).is_none(), "{tool} must retain Codex's prompt policy");
+        }
+        assert!(team.get("default_tools_approval_mode").is_none());
+        assert!(team.get("enabled_tools").is_none());
+        assert_eq!(team["command"], "mcp-team-stdio");
+        assert_eq!(team["args"], json!(["--stdio"]));
+        assert_eq!(team["env"], json!({"A": "B"}));
+        assert!(team.get("url").is_none());
+
+        for other in ["other-server", "aionui-team-guide", "aionui-team2"] {
+            let server = &map[other];
+            assert!(server.is_object(), "{other} must be present");
+            assert!(
+                server.get("tools").is_none(),
+                "{other} must not receive the team approval override"
+            );
+            assert!(server.get("default_tools_approval_mode").is_none());
+        }
+        assert_eq!(map["other-http"], json!({"url": "http://localhost:1/mcp"}));
+        assert!(map.get("other-sse").is_none(), "SSE remains skipped and unchanged");
+
+        // thread/start, resume and fork all carry the same config.mcp_servers map.
+        let config = SessionConfig {
+            init: SessionInit {
+                mcp_servers: vec![stdio("aionui-team")],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let start = thread_start_params(&config).into_frame(1, "thread/start");
+        let resume = thread_resume_params(&config, "th-1").into_frame(2, "thread/resume");
+        let fork = thread_fork_params(&config, "th-1", None).into_frame(3, "thread/fork");
+        for frame in [&start, &resume, &fork] {
+            let team_cfg = &frame["params"]["config"]["mcp_servers"]["aionui-team"];
+            for tool in READONLY_TOOLS {
+                assert_eq!(
+                    team_cfg["tools"][tool]["approval_mode"], "approve",
+                    "{} must carry the read-only approval map",
+                    frame["method"]
+                );
+            }
+            for tool in MUTATING_TOOLS {
+                assert!(
+                    team_cfg["tools"].get(tool).is_none(),
+                    "{} must not auto-approve {tool}",
+                    frame["method"]
+                );
+            }
+            assert!(team_cfg.get("default_tools_approval_mode").is_none());
+        }
     }
 
     /// The assistant preset must NOT replace codex's built-in system prompt.
