@@ -81,11 +81,15 @@ pub fn remove_hooks_json(workspace: &Path) {
 /// The `matcher: "*"` is deliberate — AionUi decides per call, so agy must ask
 /// about all of them.
 ///
-/// `command` is a COMMAND LINE, not a bare path: agy word-splits it and honours
-/// double quotes (verified against agy 1.1.8, including a path containing
-/// spaces). Both details are load-bearing — without the subcommand agy would
-/// launch the whole backend instead of the hook, and without the quotes any
-/// install path containing a space would break word splitting.
+/// `command` is a COMMAND LINE, not a bare path: agy word-splits it on Unix and
+/// honours double quotes (verified against agy 1.1.8, including a path
+/// containing spaces). On Windows agy executes it through `cmd.exe` via argv;
+/// the argv quoting turns embedded `"` into `\"`, which `cmd.exe` rejects
+/// (#1039/#4095), so bare paths without whitespace or cmd metacharacters are
+/// emitted unquoted there instead. Both details are load-bearing — without the
+/// subcommand agy would launch the whole backend instead of the hook, and on
+/// Windows an install path with spaces keeps the quoted form (a documented
+/// limitation until a space-free launch path or an upstream fix exists).
 pub fn write_hooks_json(workspace: &Path, hook_binary: &Path) -> std::io::Result<()> {
     let dir = workspace.join(AGENTS_DIR);
     std::fs::create_dir_all(&dir)?;
@@ -99,11 +103,7 @@ pub fn write_hooks_json(workspace: &Path, hook_binary: &Path) -> std::io::Result
 /// (it knows the workspace, not where AionUi's binary lives). Handing it the
 /// prepared body lets it restore the gate when the user asks for it back.
 pub fn hooks_json_body(hook_binary: &Path) -> String {
-    // A COMMAND LINE, not a bare path: agy word-splits it and honours double
-    // quotes (verified against 1.1.8, including a path containing spaces).
-    // Without the subcommand agy would launch the whole backend; without the
-    // quotes any install path with a space would break word splitting.
-    let command = format!("\"{}\" {HOOK_SUBCOMMAND}", normalize_command_path(hook_binary));
+    let command = hook_command_line(hook_binary);
     let body = serde_json::json!({
         AntigravityHookConfig::HOOK_NAME: {
             "enabled": true,
@@ -117,6 +117,32 @@ pub fn hooks_json_body(hook_binary: &Path) -> String {
         }
     });
     serde_json::to_string_pretty(&body).unwrap_or_else(|_| "{}".to_owned())
+}
+
+/// Characters `cmd.exe` treats specially in an unquoted command line.
+const WINDOWS_CMD_METACHARACTERS: &[char] = &['&', '|', '<', '>', '^', '(', ')', '%', '!', '"'];
+
+/// Build the hook command line, applying the platform-specific quoting rules.
+///
+/// Unix: keep the double quotes (agy word-splits and honours them, including
+/// paths with spaces).
+/// Windows: agy runs the command through `cmd.exe` via argv; embedded `"` is
+/// escaped to `\"` and rejected by cmd.exe (#1039/#4095). Bare drive/UNC paths
+/// without whitespace or cmd metacharacters are therefore emitted unquoted;
+/// paths with spaces or metacharacters keep the legacy quoted form (known
+/// limitation: cmd.exe still rejects them until a space-free launch path or an
+/// upstream fix exists).
+fn hook_command_line(hook_binary: &Path) -> String {
+    let path = normalize_command_path(hook_binary);
+    if cfg!(windows) && !windows_path_requires_quotes(&path) {
+        return format!("{path} {HOOK_SUBCOMMAND}");
+    }
+    format!("\"{path}\" {HOOK_SUBCOMMAND}")
+}
+
+fn windows_path_requires_quotes(path: &str) -> bool {
+    path.chars()
+        .any(|c| c.is_whitespace() || WINDOWS_CMD_METACHARACTERS.contains(&c))
 }
 
 fn normalize_command_path(path: &Path) -> std::borrow::Cow<'_, str> {
@@ -145,6 +171,17 @@ fn normalize_command_path(path: &Path) -> std::borrow::Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Expected command for a path with no whitespace or cmd metacharacters:
+    /// unquoted on Windows (cmd.exe argv quoting rejects embedded `"`), quoted
+    /// on Unix (agy word-splits and honours quotes).
+    fn no_space_command(path: &str) -> String {
+        if cfg!(windows) {
+            format!("{path} antigravity-hook")
+        } else {
+            format!("\"{path}\" antigravity-hook")
+        }
+    }
 
     #[test]
     fn an_unknown_conversation_never_verifies() {
@@ -198,7 +235,7 @@ mod tests {
         // launch the whole backend instead of the hook.
         assert_eq!(
             entry["PreToolUse"][0]["hooks"][0]["command"],
-            "\"/opt/aionui/backend\" antigravity-hook"
+            no_space_command("/opt/aionui/backend")
         );
 
         // The decision must never be baked into the file: AionUi owns it at
@@ -243,7 +280,7 @@ mod tests {
             serde_json::from_str(&body).expect("a non-ASCII Windows path must still yield valid JSON");
         assert_eq!(
             v[AntigravityHookConfig::HOOK_NAME]["PreToolUse"][0]["hooks"][0]["command"],
-            r#""C:\用户\AionUi\aioncore.exe" antigravity-hook"#
+            no_space_command(r"C:\用户\AionUi\aioncore.exe")
         );
         assert!(body.contains("用户"), "the path must stay UTF-8 in the file");
     }
@@ -261,7 +298,7 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(
             v[AntigravityHookConfig::HOOK_NAME]["PreToolUse"][0]["hooks"][0]["command"],
-            r#""C:\AionUi\aioncore.exe" antigravity-hook"#
+            no_space_command(r"C:\AionUi\aioncore.exe")
         );
     }
 
@@ -275,7 +312,114 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(
             v[AntigravityHookConfig::HOOK_NAME]["PreToolUse"][0]["hooks"][0]["command"],
-            r#""\\server\share\aioncore.exe" antigravity-hook"#
+            no_space_command(r"\\server\share\aioncore.exe")
+        );
+    }
+
+    #[test]
+    fn windows_quoting_rule_rejects_whitespace_and_cmd_metacharacters() {
+        assert!(!windows_path_requires_quotes(r"C:\AionUi\aioncore.exe"));
+        assert!(!windows_path_requires_quotes(r"\\server\share\aioncore.exe"));
+        assert!(!windows_path_requires_quotes(r"C:\用户\AionUi\aioncore.exe"));
+        assert!(windows_path_requires_quotes(r"C:\Program Files\AionUi\aioncore.exe"));
+        assert!(windows_path_requires_quotes("C:\\AionUi\t\\aioncore.exe"));
+        for metachar in ['&', '|', '<', '>', '^', '(', ')', '%', '!', '"'] {
+            let path = format!("C:\\AionUi\\a{metachar}ioncore.exe");
+            assert!(
+                windows_path_requires_quotes(&path),
+                "path with {metachar:?} must not be emitted bare: {path}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_bare_command_has_no_quotes() {
+        let body = hooks_json_body(Path::new(r"C:\AionUi\aioncore.exe"));
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            v[AntigravityHookConfig::HOOK_NAME]["PreToolUse"][0]["hooks"][0]["command"],
+            r"C:\AionUi\aioncore.exe antigravity-hook"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_space_or_metachar_paths_keep_quotes_as_documented_limitation() {
+        for path in [
+            r"C:\Program Files\AionUi\aioncore.exe",
+            r"C:\AionUi (x86)\aioncore.exe",
+            r"C:\R&D\aioncore.exe",
+            r"C:\100%\aioncore.exe",
+            r"C:\AionUi!\aioncore.exe",
+        ] {
+            let body = hooks_json_body(Path::new(path));
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(
+                v[AntigravityHookConfig::HOOK_NAME]["PreToolUse"][0]["hooks"][0]["command"],
+                format!("\"{path}\" antigravity-hook"),
+                "{path} must keep the legacy quoted form"
+            );
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_no_space_paths_stay_quoted() {
+        let body = hooks_json_body(Path::new("/opt/aionui/aioncore"));
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            v[AntigravityHookConfig::HOOK_NAME]["PreToolUse"][0]["hooks"][0]["command"],
+            "\"/opt/aionui/aioncore\" antigravity-hook"
+        );
+    }
+
+    /// BUG-140: agy on Windows passes the hooks.json command through `cmd.exe`
+    /// as an argv string, which escapes embedded `"` to `\"` and makes cmd.exe
+    /// reject it (#1039/#4095). Prove the bare command we emit actually runs
+    /// through the same argv-escaped `cmd.exe /c` invocation.
+    #[cfg(windows)]
+    #[test]
+    fn windows_bare_command_runs_through_argv_escaped_cmd() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("aionui-hook-probe.cmd");
+        let marker = dir.path().join("invoked.txt");
+        std::fs::write(
+            &script,
+            format!("@echo off\r\necho %* > \"{}\"\r\nexit /b 0\r\n", marker.display()),
+        )
+        .unwrap();
+        let script_path = script.to_string_lossy().into_owned();
+        assert!(
+            !windows_path_requires_quotes(&script_path),
+            "the temp path used by this smoke test must be bare: {script_path}"
+        );
+
+        let body = hooks_json_body(&script);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let command = v[AntigravityHookConfig::HOOK_NAME]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .expect("command must be a string");
+        assert_eq!(command, format!("{script_path} antigravity-hook"));
+        assert!(
+            !command.contains('"'),
+            "Windows bare command must not embed quotes: {command}"
+        );
+
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/c", command])
+            .output()
+            .expect("cmd.exe must be available on Windows");
+        assert!(
+            output.status.success(),
+            "argv-escaped cmd /c failed: status={:?} stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let recorded = std::fs::read_to_string(&marker).expect("hook script must write the marker");
+        assert!(
+            recorded.contains("antigravity-hook"),
+            "hook subcommand must reach the script, got: {recorded}"
         );
     }
 
