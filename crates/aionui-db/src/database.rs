@@ -7,7 +7,7 @@ use fs2::FileExt;
 use sqlx::migrate::Migrator;
 use sqlx::pool::PoolOptions;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
-use sqlx::{Sqlite, SqlitePool};
+use sqlx::{Connection, Sqlite, SqlitePool};
 use tracing::{error, info, warn};
 
 use crate::error::DbError;
@@ -29,6 +29,10 @@ static DB_MIGRATOR: Migrator = sqlx::migrate!();
 // Historical special-case for the MCP schema reconciliation fallback.
 // Keep this pinned to migration version 7 even as newer migrations land.
 const MCP_SCHEMA_RECONCILIATION_MIGRATION_VERSION: i64 = 7;
+/// Maximum number of migration attempts in `run_migrations_with_retry`
+/// (initial run plus at most two bounded recovery retries: one v7 MCP
+/// reconciliation and one LF/CRLF checksum alignment pass).
+const MIGRATION_RECOVERY_MAX_ATTEMPTS: usize = 3;
 const RECOVERABLE_DATABASE_CORRUPTION_STAGE: &str = "database.recoverable_corruption";
 /// Stage reported when the startup self-check finds an inconsistent database
 /// (BUG-073 / upstream #4339: on Windows a restart could leave the main file
@@ -636,30 +640,56 @@ fn sqlite_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
 /// pass sees the row that the winner committed, checksum matches (same
 /// shipped binary), and the migration is treated as already applied.
 async fn run_migrations_with_retry(conn: &mut sqlx::SqliteConnection) -> Result<(), DbError> {
-    match DB_MIGRATOR.run(&mut *conn).await {
-        Ok(()) => Ok(()),
-        Err(e) if is_migrations_table_unique_conflict(&e) => {
-            warn!("Concurrent migrator detected (UNIQUE conflict on _sqlx_migrations); retrying");
-            DB_MIGRATOR.run(&mut *conn).await.map_err(DbError::Migration)
-        }
-        Err(sqlx::migrate::MigrateError::VersionMismatch(version)) => {
-            let aligned = align_eol_only_migration_checksums(&mut *conn, version).await?;
-            if aligned > 0 {
+    let mut attempt = 0usize;
+    loop {
+        attempt += 1;
+        match DB_MIGRATOR.run(&mut *conn).await {
+            Ok(()) => return Ok(()),
+            Err(e) if is_migrations_table_unique_conflict(&e) => {
+                if attempt >= MIGRATION_RECOVERY_MAX_ATTEMPTS {
+                    return Err(DbError::Migration(e));
+                }
                 warn!(
-                    "Aligned {} applied migration checksum(s) differing only by LF/CRLF line endings; retrying",
-                    aligned
+                    attempt,
+                    "Concurrent migrator detected (UNIQUE conflict on _sqlx_migrations); retrying"
                 );
-                return match DB_MIGRATOR.run(&mut *conn).await {
-                    Ok(()) => Ok(()),
-                    Err(sqlx::migrate::MigrateError::VersionMismatch(v)) => {
-                        retry_after_mcp_reconciliation(&mut *conn, v).await
-                    }
-                    Err(e) => Err(DbError::Migration(e)),
-                };
             }
-            retry_after_mcp_reconciliation(&mut *conn, version).await
+            Err(sqlx::migrate::MigrateError::VersionMismatch(version)) => {
+                if attempt >= MIGRATION_RECOVERY_MAX_ATTEMPTS {
+                    warn!(
+                        version,
+                        attempt, "Migration checksum recovery attempts exhausted; returning VersionMismatch"
+                    );
+                    return Err(DbError::Migration(sqlx::migrate::MigrateError::VersionMismatch(
+                        version,
+                    )));
+                }
+                let aligned = align_eol_only_migration_checksums(&mut *conn, version).await?;
+                if aligned > 0 {
+                    warn!(
+                        version,
+                        aligned,
+                        "Aligned {} applied migration checksum(s) differing only by LF/CRLF line endings; retrying",
+                        aligned
+                    );
+                    continue;
+                }
+                if version == MCP_SCHEMA_RECONCILIATION_MIGRATION_VERSION
+                    && align_reconciled_mcp_migration_checksum(&mut *conn).await?
+                {
+                    warn!(
+                        version = MCP_SCHEMA_RECONCILIATION_MIGRATION_VERSION,
+                        "Aligned checksum for reconciled MCP migration {}; retrying",
+                        MCP_SCHEMA_RECONCILIATION_MIGRATION_VERSION
+                    );
+                    continue;
+                }
+                return Err(DbError::Migration(sqlx::migrate::MigrateError::VersionMismatch(
+                    version,
+                )));
+            }
+            Err(e) => return Err(DbError::Migration(e)),
         }
-        Err(e) => Err(DbError::Migration(e)),
     }
 }
 
@@ -869,22 +899,6 @@ async fn align_reconciled_mcp_migration_checksum(conn: &mut sqlx::SqliteConnecti
     Ok(updated.rows_affected() > 0)
 }
 
-async fn retry_after_mcp_reconciliation(conn: &mut sqlx::SqliteConnection, version: i64) -> Result<(), DbError> {
-    if version == MCP_SCHEMA_RECONCILIATION_MIGRATION_VERSION
-        && align_reconciled_mcp_migration_checksum(&mut *conn).await?
-    {
-        warn!(
-            "Aligned checksum for reconciled MCP migration {}; retrying",
-            MCP_SCHEMA_RECONCILIATION_MIGRATION_VERSION
-        );
-        DB_MIGRATOR.run(&mut *conn).await.map_err(DbError::Migration)
-    } else {
-        Err(DbError::Migration(sqlx::migrate::MigrateError::VersionMismatch(
-            version,
-        )))
-    }
-}
-
 fn eol_variant_checksums(migration: &sqlx::migrate::Migration) -> (Vec<u8>, Vec<u8>) {
     let lf = migration.sql.replace("\r\n", "\n");
     let crlf = lf.replace('\n', "\r\n");
@@ -920,11 +934,16 @@ async fn align_eol_only_migration_checksums(
         return Ok(0);
     };
 
-    let stored_failing: Option<Vec<u8>> = sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = ?")
-        .bind(failing_version)
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(DbError::Query)?;
+    // Keep the gate read, the applied-row scan and every checksum rewrite in
+    // one transaction so a mid-way failure leaves no partially aligned state.
+    let mut tx = conn.begin().await.map_err(DbError::Query)?;
+
+    let stored_failing: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = ? AND success = 1")
+            .bind(failing_version)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(DbError::Query)?;
 
     let Some(stored_failing) = stored_failing else {
         return Ok(0);
@@ -935,8 +954,8 @@ async fn align_eol_only_migration_checksums(
     }
 
     let applied: Vec<(i64, Vec<u8>)> =
-        sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations ORDER BY version ASC")
-            .fetch_all(&mut *conn)
+        sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations WHERE success = 1 ORDER BY version ASC")
+            .fetch_all(&mut *tx)
             .await
             .map_err(DbError::Query)?;
 
@@ -951,10 +970,10 @@ async fn align_eol_only_migration_checksums(
         if !eol_variant_checksum_matches(migration, &stored_checksum) {
             continue;
         }
-        let updated = sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = ?")
+        let updated = sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = ? AND success = 1")
             .bind(&*migration.checksum)
             .bind(version)
-            .execute(&mut *conn)
+            .execute(&mut *tx)
             .await
             .map_err(DbError::Query)?;
         if updated.rows_affected() > 0 {
@@ -962,6 +981,7 @@ async fn align_eol_only_migration_checksums(
         }
     }
 
+    tx.commit().await.map_err(DbError::Query)?;
     Ok(aligned)
 }
 
@@ -1589,5 +1609,142 @@ mod tests {
         assert!(eol_variant_checksum_matches(&migration, &crlf_checksum));
         assert!(!eol_variant_checksum_matches(&migration, &altered_migration.checksum));
         assert!(!eol_variant_checksum_matches(&migration, b"not-a-sha384"));
+    }
+
+    #[tokio::test]
+    async fn mcp_reconciliation_then_higher_version_eol_drift_reconciles_in_bounded_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("mcp-then-eol.db");
+
+        let db = init_database(&db_path).await.unwrap();
+        let m7 = embedded_migration(MCP_SCHEMA_RECONCILIATION_MIGRATION_VERSION);
+        let m8 = embedded_migration(8);
+        set_stored_checksum(db.pool(), m7.version, &tampered_checksum(m7)).await;
+        set_stored_checksum(db.pool(), m8.version, &opposite_eol_checksum(m8)).await;
+        db.close().await;
+
+        let reopened = init_database(&db_path)
+            .await
+            .expect("v7 MCP reconciliation followed by higher-version EOL drift must reconcile");
+        assert_eq!(
+            stored_checksum(reopened.pool(), m7.version).await.as_slice(),
+            &*m7.checksum,
+            "v7 checksum must be realigned via MCP reconciliation"
+        );
+        assert_eq!(
+            stored_checksum(reopened.pool(), m8.version).await.as_slice(),
+            &*m8.checksum,
+            "v8 EOL drift must be realigned by the next loop iteration"
+        );
+        reopened.close().await;
+    }
+
+    #[tokio::test]
+    async fn mcp_reconciliation_then_eol_then_tampered_stops_at_real_tamper() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("mcp-eol-tampered.db");
+
+        let db = init_database(&db_path).await.unwrap();
+        let m7 = embedded_migration(MCP_SCHEMA_RECONCILIATION_MIGRATION_VERSION);
+        let m8 = embedded_migration(8);
+        let m9 = embedded_migration(9);
+        let tampered_v9 = tampered_checksum(m9);
+        set_stored_checksum(db.pool(), m7.version, &tampered_checksum(m7)).await;
+        set_stored_checksum(db.pool(), m8.version, &opposite_eol_checksum(m8)).await;
+        set_stored_checksum(db.pool(), m9.version, &tampered_v9).await;
+        db.close().await;
+
+        let err = init_database(&db_path)
+            .await
+            .expect_err("a real tamper after v7 + EOL recovery must still fail");
+        assert!(
+            matches!(err, DbError::Migration(sqlx::migrate::MigrateError::VersionMismatch(9))),
+            "expected VersionMismatch(9), got: {err:?}"
+        );
+
+        let pool = open_file_pool(&db_path).await;
+        assert_eq!(
+            stored_checksum(&pool, m7.version).await.as_slice(),
+            &*m7.checksum,
+            "v7 must be aligned before the loop continues"
+        );
+        assert_eq!(
+            stored_checksum(&pool, m8.version).await.as_slice(),
+            &*m8.checksum,
+            "v8 EOL drift must be aligned before reporting the real tamper"
+        );
+        assert_eq!(
+            stored_checksum(&pool, m9.version).await,
+            tampered_v9,
+            "tampered v9 checksum must be left untouched"
+        );
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn eol_alignment_skips_failed_migration_rows() {
+        let db = init_database_memory().await.unwrap();
+        let m1 = embedded_migration(1);
+        let m2 = embedded_migration(2);
+        let eol_v1 = opposite_eol_checksum(m1);
+        let eol_v2 = opposite_eol_checksum(m2);
+        set_stored_checksum(db.pool(), 1, &eol_v1).await;
+        set_stored_checksum(db.pool(), 2, &eol_v2).await;
+        sqlx::query("UPDATE _sqlx_migrations SET success = 0 WHERE version = 2")
+            .execute(db.pool())
+            .await
+            .unwrap();
+
+        let mut conn = db.pool().acquire().await.unwrap();
+        let aligned = align_eol_only_migration_checksums(&mut conn, 1).await.unwrap();
+        drop(conn);
+
+        assert_eq!(aligned, 1, "only the successful EOL-drifted row may be rewritten");
+        assert_eq!(
+            stored_checksum(db.pool(), 1).await.as_slice(),
+            &*m1.checksum,
+            "successful EOL-drifted row must be aligned"
+        );
+        assert_eq!(
+            stored_checksum(db.pool(), 2).await,
+            eol_v2,
+            "a failed migration row (success = 0) must never be rewritten"
+        );
+    }
+
+    #[tokio::test]
+    async fn eol_alignment_rolls_back_when_update_fails() {
+        let db = init_database_memory().await.unwrap();
+        let m1 = embedded_migration(1);
+        let m2 = embedded_migration(2);
+        let eol_v1 = opposite_eol_checksum(m1);
+        let eol_v2 = opposite_eol_checksum(m2);
+        set_stored_checksum(db.pool(), 1, &eol_v1).await;
+        set_stored_checksum(db.pool(), 2, &eol_v2).await;
+        sqlx::query(
+            "CREATE TRIGGER fail_v2_checksum_update \
+             BEFORE UPDATE OF checksum ON _sqlx_migrations \
+             WHEN OLD.version = 2 \
+             BEGIN SELECT RAISE(ABORT, 'injected checksum update failure'); END",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+        let mut conn = db.pool().acquire().await.unwrap();
+        let result = align_eol_only_migration_checksums(&mut conn, 1).await;
+        drop(conn);
+
+        assert!(result.is_err(), "the injected trigger failure must surface as an error");
+        assert_eq!(
+            stored_checksum(db.pool(), 1).await,
+            eol_v1,
+            "an earlier row update must roll back when a later update fails"
+        );
+        assert_eq!(
+            stored_checksum(db.pool(), 2).await,
+            eol_v2,
+            "the failing row must keep its original checksum"
+        );
     }
 }
