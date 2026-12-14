@@ -63,6 +63,40 @@ pub(super) async fn conversation_allows_session_rebuild(
     }
 }
 
+/// BUG-119 follow-up (P5-576 M1): behavior-level seam for the destructive
+/// ACP session rebuild. The trusted empty-history gate decides whether the
+/// caller's `clear_session` / `open_new` steps run at all: a refusal returns
+/// `Err(reason)` without touching the session, while an allowed rebuild runs
+/// `clear_session` and then `open_new` in order.
+pub(super) async fn run_guarded_session_rebuild<C, CF, N, NF>(
+    recorded_verdict: Option<bool>,
+    history_probe: Option<&dyn ConversationHistoryProbe>,
+    user_id: &str,
+    conversation_id: &str,
+    clear_session: C,
+    open_new: N,
+) -> Result<Result<String, AgentError>, String>
+where
+    C: FnOnce() -> CF,
+    CF: std::future::Future<Output = ()>,
+    N: FnOnce() -> NF,
+    NF: std::future::Future<Output = Result<String, AgentError>>,
+{
+    conversation_allows_session_rebuild(recorded_verdict, history_probe, user_id, conversation_id).await?;
+    clear_session().await;
+    Ok(open_new().await)
+}
+
+/// BUG-119 follow-up (P5-576 L2): public Conflict reason for a refused reset.
+/// Keeps backend + stale session id for actionability, but never interpolates
+/// the internal probe/DbError detail (that stays in the `warn!` log only).
+fn session_rebuild_conflict_message(backend: Option<&str>, stale_sid: &str) -> String {
+    let backend = backend.unwrap_or("ACP");
+    format!(
+        "{backend} session {stale_sid} no longer exists but the conversation has preserved history or its history could not be verified; refusing to reset the session"
+    )
+}
+
 impl AcpAgentManager {
     /// Establish a fresh ACP session (session/new) and apply desired
     /// mode/model/config via reconcile. Does NOT send a prompt and
@@ -111,20 +145,6 @@ impl AcpAgentManager {
         Ok(sid)
     }
 
-    /// BUG-119: trusted empty-history gate for destructive session rebuilds.
-    /// Both the build-time verdict (computed by `ConversationService`) and the
-    /// runtime owner-scoped probe must confirm there is no preserved history;
-    /// `None`, `true`, or a probe error all refuse the reset (fail closed).
-    async fn ensure_empty_history_for_session_rebuild(&self) -> Result<(), String> {
-        conversation_allows_session_rebuild(
-            self.params.config.conversation_has_preserved_history,
-            self.params.history_probe.as_deref(),
-            &self.params.user_id,
-            &self.params.conversation_id,
-        )
-        .await
-    }
-
     /// Drop the in-aggregate session id and re-run `open_session_new`.
     /// Used as the rescue path when resume helpers see `SessionNotFound`.
     /// Emits a `warn!` so ops can still see the original failure that
@@ -149,34 +169,45 @@ impl AcpAgentManager {
         err: &AcpError,
         recovery_action: &'static str,
     ) -> Result<String, AgentError> {
-        if let Err(reason) = self.ensure_empty_history_for_session_rebuild().await {
-            warn!(
-                conversation_id = %self.params.conversation_id,
-                stale_session_id = %stale_sid,
-                backend = self.params.metadata.backend.as_deref().unwrap_or("-"),
-                recovery_action = "refuse_session_reset_with_history",
-                reason = %reason,
-                error = %err,
-                "open_session_resume: refusing to reset the ACP session because conversation history is present or unconfirmed"
-            );
-            let backend = self.params.metadata.backend.as_deref().unwrap_or("ACP");
-            return Err(AgentError::Conflict(format!(
-                "{backend} session {stale_sid} no longer exists but the conversation has preserved history or its history could not be verified; refusing to reset the session ({reason})"
-            )));
-        }
+        let reason = match run_guarded_session_rebuild(
+            self.params.config.conversation_has_preserved_history,
+            self.params.history_probe.as_deref(),
+            &self.params.user_id,
+            &self.params.conversation_id,
+            || async {
+                let mut session = self.session.write().await;
+                session.clear_session_id();
+                self.commit_session_changes(&mut session).await;
+            },
+            || self.open_session_new(),
+        )
+        .await
+        {
+            Ok(rebuild_result) => {
+                warn!(
+                    conversation_id = %self.params.conversation_id,
+                    stale_session_id = %stale_sid,
+                    recovery_action,
+                    error = %err,
+                    "open_session_resume: stale session id rejected by CLI; clearing persisted session id and rebuilding via session/new"
+                );
+                return rebuild_result;
+            }
+            Err(reason) => reason,
+        };
         warn!(
             conversation_id = %self.params.conversation_id,
             stale_session_id = %stale_sid,
-            recovery_action,
+            backend = self.params.metadata.backend.as_deref().unwrap_or("-"),
+            recovery_action = "refuse_session_reset_with_history",
+            reason = %reason,
             error = %err,
-            "open_session_resume: stale session id rejected by CLI; clearing persisted session id and rebuilding via session/new"
+            "open_session_resume: refusing to reset the ACP session because conversation history is present or unconfirmed"
         );
-        {
-            let mut session = self.session.write().await;
-            session.clear_session_id();
-            self.commit_session_changes(&mut session).await;
-        }
-        self.open_session_new().await
+        Err(AgentError::Conflict(session_rebuild_conflict_message(
+            self.params.metadata.backend.as_deref(),
+            stale_sid,
+        )))
     }
 
     async fn rebuild_after_acp_session_not_found(&self, stale_sid: &str, err: AcpError) -> Result<String, AgentError> {
@@ -914,7 +945,8 @@ mod tests {
 
     use super::{
         ConversationHistoryProbe, conversation_allows_session_rebuild, end_turn_usage_frame,
-        end_turn_usage_frame_from_response, preserve_known_window,
+        end_turn_usage_frame_from_response, preserve_known_window, run_guarded_session_rebuild,
+        session_rebuild_conflict_message,
     };
 
     /// The end-of-turn usage frame must stay deserializable as `UsageUpdate` —
@@ -1885,5 +1917,129 @@ mod tests {
             !is_cursor_invalid_params_session_not_found(Some("cursor"), "abc", &session_not_found),
             "SessionNotFound keeps its own recovery path"
         );
+    }
+
+    #[tokio::test]
+    async fn guarded_session_rebuild_refuses_without_clearing_or_opening_new() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let has_history = StubHistoryProbe { result: Ok(true) };
+        let clear_calls = Arc::new(AtomicUsize::new(0));
+        let open_calls = Arc::new(AtomicUsize::new(0));
+        let clear_counter = clear_calls.clone();
+        let open_counter = open_calls.clone();
+
+        let reason = run_guarded_session_rebuild(
+            Some(false),
+            Some(&has_history),
+            "u",
+            "c",
+            || async {
+                clear_counter.fetch_add(1, Ordering::SeqCst);
+            },
+            || async {
+                open_counter.fetch_add(1, Ordering::SeqCst);
+                Ok("new-sid".into())
+            },
+        )
+        .await
+        .expect_err("history must refuse the rebuild");
+
+        assert!(!reason.is_empty());
+        assert_eq!(
+            clear_calls.load(Ordering::SeqCst),
+            0,
+            "a refused rebuild must not clear the session id"
+        );
+        assert_eq!(
+            open_calls.load(Ordering::SeqCst),
+            0,
+            "a refused rebuild must not open session/new"
+        );
+    }
+
+    #[tokio::test]
+    async fn guarded_session_rebuild_clears_then_opens_new_when_gate_passes() {
+        use std::sync::{Arc, Mutex};
+
+        let empty = StubHistoryProbe { result: Ok(false) };
+        let calls = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let clear_calls = calls.clone();
+        let open_calls = calls.clone();
+
+        let outcome = run_guarded_session_rebuild(
+            Some(false),
+            Some(&empty),
+            "u",
+            "c",
+            || async {
+                clear_calls.lock().unwrap().push("clear_session_id");
+            },
+            || async {
+                open_calls.lock().unwrap().push("open_session_new");
+                Ok("new-sid".into())
+            },
+        )
+        .await
+        .expect("empty history must allow the rebuild")
+        .expect("open_new result must pass through");
+
+        assert_eq!(outcome, "new-sid");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["clear_session_id", "open_session_new"],
+            "an allowed rebuild must clear the stale id BEFORE opening session/new"
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_rebuild_conflict_text_hides_probe_error_details() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let leaked_detail = "Database error: error returned from database: (code: 11) database disk image is malformed at /srv/secret/app.db";
+        let failed = StubHistoryProbe {
+            result: Err(leaked_detail.into()),
+        };
+        let clear_calls = AtomicUsize::new(0);
+        let open_calls = AtomicUsize::new(0);
+
+        let reason = run_guarded_session_rebuild(
+            Some(false),
+            Some(&failed),
+            "u",
+            "c",
+            || async {
+                clear_calls.fetch_add(1, Ordering::SeqCst);
+            },
+            || async {
+                open_calls.fetch_add(1, Ordering::SeqCst);
+                Ok("new-sid".into())
+            },
+        )
+        .await
+        .expect_err("a probe error must fail closed");
+
+        assert!(
+            reason.contains("database disk image"),
+            "the internal warn reason keeps the raw probe detail"
+        );
+        let conflict = session_rebuild_conflict_message(Some("cursor"), "sid-stale");
+        assert!(conflict.contains("cursor"));
+        assert!(conflict.contains("sid-stale"));
+        for leaked in [
+            "Database error",
+            "code: 11",
+            "database disk image",
+            "/srv/secret/app.db",
+            "probe failed",
+        ] {
+            assert!(
+                !conflict.contains(leaked),
+                "public Conflict text must not leak {leaked:?}: {conflict}"
+            );
+        }
+        assert_eq!(clear_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(open_calls.load(Ordering::SeqCst), 0);
     }
 }
