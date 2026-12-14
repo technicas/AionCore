@@ -4137,7 +4137,10 @@ impl ConversationService {
         origin: SendOrigin,
         task_manager: &Arc<dyn IWorkerTaskManager>,
     ) -> Result<SendMessageResponse, ConversationError> {
-        if req.content.trim().is_empty() {
+        // BUG-019: an attachment-only message is valid — `resolve_message_attachments`
+        // below inlines the files as a `[[AION_FILES]]` block into the content, so
+        // only reject when there is neither text nor any attachment to add.
+        if req.content.trim().is_empty() && req.files.is_empty() {
             return Err(ConversationError::BadRequest {
                 reason: "Message content must not be empty".into(),
             });

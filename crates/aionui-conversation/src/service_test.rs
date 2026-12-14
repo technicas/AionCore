@@ -6351,12 +6351,70 @@ async fn send_message_empty_content_returns_bad_request() {
 
     let conv = svc.create("user_1", make_create_req()).await.unwrap();
     let req: SendMessageRequest = serde_json::from_value(json!({
-        "content": ""
+        "content": "",
+        "files": []
     }))
     .unwrap();
 
     let err = svc.send_message("user_1", &conv.id, req, &task_mgr).await.unwrap_err();
-    assert!(matches!(err, ConversationError::BadRequest { .. }));
+    assert!(
+        matches!(&err, ConversationError::BadRequest { reason } if reason == "Message content must not be empty"),
+        "empty content with no attachments must stay a 400, got {err:?}"
+    );
+}
+
+/// BUG-019: pasting an image and sending without typing text must work on the
+/// ordinary conversation route too. The attachment is inlined as a
+/// `[[AION_FILES]]` block, which makes the resolved content non-empty.
+#[tokio::test]
+async fn send_message_empty_content_with_attachment_succeeds() {
+    let work_root = tempfile::tempdir().unwrap();
+    let (svc, _bc, repo, task_mgr) = make_service_with_workspace_root(work_root.path().to_path_buf());
+    svc.with_project_service(make_injected_project_service(work_root.path()).await);
+
+    let conv = svc.create("user_1", make_create_req()).await.unwrap();
+    let attachment = work_root.path().join("pasted-image.png");
+    std::fs::write(&attachment, b"png-bytes").unwrap();
+    let attachment_path = attachment.to_string_lossy().into_owned();
+
+    for content in ["", "   "] {
+        // A fresh conversation per variant: the mock turn stays claimed after
+        // the first send, and a second send to it would be rejected as busy.
+        let conv = if content.is_empty() {
+            conv.id.clone()
+        } else {
+            svc.create("user_1", make_create_req()).await.unwrap().id
+        };
+        let request: SendMessageRequest = serde_json::from_value(json!({
+            "content": content,
+            "files": [{ "kind": "local", "path": &attachment_path }]
+        }))
+        .unwrap();
+
+        let response = svc
+            .send_message("user_1", &conv, request, &task_mgr)
+            .await
+            .unwrap_or_else(|e| panic!("attachment-only content {content:?} must be accepted, got {e:?}"));
+
+        let rows: Vec<_> = repo
+            .messages
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| m.msg_id.as_deref() == Some(response.msg_id.as_str()))
+            .cloned()
+            .collect();
+        assert_eq!(rows.len(), 1, "the user message must be persisted");
+        let envelope: serde_json::Value = serde_json::from_str(&rows[0].content).expect("content is a JSON envelope");
+        let persisted = envelope["content"].as_str().expect("content text");
+        let files_at = persisted
+            .find("[[AION_FILES]]")
+            .unwrap_or_else(|| panic!("attachment-only content must inline the files block: {persisted:?}"));
+        assert!(
+            persisted[files_at..].contains(&attachment_path),
+            "the resolved attachment path must follow the marker: {persisted:?}"
+        );
+    }
 }
 
 #[tokio::test]
