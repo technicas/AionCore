@@ -318,6 +318,53 @@ impl MemberRuntimeRegistry {
         }
     }
 
+    /// Config-path repair reservation: like [`Self::reserve_repair`], but only
+    /// a slot that is still `Ready` may transition to `Attaching`.
+    ///
+    /// A missing entry means the member was removed while the config request
+    /// was in flight, so no attach is started; `AlreadyReady` here means "no
+    /// reservation taken, do not spawn". The reconcile path keeps using
+    /// [`Self::reserve_repair`] so an `Absent` leader can still be repaired.
+    pub(crate) fn reserve_repair_ready_only(&self, agent_id: &str) -> ReserveAttach {
+        let mut entries = self.lock_entries();
+        if self.stopped.load(Ordering::Acquire) {
+            return ReserveAttach::SessionStopped;
+        }
+
+        match entries.get(agent_id) {
+            Some(MemberRuntimeEntry::Attaching {
+                operation_id,
+                outcome_tx,
+            }) => ReserveAttach::Join(waiter(*operation_id, outcome_tx.subscribe())),
+            Some(MemberRuntimeEntry::Ready) => {
+                let operation_id = self.next_operation_id();
+                let (outcome_tx, outcome_rx) = watch::channel(AttachSignal::Pending);
+                entries.insert(
+                    agent_id.to_owned(),
+                    MemberRuntimeEntry::Attaching {
+                        operation_id,
+                        outcome_tx,
+                    },
+                );
+                ReserveAttach::Start(AttachLease {
+                    session_generation: self.session_generation.clone(),
+                    agent_id: agent_id.to_owned(),
+                    waiter: waiter(operation_id, outcome_rx),
+                })
+            }
+            Some(MemberRuntimeEntry::Failed {
+                operation_id,
+                outcome_tx,
+                ..
+            }) => ReserveAttach::Join(waiter(*operation_id, outcome_tx.subscribe())),
+            Some(MemberRuntimeEntry::Removing {
+                operation_id,
+                outcome_tx,
+            }) => ReserveAttach::Removing(waiter(*operation_id, outcome_tx.subscribe())),
+            None => ReserveAttach::AlreadyReady,
+        }
+    }
+
     pub(crate) fn owns_attach(&self, lease: &AttachLease) -> bool {
         if lease.session_generation != self.session_generation || self.stopped.load(Ordering::Acquire) {
             return false;
@@ -985,5 +1032,125 @@ mod tests {
             MemberRuntimeSnapshot::Removing { operation_id: 1 }
         );
         assert!(current_registry.finish_remove(&current_owner));
+    }
+
+    #[test]
+    fn repair_ready_only_starts_only_ready_entries() {
+        let registry = MemberRuntimeRegistry::new(55);
+
+        // Missing entry (member removed mid-request): no reservation, no start.
+        assert!(matches!(
+            registry.reserve_repair_ready_only("absent"),
+            ReserveAttach::AlreadyReady
+        ));
+        assert_eq!(registry.snapshot("absent"), MemberRuntimeSnapshot::Absent);
+
+        // Ready entry transitions atomically to Attaching.
+        assert!(registry.seed_ready("ready"));
+        let lease = match registry.reserve_repair_ready_only("ready") {
+            ReserveAttach::Start(lease) => lease,
+            other => panic!("ready entry must start, got {other:?}"),
+        };
+        assert_eq!(
+            registry.snapshot("ready"),
+            MemberRuntimeSnapshot::Attaching {
+                operation_id: lease.operation_id(),
+            }
+        );
+
+        // A second caller joins the in-flight repair instead of starting another.
+        assert!(matches!(
+            registry.reserve_repair_ready_only("ready"),
+            ReserveAttach::Join(waiter) if waiter.operation_id() == lease.operation_id()
+        ));
+
+        // Failed entry joins its recorded operation (no new attach from config).
+        let failed_lease = match registry.reserve_attach("failed", false) {
+            ReserveAttach::Start(lease) => lease,
+            _ => panic!("failed seed attach must start"),
+        };
+        assert!(registry.commit_failed(&failed_lease, failure("test", "seeded failure")));
+        assert!(matches!(
+            registry.reserve_repair_ready_only("failed"),
+            ReserveAttach::Join(waiter) if waiter.operation_id() == failed_lease.operation_id()
+        ));
+
+        // Removing entry is reported as removing, never started.
+        assert!(registry.seed_ready("removing"));
+        let remove = match registry.begin_remove("removing") {
+            BeginRemove::Start(lease) => lease,
+            _ => panic!("remove must start"),
+        };
+        assert!(matches!(
+            registry.reserve_repair_ready_only("removing"),
+            ReserveAttach::Removing(waiter) if waiter.operation_id() == remove.operation_id()
+        ));
+
+        // Stopped registry short-circuits every caller.
+        assert!(registry.stop());
+        assert!(matches!(
+            registry.reserve_repair_ready_only("ready"),
+            ReserveAttach::SessionStopped
+        ));
+    }
+
+    #[test]
+    fn repair_reservation_preserves_reconcile_semantics_for_absent_entries() {
+        let registry = MemberRuntimeRegistry::new(56);
+
+        // The reconcile path repairs an Absent leader, so reserve_repair keeps
+        // starting missing entries.
+        let absent_lease = match registry.reserve_repair("absent") {
+            ReserveAttach::Start(lease) => lease,
+            other => panic!("absent entry must start under reconcile repair, got {other:?}"),
+        };
+        assert_eq!(
+            registry.snapshot("absent"),
+            MemberRuntimeSnapshot::Attaching {
+                operation_id: absent_lease.operation_id(),
+            }
+        );
+        assert!(matches!(
+            registry.reserve_repair("absent"),
+            ReserveAttach::Join(waiter) if waiter.operation_id() == absent_lease.operation_id()
+        ));
+
+        assert!(registry.seed_ready("ready"));
+        let ready_lease = match registry.reserve_repair("ready") {
+            ReserveAttach::Start(lease) => lease,
+            other => panic!("ready entry must start under reconcile repair, got {other:?}"),
+        };
+        assert_eq!(
+            registry.snapshot("ready"),
+            MemberRuntimeSnapshot::Attaching {
+                operation_id: ready_lease.operation_id(),
+            }
+        );
+
+        let failed_lease = match registry.reserve_attach("failed", false) {
+            ReserveAttach::Start(lease) => lease,
+            _ => panic!("failed seed attach must start"),
+        };
+        assert!(registry.commit_failed(&failed_lease, failure("test", "seeded failure")));
+        assert!(matches!(
+            registry.reserve_repair("failed"),
+            ReserveAttach::Join(waiter) if waiter.operation_id() == failed_lease.operation_id()
+        ));
+
+        assert!(registry.seed_ready("removing"));
+        let remove = match registry.begin_remove("removing") {
+            BeginRemove::Start(lease) => lease,
+            _ => panic!("remove must start"),
+        };
+        assert!(matches!(
+            registry.reserve_repair("removing"),
+            ReserveAttach::Removing(waiter) if waiter.operation_id() == remove.operation_id()
+        ));
+
+        assert!(registry.stop());
+        assert!(matches!(
+            registry.reserve_repair("ready"),
+            ReserveAttach::SessionStopped
+        ));
     }
 }

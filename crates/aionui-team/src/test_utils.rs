@@ -446,6 +446,12 @@ pub(crate) mod workspace_harness {
             self.set_extra_flag(id, "runtime_not_ready");
         }
 
+        /// BUG-074 F4: fail only `set_config_option` with `RuntimeNotReady`
+        /// while `get_config_options` keeps succeeding.
+        pub(crate) fn mark_runtime_not_ready_on_set(&self, id: &str) {
+            self.set_extra_flag(id, "runtime_not_ready_on_set");
+        }
+
         pub(crate) fn mark_runtime_attach_failed(&self, id: &str) {
             self.set_extra_flag(id, "runtime_attach_failed");
         }
@@ -1181,6 +1187,20 @@ pub(crate) mod workspace_harness {
             option_id: &str,
             request: SetConfigOptionRequest,
         ) -> Result<SetConfigOptionResponse, TeamError> {
+            if self
+                .repo
+                .get_extra(conversation_id)
+                .and_then(|extra| {
+                    extra
+                        .get("runtime_not_ready_on_set")
+                        .and_then(serde_json::Value::as_bool)
+                })
+                .unwrap_or(false)
+            {
+                return Err(TeamError::RuntimeNotReady {
+                    conversation_id: conversation_id.to_owned(),
+                });
+            }
             let key = match option_id {
                 "model" => "current_model_id",
                 "mode" => "current_mode_id",

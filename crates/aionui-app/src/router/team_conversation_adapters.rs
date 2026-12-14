@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use aionui_ai_agent::IWorkerTaskManager;
+use aionui_ai_agent::{AcpError, IWorkerTaskManager};
 use aionui_api_types::{
     AssistantConversationRequest, CreateConversationRequest, GetConfigOptionsResponse, McpRuntimeSnapshot,
     SetConfigOptionRequest, SetConfigOptionResponse, TeamMcpSelection, TeamRunTargetRole,
@@ -746,7 +746,7 @@ impl TeamConversationProvisioningPort for TeamConversationAdapters {
         self.conversation_service
             .set_config_option(&user_id, conversation_id, option_id, request)
             .await
-            .map_err(map_conversation_update_error)
+            .map_err(|error| map_conversation_config_set_error(error, conversation_id))
     }
 
     async fn supports_context_reset(&self, user_id: &str, conversation_id: &str) -> Result<bool, TeamError> {
@@ -849,6 +849,20 @@ fn map_conversation_update_error(error: ConversationError) -> TeamError {
     }
 }
 
+/// BUG-074 F1: the conversation layer evicts the ACP task when
+/// `set_config_option` fails with `NotConnected` and returns the raw ACP error.
+/// Map that evict-class failure to `RuntimeNotReady` so the team config path
+/// runs its TOCTOU repair recheck in the same request instead of surfacing a
+/// generic invalid-request error.
+fn map_conversation_config_set_error(error: ConversationError, conversation_id: &str) -> TeamError {
+    match error {
+        ConversationError::Acp(AcpError::NotConnected) => TeamError::RuntimeNotReady {
+            conversation_id: conversation_id.to_owned(),
+        },
+        other => map_conversation_update_error(other),
+    }
+}
+
 fn map_conversation_turn_error(error: ConversationError) -> AgentTurnExecutionError {
     match error {
         ConversationError::Busy { reason } => AgentTurnExecutionError::Skipped { reason },
@@ -932,6 +946,30 @@ mod tests {
                 conversation_id: ref id
             } if id == "conv-1"
         ));
+    }
+
+    #[test]
+    fn acp_not_connected_config_set_maps_to_team_runtime_not_ready() {
+        let err = map_conversation_config_set_error(ConversationError::Acp(AcpError::NotConnected), "conv-1");
+
+        assert!(matches!(
+            err,
+            TeamError::RuntimeNotReady {
+                conversation_id: ref id
+            } if id == "conv-1"
+        ));
+    }
+
+    #[test]
+    fn other_config_set_errors_keep_the_generic_update_mapping() {
+        let err = map_conversation_config_set_error(
+            ConversationError::BadRequest {
+                reason: "value must not be empty".into(),
+            },
+            "conv-1",
+        );
+
+        assert!(matches!(err, TeamError::InvalidRequest(_)));
     }
 
     /// BUG-046: the steer correlation id must be stable across retries and

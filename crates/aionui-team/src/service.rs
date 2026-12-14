@@ -2182,20 +2182,37 @@ impl TeamSessionService {
         team_id: &str,
         member: &TeamAgent,
     ) -> ConfigMemberRuntimePreflight {
-        let Some(entry) = self.sessions.get(team_id) else {
+        let Some(session) = self.get_published_session(team_id) else {
             return ConfigMemberRuntimePreflight::Ready;
         };
-        let session = Arc::clone(&entry.session);
-        drop(entry);
+        // Keep the published-session map guard alive across the snapshot,
+        // reservation, Pending broadcast and attach spawn. That serializes the
+        // repair with session removal/replacement (`stop_session_unchecked`
+        // removes from `sessions` first), so a stopped or replaced session is
+        // never repaired after the fact.
+        self.with_published_session(&session, |published_session| {
+            self.config_preflight_in_published_session(user_id, team_id, member, published_session, &session)
+        })
+        .unwrap_or(ConfigMemberRuntimePreflight::RuntimeNotReady)
+    }
+
+    fn config_preflight_in_published_session(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        member: &TeamAgent,
+        published_session: &TeamSession,
+        session: &Arc<TeamSession>,
+    ) -> ConfigMemberRuntimePreflight {
         let slot_id = &member.slot_id;
-        let snapshot = session.member_runtimes().snapshot(slot_id);
+        let snapshot = published_session.member_runtimes().snapshot(slot_id);
         match snapshot {
             MemberRuntimeSnapshot::SessionStopped => return ConfigMemberRuntimePreflight::RuntimeNotReady,
             MemberRuntimeSnapshot::Attaching { .. } | MemberRuntimeSnapshot::Removing { .. } => {
                 return ConfigMemberRuntimePreflight::Repairing;
             }
             MemberRuntimeSnapshot::Ready => {
-                if self.member_runtime_is_starting(team_id, slot_id) {
+                if Self::runtime_constraint_is_starting(published_session, slot_id) {
                     return ConfigMemberRuntimePreflight::Repairing;
                 }
                 if self.task_manager.get_task(&member.conversation_id).is_some() {
@@ -2203,7 +2220,7 @@ impl TeamSessionService {
                 }
             }
             MemberRuntimeSnapshot::Absent | MemberRuntimeSnapshot::Failed { .. } => {
-                if self.member_runtime_is_starting(team_id, slot_id) {
+                if Self::runtime_constraint_is_starting(published_session, slot_id) {
                     return ConfigMemberRuntimePreflight::Repairing;
                 }
                 return ConfigMemberRuntimePreflight::Ready;
@@ -2213,12 +2230,14 @@ impl TeamSessionService {
         let Some(service) = self.self_ref.upgrade() else {
             return ConfigMemberRuntimePreflight::RuntimeNotReady;
         };
-        match session.member_runtimes().reserve_repair(slot_id) {
+        // Config preflight must never resurrect a member removed while the
+        // request was in flight: only a still-Ready slot may start a repair.
+        match published_session.member_runtimes().reserve_repair_ready_only(slot_id) {
             ReserveAttach::Start(lease) => {
                 self.broadcast_agent_runtime_status(user_id, team_id, member, TeamAgentRuntimeStatus::Pending, None);
                 spawn_attach_agent_process_bg(
                     service,
-                    session,
+                    Arc::clone(session),
                     user_id.to_owned(),
                     member.clone(),
                     self.task_manager.clone(),
@@ -2275,7 +2294,13 @@ impl TeamSessionService {
     fn member_runtime_is_starting(&self, team_id: &str, slot_id: &str) -> bool {
         self.sessions
             .get(team_id)
-            .and_then(|entry| entry.session.work_coordinator().slot_snapshot(slot_id))
+            .is_some_and(|entry| Self::runtime_constraint_is_starting(&entry.session, slot_id))
+    }
+
+    fn runtime_constraint_is_starting(session: &TeamSession, slot_id: &str) -> bool {
+        session
+            .work_coordinator()
+            .slot_snapshot(slot_id)
             .is_some_and(|snapshot| matches!(snapshot.runtime_constraint, RuntimeConstraint::Starting { .. }))
     }
 
@@ -3594,7 +3619,7 @@ mod tests {
     use tokio::sync::broadcast;
 
     use super::TeamIdleCleanupCoordinator;
-    use crate::member_runtime::{MemberRuntimeFailure, MemberRuntimeSnapshot, ReserveAttach};
+    use crate::member_runtime::{BeginRemove, MemberRuntimeFailure, MemberRuntimeSnapshot, ReserveAttach};
     use crate::test_utils::workspace_harness::{
         setup_with_factory_metadata_team_repo_and_conversation_repo,
         setup_with_factory_metadata_team_repo_conversation_repo_and_broadcaster,
@@ -6346,6 +6371,140 @@ mod tests {
         assert_eq!(
             runtime_status_count(broadcaster.as_ref(), &worker.slot_id, "pending"),
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn set_config_option_toctou_repairs_before_persist() {
+        let task_manager = Arc::new(MutableTaskManager::new());
+        let (svc, _repo, _task_manager, conv_repo, broadcaster) =
+            setup_with_factory_metadata_team_repo_conversation_repo_broadcaster_and_task_manager(task_manager.clone());
+        let created = svc
+            .create_team("user-test", two_agent_team_request("Config Set TOCTOU After Get"))
+            .await
+            .unwrap();
+        svc.ensure_session("user-test", &created.id).await.unwrap();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .unwrap();
+        let session = Arc::clone(&svc.sessions.get(&created.id).expect("session").session);
+        mark_member_runtime_ready(&session, &worker.slot_id);
+        task_manager.insert_mode_agent(&worker.conversation_id);
+        // get_config_options keeps succeeding; only the set call reports
+        // RuntimeNotReady after the preflight read evicted the task.
+        conv_repo.mark_runtime_not_ready_on_set(&worker.conversation_id);
+        task_manager.arm_evict_on_next_read();
+        let team_before = svc.get_team("user-test", &created.id).await.unwrap();
+        let model_before = team_before
+            .assistants
+            .iter()
+            .find(|agent| agent.slot_id == worker.slot_id)
+            .unwrap()
+            .model
+            .clone();
+        let current_model_before = conv_repo
+            .get_extra(&worker.conversation_id)
+            .and_then(|extra| extra.get("current_model_id").cloned());
+
+        let err = svc
+            .set_conversation_config_option(
+                "user-test",
+                &created.id,
+                &worker.conversation_id,
+                "model",
+                SetConfigOptionRequest {
+                    value: "gpt-5.9-switched".to_owned(),
+                },
+            )
+            .await
+            .expect_err("a set-stage eviction must repair and return Starting");
+
+        assert!(matches!(
+            err,
+            TeamError::MemberRuntimeStarting { ref slot_id, .. } if slot_id == &worker.slot_id
+        ));
+        let team_after = svc.get_team("user-test", &created.id).await.unwrap();
+        let model_after = team_after
+            .assistants
+            .iter()
+            .find(|agent| agent.slot_id == worker.slot_id)
+            .unwrap()
+            .model
+            .clone();
+        assert_eq!(model_after, model_before, "roster model must not be persisted early");
+        assert_eq!(
+            conv_repo
+                .get_extra(&worker.conversation_id)
+                .and_then(|extra| extra.get("current_model_id").cloned()),
+            current_model_before,
+            "conversation model must not be persisted early"
+        );
+        assert!(
+            task_manager.get_task(&worker.conversation_id).is_none(),
+            "the preflight read must have evicted the task before the set call"
+        );
+        assert_eq!(
+            runtime_status_count(broadcaster.as_ref(), &worker.slot_id, "pending"),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn config_options_removing_and_absent_member_never_trigger_repair() {
+        let (svc, _repo, _task_manager, _conv_repo, broadcaster) =
+            setup_with_factory_metadata_team_repo_conversation_repo_and_broadcaster();
+        let created = svc
+            .create_team("user-test", two_agent_team_request("Config Removed Member"))
+            .await
+            .unwrap();
+        svc.ensure_session("user-test", &created.id).await.unwrap();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .unwrap();
+        let session = Arc::clone(&svc.sessions.get(&created.id).expect("session").session);
+        mark_member_runtime_ready(&session, &worker.slot_id);
+
+        let remove = match session.member_runtimes().begin_remove(&worker.slot_id) {
+            BeginRemove::Start(lease) => lease,
+            other => panic!("removal setup must start, got {other:?}"),
+        };
+        let removing_err = svc
+            .get_conversation_config_options("user-test", &created.id, &worker.conversation_id)
+            .await
+            .expect_err("a removing member must report starting, not pass through");
+        assert!(matches!(
+            removing_err,
+            TeamError::MemberRuntimeStarting { ref slot_id, .. } if slot_id == &worker.slot_id
+        ));
+        assert_eq!(
+            runtime_status_count(broadcaster.as_ref(), &worker.slot_id, "pending"),
+            0,
+            "a removing member must not broadcast Pending or spawn a repair"
+        );
+
+        assert!(session.member_runtimes().finish_remove(&remove));
+        assert_eq!(
+            session.member_runtimes().snapshot(&worker.slot_id),
+            MemberRuntimeSnapshot::Absent
+        );
+        // With the member entry gone, the preflight must not start an attach;
+        // the request passes through to the conversation port (the fake port
+        // reports its snapshot options).
+        let _ = svc
+            .get_conversation_config_options("user-test", &created.id, &worker.conversation_id)
+            .await;
+        assert_eq!(
+            session.member_runtimes().snapshot(&worker.slot_id),
+            MemberRuntimeSnapshot::Absent,
+            "a removed member must not be re-attached by config options"
+        );
+        assert_eq!(
+            runtime_status_count(broadcaster.as_ref(), &worker.slot_id, "pending"),
+            0
         );
     }
 
