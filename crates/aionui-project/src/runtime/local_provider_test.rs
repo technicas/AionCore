@@ -145,6 +145,128 @@ async fn rename_moves_entry() {
 }
 
 #[tokio::test]
+async fn rename_refuses_to_replace_existing_file() {
+    let dir = tempdir().unwrap();
+    let from = dir.path().join("a.txt");
+    let to = dir.path().join("b.txt");
+    std::fs::write(&from, b"mine").unwrap();
+    std::fs::write(&to, b"theirs").unwrap();
+    let provider = LocalFsProvider::new();
+
+    let err = provider.rename(&uri(&from), &uri(&to)).await.unwrap_err();
+    assert!(matches!(err, FsError::AlreadyExists { .. }), "got {err:?}");
+    assert_eq!(std::fs::read(&from).unwrap(), b"mine");
+    assert_eq!(std::fs::read(&to).unwrap(), b"theirs");
+}
+
+#[tokio::test]
+async fn rename_refuses_to_replace_existing_directory() {
+    let dir = tempdir().unwrap();
+    let from = dir.path().join("d1");
+    let to = dir.path().join("d2");
+    std::fs::create_dir(&from).unwrap();
+    std::fs::create_dir(&to).unwrap();
+    std::fs::write(from.join("mine.txt"), b"mine").unwrap();
+    std::fs::write(to.join("theirs.txt"), b"theirs").unwrap();
+    let provider = LocalFsProvider::new();
+
+    let err = provider.rename(&uri(&from), &uri(&to)).await.unwrap_err();
+    assert!(matches!(err, FsError::AlreadyExists { .. }), "got {err:?}");
+    assert!(from.join("mine.txt").is_file());
+    assert!(to.join("theirs.txt").is_file());
+}
+
+#[tokio::test]
+async fn rename_to_free_destination_works_in_same_and_across_directories() {
+    let dir = tempdir().unwrap();
+    let provider = LocalFsProvider::new();
+    std::fs::write(dir.path().join("a.txt"), b"file").unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    std::fs::create_dir(dir.path().join("tree")).unwrap();
+    std::fs::write(dir.path().join("tree").join("inner.txt"), b"inner").unwrap();
+
+    // Same-directory free destination.
+    provider
+        .rename(&uri(&dir.path().join("a.txt")), &uri(&dir.path().join("b.txt")))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(dir.path().join("b.txt")).unwrap(), b"file");
+
+    // Cross-directory free destinations for both a file and a directory.
+    provider
+        .rename(&uri(&dir.path().join("b.txt")), &uri(&dir.path().join("sub/b.txt")))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(dir.path().join("sub/b.txt")).unwrap(), b"file");
+    provider
+        .rename(&uri(&dir.path().join("tree")), &uri(&dir.path().join("sub/tree2")))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(dir.path().join("sub/tree2/inner.txt")).unwrap(), b"inner");
+    assert!(!dir.path().join("b.txt").exists() && !dir.path().join("tree").exists());
+}
+
+#[tokio::test]
+async fn rename_case_only_change_still_works() {
+    let dir = tempdir().unwrap();
+    let from = dir.path().join("note.txt");
+    let to = dir.path().join("Note.txt");
+    std::fs::write(&from, b"n").unwrap();
+    let provider = LocalFsProvider::new();
+
+    provider.rename(&uri(&from), &uri(&to)).await.unwrap();
+    assert_eq!(std::fs::read(&to).unwrap(), b"n");
+}
+
+#[tokio::test]
+async fn rename_missing_source_errors_not_found() {
+    let dir = tempdir().unwrap();
+    let provider = LocalFsProvider::new();
+    let err = provider
+        .rename(&uri(&dir.path().join("missing.txt")), &uri(&dir.path().join("dst.txt")))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FsError::NotFound { .. }), "got {err:?}");
+    assert!(!dir.path().join("dst.txt").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rename_refuses_to_replace_an_existing_symlink_target() {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), b"mine").unwrap();
+    std::fs::write(dir.path().join("real.txt"), b"theirs").unwrap();
+    std::os::unix::fs::symlink(dir.path().join("real.txt"), dir.path().join("link.txt")).unwrap();
+    let provider = LocalFsProvider::new();
+
+    let err = provider
+        .rename(&uri(&dir.path().join("a.txt")), &uri(&dir.path().join("link.txt")))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FsError::AlreadyExists { .. }), "got {err:?}");
+    assert_eq!(std::fs::read(dir.path().join("a.txt")).unwrap(), b"mine");
+    assert_eq!(std::fs::read(dir.path().join("real.txt")).unwrap(), b"theirs");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rename_moves_a_symlink_source_without_touching_its_target() {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("target.txt"), b"target").unwrap();
+    std::os::unix::fs::symlink("target.txt", dir.path().join("link.txt")).unwrap();
+    let provider = LocalFsProvider::new();
+
+    provider
+        .rename(&uri(&dir.path().join("link.txt")), &uri(&dir.path().join("link2.txt")))
+        .await
+        .unwrap();
+    assert!(!dir.path().join("link.txt").exists());
+    let moved = std::fs::symlink_metadata(dir.path().join("link2.txt")).unwrap();
+    assert!(moved.file_type().is_symlink(), "source must stay a symlink");
+    assert_eq!(std::fs::read(dir.path().join("target.txt")).unwrap(), b"target");
+}
+
+#[tokio::test]
 async fn copy_file_duplicates_content() {
     let dir = tempdir().unwrap();
     let from = dir.path().join("src.txt");

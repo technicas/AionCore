@@ -572,7 +572,15 @@ impl FsMonitorActor {
                     Transfer::Copy => "copy",
                     Transfer::Move => "move",
                 };
-                tracing::warn!(session, op, pe_id = %p.from.pe_id, rel = %p.from.relative_path, code = message, "fs command failed");
+                tracing::warn!(
+                    session,
+                    op,
+                    pe_id = %p.from.pe_id,
+                    rel = %p.from.relative_path,
+                    code = message,
+                    reason = wire::fs_error_detail(&err),
+                    "fs command failed"
+                );
                 self.push(session, wire::error(id, code, message, ref_data(&p.from)));
             }
         }
@@ -749,7 +757,15 @@ impl FsMonitorActor {
             }
             Err(err) => {
                 let (code, message) = wire::fs_error_to_rpc(&err);
-                tracing::warn!(session, op, pe_id = %target.pe_id, rel = %target.relative_path, code = message, "fs command failed");
+                tracing::warn!(
+                    session,
+                    op,
+                    pe_id = %target.pe_id,
+                    rel = %target.relative_path,
+                    code = message,
+                    reason = wire::fs_error_detail(&err),
+                    "fs command failed"
+                );
                 self.push(session, wire::error(id, code, message, ref_data(target)));
             }
         }
