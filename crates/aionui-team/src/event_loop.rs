@@ -237,11 +237,15 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
                 StartCommitResult::Accepted => {
                     // BUG-146: the wake payload actually reached the backend
                     // context; commit the task-board summary it carried so a
-                    // failed start re-sends the board on retry.
-                    session
-                        .scheduler()
-                        .commit_pending_task_board_summary(&batch.slot_id)
-                        .await;
+                    // failed start re-sends the board on retry. Command batches
+                    // are sent bare and never carry a board section, so they
+                    // must not promote a stale pending summary (P5-601).
+                    if !batch.is_command {
+                        session
+                            .scheduler()
+                            .commit_pending_task_board_summary(&batch.slot_id)
+                            .await;
+                    }
                     // Promote tasks bound to this batch only once the turn
                     // really started; a failed/foreign id is warned inside and
                     // never affects delivery.

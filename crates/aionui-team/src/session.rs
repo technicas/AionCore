@@ -577,6 +577,10 @@ impl TeamSession {
                     // `build_wake_payload`'s `## New Messages` wrapping AND the
                     // role-prompt prefix, and do NOT consume `needs_role_prompt` —
                     // it belongs to the next real wake turn (AC2).
+                    // P5-601 (BUG-146 follow-up): a command batch carries no
+                    // task-board section, so it must not promote a pending board
+                    // summary left by an earlier failed non-command prepare.
+                    self.scheduler.set_pending_task_board_summary(slot_id, None).await;
                     let command = claimed_unread
                         .first()
                         .map(|message| message.content.clone())
@@ -7008,6 +7012,112 @@ mod tests {
         session.send_message("lead wake two", None).await.unwrap();
         wait_for_slot_turns(&session, &port, 3, "lead-1").await;
         assert!(port.contents()[2].contains("Task board unchanged since your last wake"));
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn command_batch_does_not_commit_stale_pending_task_board_summary() {
+        let (session, port) = start_board_session_with(0, Some(Arc::new(CompactSlashPort))).await;
+        session
+            .task_board
+            .create_task("t1", "Board stays visible", None, Some("lead-1"), &[])
+            .await
+            .unwrap();
+
+        // Exhaust the non-command delivery retries so every attempt fails before
+        // `on_started`, leaving the claimed full-board summary pending.
+        port.fail_next(3);
+        session.send_message("first wake", None).await.unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let paused = session
+                .work_coordinator
+                .slot_snapshot("lead-1")
+                .is_some_and(|slot| slot.state == SlotPhase::Paused);
+            if port.request_count() >= 3 && paused {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for the paused slot; got {} requests",
+                port.request_count()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            session.scheduler().task_board_summary_cache("lead-1").await.is_none(),
+            "failed starts must not commit the board summary"
+        );
+
+        session.send_message("/compact", None).await.unwrap();
+        wait_for_slot_turns(&session, &port, 4, "lead-1").await;
+        assert_eq!(port.contents()[3].trim(), "/compact");
+        assert!(
+            session.scheduler().task_board_summary_cache("lead-1").await.is_none(),
+            "a bare command batch must not promote the stale pending board summary"
+        );
+
+        session.send_message("real wake", None).await.unwrap();
+        wait_for_slot_turns(&session, &port, 5, "lead-1").await;
+        let wake = port.contents()[4].clone();
+        assert!(wake.contains("## Current Task Board Summary"));
+        assert!(
+            wake.contains("| ID | Subject | Status | Owner | Blocked By |"),
+            "the first real wake after a command batch must resend the full board: {wake}"
+        );
+        assert!(wake.contains("Board stays visible"));
+        assert!(!wake.contains("Task board unchanged"));
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn pure_idle_rows_settle_signals_without_any_turn_port_call() {
+        let (session, port) = start_board_session_with(0, None).await;
+        let lease = session
+            .work_coordinator
+            .acquire_enqueue(EnqueueRequest {
+                slot_id: "lead-1".into(),
+                role: TeamRunTargetRole::Lead,
+                source: WorkSource::IdleNotification,
+                binding: CausalBinding::SystemInitiated { inherit_from: None },
+            })
+            .unwrap();
+        session.work_coordinator.commit_enqueue(&lease, None).unwrap();
+        session
+            .mailbox
+            .write(
+                "t1",
+                "lead-1",
+                "worker-1",
+                MailboxMessageType::IdleNotification,
+                "worker idle",
+                Some("worker idle"),
+            )
+            .await
+            .unwrap();
+
+        let result = session.prepare_next_batch("lead-1").await.unwrap();
+        let PrepareBatchResult::SettleSignals { intent_ids } = result else {
+            panic!("pure idle rows plus a settle signal must settle the queued signals");
+        };
+        assert!(!intent_ids.is_empty());
+        assert_eq!(
+            port.request_count(),
+            0,
+            "idle rows and settle signals must never call the turn port"
+        );
+        assert!(
+            session.mailbox.peek_unread("t1", "lead-1").await.unwrap().is_empty(),
+            "idle rows must be acknowledged"
+        );
+
+        session.handle_signal_intents("lead-1", &intent_ids).await;
+        let next = session.prepare_next_batch("lead-1").await.unwrap();
+        assert!(
+            matches!(next, PrepareBatchResult::Quiescent),
+            "a settled idle slot must become quiescent"
+        );
+        assert_eq!(port.request_count(), 0);
         session.stop();
     }
 }
