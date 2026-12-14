@@ -120,29 +120,44 @@ pub fn hooks_json_body(hook_binary: &Path) -> String {
 }
 
 /// Characters `cmd.exe` treats specially in an unquoted command line.
-const WINDOWS_CMD_METACHARACTERS: &[char] = &['&', '|', '<', '>', '^', '(', ')', '%', '!', '"'];
+///
+/// `,` `;` and `=` are token delimiters for cmd.exe (verified: a path
+/// containing one of them is truncated at the delimiter), so they must force
+/// the quoted path just like the shell metacharacters.
+const WINDOWS_CMD_METACHARACTERS: &[char] = &['&', '|', '<', '>', '^', '(', ')', '%', '!', '"', ',', ';', '='];
 
 /// Build the hook command line, applying the platform-specific quoting rules.
 ///
 /// Unix: keep the double quotes (agy word-splits and honours them, including
 /// paths with spaces).
 /// Windows: agy runs the command through `cmd.exe` via argv; embedded `"` is
-/// escaped to `\"` and rejected by cmd.exe (#1039/#4095). Bare drive/UNC paths
-/// without whitespace or cmd metacharacters are therefore emitted unquoted;
-/// paths with spaces or metacharacters keep the legacy quoted form (known
-/// limitation: cmd.exe still rejects them until a space-free launch path or an
-/// upstream fix exists).
+/// escaped to `\"` and rejected by cmd.exe (#1039/#4095). Bare paths without
+/// whitespace, control characters or cmd metacharacters are therefore emitted
+/// unquoted (this includes plain UNC paths and forward-slash `C:/...` spellings
+/// when they contain none of those characters). Paths with spaces or
+/// metacharacters keep the legacy quoted form and log a warning: cmd.exe still
+/// rejects them until a space-free launch path or an upstream fix exists.
+/// Device-namespace paths such as `\\?\Volume{...}` are not flattened by
+/// [`normalize_command_path`] and remain unusable by cmd.exe (pre-existing).
 fn hook_command_line(hook_binary: &Path) -> String {
     let path = normalize_command_path(hook_binary);
     if cfg!(windows) && !windows_path_requires_quotes(&path) {
         return format!("{path} {HOOK_SUBCOMMAND}");
+    }
+    if cfg!(windows) {
+        tracing::warn!(
+            path = %path,
+            "antigravity hook binary path contains whitespace, control characters or cmd metacharacters; \
+             cmd.exe argv quoting rejects a quoted hook command (BUG-140 known limitation: use a space-free \
+             install path or a launcher, or wait for the native ACP transport fix)"
+        );
     }
     format!("\"{path}\" {HOOK_SUBCOMMAND}")
 }
 
 fn windows_path_requires_quotes(path: &str) -> bool {
     path.chars()
-        .any(|c| c.is_whitespace() || WINDOWS_CMD_METACHARACTERS.contains(&c))
+        .any(|c| c.is_whitespace() || c.is_control() || WINDOWS_CMD_METACHARACTERS.contains(&c))
 }
 
 fn normalize_command_path(path: &Path) -> std::borrow::Cow<'_, str> {
@@ -323,11 +338,18 @@ mod tests {
         assert!(!windows_path_requires_quotes(r"C:\用户\AionUi\aioncore.exe"));
         assert!(windows_path_requires_quotes(r"C:\Program Files\AionUi\aioncore.exe"));
         assert!(windows_path_requires_quotes("C:\\AionUi\t\\aioncore.exe"));
-        for metachar in ['&', '|', '<', '>', '^', '(', ')', '%', '!', '"'] {
+        for metachar in ['&', '|', '<', '>', '^', '(', ')', '%', '!', '"', ',', ';', '='] {
             let path = format!("C:\\AionUi\\a{metachar}ioncore.exe");
             assert!(
                 windows_path_requires_quotes(&path),
                 "path with {metachar:?} must not be emitted bare: {path}"
+            );
+        }
+        for control in ['\u{1}', '\u{7}', '\u{1b}', '\u{7f}'] {
+            let path = format!("C:\\AionUi\\{control}ioncore.exe");
+            assert!(
+                windows_path_requires_quotes(&path),
+                "path with control char {control:?} must not be emitted bare"
             );
         }
     }
@@ -352,6 +374,9 @@ mod tests {
             r"C:\R&D\aioncore.exe",
             r"C:\100%\aioncore.exe",
             r"C:\AionUi!\aioncore.exe",
+            r"C:\AionUi,Inc\aioncore.exe",
+            r"C:\AionUi;Inc\aioncore.exe",
+            r"C:\AionUi=1\aioncore.exe",
         ] {
             let body = hooks_json_body(Path::new(path));
             let v: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -390,16 +415,23 @@ mod tests {
         )
         .unwrap();
         let script_path = script.to_string_lossy().into_owned();
-        assert!(
-            !windows_path_requires_quotes(&script_path),
-            "the temp path used by this smoke test must be bare: {script_path}"
-        );
 
         let body = hooks_json_body(&script);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         let command = v[AntigravityHookConfig::HOOK_NAME]["PreToolUse"][0]["hooks"][0]["command"]
             .as_str()
             .expect("command must be a string");
+        if windows_path_requires_quotes(&script_path) {
+            // Host temp dir itself contains whitespace/metacharacters (e.g. a
+            // username with a space): the generator must keep the quoted legacy
+            // form, and we must not feed `%`/`!`-bearing paths to cmd.exe.
+            assert_eq!(
+                command,
+                format!("\"{script_path}\" antigravity-hook"),
+                "unsafe temp path must keep the quoted fallback"
+            );
+            return;
+        }
         assert_eq!(command, format!("{script_path} antigravity-hook"));
         assert!(
             !command.contains('"'),
