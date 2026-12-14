@@ -67,18 +67,35 @@ fn map_io(uri: &str, err: &io::Error) -> FsError {
 /// an existing file at the destination, so renaming onto a sibling's name
 /// would destroy it. Files are moved with a hard link, which fails atomically
 /// on an existing name and keeps the inode; directories (and filesystems
-/// without hard links) are checked first. A case-only rename on a
-/// case-insensitive filesystem (`a.txt` -> `A.txt`) names the same entry, so
-/// it is a plain rename.
+/// without hard links) are checked before renaming (check-then-rename; the
+/// std API exposes no cross-platform `RENAME_NOREPLACE`, so a narrow TOCTOU
+/// window remains there).
+///
+/// An existing destination is only replaced when it names the same directory
+/// entry under a case-only rename (`a.txt` -> `A.txt`). Symlinks are never
+/// dereferenced for this decision: a symlink source and a real-file target are
+/// never "the same entry" even when the link points at the target. On Windows
+/// the std API exposes no stable non-dereferencing file id, so a symlink
+/// case-only rename is conservatively rejected with `AlreadyExists`.
 fn rename_no_replace(src: &Path, dst: &Path, from_uri: &str, to_uri: &str) -> Result<(), FsError> {
+    fn remove_source_file(path: &Path) -> io::Result<()> {
+        std::fs::remove_file(path)
+    }
+    rename_no_replace_with_ops(src, dst, from_uri, to_uri, remove_source_file, remove_created_link)
+}
+
+fn rename_no_replace_with_ops(
+    src: &Path,
+    dst: &Path,
+    from_uri: &str,
+    to_uri: &str,
+    remove_source: fn(&Path) -> io::Result<()>,
+    remove_created_dest: fn(&Path, &std::fs::Metadata) -> io::Result<()>,
+) -> Result<(), FsError> {
     let src_meta = std::fs::symlink_metadata(src).map_err(|e| map_io(from_uri, &e))?;
     match std::fs::symlink_metadata(dst) {
         Ok(dst_meta) => {
-            let same_entry = !dst_meta.file_type().is_symlink()
-                && matches!(
-                    (std::fs::canonicalize(src), std::fs::canonicalize(dst)),
-                    (Ok(a), Ok(b)) if a == b
-                );
+            let same_entry = is_same_entry_rename(src, dst, &src_meta, &dst_meta);
             if !same_entry {
                 return Err(FsError::AlreadyExists { uri: to_uri.to_owned() });
             }
@@ -89,7 +106,30 @@ fn rename_no_replace(src: &Path, dst: &Path, from_uri: &str, to_uri: &str) -> Re
     }
     if !src_meta.is_dir() {
         match std::fs::hard_link(src, dst) {
-            Ok(()) => return std::fs::remove_file(src).map_err(|e| map_io(from_uri, &e)),
+            Ok(()) => match remove_source(src) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    // The destination link was created by us just above; undo
+                    // it so a failed rename leaves exactly one entry. On Unix
+                    // re-check identity before unlinking so a concurrent
+                    // replacement is never removed.
+                    let rollback = remove_created_dest(dst, &src_meta);
+                    if let Err(rollback_error) = rollback {
+                        tracing::warn!(
+                            error = %e,
+                            rollback_error = %rollback_error,
+                            "fs rename: failed to remove source and to roll back new link"
+                        );
+                        return Err(FsError::Io {
+                            uri: from_uri.to_owned(),
+                            message: format!(
+                                "remove source failed: {e}; rollback of destination failed: {rollback_error}"
+                            ),
+                        });
+                    }
+                    return Err(map_io(from_uri, &e));
+                }
+            },
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 return Err(FsError::AlreadyExists { uri: to_uri.to_owned() });
             }
@@ -98,7 +138,106 @@ fn rename_no_replace(src: &Path, dst: &Path, from_uri: &str, to_uri: &str) -> Re
             Err(_) => {}
         }
     }
+    // Re-check right before the non-atomic rename to narrow the check-then-
+    // rename window for directories and hard-link-less filesystems.
+    match std::fs::symlink_metadata(dst) {
+        Ok(_) => return Err(FsError::AlreadyExists { uri: to_uri.to_owned() }),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(map_io(to_uri, &e)),
+    }
     std::fs::rename(src, dst).map_err(|e| map_io(from_uri, &e))
+}
+
+/// True only for a case-only rename of the same directory entry (same parent,
+/// case-folded-equal file name, same identity) with both sides the same kind
+/// (both symlinks or both non-symlinks). Symlinks are never dereferenced.
+fn is_same_entry_rename(src: &Path, dst: &Path, src_meta: &std::fs::Metadata, dst_meta: &std::fs::Metadata) -> bool {
+    let (src_is_link, dst_is_link) = (src_meta.file_type().is_symlink(), dst_meta.file_type().is_symlink());
+    // A symlink and its target (or a real file and a symlink pointing at it)
+    // are different directory entries even when canonicalize() agrees.
+    if src_is_link != dst_is_link {
+        return false;
+    }
+    let same_parent = match (canonical_parent(src), canonical_parent(dst)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => return false,
+    };
+    if !same_parent || !names_casefold_equal(src, dst) {
+        return false;
+    }
+    if src == dst {
+        return true;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if src_meta.dev() != dst_meta.dev() || src_meta.ino() != dst_meta.ino() {
+            return false;
+        }
+        if !src_is_link {
+            // Keep hard-link / distinct-entry pairs out of the rename path.
+            return matches!(
+                (std::fs::canonicalize(src), std::fs::canonicalize(dst)),
+                (Ok(a), Ok(b)) if a == b
+            );
+        }
+        // lstat identity without dereferencing also covers dangling symlinks.
+        true
+    }
+
+    #[cfg(not(unix))]
+    {
+        if src_is_link {
+            // No stable non-dereferencing file id in std; be conservative.
+            return false;
+        }
+        matches!(
+            (std::fs::canonicalize(src), std::fs::canonicalize(dst)),
+            (Ok(a), Ok(b)) if a == b
+        )
+    }
+}
+
+fn canonical_parent(path: &Path) -> io::Result<PathBuf> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::canonicalize(parent)
+}
+
+fn names_casefold_equal(src: &Path, dst: &Path) -> bool {
+    let (Some(src_name), Some(dst_name)) = (src.file_name(), dst.file_name()) else {
+        return src == dst;
+    };
+    match (src_name.to_str(), dst_name.to_str()) {
+        (Some(a), Some(b)) => a.to_lowercase() == b.to_lowercase(),
+        // Non-UTF-8/UTF-16 names cannot be case-folded reliably; only an
+        // exact byte match counts.
+        _ => src_name.as_encoded_bytes() == dst_name.as_encoded_bytes(),
+    }
+}
+
+/// Remove the destination link created by `hard_link` after a failed source
+/// removal. On Unix verify the link still has the source's identity so a
+/// concurrent replacement is not deleted.
+fn remove_created_link(dst: &Path, src_meta: &std::fs::Metadata) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(dst)?;
+        if meta.dev() != src_meta.dev() || meta.ino() != src_meta.ino() {
+            return Err(io::Error::other(
+                "destination changed before rollback; refusing to remove it",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = src_meta;
+    }
+    std::fs::remove_file(dst)
 }
 
 /// Inode of a file's metadata (0 on platforms without a stable inode).

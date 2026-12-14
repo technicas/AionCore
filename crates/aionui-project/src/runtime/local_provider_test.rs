@@ -8,7 +8,19 @@ use crate::runtime::error::FsError;
 use crate::runtime::provider::{IFsProvider, Kind};
 use crate::runtime::search::{Budget, CancellationToken, IFsSearchProvider, MatchMode, NameMatcher, SearchSink};
 
-use super::LocalFsProvider;
+use super::{LocalFsProvider, rename_no_replace_with_ops};
+
+#[cfg(windows)]
+fn try_create_file_symlink(target: &Path, link: &Path) -> bool {
+    match std::os::windows::fs::symlink_file(target, link) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            eprintln!("skipping Windows symlink test: symlink creation requires privilege on this host: {error}");
+            false
+        }
+        Err(error) => panic!("unexpected symlink creation failure: {error}"),
+    }
+}
 
 /// Canonical `file:` URI for a filesystem path (test helper).
 fn canon(path: &Path) -> Canonical {
@@ -216,6 +228,224 @@ async fn rename_case_only_change_still_works() {
 
     provider.rename(&uri(&from), &uri(&to)).await.unwrap();
     assert_eq!(std::fs::read(&to).unwrap(), b"n");
+    let names: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        names.contains(&"Note.txt".to_owned()),
+        "renamed entry must be listed as Note.txt: {names:?}"
+    );
+    assert!(
+        !names.contains(&"note.txt".to_owned()),
+        "old-case entry must not remain a separate directory entry: {names:?}"
+    );
+}
+
+#[tokio::test]
+async fn rename_symlink_source_over_its_target_is_rejected() {
+    let dir = tempdir().unwrap();
+    let target = dir.path().join("target.txt");
+    let link = dir.path().join("link.txt");
+    std::fs::write(&target, b"theirs").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    #[cfg(windows)]
+    if !try_create_file_symlink(&target, &link) {
+        return;
+    }
+
+    let provider = LocalFsProvider::new();
+    let err = provider.rename(&uri(&link), &uri(&target)).await.unwrap_err();
+    assert!(matches!(err, FsError::AlreadyExists { .. }), "got {err:?}");
+    let target_meta = std::fs::symlink_metadata(&target).unwrap();
+    assert!(
+        !target_meta.file_type().is_symlink(),
+        "target must remain a regular file"
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), b"theirs");
+    let link_meta = std::fs::symlink_metadata(&link).unwrap();
+    assert!(link_meta.file_type().is_symlink(), "source symlink must stay in place");
+}
+
+#[tokio::test]
+async fn rename_real_file_over_symlink_pointing_to_it_is_rejected() {
+    let dir = tempdir().unwrap();
+    let real = dir.path().join("real.txt");
+    let link = dir.path().join("link.txt");
+    std::fs::write(&real, b"mine").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    #[cfg(windows)]
+    if !try_create_file_symlink(&real, &link) {
+        return;
+    }
+
+    let provider = LocalFsProvider::new();
+    let err = provider.rename(&uri(&real), &uri(&link)).await.unwrap_err();
+    assert!(matches!(err, FsError::AlreadyExists { .. }), "got {err:?}");
+    assert_eq!(std::fs::read(&real).unwrap(), b"mine");
+    assert!(
+        std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(),
+        "destination symlink must remain untouched"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rename_symlink_case_only_is_allowed_on_unix() {
+    let dir = tempdir().unwrap();
+    let provider = LocalFsProvider::new();
+
+    // Dangling symlink: lstat identity still works without dereferencing.
+    let dangling = dir.path().join("dangling.txt");
+    let dangling_upper = dir.path().join("DANGLING.txt");
+    std::os::unix::fs::symlink("missing-target", &dangling).unwrap();
+    provider.rename(&uri(&dangling), &uri(&dangling_upper)).await.unwrap();
+    let moved = std::fs::symlink_metadata(&dangling_upper).unwrap();
+    assert!(moved.file_type().is_symlink());
+    assert_eq!(
+        std::fs::read_link(&dangling_upper).unwrap(),
+        Path::new("missing-target")
+    );
+
+    // Symlink with a valid target: the target contents must stay untouched.
+    let target = dir.path().join("target.txt");
+    std::fs::write(&target, b"target").unwrap();
+    let link = dir.path().join("link.txt");
+    let link_upper = dir.path().join("LINK.txt");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    provider.rename(&uri(&link), &uri(&link_upper)).await.unwrap();
+    assert!(std::fs::symlink_metadata(&link_upper).unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read(&target).unwrap(), b"target");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn rename_symlink_case_only_is_conservatively_rejected_on_windows() {
+    let dir = tempdir().unwrap();
+    let target = dir.path().join("target.txt");
+    let link = dir.path().join("link.txt");
+    let link_upper = dir.path().join("LINK.txt");
+    std::fs::write(&target, b"target").unwrap();
+    if !try_create_file_symlink(&target, &link) {
+        return;
+    }
+
+    let provider = LocalFsProvider::new();
+    let err = provider.rename(&uri(&link), &uri(&link_upper)).await.unwrap_err();
+    assert!(
+        matches!(err, FsError::AlreadyExists { .. }),
+        "Windows symlink case-only stays conservatively rejected: {err:?}"
+    );
+    assert!(
+        std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(),
+        "the original symlink must remain"
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), b"target");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn rename_symlink_source_to_free_destination_keeps_symlink_on_windows() {
+    let dir = tempdir().unwrap();
+    let target = dir.path().join("target.txt");
+    let link = dir.path().join("link.txt");
+    let moved = dir.path().join("moved.txt");
+    std::fs::write(&target, b"target").unwrap();
+    if !try_create_file_symlink(&target, &link) {
+        return;
+    }
+
+    let provider = LocalFsProvider::new();
+    provider.rename(&uri(&link), &uri(&moved)).await.unwrap();
+    assert!(std::fs::symlink_metadata(&link).is_err());
+    assert!(
+        std::fs::symlink_metadata(&moved).unwrap().file_type().is_symlink(),
+        "moved entry must still be a symlink"
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), b"target");
+}
+
+#[tokio::test]
+async fn rename_case_collision_distinct_files_rejected() {
+    let dir = tempdir().unwrap();
+    let lower = dir.path().join("a.txt");
+    let upper = dir.path().join("A.txt");
+    std::fs::write(&lower, b"lower").unwrap();
+    if std::fs::symlink_metadata(&upper).is_ok() {
+        // Case-insensitive filesystem: a.txt and A.txt name the same entry.
+        return;
+    }
+    std::fs::write(&upper, b"upper").unwrap();
+
+    let provider = LocalFsProvider::new();
+    let err = provider.rename(&uri(&lower), &uri(&upper)).await.unwrap_err();
+    assert!(
+        matches!(err, FsError::AlreadyExists { .. }),
+        "distinct case-colliding entries must not be replaced: {err:?}"
+    );
+    assert_eq!(std::fs::read(&lower).unwrap(), b"lower");
+    assert_eq!(std::fs::read(&upper).unwrap(), b"upper");
+}
+
+fn fail_remove_source(_: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "injected source removal failure",
+    ))
+}
+
+#[test]
+fn rename_hard_link_source_removal_failure_rolls_back_new_link() {
+    let dir = tempdir().unwrap();
+    let from = dir.path().join("old.txt");
+    let to = dir.path().join("new.txt");
+    std::fs::write(&from, b"data").unwrap();
+
+    let err = rename_no_replace_with_ops(
+        &from,
+        &to,
+        &uri(&from),
+        &uri(&to),
+        fail_remove_source,
+        super::remove_created_link,
+    )
+    .unwrap_err();
+    assert!(matches!(err, FsError::PermissionDenied { .. }), "got {err:?}");
+    assert!(from.exists(), "source must remain after rollback");
+    assert_eq!(std::fs::read(&from).unwrap(), b"data");
+    assert!(
+        std::fs::symlink_metadata(&to).is_err(),
+        "the newly created destination link must be removed on rollback"
+    );
+}
+
+#[test]
+fn rename_hard_link_rollback_failure_reports_both_errors() {
+    fn fail_rollback(_: &Path, _: &std::fs::Metadata) -> std::io::Result<()> {
+        Err(std::io::Error::other("injected rollback failure"))
+    }
+    let dir = tempdir().unwrap();
+    let from = dir.path().join("old.txt");
+    let to = dir.path().join("new.txt");
+    std::fs::write(&from, b"data").unwrap();
+
+    let err =
+        rename_no_replace_with_ops(&from, &to, &uri(&from), &uri(&to), fail_remove_source, fail_rollback).unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            FsError::Io { message, .. }
+                if message.contains("remove source failed")
+                    && message.contains("rollback of destination failed")
+        ),
+        "rollback failure must surface both errors: {err:?}"
+    );
+    assert!(
+        from.exists() && to.exists(),
+        "when rollback fails both hard links remain (no data lost)"
+    );
 }
 
 #[tokio::test]
