@@ -7,16 +7,16 @@ use aionui_common::{TimestampMs, now_ms};
 use aionui_db::{IOAuthTokenRepository, UpsertOAuthTokenParams};
 use oauth2::basic::BasicClient;
 use oauth2::{
-    AuthUrl, AuthorizationCode, ClientId, CsrfToken, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, RefreshToken,
-    TokenResponse, TokenUrl,
+    AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl,
+    RefreshToken, TokenResponse, TokenUrl,
 };
-use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
 use crate::error::McpError;
+use crate::oauth_discovery::{ClientCredentials, OAuthDiscovery, OAuthServerMetadata, hardened_http_client};
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -32,17 +32,6 @@ const DEFAULT_CLIENT_ID: &str = "aionui";
 const EXPIRY_MARGIN_MS: i64 = 5 * 60 * 1000;
 
 // ---------------------------------------------------------------------------
-// Discovery response
-// ---------------------------------------------------------------------------
-
-/// OAuth Authorization Server Metadata (RFC 8414) — subset of fields we need.
-#[derive(Debug, Deserialize)]
-struct OAuthServerMetadata {
-    authorization_endpoint: String,
-    token_endpoint: String,
-}
-
-// ---------------------------------------------------------------------------
 // Pending login state
 // ---------------------------------------------------------------------------
 
@@ -56,6 +45,20 @@ struct PendingLogin {
     auth_url: String,
     token_url: String,
     redirect_url: String,
+    /// Credentials the authorize request was made with. The token exchange must
+    /// reuse exactly these — a dynamically registered client_id differs per
+    /// server and per registration.
+    credentials: ClientCredentials,
+}
+
+/// One dynamically registered OAuth client, tied to the redirect URI it was
+/// registered with. The local callback port is random per login, so reusing a
+/// registration across a different `redirect_uri` would make the authorization
+/// server reject the callback.
+#[derive(Debug, Clone)]
+struct RegisteredClient {
+    redirect_uri: String,
+    credentials: ClientCredentials,
 }
 
 // ---------------------------------------------------------------------------
@@ -69,18 +72,46 @@ struct PendingLogin {
 #[derive(Clone)]
 pub struct McpOAuthService {
     token_repo: Arc<dyn IOAuthTokenRepository>,
+    /// HTTP client used for OAuth discovery and dynamic client registration.
+    /// Hardened by default (no redirects, bounded timeouts); tests may inject a
+    /// `.no_proxy()` client via [`Self::with_discovery_http_client`].
     http_client: reqwest::Client,
     /// Mutex protecting pending login state by (user_id, oauth_state).
     pending: Arc<Mutex<HashMap<(String, String), PendingLogin>>>,
+    /// Dynamically registered client credentials, keyed by server URL, together
+    /// with the redirect URI they were registered for.
+    ///
+    /// Cached in-process so the authorize/exchange/refresh legs of one login
+    /// share a client_id without re-registering on every call. A different
+    /// redirect URI triggers a fresh registration.
+    ///
+    /// Not persisted: after a restart the cache is empty, so a refresh against
+    /// a registration-only server falls back to the static client ID and fails,
+    /// requiring a fresh login. Persisting the registration alongside the token
+    /// row would remove that re-login and is the natural follow-up.
+    registered_clients: Arc<Mutex<HashMap<String, RegisteredClient>>>,
 }
 
 impl McpOAuthService {
     pub fn new(token_repo: Arc<dyn IOAuthTokenRepository>, http_client: reqwest::Client) -> Self {
+        let discovery_client = hardened_http_client().unwrap_or_else(|error| {
+            warn!(%error, "failed to build hardened OAuth discovery client; using provided client");
+            http_client
+        });
         Self {
             token_repo,
-            http_client,
+            http_client: discovery_client,
             pending: Arc::new(Mutex::new(HashMap::new())),
+            registered_clients: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Test seam: use a caller-supplied HTTP client for discovery/registration
+    /// (e.g. `.no_proxy()` for local mock servers).
+    #[cfg(test)]
+    fn with_discovery_http_client(mut self, http_client: reqwest::Client) -> Self {
+        self.http_client = http_client;
+        self
     }
 
     // -----------------------------------------------------------------------
@@ -206,10 +237,10 @@ impl McpOAuthService {
         let auth_url_str = metadata.authorization_endpoint.clone();
         let token_url_str = metadata.token_endpoint.clone();
 
-        let auth_url = AuthUrl::new(metadata.authorization_endpoint)
+        let auth_url = AuthUrl::new(metadata.authorization_endpoint.clone())
             .map_err(|e| McpError::OAuth(format!("Invalid auth URL: {e}")))?;
-        let token_url =
-            TokenUrl::new(metadata.token_endpoint).map_err(|e| McpError::OAuth(format!("Invalid token URL: {e}")))?;
+        let token_url = TokenUrl::new(metadata.token_endpoint.clone())
+            .map_err(|e| McpError::OAuth(format!("Invalid token URL: {e}")))?;
 
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -223,10 +254,17 @@ impl McpOAuthService {
         let redirect = RedirectUrl::new(redirect_url_str.clone())
             .map_err(|e| McpError::OAuth(format!("Invalid redirect URL: {e}")))?;
 
-        let client = BasicClient::new(ClientId::new(DEFAULT_CLIENT_ID.to_string()))
+        let credentials = self
+            .resolve_client_credentials(server_url, &metadata, &redirect_url_str)
+            .await?;
+
+        let mut client = BasicClient::new(ClientId::new(credentials.client_id.clone()))
             .set_auth_uri(auth_url)
             .set_token_uri(token_url)
             .set_redirect_uri(redirect);
+        if let Some(ref secret) = credentials.client_secret {
+            client = client.set_client_secret(ClientSecret::new(secret.clone()));
+        }
 
         let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
 
@@ -246,6 +284,7 @@ impl McpOAuthService {
                     auth_url: auth_url_str,
                     token_url: token_url_str,
                     redirect_url: redirect_url_str,
+                    credentials,
                 },
             );
         }
@@ -269,48 +308,74 @@ impl McpOAuthService {
         Ok(true)
     }
 
-    /// Discover OAuth authorization server metadata.
+    /// Discover OAuth authorization server metadata for an MCP server URL.
     ///
-    /// Tries `.well-known/oauth-authorization-server` first,
-    /// falls back to `.well-known/openid-configuration`.
+    /// See [`crate::oauth_discovery`] for the probe order; the important part
+    /// is that `.well-known` paths are resolved against the server's *origin*
+    /// with the resource path as a suffix (RFC 8414), not appended to the full
+    /// URL — appending is rejected by many public MCP servers.
     async fn discover_endpoints(&self, server_url: &str) -> Result<OAuthServerMetadata, McpError> {
-        let base = server_url.trim_end_matches('/');
-
-        let well_known_url = format!("{base}/.well-known/oauth-authorization-server");
-        if let Ok(metadata) = self.fetch_metadata(&well_known_url).await {
-            debug!(server_url, "Discovered OAuth metadata via RFC 8414");
-            return Ok(metadata);
-        }
-
-        let oidc_url = format!("{base}/.well-known/openid-configuration");
-        if let Ok(metadata) = self.fetch_metadata(&oidc_url).await {
-            debug!(server_url, "Discovered OAuth metadata via OIDC");
-            return Ok(metadata);
-        }
-
-        Err(McpError::OAuth(format!(
-            "Failed to discover OAuth endpoints for '{server_url}': \
-             no .well-known/oauth-authorization-server or \
-             .well-known/openid-configuration found"
-        )))
+        OAuthDiscovery::new(&self.http_client).discover(server_url).await
     }
 
-    /// Fetch and parse OAuth server metadata from a URL.
-    async fn fetch_metadata(&self, url: &str) -> Result<OAuthServerMetadata, McpError> {
-        let resp = self
-            .http_client
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| McpError::OAuth(format!("HTTP request failed: {e}")))?;
-
-        if !resp.status().is_success() {
-            return Err(McpError::OAuth(format!("Metadata endpoint returned {}", resp.status())));
+    /// Resolve the OAuth client to use for a server.
+    ///
+    /// Prefers a previously registered client, then RFC 7591 dynamic client
+    /// registration when the server advertises a registration endpoint, and
+    /// finally the static fallback client ID for servers that pre-provision it.
+    async fn resolve_client_credentials(
+        &self,
+        server_url: &str,
+        metadata: &OAuthServerMetadata,
+        redirect_uri: &str,
+    ) -> Result<ClientCredentials, McpError> {
+        {
+            let guard = self.registered_clients.lock().await;
+            if let Some(existing) = guard.get(server_url)
+                && existing.redirect_uri == redirect_uri
+            {
+                return Ok(existing.credentials.clone());
+            }
         }
 
-        resp.json()
+        let Some(registration_endpoint) = metadata.registration_endpoint.as_deref() else {
+            debug!(
+                server_url,
+                "No registration endpoint advertised; using static client ID"
+            );
+            return Ok(ClientCredentials {
+                client_id: DEFAULT_CLIENT_ID.to_string(),
+                client_secret: None,
+            });
+        };
+
+        let credentials = OAuthDiscovery::new(&self.http_client)
+            .register_client(server_url, registration_endpoint, redirect_uri)
+            .await?;
+        debug!(server_url, "Registered OAuth client via dynamic client registration");
+
+        self.registered_clients.lock().await.insert(
+            server_url.to_string(),
+            RegisteredClient {
+                redirect_uri: redirect_uri.to_owned(),
+                credentials: credentials.clone(),
+            },
+        );
+
+        Ok(credentials)
+    }
+
+    /// Return the registered client for a server, or the static fallback.
+    async fn cached_client_credentials(&self, server_url: &str) -> ClientCredentials {
+        self.registered_clients
+            .lock()
             .await
-            .map_err(|e| McpError::OAuth(format!("Failed to parse metadata: {e}")))
+            .get(server_url)
+            .map(|registered| registered.credentials.clone())
+            .unwrap_or_else(|| ClientCredentials {
+                client_id: DEFAULT_CLIENT_ID.to_string(),
+                client_secret: None,
+            })
     }
 
     /// Wait for the OAuth callback redirect on the given listener.
@@ -392,7 +457,7 @@ impl McpOAuthService {
         code: String,
         state: String,
     ) -> Result<(), McpError> {
-        let (auth_url_str, token_url_str, redirect_url_str, pkce_verifier) = {
+        let (auth_url_str, token_url_str, redirect_url_str, pkce_verifier, credentials) = {
             let mut guard = self.pending.lock().await;
             let pending = guard
                 .remove(&(user_id.to_string(), state))
@@ -402,6 +467,7 @@ impl McpOAuthService {
                 pending.token_url,
                 pending.redirect_url,
                 pending.pkce_verifier,
+                pending.credentials,
             )
         };
 
@@ -410,10 +476,13 @@ impl McpOAuthService {
         let redirect =
             RedirectUrl::new(redirect_url_str).map_err(|e| McpError::OAuth(format!("Invalid redirect URL: {e}")))?;
 
-        let client = BasicClient::new(ClientId::new(DEFAULT_CLIENT_ID.to_string()))
+        let mut client = BasicClient::new(ClientId::new(credentials.client_id))
             .set_auth_uri(auth_url)
             .set_token_uri(token_url)
             .set_redirect_uri(redirect);
+        if let Some(secret) = credentials.client_secret {
+            client = client.set_client_secret(ClientSecret::new(secret));
+        }
 
         let http_client = Self::build_no_redirect_client()?;
 
@@ -440,7 +509,11 @@ impl McpOAuthService {
         let token_url =
             TokenUrl::new(metadata.token_endpoint).map_err(|e| McpError::OAuth(format!("Invalid token URL: {e}")))?;
 
-        let client = BasicClient::new(ClientId::new(DEFAULT_CLIENT_ID.to_string())).set_token_uri(token_url);
+        let credentials = self.cached_client_credentials(server_url).await;
+        let mut client = BasicClient::new(ClientId::new(credentials.client_id)).set_token_uri(token_url);
+        if let Some(secret) = credentials.client_secret {
+            client = client.set_client_secret(ClientSecret::new(secret));
+        }
 
         let http_client = Self::build_no_redirect_client()?;
 
@@ -706,6 +779,10 @@ mod tests {
                 auth_url: "https://auth.example.com/authorize".to_string(),
                 token_url: "https://auth.example.com/token".to_string(),
                 redirect_url: "http://127.0.0.1/callback".to_string(),
+                credentials: ClientCredentials {
+                    client_id: DEFAULT_CLIENT_ID.to_string(),
+                    client_secret: None,
+                },
             },
         );
     }
@@ -963,5 +1040,119 @@ mod tests {
         // Expired token with no refresh_token: returns the expired token as-is.
         let token = svc.get_token(TEST_USER_ID, "https://example.com").await.unwrap();
         assert_eq!(token.as_deref(), Some("expired_token"));
+    }
+
+    #[tokio::test]
+    async fn dynamic_client_registration_reuses_same_redirect_and_reregisters_on_new_redirect() {
+        use crate::oauth_discovery::test_support::{MockState, no_proxy_client, spawn_mock_server};
+
+        let state = MockState::new();
+        let base = spawn_mock_server(state.clone()).await;
+        state.route(
+            "POST",
+            "/register",
+            200,
+            r#"{"client_id":"dyn-client","client_secret":"dyn-secret"}"#,
+        );
+        let metadata = OAuthServerMetadata {
+            authorization_endpoint: format!("{base}/authorize"),
+            token_endpoint: format!("{base}/token"),
+            registration_endpoint: Some(format!("{base}/register")),
+        };
+        let server_url = format!("{base}/mcp");
+        let svc = McpOAuthService::new(Arc::new(MockTokenRepo), reqwest::Client::new())
+            .with_discovery_http_client(no_proxy_client());
+
+        let first = svc
+            .resolve_client_credentials(&server_url, &metadata, "http://127.0.0.1:1111/callback")
+            .await
+            .unwrap();
+        assert_eq!(first.client_id, "dyn-client");
+        assert_eq!(first.client_secret.as_deref(), Some("dyn-secret"));
+        assert_eq!(state.request_count("POST", "/register"), 1);
+        let first_body = state.requests().pop().unwrap().2;
+        assert!(first_body.contains("127.0.0.1:1111/callback"), "got {first_body}");
+        assert!(first_body.contains("AionUi"));
+
+        let again = svc
+            .resolve_client_credentials(&server_url, &metadata, "http://127.0.0.1:1111/callback")
+            .await
+            .unwrap();
+        assert_eq!(again, first);
+        assert_eq!(
+            state.request_count("POST", "/register"),
+            1,
+            "same redirect_uri must reuse the cached registration"
+        );
+
+        let second = svc
+            .resolve_client_credentials(&server_url, &metadata, "http://127.0.0.1:2222/callback")
+            .await
+            .unwrap();
+        assert_eq!(second, first);
+        assert_eq!(
+            state.request_count("POST", "/register"),
+            2,
+            "a new redirect_uri must re-register the client"
+        );
+        let second_body = state.requests().pop().unwrap().2;
+        assert!(second_body.contains("127.0.0.1:2222/callback"), "got {second_body}");
+        assert_eq!(svc.cached_client_credentials(&server_url).await, first);
+    }
+
+    #[tokio::test]
+    async fn dynamic_client_registration_failure_is_discovery_error() {
+        use crate::oauth_discovery::test_support::{MockState, no_proxy_client, spawn_mock_server};
+
+        let state = MockState::new();
+        let base = spawn_mock_server(state.clone()).await;
+        state.route("POST", "/register", 500, "{}");
+        let metadata = OAuthServerMetadata {
+            authorization_endpoint: format!("{base}/authorize"),
+            token_endpoint: format!("{base}/token"),
+            registration_endpoint: Some(format!("{base}/register")),
+        };
+        let svc = McpOAuthService::new(Arc::new(MockTokenRepo), reqwest::Client::new())
+            .with_discovery_http_client(no_proxy_client());
+
+        let error = svc
+            .resolve_client_credentials(&format!("{base}/mcp"), &metadata, "http://127.0.0.1:1111/callback")
+            .await
+            .expect_err("failed registration must return an error");
+        assert!(matches!(error, McpError::OAuthDiscovery(_)), "got {error:?}");
+    }
+
+    #[tokio::test]
+    async fn dynamic_client_registration_rejects_cross_host_http_registration_endpoint() {
+        use crate::oauth_discovery::test_support::{MockState, no_proxy_client, spawn_mock_server};
+
+        let as_state = MockState::new();
+        let as_base = spawn_mock_server(as_state.clone()).await;
+        let as_port = url::Url::parse(&as_base).unwrap().port().unwrap();
+        // Existing metadata only on a same-host mock; registration endpoint
+        // points at a different host over http and must be rejected before any POST.
+        let server_state = MockState::new();
+        let server_base = spawn_mock_server(server_state.clone()).await;
+        let metadata = OAuthServerMetadata {
+            authorization_endpoint: format!("{server_base}/authorize"),
+            token_endpoint: format!("{server_base}/token"),
+            registration_endpoint: Some(format!("http://localhost:{as_port}/register")),
+        };
+        let svc = McpOAuthService::new(Arc::new(MockTokenRepo), reqwest::Client::new())
+            .with_discovery_http_client(no_proxy_client());
+
+        let error = svc
+            .resolve_client_credentials(
+                &format!("{server_base}/mcp"),
+                &metadata,
+                "http://127.0.0.1:1111/callback",
+            )
+            .await
+            .expect_err("cross-host http registration endpoint must be rejected");
+        assert!(matches!(error, McpError::OAuthDiscovery(_)), "got {error:?}");
+        assert!(
+            as_state.requests().is_empty(),
+            "unsafe registration host must not be contacted"
+        );
     }
 }
