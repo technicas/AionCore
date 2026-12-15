@@ -71,22 +71,54 @@ async fn connect(addr: SocketAddr, token: &str, query: &str) -> (WsSink, WsStrea
     ws.split()
 }
 
-/// Read the next text frame within `wait`, returning `None` on timeout or close.
-async fn next_text(stream: &mut WsStream, wait: Duration) -> Option<Value> {
+/// Outcome of waiting for the next text frame.
+#[derive(Debug)]
+enum NextText {
+    /// A JSON text frame arrived.
+    Frame(Value),
+    /// No text frame arrived within the wait window; the connection stayed open.
+    Timeout,
+    /// The connection ended (peer close frame, read error, or stream end).
+    Closed,
+}
+
+/// Read the next text frame within `wait`, distinguishing an idle timeout from
+/// a closed connection so a dropped socket cannot satisfy a "no frame" check.
+async fn next_text(stream: &mut WsStream, wait: Duration) -> NextText {
     let read = tokio::time::timeout(wait, async {
         loop {
             match stream.next().await {
                 Some(Ok(tungstenite::Message::Text(text))) => {
-                    return Some(serde_json::from_str::<Value>(&text).unwrap());
+                    return NextText::Frame(serde_json::from_str::<Value>(&text).unwrap());
                 }
-                Some(Ok(tungstenite::Message::Close(_))) => return None,
+                Some(Ok(tungstenite::Message::Close(_))) => return NextText::Closed,
                 Some(Ok(_)) => continue,
-                Some(Err(_)) | None => return None,
+                Some(Err(_)) | None => return NextText::Closed,
             }
         }
     })
     .await;
-    read.ok().flatten()
+    match read {
+        Ok(outcome) => outcome,
+        Err(_) => NextText::Timeout,
+    }
+}
+
+/// Wait for an expected text frame, failing loudly on timeout or close.
+async fn expect_text(stream: &mut WsStream, wait: Duration, what: &str) -> Value {
+    match next_text(stream, wait).await {
+        NextText::Frame(value) => value,
+        NextText::Timeout => panic!("timed out waiting for {what}"),
+        NextText::Closed => panic!("connection closed while waiting for {what}"),
+    }
+}
+
+/// Assert no text frame arrives within `wait` and the connection stays open.
+async fn expect_no_text(stream: &mut WsStream, wait: Duration, what: &str) {
+    match next_text(stream, wait).await {
+        NextText::Timeout => {}
+        other => panic!("expected no text frame for {what}, got {other:?}"),
+    }
 }
 
 async fn subscribe_show_open_probe(sink: &mut WsSink, stream: &mut WsStream) -> Value {
@@ -97,13 +129,20 @@ async fn subscribe_show_open_probe(sink: &mut WsSink, stream: &mut WsStream) -> 
     sink.send(tungstenite::Message::Text(probe.to_string().into()))
         .await
         .unwrap();
-    next_text(stream, Duration::from_secs(5))
-        .await
-        .expect("connection must stay usable")
+    expect_text(stream, Duration::from_secs(5), "subscribe-show-open reply").await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn app_heartbeat_opt_in_pong_and_kill_switch() {
+    // Start from a clean environment: an outer AIONUI_REALTIME_HEARTBEAT
+    // kill-switch value would otherwise disable the loop in step 1 and fail the
+    // default-path assertion. Restore the original value after the kill-switch
+    // step below.
+    let saved_heartbeat_env = std::env::var_os("AIONUI_REALTIME_HEARTBEAT");
+    // SAFETY: this integration-test binary contains a single test, so no other
+    // test thread reads the process environment concurrently.
+    unsafe { std::env::remove_var("AIONUI_REALTIME_HEARTBEAT") };
+
     // 1) Default env: the production router path starts the heartbeat loop and
     //    keeps it alive as long as the returned RouterRuntime is held.
     let db1 = aionui_db::init_database_memory().await.unwrap();
@@ -129,7 +168,13 @@ async fn app_heartbeat_opt_in_pong_and_kill_switch() {
         runtime2.heartbeat_handle.is_none(),
         "AIONUI_REALTIME_HEARTBEAT=0 must disable the heartbeat loop"
     );
-    unsafe { std::env::remove_var("AIONUI_REALTIME_HEARTBEAT") };
+    // SAFETY: same single-test-process guarantee as above.
+    unsafe {
+        match saved_heartbeat_env {
+            Some(value) => std::env::set_var("AIONUI_REALTIME_HEARTBEAT", value),
+            None => std::env::remove_var("AIONUI_REALTIME_HEARTBEAT"),
+        }
+    }
 
     let token1 = sign_token(&services1, "hb-user-1").await;
     let token1b = sign_token(&services1, "hb-user-2").await;
@@ -145,21 +190,24 @@ async fn app_heartbeat_opt_in_pong_and_kill_switch() {
     // first tick runs before this client connects; the next ping arrives on
     // the following HEARTBEAT_INTERVAL (30 s) tick, so wait with a ceiling
     // above one interval (still below the 60 s timeout).
-    let ping = next_text(&mut marked_rx, Duration::from_secs(40))
-        .await
-        .expect("opt-in /ws?heartbeat=1 connection must receive a heartbeat ping");
+    let ping = expect_text(
+        &mut marked_rx,
+        Duration::from_secs(40),
+        "heartbeat ping on opt-in /ws?heartbeat=1",
+    )
+    .await;
     assert_eq!(ping["name"], "ping", "unexpected first frame: {ping}");
 
     // Both other connections were registered before the same tick: an
-    // unmarked connection and a kill-switched connection must not receive it.
-    assert!(
-        next_text(&mut unmarked_rx, Duration::from_millis(500)).await.is_none(),
-        "unmarked /ws connection must not receive heartbeat pings"
-    );
-    assert!(
-        next_text(&mut kill_rx, Duration::from_millis(500)).await.is_none(),
-        "AIONUI_REALTIME_HEARTBEAT=0 must suppress heartbeat pings even with ?heartbeat=1"
-    );
+    // unmarked connection and a kill-switched connection must stay open and
+    // receive no ping (a close or an unexpected frame fails the assertion).
+    expect_no_text(&mut unmarked_rx, Duration::from_millis(500), "unmarked /ws connection").await;
+    expect_no_text(
+        &mut kill_rx,
+        Duration::from_millis(500),
+        "kill-switch /ws?heartbeat=1 connection",
+    )
+    .await;
 
     // Replying pong keeps the opt-in connection alive and usable.
     marked_tx
