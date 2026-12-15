@@ -3445,6 +3445,24 @@ impl TeamSessionService {
                 "team member context reset completed but runtime attach failed"
             );
         }
+        // REQ-033: a Completed reset restarts the successful-turn advisory
+        // counter; the NotApplied early return above keeps it untouched.
+        match session.scheduler().reset_context_advisory_counter(slot_id).await {
+            Ok(previous_completed_turns) => info!(
+                team_id,
+                slot_id,
+                conversation_id = %agent.conversation_id,
+                previous_completed_turns,
+                "team context counter reset"
+            ),
+            Err(error) => warn!(
+                team_id,
+                slot_id,
+                conversation_id = %agent.conversation_id,
+                error = %error,
+                "team context counter reset failed"
+            ),
+        }
         Ok(TeamContextResetResponse {
             reset_status: TeamContextResetStatus::Completed,
             runtime_status,
@@ -6896,6 +6914,139 @@ mod tests {
         assert_eq!(
             runtime_status_count(broadcaster.as_ref(), &worker.slot_id, "pending"),
             0
+        );
+    }
+
+    // -- REQ-033: clear_agent_context resets the advisory counter -------------
+
+    struct ServiceLogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for ServiceLogBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn install_service_log_capture() -> (tracing::subscriber::DefaultGuard, Arc<std::sync::Mutex<Vec<u8>>>) {
+        use tracing_subscriber::fmt;
+        let buffer = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let make_writer = {
+            let buffer = Arc::clone(&buffer);
+            move || ServiceLogBuf(Arc::clone(&buffer))
+        };
+        let subscriber = fmt::Subscriber::builder()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(make_writer)
+            .with_ansi(false)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        // Parallel tests may have cached a disabled interest for these
+        // callsites; force tracing to re-evaluate against this subscriber.
+        tracing::callsite::rebuild_interest_cache();
+        (guard, buffer)
+    }
+
+    #[tokio::test]
+    async fn clear_agent_context_completed_resets_context_advisory_counter() {
+        let task_manager = Arc::new(MutableTaskManager::new());
+        let (svc, _repo, _task_manager, _conv_repo, _broadcaster) =
+            setup_with_factory_metadata_team_repo_conversation_repo_broadcaster_and_task_manager(task_manager.clone());
+        let created = svc
+            .create_team("user-test", two_agent_team_request("Context Advisory Reset"))
+            .await
+            .unwrap();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .unwrap();
+        svc.ensure_session("user-test", &created.id).await.unwrap();
+        let session = Arc::clone(&svc.sessions.get(&created.id).unwrap().session);
+        mark_member_runtime_ready(&session, &worker.slot_id);
+        task_manager.insert_mode_agent(&worker.conversation_id);
+        session
+            .scheduler()
+            .set_context_advisory_config(crate::scheduler::ContextAdvisoryConfig { turns: 2, step: 2 });
+        for _ in 0..4 {
+            session
+                .scheduler()
+                .record_successful_turn(&worker.slot_id)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            session.scheduler().context_advisory_state(&worker.slot_id).await,
+            Some((4, 4))
+        );
+
+        let (guard, logs) = install_service_log_capture();
+        let outcome = svc
+            .clear_agent_context_in_session("user-test", &created.id, &worker.slot_id)
+            .await
+            .unwrap();
+        drop(guard);
+
+        assert_eq!(outcome.reset_status, TeamContextResetStatus::Completed);
+        assert_eq!(
+            session.scheduler().context_advisory_state(&worker.slot_id).await,
+            Some((0, 0)),
+            "a Completed context reset must clear the successful-turn counter"
+        );
+        let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains("team context counter reset"), "{logs}");
+        assert!(logs.contains("slot_id="), "{logs}");
+        assert!(logs.contains(&worker.slot_id), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn clear_agent_context_not_applied_keeps_context_advisory_counter() {
+        let task_manager = Arc::new(MutableTaskManager::new());
+        let (svc, _repo, _task_manager, conv_repo, _broadcaster) =
+            setup_with_factory_metadata_team_repo_conversation_repo_broadcaster_and_task_manager(task_manager.clone());
+        let created = svc
+            .create_team("user-test", two_agent_team_request("Context Advisory Not Applied"))
+            .await
+            .unwrap();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .unwrap();
+        svc.ensure_session("user-test", &created.id).await.unwrap();
+        let session = Arc::clone(&svc.sessions.get(&created.id).unwrap().session);
+        mark_member_runtime_ready(&session, &worker.slot_id);
+        task_manager.insert_mode_agent(&worker.conversation_id);
+        conv_repo.mark_clear_anchor_not_applied(&worker.conversation_id);
+        session
+            .scheduler()
+            .set_context_advisory_config(crate::scheduler::ContextAdvisoryConfig { turns: 2, step: 2 });
+        for _ in 0..3 {
+            session
+                .scheduler()
+                .record_successful_turn(&worker.slot_id)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            session.scheduler().context_advisory_state(&worker.slot_id).await,
+            Some((3, 2))
+        );
+
+        let outcome = svc
+            .clear_agent_context_in_session("user-test", &created.id, &worker.slot_id)
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.reset_status, TeamContextResetStatus::NotApplied);
+        assert_eq!(
+            session.scheduler().context_advisory_state(&worker.slot_id).await,
+            Some((3, 2)),
+            "NotApplied must not reset the successful-turn counter"
         );
     }
 }

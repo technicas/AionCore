@@ -2702,6 +2702,63 @@ impl TeamSession {
             .await
     }
 
+    /// REQ-033: suggest the lead clear a long-running teammate's context when
+    /// the slot crossed an advisory threshold. Skips when no lead exists or the
+    /// slot is the lead itself; writes a `team_system` notice and wakes the lead
+    /// once through `WorkSource::ContextResetAdvisory` (Background lane, never
+    /// resumes a paused lead).
+    pub(crate) async fn notify_leader_context_reset_advisory(
+        &self,
+        slot_id: &str,
+        turns: u32,
+        threshold: u32,
+    ) -> Result<(), TeamError> {
+        let Some(lead_slot_id) = self.scheduler.find_lead_slot_id().await else {
+            warn!(
+                team_id = %self.team.id,
+                slot_id,
+                turns,
+                threshold,
+                "context reset advisory skipped because no lead exists"
+            );
+            return Ok(());
+        };
+        if lead_slot_id == slot_id {
+            warn!(
+                team_id = %self.team.id,
+                slot_id,
+                turns,
+                threshold,
+                "context reset advisory skipped because the slot is the lead"
+            );
+            return Ok(());
+        }
+        let agent = self.scheduler.get_agent(slot_id).await?;
+        let content = context_reset_advisory_notice(&agent.name, slot_id, turns, threshold);
+        let notice = self
+            .mailbox
+            .write(
+                &self.team.id,
+                &lead_slot_id,
+                "team_system",
+                MailboxMessageType::Message,
+                &content,
+                Some("Context reset suggested"),
+            )
+            .await?;
+        info!(
+            team_id = %self.team.id,
+            slot_id = %slot_id,
+            lead_slot_id = %lead_slot_id,
+            turns,
+            threshold,
+            "team context reset advisory written"
+        );
+        self.enqueue_system_work(&lead_slot_id, WorkSource::ContextResetAdvisory, Some(notice.id), None)
+            .await?;
+        Ok(())
+    }
+
     /// BUG-071: the independent start-retry budget was exhausted. The affected
     /// messages were abandoned without pausing the slot or consuming its
     /// delivery retry budget; notify the lead with the message/task ids.
@@ -3417,6 +3474,15 @@ fn side_effect_failure_notice(
          The batch was not retried automatically to avoid duplicate side effects. \
          message_ids: [{messages}] task_ids: [{tasks}]. \
          Review the teammate conversation and resend manually if the work is still needed."
+    )
+}
+
+fn context_reset_advisory_notice(member_name: &str, slot_id: &str, turns: u32, threshold: u32) -> String {
+    format!(
+        "Teammate '{member_name}' (slot_id={slot_id}) has completed {turns} successful turns (threshold {threshold}). \
+         Consider clearing its context with team_clear_agent_context(slot_id={slot_id}) once it is idle. \
+         This is only a suggestion; context is never cleared automatically. \
+         Note: aionrs members do not support context reset; ACP members must be idle with no queued work."
     )
 }
 
@@ -7455,6 +7521,12 @@ mod tests {
             entered: Arc<tokio::sync::Notify>,
             release: Arc<tokio::sync::Notify>,
         },
+        /// Calls `on_started`, blocks until `release`, then returns a
+        /// completed outcome (used to test a cancelled successful turn).
+        BlockingCompleted {
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        },
     }
 
     struct ScriptedTurnPort {
@@ -7538,6 +7610,28 @@ mod tests {
                     entered.notify_one();
                     release.notified().await;
                     Err(crate::ports::AgentTurnExecutionError::Failed { reason })
+                }
+                ScriptedResponse::BlockingCompleted { entered, release } => {
+                    let turn_id = format!("turn-scripted-{turn_index}");
+                    if let Some(on_started) = request.on_started.as_ref() {
+                        on_started(crate::ports::AgentTurnStarted {
+                            team_run_id: request.team_run_id.clone(),
+                            slot_id: request.slot_id.clone(),
+                            role: request.role.clone(),
+                            conversation_id: request.conversation_id.clone(),
+                            turn_id: turn_id.clone(),
+                        })
+                        .await;
+                    }
+                    entered.notify_one();
+                    release.notified().await;
+                    Ok(crate::ports::AgentTurnOutcome {
+                        conversation_id: request.conversation_id,
+                        turn_id,
+                        status: crate::ports::AgentTurnStatus::Completed,
+                        runtime: None,
+                        saw_tool_or_side_effect: false,
+                    })
                 }
                 ScriptedResponse::Completed | ScriptedResponse::FailedOutcome { .. } => {
                     let turn_id = format!("turn-scripted-{turn_index}");
@@ -8096,6 +8190,364 @@ mod tests {
         assert!(
             lead_unread.is_empty(),
             "fresh start retries for the replacement must not notify the lead: {lead_unread:?}"
+        );
+        session.stop();
+    }
+
+    // -- REQ-033: context-reset advisory -------------------------------------
+
+    struct SharedLogBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for SharedLogBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn install_log_capture() -> (tracing::subscriber::DefaultGuard, Arc<Mutex<Vec<u8>>>) {
+        use tracing_subscriber::fmt;
+        let buffer = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let make_writer = {
+            let buffer = Arc::clone(&buffer);
+            move || SharedLogBuf(Arc::clone(&buffer))
+        };
+        let subscriber = fmt::Subscriber::builder()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(make_writer)
+            .with_ansi(false)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        // Parallel tests may have cached a disabled interest for these
+        // callsites; force tracing to re-evaluate against this subscriber.
+        tracing::callsite::rebuild_interest_cache();
+        (guard, buffer)
+    }
+
+    #[tokio::test]
+    async fn notify_leader_context_reset_advisory_writes_team_system_notice_and_enqueues_wake() {
+        let (session, _repo) = start_session_with(empty_task_manager()).await;
+        let session = Arc::new(session);
+        let (guard, logs) = install_log_capture();
+        session
+            .notify_leader_context_reset_advisory("worker-1", 15, 15)
+            .await
+            .unwrap();
+        drop(guard);
+
+        let unread = session.mailbox.peek_unread("t1", "lead-1").await.unwrap();
+        let notice = unread
+            .iter()
+            .find(|message| message.msg_type == MailboxMessageType::Message)
+            .expect("advisory notice must be written to the lead mailbox");
+        assert_eq!(notice.from_agent_id, "team_system");
+        assert_eq!(notice.summary.as_deref(), Some("Context reset suggested"));
+        assert!(notice.content.contains("Worker"), "{}", notice.content);
+        assert!(notice.content.contains("worker-1"), "{}", notice.content);
+        assert!(notice.content.contains("15"), "{}", notice.content);
+        assert!(notice.content.contains("threshold 15"), "{}", notice.content);
+        assert!(
+            notice.content.contains("team_clear_agent_context(slot_id=worker-1)"),
+            "{}",
+            notice.content
+        );
+        assert!(notice.content.contains("aionrs"), "{}", notice.content);
+        assert!(notice.content.contains("ACP"), "{}", notice.content);
+        assert!(notice.content.contains("suggestion"), "{}", notice.content);
+
+        let intents = session.work_coordinator().intents_for_slot("lead-1");
+        assert!(
+            intents.iter().any(|intent| {
+                intent.source == WorkSource::ContextResetAdvisory
+                    && intent.state == crate::work_coordinator::WorkIntentState::Queued
+            }),
+            "the lead must be woken by a ContextResetAdvisory intent: {intents:?}"
+        );
+
+        let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains("team context reset advisory written"), "{logs}");
+        assert!(logs.contains("team_id=t1"), "{logs}");
+        assert!(logs.contains("slot_id=worker-1"), "{logs}");
+        assert!(logs.contains("turns=15"), "{logs}");
+        assert!(logs.contains("threshold=15"), "{logs}");
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn notify_leader_context_reset_advisory_skips_lead_and_missing_lead() {
+        let (session, _repo) = start_session_with(empty_task_manager()).await;
+        let session = Arc::new(session);
+
+        session
+            .notify_leader_context_reset_advisory("lead-1", 15, 15)
+            .await
+            .unwrap();
+        assert!(
+            session.mailbox.peek_unread("t1", "lead-1").await.unwrap().is_empty(),
+            "the lead must not send itself a context-reset advisory"
+        );
+        assert!(
+            !session
+                .work_coordinator()
+                .intents_for_slot("lead-1")
+                .iter()
+                .any(|intent| intent.source == WorkSource::ContextResetAdvisory)
+        );
+
+        // No lead in the scheduler: skip without writing anything.
+        session
+            .scheduler()
+            .set_role("lead-1", TeammateRole::Teammate)
+            .await
+            .unwrap();
+        session
+            .notify_leader_context_reset_advisory("worker-1", 15, 15)
+            .await
+            .unwrap();
+        assert!(session.mailbox.peek_unread("t1", "lead-1").await.unwrap().is_empty());
+        assert!(session.mailbox.peek_unread("t1", "worker-1").await.unwrap().is_empty());
+        assert!(
+            !session
+                .work_coordinator()
+                .intents_for_slot("worker-1")
+                .iter()
+                .any(|intent| intent.source == WorkSource::ContextResetAdvisory)
+        );
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn successful_turns_feed_context_advisory_and_trigger_once_without_counting_failures() {
+        let (session, port, repo) = start_scripted_session(
+            vec![
+                ScriptedResponse::FailedOutcome {
+                    saw_tool_or_side_effect: true,
+                },
+                ScriptedResponse::Completed,
+                ScriptedResponse::Completed,
+                ScriptedResponse::Completed,
+            ],
+            scripted_retry_config(10, 20, 3),
+        )
+        .await;
+        session
+            .scheduler()
+            .set_context_advisory_config(crate::scheduler::ContextAdvisoryConfig { turns: 2, step: 2 });
+        register_test_event_loop(&session, "worker-1");
+
+        let failed_id = queue_message_to_worker(&session, "fail after side effect").await;
+        session.event_loops().notify("worker-1");
+        wait_for_scripted_state(&session, &port, 1, "failed turn handled", |_, _| {
+            message_read(&repo, &failed_id)
+        })
+        .await;
+        assert_eq!(
+            session.scheduler().context_advisory_state("worker-1").await,
+            Some((0, 0)),
+            "a failed turn must not increment the advisory counter"
+        );
+
+        let first_id = queue_message_to_worker(&session, "turn one").await;
+        session.event_loops().notify("worker-1");
+        wait_for_scripted_state(&session, &port, 2, "first success", |_, _| {
+            message_read(&repo, &first_id)
+        })
+        .await;
+        assert_eq!(
+            session.scheduler().context_advisory_state("worker-1").await,
+            Some((1, 0))
+        );
+
+        let second_id = queue_message_to_worker(&session, "turn two").await;
+        session.event_loops().notify("worker-1");
+        wait_for_scripted_state(&session, &port, 3, "second success", |_, _| {
+            message_read(&repo, &second_id)
+        })
+        .await;
+        assert_eq!(
+            session.scheduler().context_advisory_state("worker-1").await,
+            Some((2, 2)),
+            "the second successful turn crosses the configured threshold"
+        );
+
+        let advisory_unread: Vec<_> = session
+            .mailbox
+            .peek_unread("t1", "lead-1")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|message| message.summary.as_deref() == Some("Context reset suggested"))
+            .collect();
+        assert_eq!(
+            advisory_unread.len(),
+            1,
+            "one advisory at the threshold: {advisory_unread:?}"
+        );
+        assert_eq!(advisory_unread[0].from_agent_id, "team_system");
+        assert_eq!(advisory_unread[0].summary.as_deref(), Some("Context reset suggested"));
+        let advisories = session
+            .work_coordinator()
+            .intents_for_slot("lead-1")
+            .into_iter()
+            .filter(|intent| intent.source == WorkSource::ContextResetAdvisory)
+            .count();
+        assert_eq!(advisories, 1, "the lead wake must be enqueued exactly once");
+
+        // A third success sits between thresholds and must not repeat.
+        let third_id = queue_message_to_worker(&session, "turn three").await;
+        session.event_loops().notify("worker-1");
+        wait_for_scripted_state(&session, &port, 4, "third success", |_, _| {
+            message_read(&repo, &third_id)
+        })
+        .await;
+        assert_eq!(
+            session.scheduler().context_advisory_state("worker-1").await,
+            Some((3, 2))
+        );
+        let advisories_after = session
+            .mailbox
+            .peek_unread("t1", "lead-1")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|message| message.summary.as_deref() == Some("Context reset suggested"))
+            .count();
+        assert_eq!(advisories_after, 1, "no duplicate advisory between thresholds");
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn context_advisory_disabled_does_not_count_or_notify() {
+        let (session, port, repo) = start_scripted_session(
+            vec![ScriptedResponse::Completed, ScriptedResponse::Completed],
+            scripted_retry_config(10, 20, 3),
+        )
+        .await;
+        session
+            .scheduler()
+            .set_context_advisory_config(crate::scheduler::ContextAdvisoryConfig { turns: 0, step: 10 });
+        register_test_event_loop(&session, "worker-1");
+
+        let first_id = queue_message_to_worker(&session, "turn one").await;
+        session.event_loops().notify("worker-1");
+        wait_for_scripted_state(&session, &port, 1, "first success", |_, _| {
+            message_read(&repo, &first_id)
+        })
+        .await;
+        let second_id = queue_message_to_worker(&session, "turn two").await;
+        session.event_loops().notify("worker-1");
+        wait_for_scripted_state(&session, &port, 2, "second success", |_, _| {
+            message_read(&repo, &second_id)
+        })
+        .await;
+
+        assert_eq!(
+            session.scheduler().context_advisory_state("worker-1").await,
+            Some((0, 0)),
+            "TURNS=0 disables counting"
+        );
+        assert!(
+            session
+                .mailbox
+                .peek_unread("t1", "lead-1")
+                .await
+                .unwrap()
+                .into_iter()
+                .all(|message| message.msg_type != MailboxMessageType::Message),
+            "a disabled advisory must not write a lead notice"
+        );
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn lead_successful_turns_do_not_emit_self_advisory() {
+        let (session, port, repo) =
+            start_scripted_session(vec![ScriptedResponse::Completed], scripted_retry_config(10, 20, 3)).await;
+        session
+            .scheduler()
+            .set_context_advisory_config(crate::scheduler::ContextAdvisoryConfig { turns: 1, step: 1 });
+        register_test_event_loop(&session, "lead-1");
+        let message_id = session
+            .mailbox
+            .write("t1", "lead-1", "user", MailboxMessageType::Message, "lead work", None)
+            .await
+            .unwrap()
+            .id;
+        session.event_loops().notify("lead-1");
+        wait_for_scripted_state(&session, &port, 1, "lead success", |_, _| {
+            message_read(&repo, &message_id)
+        })
+        .await;
+
+        let history = session.mailbox.get_history("t1", "lead-1", None).await.unwrap();
+        assert!(
+            history
+                .iter()
+                .all(|message| message.summary.as_deref() != Some("Context reset suggested")),
+            "the lead must never receive a self-advisory: {history:?}"
+        );
+        assert!(
+            !session
+                .work_coordinator()
+                .intents_for_slot("lead-1")
+                .iter()
+                .any(|intent| intent.source == WorkSource::ContextResetAdvisory)
+        );
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn cancelled_turn_does_not_increment_context_advisory_counter() {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (session, port, repo) = start_scripted_session(
+            vec![ScriptedResponse::BlockingCompleted {
+                entered: entered.clone(),
+                release: release.clone(),
+            }],
+            scripted_retry_config(10, 20, 3),
+        )
+        .await;
+        session
+            .scheduler()
+            .set_context_advisory_config(crate::scheduler::ContextAdvisoryConfig { turns: 2, step: 2 });
+        register_test_event_loop(&session, "worker-1");
+        let first_id = queue_message_to_worker(&session, "cancelled work").await;
+        session.event_loops().notify("worker-1");
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+            .await
+            .expect("blocking completed turn should start");
+        let interrupted = session
+            .interrupt_agent_from_user("worker-1", "replacement", None, None, TeamQueuedPolicy::Retain)
+            .await
+            .unwrap();
+        let replacement_id = interrupted.message_id;
+        release.notify_one();
+
+        wait_for_scripted_state(&session, &port, 1, "replacement handled", |_, _| {
+            message_read(&repo, &replacement_id)
+        })
+        .await;
+        assert!(message_read(&repo, &first_id));
+        assert_eq!(
+            session.scheduler().context_advisory_state("worker-1").await,
+            Some((1, 0)),
+            "the cancelled turn must not count; only the replacement success counts"
+        );
+        assert!(
+            session
+                .mailbox
+                .peek_unread("t1", "lead-1")
+                .await
+                .unwrap()
+                .into_iter()
+                .all(|message| message.msg_type != MailboxMessageType::Message),
+            "no advisory before the next threshold"
         );
         session.stop();
     }

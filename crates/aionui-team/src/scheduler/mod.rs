@@ -100,6 +100,68 @@ pub struct WakePayload {
 // AgentSlot — per-agent runtime state tracked by the scheduler
 // ---------------------------------------------------------------------------
 
+pub(crate) const DEFAULT_CONTEXT_ADVISORY_TURNS: u32 = 15;
+pub(crate) const DEFAULT_CONTEXT_ADVISORY_STEP: u32 = 10;
+
+/// REQ-033: successful-turn counter thresholds that trigger one context-reset
+/// advisory to the lead. `turns == 0` disables counting and advisories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ContextAdvisoryConfig {
+    pub(crate) turns: u32,
+    pub(crate) step: u32,
+}
+
+impl Default for ContextAdvisoryConfig {
+    fn default() -> Self {
+        Self {
+            turns: DEFAULT_CONTEXT_ADVISORY_TURNS,
+            step: DEFAULT_CONTEXT_ADVISORY_STEP,
+        }
+    }
+}
+
+impl ContextAdvisoryConfig {
+    /// `AIONUI_TEAM_CONTEXT_ADVISORY_TURNS` (default 15; 0 disables; invalid
+    /// values fall back to the default) and
+    /// `AIONUI_TEAM_CONTEXT_ADVISORY_STEP` (default 10; values < 1 or invalid
+    /// fall back to the default).
+    pub(crate) fn from_env() -> Self {
+        Self::from_values(
+            std::env::var("AIONUI_TEAM_CONTEXT_ADVISORY_TURNS").ok().as_deref(),
+            std::env::var("AIONUI_TEAM_CONTEXT_ADVISORY_STEP").ok().as_deref(),
+        )
+    }
+
+    pub(crate) fn from_values(turns: Option<&str>, step: Option<&str>) -> Self {
+        let defaults = Self::default();
+        let turns = match turns.map(str::trim) {
+            None | Some("") => defaults.turns,
+            Some(value) => value.parse::<u32>().unwrap_or(defaults.turns),
+        };
+        let step = match step.map(str::trim) {
+            None | Some("") => defaults.step,
+            Some(value) => value
+                .parse::<u32>()
+                .ok()
+                .filter(|value| *value >= 1)
+                .unwrap_or(defaults.step),
+        };
+        Self { turns, step }
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        self.turns > 0
+    }
+}
+
+/// REQ-033: returned by the scheduler when a successful teammate turn crosses
+/// the next advisory threshold. The caller writes/queues the lead notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ContextAdvisoryTrigger {
+    pub(crate) turns: u32,
+    pub(crate) threshold: u32,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct AgentSlot {
     pub(crate) agent: TeamAgent,
@@ -112,6 +174,11 @@ pub(crate) struct AgentSlot {
     /// BUG-146: summary claimed for the in-flight batch; promoted to
     /// `last_task_board_summary` once the turn starts successfully.
     pub(crate) pending_task_board_summary: Option<String>,
+    /// REQ-033: successful terminal turns counted since the last reset (or
+    /// session start). Failed/cancelled turns never increment it.
+    pub(crate) completed_turns: u32,
+    /// REQ-033: highest advisory threshold already emitted (`0` = none yet).
+    pub(crate) last_context_advisory_turn: u32,
 }
 
 // ---------------------------------------------------------------------------
@@ -135,6 +202,8 @@ pub struct TeammateManager {
     /// the scheduler never started is running; the stored status stays
     /// authoritative. `None` keeps the stored status authoritative everywhere.
     pub(crate) active_turn_probe: Option<Arc<dyn crate::ports::ActiveTurnProbe>>,
+    /// REQ-033: resolved at construction from env; tests can override.
+    pub(crate) context_advisory: std::sync::Mutex<ContextAdvisoryConfig>,
 }
 
 impl TeammateManager {
@@ -173,6 +242,8 @@ impl TeammateManager {
                     needs_role_prompt: true,
                     last_task_board_summary: None,
                     pending_task_board_summary: None,
+                    completed_turns: 0,
+                    last_context_advisory_turn: 0,
                 },
             );
         }
@@ -187,7 +258,23 @@ impl TeammateManager {
             finalized_turns: Arc::new(DashMap::new()),
             wake_timeouts: Arc::new(DashMap::new()),
             active_turn_probe,
+            context_advisory: std::sync::Mutex::new(ContextAdvisoryConfig::from_env()),
         }
+    }
+
+    pub(crate) fn context_advisory_config(&self) -> ContextAdvisoryConfig {
+        *self
+            .context_advisory
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_context_advisory_config(&self, config: ContextAdvisoryConfig) {
+        *self
+            .context_advisory
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = config;
     }
 
     /// P5-251 (BUG-086): does this conversation have a turn running right now,

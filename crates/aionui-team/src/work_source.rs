@@ -35,6 +35,10 @@ pub(crate) enum WorkSource {
     /// the message/task correlation ids for manual follow-up. Lead-addressed,
     /// background lane, never resumes a paused slot.
     DeliveryFailedAfterSideEffect,
+    /// REQ-033: a teammate crossed the successful-turn threshold and should
+    /// have its context cleared when idle. Lead-addressed, background lane,
+    /// never resumes a paused slot.
+    ContextResetAdvisory,
     IdleNotification,
     InterruptedNotification,
     ShutdownRejected,
@@ -56,6 +60,7 @@ impl WorkSource {
             | Self::DeliveryAcceptTimeout
             | Self::TaskExecutionNotAccepted
             | Self::DeliveryFailedAfterSideEffect
+            | Self::ContextResetAdvisory
             | Self::IdleNotification
             | Self::InterruptedNotification
             | Self::RecoveryDrain => WorkPriority::Background,
@@ -84,6 +89,7 @@ impl WorkSource {
                 | Self::DeliveryAcceptTimeout
                 | Self::TaskExecutionNotAccepted
                 | Self::DeliveryFailedAfterSideEffect
+                | Self::ContextResetAdvisory
                 | Self::InterruptedNotification
                 | Self::ShutdownRejected
                 | Self::RecoveryDrain
@@ -107,6 +113,7 @@ impl fmt::Display for WorkSource {
             Self::DeliveryAcceptTimeout => "delivery_accept_timeout",
             Self::TaskExecutionNotAccepted => "task_execution_not_accepted",
             Self::DeliveryFailedAfterSideEffect => "delivery_failed_after_side_effect",
+            Self::ContextResetAdvisory => "context_reset_advisory",
             Self::IdleNotification => "idle_notification",
             Self::InterruptedNotification => "interrupted_notification",
             Self::ShutdownRejected => "shutdown_rejected",
@@ -174,6 +181,17 @@ mod tests {
             WorkSource::DeliveryFailedAfterSideEffect.to_string(),
             "delivery_failed_after_side_effect"
         );
+    }
+
+    #[test]
+    fn context_reset_advisory_wakes_lead_without_resuming_a_paused_slot() {
+        assert_eq!(WorkSource::ContextResetAdvisory.priority(), WorkPriority::Background);
+        assert!(WorkSource::ContextResetAdvisory.requires_mailbox_message());
+        assert!(
+            !WorkSource::ContextResetAdvisory.resumes_paused_slot(),
+            "a paused lead must not be resumed by an advisory notice"
+        );
+        assert_eq!(WorkSource::ContextResetAdvisory.to_string(), "context_reset_advisory");
     }
 
     #[test]

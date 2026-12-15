@@ -285,3 +285,62 @@ impl TeammateManager {
         Ok(Some(lead_id))
     }
 }
+
+// ---------------------------------------------------------------------------
+// REQ-033: context-reset advisory turn counters
+// ---------------------------------------------------------------------------
+
+impl TeammateManager {
+    /// Count one successful terminal turn for `slot_id` and return a trigger
+    /// when the next advisory threshold (first `config.turns`, then every
+    /// `config.step`) is crossed. `turns == 0` disables counting entirely.
+    pub(crate) async fn record_successful_turn(
+        &self,
+        slot_id: &str,
+    ) -> Result<Option<super::ContextAdvisoryTrigger>, TeamError> {
+        let config = self.context_advisory_config();
+        if !config.enabled() {
+            return Ok(None);
+        }
+        let mut slots = self.slots.lock().await;
+        let slot = slots
+            .get_mut(slot_id)
+            .ok_or_else(|| TeamError::AgentNotFound(slot_id.to_owned()))?;
+        slot.completed_turns = slot.completed_turns.saturating_add(1);
+        let next_threshold = if slot.last_context_advisory_turn == 0 {
+            config.turns
+        } else {
+            slot.last_context_advisory_turn.saturating_add(config.step)
+        };
+        if slot.completed_turns >= next_threshold {
+            slot.last_context_advisory_turn = next_threshold;
+            Ok(Some(super::ContextAdvisoryTrigger {
+                turns: slot.completed_turns,
+                threshold: next_threshold,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Reset both the successful-turn counter and the last-advised threshold
+    /// (called after a Completed context reset). Returns the previous count.
+    pub(crate) async fn reset_context_advisory_counter(&self, slot_id: &str) -> Result<u32, TeamError> {
+        let mut slots = self.slots.lock().await;
+        let slot = slots
+            .get_mut(slot_id)
+            .ok_or_else(|| TeamError::AgentNotFound(slot_id.to_owned()))?;
+        let previous = slot.completed_turns;
+        slot.completed_turns = 0;
+        slot.last_context_advisory_turn = 0;
+        Ok(previous)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn context_advisory_state(&self, slot_id: &str) -> Option<(u32, u32)> {
+        let slots = self.slots.lock().await;
+        slots
+            .get(slot_id)
+            .map(|slot| (slot.completed_turns, slot.last_context_advisory_turn))
+    }
+}

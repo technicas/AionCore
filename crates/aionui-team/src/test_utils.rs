@@ -456,6 +456,12 @@ pub(crate) mod workspace_harness {
             self.set_extra_flag(id, "runtime_attach_failed");
         }
 
+        /// REQ-033 test seam: capability still reports supported, but the
+        /// anchor clear returns false (clear_agent_context -> NotApplied).
+        pub(crate) fn mark_clear_anchor_not_applied(&self, id: &str) {
+            self.set_extra_flag(id, "mock_clear_anchor_not_applied");
+        }
+
         fn set_extra_flag(&self, id: &str, key: &str) {
             let mut conversations = self.conversations.lock().unwrap();
             let conversation = conversations
@@ -1242,6 +1248,18 @@ pub(crate) mod workspace_harness {
 
         async fn clear_context_anchor(&self, user_id: &str, conversation_id: &str) -> Result<bool, TeamError> {
             if !self.supports_context_reset(user_id, conversation_id).await? {
+                return Ok(false);
+            }
+            if self
+                .repo
+                .get_extra(conversation_id)
+                .and_then(|extra| {
+                    extra
+                        .get("mock_clear_anchor_not_applied")
+                        .and_then(serde_json::Value::as_bool)
+                })
+                .unwrap_or(false)
+            {
                 return Ok(false);
             }
             self.patch_runtime_config(conversation_id, serde_json::json!({ "mock_acp_session_id": null }))
