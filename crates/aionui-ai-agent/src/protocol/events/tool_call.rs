@@ -44,6 +44,115 @@ pub struct ToolCallEventData {
     /// `None` (merge-patch: a null would DELETE the stored label).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<ToolStepLabel>,
+    /// REQ-035 Part 2 (stage B): structured, language-neutral progress for
+    /// workflow cards and background tasks. Additive — `description`/`output`
+    /// keep the legacy English rendering. Skipped when `None` (merge-patch: a
+    /// null would DELETE the stored progress).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ToolProgress>,
+}
+
+/// Which kind of rosterless background task a card tracks (`task_started`'s
+/// `task_type`), so the frontend can localize the headline word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundTaskKind {
+    BgTask,
+    Subagent,
+}
+
+/// One phase's structured progress. `known` is what has been DISPATCHED so far
+/// (it legitimately grows as agents appear).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowPhaseProgress {
+    pub index: u32,
+    pub title: String,
+    pub done: usize,
+    pub known: usize,
+}
+
+/// The "what is it doing" summary of one agent's last tool call. Kept short:
+/// `summary` is elided in the middle at 48 chars.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowToolSummary {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+/// One workflow agent's structured roster entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowAgentProgress {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub done: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tool: Option<WorkflowToolSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_title: Option<String>,
+}
+
+/// Structured workflow/background progress carried alongside the legacy
+/// English `description`/`output` (REQ-035 Part 2, stage B).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ToolProgress {
+    /// A rosterless `local_bash` / `local_agent` background card.
+    BackgroundTask {
+        task_kind: BackgroundTaskKind,
+        task_id: String,
+        /// Model/argument text; omitted when it duplicates the step label.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        elapsed_ms: u64,
+    },
+    /// A multi-agent workflow container with its full roster.
+    Workflow {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        phase: Option<WorkflowPhaseProgress>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_label: Option<String>,
+        agents_count: usize,
+        /// Sum of the agents' token counts; omitted when no agent reported any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens: Option<u64>,
+        elapsed_ms: u64,
+        phases: Vec<WorkflowPhaseProgress>,
+        agents: Vec<WorkflowAgentProgress>,
+    },
+}
+
+/// Structured progress for one `tool_group` entry (a workflow agent row).
+/// Mirrors [`WorkflowAgentProgress`] plus the agent's phase.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolGroupEntryProgress {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub done: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tool: Option<WorkflowToolSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_title: Option<String>,
 }
 
 /// A persisted tool-result image. The frontend reads `path` and loads the bytes
@@ -200,6 +309,10 @@ pub struct ToolGroupEntry {
     pub status: ToolGroupStatus,
     #[serde(default)]
     pub description: Option<String>,
+    /// REQ-035 Part 2 (stage B): structured progress for this entry. Skipped
+    /// when `None` so old entries and non-workflow groups stay unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ToolGroupEntryProgress>,
 }
 
 #[cfg(test)]
@@ -218,6 +331,7 @@ mod tests {
             parent_call_id: None,
             image: None,
             label,
+            progress: None,
         }
     }
 
@@ -351,6 +465,7 @@ mod tests {
             parent_call_id: None,
             image: None,
             label: None,
+            progress: None,
         };
         let v = serde_json::to_value(&terminal).unwrap();
         assert!(v.get("label").is_none(), "terminal frame must omit label: {v}");
@@ -375,5 +490,215 @@ mod tests {
         assert_eq!(back.label, None);
         let round_trip: ToolCallEventData = serde_json::from_value(serde_json::to_value(&with_label).unwrap()).unwrap();
         assert_eq!(round_trip.label, with_label.label);
+    }
+
+    fn workflow_progress_sample() -> ToolProgress {
+        ToolProgress::Workflow {
+            phase: Some(WorkflowPhaseProgress {
+                index: 1,
+                title: "Run".into(),
+                done: 1,
+                known: 2,
+            }),
+            agent_label: Some("run:A".into()),
+            agents_count: 2,
+            tokens: Some(2_000),
+            elapsed_ms: 9_000,
+            phases: vec![WorkflowPhaseProgress {
+                index: 1,
+                title: "Run".into(),
+                done: 1,
+                known: 2,
+            }],
+            agents: vec![
+                WorkflowAgentProgress {
+                    label: Some("run:A".into()),
+                    model: Some("opus-4-8".into()),
+                    done: true,
+                    tokens: Some(2_000),
+                    tool_calls: Some(3),
+                    last_tool: Some(WorkflowToolSummary {
+                        name: "Read".into(),
+                        summary: Some("/a/b/x.ts".into()),
+                    }),
+                    duration_ms: Some(1_234),
+                    phase_index: Some(1),
+                    phase_title: Some("Run".into()),
+                },
+                WorkflowAgentProgress {
+                    label: None,
+                    model: None,
+                    done: false,
+                    tokens: None,
+                    tool_calls: None,
+                    last_tool: None,
+                    duration_ms: None,
+                    phase_index: None,
+                    phase_title: None,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn tool_progress_serializes_snake_case_and_omits_absent_fields() {
+        let bg = ToolProgress::BackgroundTask {
+            task_kind: BackgroundTaskKind::BgTask,
+            task_id: "bdyspm202".into(),
+            description: Some("Sleep 15 seconds".into()),
+            elapsed_ms: 9_000,
+        };
+        assert_eq!(
+            serde_json::to_value(&bg).unwrap(),
+            serde_json::json!({
+                "kind": "background_task",
+                "task_kind": "bg_task",
+                "task_id": "bdyspm202",
+                "description": "Sleep 15 seconds",
+                "elapsed_ms": 9_000,
+            })
+        );
+        let sub = ToolProgress::BackgroundTask {
+            task_kind: BackgroundTaskKind::Subagent,
+            task_id: "abc".into(),
+            description: None,
+            elapsed_ms: 0,
+        };
+        let v = serde_json::to_value(&sub).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "kind": "background_task",
+                "task_kind": "subagent",
+                "task_id": "abc",
+                "elapsed_ms": 0,
+            })
+        );
+        assert!(!serde_json::to_string(&sub).unwrap().contains(":null"));
+
+        let wf = workflow_progress_sample();
+        let v = serde_json::to_value(&wf).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "kind": "workflow",
+                "phase": {"index": 1, "title": "Run", "done": 1, "known": 2},
+                "agent_label": "run:A",
+                "agents_count": 2,
+                "tokens": 2_000,
+                "elapsed_ms": 9_000,
+                "phases": [{"index": 1, "title": "Run", "done": 1, "known": 2}],
+                "agents": [
+                    {
+                        "label": "run:A",
+                        "model": "opus-4-8",
+                        "done": true,
+                        "tokens": 2_000,
+                        "tool_calls": 3,
+                        "last_tool": {"name": "Read", "summary": "/a/b/x.ts"},
+                        "duration_ms": 1_234,
+                        "phase_index": 1,
+                        "phase_title": "Run",
+                    },
+                    {"done": false},
+                ],
+            })
+        );
+        let text = serde_json::to_string(&wf).unwrap();
+        assert!(!text.contains(":null"), "progress never serializes null: {text}");
+        // Unknown future fields are additive: absent optionals deserialize to None.
+        let sparse: ToolProgress =
+            serde_json::from_str(r#"{"kind":"workflow","agents_count":0,"elapsed_ms":0,"phases":[],"agents":[]}"#)
+                .unwrap();
+        assert_eq!(
+            sparse,
+            ToolProgress::Workflow {
+                phase: None,
+                agent_label: None,
+                agents_count: 0,
+                tokens: None,
+                elapsed_ms: 0,
+                phases: Vec::new(),
+                agents: Vec::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn tool_call_progress_is_additive_and_never_serializes_null() {
+        let mut frame = running_frame(None);
+        frame.progress = Some(workflow_progress_sample());
+        let v = serde_json::to_value(&frame).unwrap();
+        assert_eq!(v["progress"]["kind"], "workflow");
+        assert_eq!(v["progress"]["agents_count"], 2);
+        assert_eq!(v["name"], "Read service.rs", "legacy name stays alongside progress");
+        let back: ToolCallEventData = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(back.progress, frame.progress, "progress round-trips");
+        assert_eq!(back.label, None);
+
+        // Absent progress is skipped (merge-patch must not delete a stored progress).
+        let without = running_frame(None);
+        let v = serde_json::to_value(&without).unwrap();
+        assert!(v.get("progress").is_none(), "absent progress omitted: {v}");
+
+        // Terminal frame shape carries neither progress nor null.
+        let terminal = ToolCallEventData {
+            call_id: "call-1".into(),
+            name: String::new(),
+            args: serde_json::Value::Null,
+            status: ToolCallStatus::Completed,
+            input: None,
+            output: Some("ok".into()),
+            description: None,
+            parent_call_id: None,
+            image: None,
+            label: None,
+            progress: None,
+        };
+        let text = serde_json::to_string(&terminal).unwrap();
+        assert!(!text.contains("progress"), "terminal frame must omit progress: {text}");
+        assert!(!text.contains(":null"), "terminal frame must omit null fields: {text}");
+
+        // Old persisted frame (no progress key) deserializes to None.
+        let old: ToolCallEventData =
+            serde_json::from_str(r#"{"call_id":"c2","name":"Read a","args":{},"status":"completed","output":"ok"}"#)
+                .unwrap();
+        assert_eq!(old.progress, None);
+    }
+
+    #[test]
+    fn tool_group_entry_progress_round_trips_and_is_omitted_when_absent() {
+        let entry = ToolGroupEntry {
+            call_id: "toolu_wf:1".into(),
+            name: "run:A".into(),
+            status: ToolGroupStatus::Success,
+            description: Some("[P1 Run] · opus-4-8 · 2.0k tok".into()),
+            progress: Some(ToolGroupEntryProgress {
+                label: Some("run:A".into()),
+                model: Some("opus-4-8".into()),
+                done: true,
+                tokens: Some(2_000),
+                tool_calls: Some(3),
+                last_tool: None,
+                duration_ms: Some(1_234),
+                phase_index: Some(1),
+                phase_title: Some("Run".into()),
+            }),
+        };
+        let v = serde_json::to_value(&entry).unwrap();
+        assert_eq!(v["progress"]["phase_index"], 1);
+        assert_eq!(v["progress"]["phase_title"], "Run");
+        assert!(v["progress"].get("last_tool").is_none());
+        assert!(!serde_json::to_string(&entry).unwrap().contains(":null"));
+        let back: ToolGroupEntry = serde_json::from_value(v).unwrap();
+        assert_eq!(back, entry, "entry progress round-trips");
+
+        // Old entry without progress deserializes to None and omits the key.
+        let old: ToolGroupEntry =
+            serde_json::from_str(r#"{"call_id":"c1","name":"run:A","status":"Success","description":"x"}"#).unwrap();
+        assert_eq!(old.progress, None);
+        let v = serde_json::to_value(&ToolGroupEntry { progress: None, ..old }).unwrap();
+        assert!(v.get("progress").is_none(), "absent entry progress omitted: {v}");
+        assert!(v.get("description").is_some(), "legacy description stays: {v}");
     }
 }

@@ -89,6 +89,7 @@ async fn run_tool_call_with_empty_call_id_is_not_persisted() {
         description: None,
         parent_call_id: None,
         label: None,
+        progress: None,
     }))
     .unwrap();
     tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
@@ -140,6 +141,7 @@ async fn run_tool_call_late_running_event_does_not_regress_completed_message() {
         description: None,
         parent_call_id: None,
         label: None,
+        progress: None,
     }))
     .unwrap();
     tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
@@ -153,6 +155,7 @@ async fn run_tool_call_late_running_event_does_not_regress_completed_message() {
         description: Some("search files".into()),
         parent_call_id: None,
         label: None,
+        progress: None,
     }))
     .unwrap();
     tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
@@ -211,6 +214,7 @@ async fn run_tool_call_canceled_status_persists_as_terminal_finish() {
         description: None,
         parent_call_id: None,
         label: None,
+        progress: None,
     }))
     .unwrap();
     // The turn was interrupted: the fold layer closes the still-open call as
@@ -226,6 +230,7 @@ async fn run_tool_call_canceled_status_persists_as_terminal_finish() {
         description: None,
         parent_call_id: None,
         label: None,
+        progress: None,
     }))
     .unwrap();
     tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
@@ -309,6 +314,7 @@ impl IAgentTask for ToolCallAgent {
             description: None,
             parent_call_id: None,
             label: None,
+            progress: None,
         }));
         let _ = self.event_tx.send(AgentStreamEvent::Finish(FinishEventData::default()));
         Ok(())

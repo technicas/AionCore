@@ -617,6 +617,7 @@ mod tests {
             input: None,
             output: None,
             label: None,
+            progress: None,
         });
         let action = ChannelMessageService::process_stream_event(&event);
         match action {

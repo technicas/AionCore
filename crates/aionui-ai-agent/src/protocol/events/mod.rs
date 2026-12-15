@@ -324,6 +324,7 @@ mod tests {
             description: None,
             parent_call_id: None,
             label: None,
+            progress: None,
         });
         let json = serde_json::to_value(&event).unwrap();
         assert_eq!(json["type"], "tool_call");
@@ -344,6 +345,7 @@ mod tests {
             description: Some("Search for Rust files".into()),
             parent_call_id: Some("toolu_task".into()),
             label: None,
+            progress: None,
         });
         let json = serde_json::to_value(&event).unwrap();
         assert_eq!(json["type"], "tool_call");
@@ -366,6 +368,7 @@ mod tests {
             description: None,
             parent_call_id: None,
             label: None,
+            progress: None,
         });
         let json = serde_json::to_value(&event).unwrap();
         assert!(json["data"].get("input").is_none());
@@ -410,12 +413,14 @@ mod tests {
                 name: "read".into(),
                 status: ToolGroupStatus::Success,
                 description: Some("Read file".into()),
+                progress: None,
             },
             ToolGroupEntry {
                 call_id: "c2".into(),
                 name: "write".into(),
                 status: ToolGroupStatus::Executing,
                 description: None,
+                progress: None,
             },
         ];
         let event = AgentStreamEvent::ToolGroup(entries);

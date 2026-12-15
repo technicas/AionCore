@@ -1785,12 +1785,14 @@ mod tests {
                     description: Some("Run [0/1] · run:A · 1 agents".into()),
                     parent_call_id: None,
                     label: None,
+                    progress: None,
                 },
                 agents: vec![ToolGroupEntry {
                     call_id: "1".into(),
                     name: "run:A".into(),
                     status: ToolGroupStatus::Executing,
                     description: Some("[P1 Run] · opus-4-8".into()),
+                    progress: None,
                 }],
                 settle_only: false,
             })
@@ -1840,6 +1842,7 @@ mod tests {
             description: None,
             parent_call_id: None,
             label: None,
+            progress: None,
         }))
         .await;
         assert_eq!(
@@ -1925,6 +1928,7 @@ mod tests {
             input: None,
             output: None,
             label: None,
+            progress: None,
         }))
         .unwrap();
         tx.send(AgentStreamEvent::Text(TextEventData { content: "Beta".into() }))
@@ -2284,6 +2288,7 @@ mod tests {
             description: None,
             parent_call_id: None,
             label: None,
+            progress: None,
         }))
         .unwrap();
         tx.send(AgentStreamEvent::Error(ErrorEventData {
@@ -2547,6 +2552,7 @@ mod tests {
             input: None,
             output: None,
             label: None,
+            progress: None,
         }))
         .unwrap();
         tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
@@ -2616,6 +2622,7 @@ mod tests {
             input: None,
             output: None,
             label: None,
+            progress: None,
         }))
         .unwrap();
         tx.send(AgentStreamEvent::Thinking(ThinkingEventData {
@@ -2929,6 +2936,7 @@ mod tests {
             description: Some("Generate image".into()),
             parent_call_id: None,
             label: None,
+            progress: None,
         }))
         .unwrap();
         // Second event: Completed with output but no input
@@ -2943,6 +2951,7 @@ mod tests {
             description: None,
             parent_call_id: None,
             label: None,
+            progress: None,
         }))
         .unwrap();
         tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
@@ -3182,12 +3191,14 @@ mod tests {
                 name: "search".into(),
                 status: ToolGroupStatus::Success,
                 description: Some("Web search".into()),
+                progress: None,
             },
             ToolGroupEntry {
                 call_id: "tg-002".into(),
                 name: "read_file".into(),
                 status: ToolGroupStatus::Success,
                 description: None,
+                progress: None,
             },
         ]))
         .unwrap();
@@ -3803,6 +3814,7 @@ mod tests {
             input: None,
             output: None,
             label: None,
+            progress: None,
         })
     }
 

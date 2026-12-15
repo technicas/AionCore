@@ -764,6 +764,7 @@ mod tests {
                 description: Some("sleep 30 · bg task b1 · 00:01".into()),
                 parent_call_id: None,
                 label: None,
+                progress: None,
             },
             agents: vec![],
             settle_only: false,
@@ -783,12 +784,14 @@ mod tests {
                 description: Some("sleep 30 · bg task b1 · 00:30".into()),
                 parent_call_id: None,
                 label: None,
+                progress: None,
             },
             agents: vec![ToolGroupEntry {
                 call_id: "toolu_bg:1".into(),
                 name: "run:A".into(),
                 status: ToolGroupStatus::Success,
                 description: None,
+                progress: None,
             }],
             settle_only: false,
         })
@@ -955,6 +958,7 @@ mod tests {
                     description: None,
                     parent_call_id: None,
                     label: None,
+                    progress: None,
                 },
                 agents: vec![],
                 settle_only: true,
@@ -974,6 +978,7 @@ mod tests {
                     description: None,
                     parent_call_id: None,
                     label: None,
+                    progress: None,
                 },
                 agents: vec![],
                 settle_only: true,
@@ -1926,5 +1931,169 @@ mod tests {
             "a stray tip must not be persisted"
         );
         assert!(ws.try_recv().is_err(), "a stray tip must not be broadcast out-of-turn");
+    }
+
+    /// REQ-035 Part 2 stage B: an out-of-turn workflow refresh persists the
+    /// structured `progress` inside the card row (merge-patch) and inside the
+    /// tool_group array (full replacement), keeps the legacy description, and
+    /// broadcasts both with their progress intact.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn workflow_progress_is_persisted_and_forwarded_for_card_and_tool_group() {
+        use aionui_ai_agent::protocol::events::tool_call::{
+            ToolGroupEntryProgress, ToolProgress, WorkflowAgentProgress, WorkflowPhaseProgress, WorkflowToolSummary,
+        };
+        let rig = rig().await;
+        let mut ws = rig.bus.subscribe();
+        let progress = ToolProgress::Workflow {
+            phase: Some(WorkflowPhaseProgress {
+                index: 1,
+                title: "Run".into(),
+                done: 0,
+                known: 1,
+            }),
+            agent_label: Some("run:A".into()),
+            agents_count: 1,
+            tokens: Some(2_000),
+            elapsed_ms: 9_000,
+            phases: vec![WorkflowPhaseProgress {
+                index: 1,
+                title: "Run".into(),
+                done: 0,
+                known: 1,
+            }],
+            agents: vec![WorkflowAgentProgress {
+                label: Some("run:A".into()),
+                model: Some("opus-4-8".into()),
+                done: false,
+                tokens: Some(2_000),
+                tool_calls: Some(3),
+                last_tool: Some(WorkflowToolSummary {
+                    name: "Read".into(),
+                    summary: Some("/a/b/x.ts".into()),
+                }),
+                duration_ms: Some(1_234),
+                phase_index: Some(1),
+                phase_title: Some("Run".into()),
+            }],
+        };
+        let entry_progress = ToolGroupEntryProgress {
+            label: Some("run:A".into()),
+            model: Some("opus-4-8".into()),
+            done: false,
+            tokens: Some(2_000),
+            tool_calls: Some(3),
+            last_tool: Some(WorkflowToolSummary {
+                name: "Read".into(),
+                summary: Some("/a/b/x.ts".into()),
+            }),
+            duration_ms: Some(1_234),
+            phase_index: Some(1),
+            phase_title: Some("Run".into()),
+        };
+        rig.tx
+            .send(AgentStreamEvent::WorkflowProgress(WorkflowProgressData {
+                card: ToolCallEventData {
+                    image: None,
+                    call_id: "toolu_wf".into(),
+                    name: "Workflow".into(),
+                    args: serde_json::json!({"script": "phase('Run')"}),
+                    status: ToolCallStatus::Running,
+                    input: None,
+                    output: Some("Phase 1  Run   [0/1]\n  ⋯ run:A".into()),
+                    description: Some("Run [0/1] · run:A · 1 agents · 2.0k tok · 00:09".into()),
+                    parent_call_id: None,
+                    label: None,
+                    progress: Some(progress.clone()),
+                },
+                agents: vec![ToolGroupEntry {
+                    call_id: "toolu_wf:1".into(),
+                    name: "run:A".into(),
+                    status: ToolGroupStatus::Executing,
+                    description: Some("[P1 Run] · opus-4-8 · 2.0k tok · 3 tools · Read: /a/b/x.ts · 1.2s".into()),
+                    progress: Some(entry_progress.clone()),
+                }],
+                settle_only: false,
+            }))
+            .unwrap();
+
+        let row = eventually(async || {
+            rows_of_type(&rig, "tool_call")
+                .await
+                .into_iter()
+                .find(|m| m.id == "toolu_wf")
+        })
+        .await
+        .expect("the workflow card must be persisted");
+        assert_eq!(row.status.as_deref(), Some("work"));
+        let content: serde_json::Value = serde_json::from_str(&row.content).unwrap();
+        assert_eq!(
+            content["progress"],
+            serde_json::to_value(&progress).unwrap(),
+            "structured progress persisted with the card"
+        );
+        assert_eq!(content["name"], "Workflow", "legacy name kept");
+        assert_eq!(
+            content["description"], "Run [0/1] · run:A · 1 agents · 2.0k tok · 00:09",
+            "legacy description kept byte-for-byte"
+        );
+        assert!(!row.content.contains(":null"), "stored card null-free: {}", row.content);
+
+        let group = eventually(async || {
+            let rows = rows_of_type(&rig, "tool_group").await;
+            (!rows.is_empty()).then_some(rows)
+        })
+        .await
+        .expect("the tool_group must be persisted");
+        assert_eq!(group.len(), 1, "one group row keyed by the first entry's call_id");
+        assert_eq!(group[0].id, "toolu_wf:1");
+        assert_eq!(group[0].status.as_deref(), Some("work"));
+        let entries_json: serde_json::Value = serde_json::from_str(&group[0].content).unwrap();
+        let first = &entries_json.as_array().unwrap()[0];
+        assert_eq!(first["name"], "run:A", "legacy entry name kept");
+        assert!(first["description"].as_str().unwrap().starts_with("[P1 Run]"));
+        assert_eq!(
+            first["progress"],
+            serde_json::to_value(&entry_progress).unwrap(),
+            "structured progress persisted in the tool_group array"
+        );
+        assert!(
+            !group[0].content.contains(":null"),
+            "stored group null-free: {}",
+            group[0].content
+        );
+
+        // Live view received both frames with the progress field attached.
+        let (saw_card, saw_group) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut saw_card = false;
+            let mut saw_group = false;
+            while !(saw_card && saw_group) {
+                match ws.recv().await {
+                    Ok(evt) if evt.name == "message.stream" => match evt.data["type"].as_str() {
+                        Some("tool_call") if evt.data["data"]["call_id"] == "toolu_wf" => {
+                            assert_eq!(evt.data["data"]["progress"]["kind"], "workflow");
+                            assert_eq!(evt.data["data"]["progress"]["agents_count"], 1);
+                            assert_eq!(
+                                evt.data["data"]["description"],
+                                "Run [0/1] · run:A · 1 agents · 2.0k tok · 00:09"
+                            );
+                            saw_card = true;
+                        }
+                        Some("tool_group") => {
+                            assert_eq!(evt.data["data"][0]["progress"]["phase_index"], 1);
+                            assert_eq!(evt.data["data"][0]["progress"]["phase_title"], "Run");
+                            saw_group = true;
+                        }
+                        _ => {}
+                    },
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                }
+            }
+            (saw_card, saw_group)
+        })
+        .await
+        .expect("card and tool_group frames must reach the live view");
+        assert!(saw_card && saw_group);
     }
 }

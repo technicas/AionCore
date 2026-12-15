@@ -22,11 +22,14 @@
 //!    row by the FIRST entry's `call_id`, so a partial list erases the agents left
 //!    out and a reordered list starts a second row.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use aionui_session::WorkflowLoopState;
 
-use crate::protocol::events::tool_call::{ToolCallEventData, ToolCallStatus, ToolGroupEntry, ToolGroupStatus};
+use crate::protocol::events::tool_call::{
+    BackgroundTaskKind, ToolCallEventData, ToolCallStatus, ToolGroupEntry, ToolGroupEntryProgress, ToolGroupStatus,
+    ToolProgress, WorkflowAgentProgress, WorkflowPhaseProgress, WorkflowToolSummary,
+};
 
 /// Minimum gap between two progress emissions for one workflow.
 ///
@@ -130,6 +133,7 @@ pub(crate) struct Rendered {
     pub description: String,
     pub output: String,
     pub entries: Vec<ToolGroupEntry>,
+    pub progress: Option<ToolProgress>,
 }
 
 /// What kind of background work this card tracks. All three arrive as the same
@@ -162,6 +166,10 @@ pub(crate) struct WorkflowCard {
     /// Bash, `description` for Task) plus the task id — the id is what the user
     /// quotes to ask the model to stop the task. Empty for workflow cards.
     bg_headline: String,
+    /// Structured fields for the background task's `progress` payload.
+    bg_task_id: Option<String>,
+    bg_task_kind: Option<BackgroundTaskKind>,
+    bg_description: Option<String>,
     /// The Workflow tool call's own id, so the emitted `tool_call` updates the
     /// card already on screen instead of adding a second one.
     call_id: String,
@@ -193,6 +201,9 @@ impl WorkflowCard {
         Self {
             kind: CardKind::Workflow,
             bg_headline: String::new(),
+            bg_task_id: None,
+            bg_task_kind: None,
+            bg_description: None,
             call_id,
             tool_name,
             args,
@@ -226,7 +237,15 @@ impl WorkflowCard {
         desc: Option<String>,
         now_ms: i64,
     ) -> Self {
-        Self::new_task(call_id, tool_name, args, task_id, desc, now_ms, "bg task")
+        Self::new_task(
+            call_id,
+            tool_name,
+            args,
+            task_id,
+            desc,
+            now_ms,
+            BackgroundTaskKind::BgTask,
+        )
     }
 
     /// A Task subagent's card (`local_agent`, foreground or background — the
@@ -242,7 +261,15 @@ impl WorkflowCard {
         desc: Option<String>,
         now_ms: i64,
     ) -> Self {
-        Self::new_task(call_id, tool_name, args, task_id, desc, now_ms, "subagent")
+        Self::new_task(
+            call_id,
+            tool_name,
+            args,
+            task_id,
+            desc,
+            now_ms,
+            BackgroundTaskKind::Subagent,
+        )
     }
 
     fn new_task(
@@ -252,10 +279,23 @@ impl WorkflowCard {
         task_id: &str,
         desc: Option<String>,
         now_ms: i64,
-        word: &str,
+        task_kind: BackgroundTaskKind,
     ) -> Self {
+        let word = match task_kind {
+            BackgroundTaskKind::BgTask => "bg task",
+            BackgroundTaskKind::Subagent => "subagent",
+        };
         let mut card = Self::new(call_id, tool_name, args, now_ms);
         card.kind = CardKind::BackgroundTask;
+        card.bg_task_id = Some(task_id.to_owned());
+        card.bg_task_kind = Some(task_kind);
+        card.bg_description = desc
+            .as_ref()
+            .filter(|d| {
+                let trimmed = d.trim();
+                !trimmed.is_empty() && trimmed != card.tool_name.trim()
+            })
+            .cloned();
         card.bg_headline = match desc {
             Some(d) if d.trim() == card.tool_name.trim() => format!("{word} {task_id}"),
             Some(d) => format!("{} · {word} {task_id}", elide_middle(&d, SUMMARY_MAX)),
@@ -361,6 +401,7 @@ impl WorkflowCard {
             // merge-patch never touches attribution persisted by the call itself.
             parent_call_id: None,
             label: None,
+            progress: rendered.progress.clone(),
         };
         let entries = rendered.entries.clone();
         self.last_render = Some(rendered);
@@ -376,33 +417,121 @@ impl WorkflowCard {
     fn render(&self, now_ms: i64) -> Rendered {
         if self.kind == CardKind::BackgroundTask {
             // One live row: headline + elapsed. No roster, no expandable tree.
+            let elapsed_ms = self.elapsed_ms(now_ms);
             return Rendered {
-                description: format!("{} · {}", self.bg_headline, fmt_clock(self.elapsed_ms(now_ms))),
+                description: format!("{} · {}", self.bg_headline, fmt_clock(elapsed_ms)),
                 output: String::new(),
                 entries: Vec::new(),
+                progress: Some(ToolProgress::BackgroundTask {
+                    task_kind: self.bg_task_kind.unwrap_or(BackgroundTaskKind::BgTask),
+                    task_id: self.bg_task_id.clone().unwrap_or_default(),
+                    description: self.bg_description.clone(),
+                    elapsed_ms,
+                }),
             };
         }
         Rendered {
             description: self.render_description(now_ms),
             output: self.render_output(),
             entries: self.render_entries(),
+            progress: Some(self.render_progress(now_ms)),
         }
+    }
+
+    /// The structured projection of the same ledger data the legacy English
+    /// `description`/`output` render from (REQ-035 Part 2, stage B).
+    fn render_progress(&self, now_ms: i64) -> ToolProgress {
+        let focus = self.focus_agent();
+        let phase = focus.and_then(|agent| {
+            let title = agent
+                .phase_title
+                .clone()
+                .or_else(|| agent.phase_index.and_then(|i| self.phases.get(&i).cloned()))?;
+            let (done, known) = self.phase_progress(agent.phase_index);
+            Some(WorkflowPhaseProgress {
+                index: agent.phase_index.unwrap_or(0),
+                title,
+                done,
+                known,
+            })
+        });
+        let agent_label = focus.and_then(|agent| agent.label.clone());
+        let mut any_tokens = false;
+        let mut total_tokens = 0u64;
+        for (_, agent) in &self.agents {
+            if let Some(t) = agent.tokens {
+                any_tokens = true;
+                total_tokens += t;
+            }
+        }
+        let tokens = any_tokens.then_some(total_tokens);
+        let phases: Vec<WorkflowPhaseProgress> = self
+            .progress_phase_indices()
+            .into_iter()
+            .filter_map(|idx| {
+                let title = self.phases.get(&idx).cloned().or_else(|| {
+                    self.agents
+                        .iter()
+                        .find(|(_, a)| a.phase_index == Some(idx))
+                        .and_then(|(_, a)| a.phase_title.clone())
+                })?;
+                let (done, known) = self.phase_progress(Some(idx));
+                Some(WorkflowPhaseProgress {
+                    index: idx,
+                    title,
+                    done,
+                    known,
+                })
+            })
+            .collect();
+        ToolProgress::Workflow {
+            phase,
+            agent_label,
+            agents_count: self.agents.len(),
+            tokens,
+            elapsed_ms: self.elapsed_ms(now_ms),
+            phases,
+            agents: self
+                .agents
+                .iter()
+                .map(|(_, agent)| agent_progress(agent, self.resolved_phase_title(agent)))
+                .collect(),
+        }
+    }
+
+    fn focus_agent(&self) -> Option<&AgentEntry> {
+        self.last_touched
+            .as_ref()
+            .and_then(|r| self.agents.iter().find(|(k, _)| k == r))
+            .or_else(|| self.agents.last())
+            .map(|(_, agent)| agent)
+    }
+
+    /// Declared phases plus phases referenced by agents that have a resolvable
+    /// title, in ascending index order.
+    fn progress_phase_indices(&self) -> Vec<u32> {
+        let mut indices: BTreeSet<u32> = self.phases.keys().copied().collect();
+        for (_, agent) in &self.agents {
+            if let Some(idx) = agent.phase_index {
+                indices.insert(idx);
+            }
+        }
+        indices.into_iter().collect()
+    }
+
+    fn resolved_phase_title(&self, agent: &AgentEntry) -> Option<String> {
+        agent
+            .phase_title
+            .clone()
+            .or_else(|| agent.phase_index.and_then(|idx| self.phases.get(&idx).cloned()))
     }
 
     /// Always visible on the card's title row.
     fn render_description(&self, now_ms: i64) -> String {
-        let focus = self
-            .last_touched
-            .as_ref()
-            .and_then(|r| self.agents.iter().find(|(k, _)| k == r))
-            .or_else(|| self.agents.last());
+        let focus = self.focus_agent();
         let mut parts: Vec<String> = Vec::new();
-        if let Some((_, agent)) = focus {
-            if let Some(title) = agent
-                .phase_title
-                .clone()
-                .or_else(|| agent.phase_index.and_then(|i| self.phases.get(&i).cloned()))
-            {
+        if let Some(agent) = focus {
+            if let Some(title) = self.resolved_phase_title(agent) {
                 let (done, known) = self.phase_progress(agent.phase_index);
                 parts.push(format!("{title} [{done}/{known}]"));
             }
@@ -504,6 +633,17 @@ impl WorkflowCard {
                 if let Some(ms) = agent.duration_ms {
                     bits.push(format!("{:.1}s", ms as f64 / 1000.0));
                 }
+                let progress = ToolGroupEntryProgress {
+                    label: agent.label.clone(),
+                    model: agent.model.as_deref().map(|m| short_model(Some(m))),
+                    done: agent.is_done(),
+                    tokens: agent.tokens,
+                    tool_calls: agent.tool_calls,
+                    last_tool: last_tool(agent),
+                    duration_ms: agent.duration_ms,
+                    phase_index: agent.phase_index,
+                    phase_title: self.resolved_phase_title(agent),
+                };
                 ToolGroupEntry {
                     // MUST be globally unique, not the bare roster key. The roster
                     // keys agents by `index` ("1", "2", …) — fine for dedup, fatal
@@ -528,6 +668,7 @@ impl WorkflowCard {
                         ToolGroupStatus::Executing
                     },
                     description: Some(bits.join(" · ")),
+                    progress: Some(progress),
                 }
             })
             .collect()
@@ -541,6 +682,27 @@ impl WorkflowCard {
         let known = members.clone().count();
         let done = members.filter(|(_, a)| a.is_done()).count();
         (done, known)
+    }
+}
+
+fn last_tool(agent: &AgentEntry) -> Option<WorkflowToolSummary> {
+    agent.last_tool_name.as_ref().map(|name| WorkflowToolSummary {
+        name: name.clone(),
+        summary: agent.last_tool_summary.as_deref().map(|s| elide_middle(s, SUMMARY_MAX)),
+    })
+}
+
+fn agent_progress(agent: &AgentEntry, phase_title: Option<String>) -> WorkflowAgentProgress {
+    WorkflowAgentProgress {
+        label: agent.label.clone(),
+        model: agent.model.as_deref().map(|m| short_model(Some(m))),
+        done: agent.is_done(),
+        tokens: agent.tokens,
+        tool_calls: agent.tool_calls,
+        last_tool: last_tool(agent),
+        duration_ms: agent.duration_ms,
+        phase_index: agent.phase_index,
+        phase_title,
     }
 }
 
@@ -939,5 +1101,283 @@ mod tests {
         assert_eq!(fmt_tokens(Some(30_678)), "30.7k");
         assert_eq!(fmt_tokens(Some(842)), "842");
         assert_eq!(fmt_tokens(None), "—");
+    }
+
+    // ─────────────────────── REQ-035 Part 2 stage B: progress ───────────────────────
+
+    #[test]
+    fn background_progress_carries_raw_desc_and_elapsed_ms() {
+        // Longer than SUMMARY_MAX: legacy headline elides it, progress keeps the
+        // model-authored text verbatim.
+        let desc = "Wait for instance readiness while the integration suite runs its migrations";
+        let mut c = WorkflowCard::new_background(
+            "toolu_bg".into(),
+            "Bash".into(),
+            serde_json::Value::Null,
+            "b7",
+            Some(desc.into()),
+            1_000,
+        );
+        let (f, entries) = c.take_emission(10_000, true).unwrap();
+        assert!(entries.is_empty(), "background cards have no roster");
+        let v = serde_json::to_value(&f).unwrap();
+        assert_eq!(
+            v["progress"],
+            serde_json::json!({
+                "kind": "background_task",
+                "task_kind": "bg_task",
+                "task_id": "b7",
+                "description": desc,
+                "elapsed_ms": 9_000,
+            })
+        );
+        // Legacy English fields are untouched (same data source, additive only).
+        let legacy = f.description.as_deref().unwrap();
+        assert!(legacy.contains("bg task b7"), "legacy: {legacy}");
+        assert!(legacy.ends_with("00:09"), "legacy: {legacy}");
+        assert!(legacy.contains('…'), "legacy headline still elides: {legacy}");
+    }
+
+    #[test]
+    fn background_progress_omits_description_when_it_duplicates_the_label_or_is_empty() {
+        for (tool_name, desc) in [
+            ("Wait for readiness", Some("Wait for readiness")),
+            ("Wait for readiness", Some("  Wait for readiness  ")),
+            ("Bash", Some("   ")),
+            ("Bash", None),
+        ] {
+            let mut c = WorkflowCard::new_background(
+                "toolu_bg".into(),
+                tool_name.into(),
+                serde_json::Value::Null,
+                "b1",
+                desc.map(str::to_string),
+                0,
+            );
+            let (f, _) = c.take_emission(1_000, true).unwrap();
+            let v = serde_json::to_value(&f).unwrap();
+            assert!(
+                v["progress"].get("description").is_none(),
+                "desc={desc:?} tool={tool_name:?} must not repeat the label: {v}"
+            );
+            let text = serde_json::to_string(&f).unwrap();
+            assert!(!text.contains(":null"), "no null fields on the wire: {text}");
+        }
+    }
+
+    #[test]
+    fn subagent_progress_reports_subagent_task_kind() {
+        let mut c = WorkflowCard::new_subagent(
+            "toolu_task".into(),
+            "Task".into(),
+            serde_json::Value::Null,
+            "ae859b22dc5afbdca",
+            Some("修复 AIONUI-151".into()),
+            500,
+        );
+        let (f, _) = c.take_emission(2_500, true).unwrap();
+        let v = serde_json::to_value(&f).unwrap();
+        assert_eq!(
+            v["progress"],
+            serde_json::json!({
+                "kind": "background_task",
+                "task_kind": "subagent",
+                "task_id": "ae859b22dc5afbdca",
+                "description": "修复 AIONUI-151",
+                "elapsed_ms": 2_000,
+            })
+        );
+    }
+
+    #[test]
+    fn workflow_progress_carries_structured_roster_phases_and_entries() {
+        let long = "/private/tmp/claude-501/-private-tmp/8e57e34a-bc88-4d0c-a66f-deadbeefcafe/scratchpad/notes.md";
+        let mut c = card();
+        c.declare_phase(1, "Run".into());
+        c.declare_phase(2, "Summarize".into());
+        c.declare_phase(3, "Unused".into());
+        c.upsert_agent(
+            "1",
+            AgentDetail {
+                label: Some("run:A".into()),
+                phase_index: Some(1),
+                phase_title: None, // resolved from the declared phase
+                model: Some("global.anthropic.claude-opus-4-8".into()),
+                loop_state: Some(WorkflowLoopState::Done),
+                tokens: Some(12_000),
+                tool_calls: Some(3),
+                last_tool_name: Some("Read".into()),
+                last_tool_summary: Some(long.into()),
+                duration_ms: Some(1_234),
+            },
+        );
+        c.upsert_agent(
+            "2",
+            AgentDetail {
+                label: Some("summarize:B".into()),
+                phase_index: Some(2),
+                phase_title: Some("Summarize".into()),
+                model: Some("claude-sonnet-4-5".into()),
+                loop_state: Some(WorkflowLoopState::Progress),
+                tokens: Some(3_000),
+                tool_calls: Some(1),
+                last_tool_name: Some("Write".into()),
+                last_tool_summary: None,
+                ..Default::default()
+            },
+        );
+        let (f, entries) = c.take_emission(9_000, true).unwrap();
+        let v = serde_json::to_value(&f).unwrap();
+        let p = &v["progress"];
+        assert_eq!(p["kind"], "workflow");
+        assert_eq!(p["agents_count"], 2);
+        assert_eq!(p["tokens"], 15_000, "sum of every agent's reported tokens");
+        assert_eq!(p["elapsed_ms"], 9_000);
+        // Focus is the last touched agent (summarize:B), phase resolved from its title.
+        assert_eq!(p["agent_label"], "summarize:B");
+        assert_eq!(
+            p["phase"],
+            serde_json::json!({"index": 2, "title": "Summarize", "done": 0, "known": 1})
+        );
+        assert_eq!(
+            p["phases"],
+            serde_json::json!([
+                {"index": 1, "title": "Run", "done": 1, "known": 1},
+                {"index": 2, "title": "Summarize", "done": 0, "known": 1},
+                {"index": 3, "title": "Unused", "done": 0, "known": 0},
+            ])
+        );
+        assert_eq!(
+            p["agents"],
+            serde_json::json!([
+                {
+                    "label": "run:A",
+                    "model": "opus-4-8",
+                    "done": true,
+                    "tokens": 12_000,
+                    "tool_calls": 3,
+                    "last_tool": {"name": "Read", "summary": elide_middle(long, SUMMARY_MAX)},
+                    "duration_ms": 1_234,
+                    "phase_index": 1,
+                    "phase_title": "Run",
+                },
+                {
+                    "label": "summarize:B",
+                    "model": "sonnet-4-5",
+                    "done": false,
+                    "tokens": 3_000,
+                    "tool_calls": 1,
+                    "last_tool": {"name": "Write"},
+                    "phase_index": 2,
+                    "phase_title": "Summarize",
+                },
+            ])
+        );
+        // Legacy fields still render byte-for-byte as before.
+        assert_eq!(f.name, "Workflow");
+        assert!(
+            f.description
+                .as_deref()
+                .unwrap()
+                .starts_with("Summarize [0/1] · summarize:B")
+        );
+        assert!(f.output.as_deref().unwrap().contains("Phase 1  Run   [1/1]"));
+
+        // tool_group entries carry the same structured roster plus phase fields.
+        let e0 = serde_json::to_value(&entries[0]).unwrap();
+        assert_eq!(
+            e0["progress"],
+            serde_json::json!({
+                "label": "run:A",
+                "model": "opus-4-8",
+                "done": true,
+                "tokens": 12_000,
+                "tool_calls": 3,
+                "last_tool": {"name": "Read", "summary": elide_middle(long, SUMMARY_MAX)},
+                "duration_ms": 1_234,
+                "phase_index": 1,
+                "phase_title": "Run",
+            })
+        );
+        assert_eq!(entries[0].name, "run:A", "legacy entry name unchanged");
+        let e1 = serde_json::to_value(&entries[1]).unwrap();
+        assert_eq!(e1["progress"]["phase_index"], 2);
+        assert_eq!(e1["progress"]["phase_title"], "Summarize");
+        assert!(e1["progress"].get("duration_ms").is_none());
+        let text = serde_json::to_string(&entries).unwrap();
+        assert!(!text.contains(":null"), "entries never serialize null: {text}");
+    }
+
+    #[test]
+    fn workflow_progress_omits_absent_tokens_phase_and_agent_fields() {
+        let mut c = card();
+        c.upsert_agent(
+            "1",
+            AgentDetail {
+                loop_state: Some(WorkflowLoopState::Progress),
+                ..Default::default()
+            },
+        );
+        let (f, entries) = c.take_emission(1_500, true).unwrap();
+        let v = serde_json::to_value(&f).unwrap();
+        let p = &v["progress"];
+        assert_eq!(p["kind"], "workflow");
+        assert_eq!(p["agents_count"], 1);
+        assert_eq!(p["elapsed_ms"], 1_500);
+        assert!(p.get("phase").is_none(), "no phase title → phase omitted: {p}");
+        assert!(p.get("agent_label").is_none(), "no label → omitted: {p}");
+        assert!(p.get("tokens").is_none(), "no agent tokens → omitted: {p}");
+        assert_eq!(p["phases"], serde_json::json!([]));
+        assert_eq!(p["agents"], serde_json::json!([{"done": false}]));
+        // Legacy still prints its own fallbacks (0 tok / ? model).
+        let legacy = f.description.as_deref().unwrap();
+        assert!(legacy.contains("1 agents"), "legacy: {legacy}");
+        assert!(legacy.contains("0 tok"), "legacy: {legacy}");
+        assert_eq!(
+            entries[0].description.as_deref().unwrap(),
+            "? · — tok",
+            "legacy entry rendering unchanged"
+        );
+        let e = serde_json::to_value(&entries[0]).unwrap();
+        assert_eq!(e["progress"], serde_json::json!({"done": false}));
+        let text = serde_json::to_string(&f).unwrap();
+        assert!(!text.contains(":null"), "no null fields on the wire: {text}");
+    }
+
+    #[test]
+    fn progress_keeps_full_roster_on_settlement() {
+        let mut c = card();
+        let with_tools = |label: &str, state| AgentDetail {
+            label: Some(label.into()),
+            phase_index: Some(1),
+            phase_title: Some("Run".into()),
+            model: Some("global.anthropic.claude-opus-4-8".into()),
+            loop_state: Some(state),
+            tokens: Some(8_600),
+            tool_calls: Some(1),
+            last_tool_name: Some("Bash".into()),
+            last_tool_summary: Some("sleep 8".into()),
+            duration_ms: None,
+        };
+        c.upsert_agent("1", with_tools("run:A", WorkflowLoopState::Progress));
+        c.upsert_agent("2", with_tools("run:B", WorkflowLoopState::Progress));
+        c.settle(CardStatus::Errored);
+        let (f, entries) = c.take_emission(5_000, true).unwrap();
+        let v = serde_json::to_value(&f).unwrap();
+        let p = &v["progress"];
+        assert_eq!(p["kind"], "workflow");
+        assert_eq!(p["agents_count"], 2);
+        assert!(
+            p["agents"].as_array().unwrap().iter().all(|a| a["done"] == true),
+            "settled agents are reported done: {p}"
+        );
+        assert_eq!(p["tokens"], 17_200);
+        assert_eq!(p["agents"][0]["tokens"], 8_600);
+        assert_eq!(
+            p["agents"][0]["last_tool"],
+            serde_json::json!({"name": "Bash", "summary": "sleep 8"})
+        );
+        assert!(entries[0].progress.as_ref().unwrap().done);
+        assert!(entries.iter().all(|e| e.progress.is_some()));
     }
 }

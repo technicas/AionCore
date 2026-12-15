@@ -4179,6 +4179,7 @@ fn spawn_event_pump(
                     description: None,
                     parent_call_id: None,
                     label: None,
+                    progress: None,
                 }));
                 continue;
             }
@@ -4390,6 +4391,7 @@ fn spawn_event_pump(
                                     description: None,
                                     parent_call_id: None,
                                     label: None,
+                                    progress: None,
                                 }));
                             }
                             tool_output.clear();
@@ -4532,6 +4534,7 @@ fn spawn_event_pump(
                                 description: None,
                                 parent_call_id: None,
                                 label: None,
+                                progress: None,
                             }));
                         }
                     }
@@ -5546,6 +5549,7 @@ fn update_workflow_cards(
                                 description: None,
                                 parent_call_id: None,
                                 label: None,
+                                progress: None,
                             },
                             agents: Vec::new(),
                             settle_only: true,
@@ -5838,6 +5842,7 @@ fn translate_event(
                 parent_call_id: parent_tool_use_id,
                 // REQ-035 Part 2: structured label rides the first (Running) frame only.
                 label,
+                progress: None,
             })]
         }
         SessionEvent::ToolResult {
@@ -5875,6 +5880,7 @@ fn translate_event(
                 description: None,
                 parent_call_id: parent_tool_use_id,
                 label: None,
+                progress: None,
             })]
         }
         SessionEvent::TurnResult {
@@ -7183,6 +7189,7 @@ mod translate_tests {
             description: None,
             parent_call_id: None,
             label: None,
+            progress: None,
         })
     }
 
@@ -11732,6 +11739,108 @@ mod pump_tests {
             names,
             vec!["run:A", "run:B"],
             "stable insertion order keys the group row"
+        );
+    }
+
+    /// REQ-035 Part 2 stage B: every workflow progress frame carries the
+    /// structured `progress` alongside the legacy description/output, on both
+    /// the card (`tool_call`) and each entry (`tool_group`), and never a null.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn workflow_progress_frames_carry_structured_progress() {
+        use crate::protocol::events::tool_call::ToolProgress;
+        use aionui_session::{SubagentStatus, SubagentTaskKind, WorkflowLoopState};
+        let script = vec![
+            env(SessionEvent::ToolCall {
+                tool_use_id: "toolu_wf".into(),
+                name: "Workflow".into(),
+                subagent: aionui_session::SubagentKind::Workflow,
+                input: serde_json::json!({"script": "phase('Run')"}),
+                parent_tool_use_id: None,
+                label: None,
+            }),
+            env(wf_container(
+                SubagentStatus::Running,
+                Some(SubagentTaskKind::WorkflowContainer),
+            )),
+            env(SessionEvent::WorkflowPhase {
+                task_id: "task-wf".into(),
+                index: 1,
+                title: "Run".into(),
+            }),
+            env(wf_detail("1", "run:A", WorkflowLoopState::Progress)),
+            env(wf_detail("2", "run:B", WorkflowLoopState::Done)),
+            env(wf_container(SubagentStatus::Completed, None)),
+            env(SessionEvent::TurnResult {
+                is_error: false,
+                api_error_status: None,
+                result_text: String::new(),
+                epoch: 0,
+                outcome: aionui_session::TurnOutcome::EndTurn,
+            }),
+        ];
+        let frames = drain_script(script).await;
+        let progress = wf_frames(&frames);
+        assert!(!progress.is_empty(), "the workflow must emit at least one frame");
+        for p in &progress {
+            let Some(ToolProgress::Workflow {
+                phase,
+                agent_label,
+                agents_count,
+                phases,
+                agents,
+                ..
+            }) = p.card.progress.as_ref()
+            else {
+                panic!(
+                    "workflow card frame must carry workflow progress: {:?}",
+                    p.card.progress
+                );
+            };
+            assert_eq!(*agents_count, p.agents.len(), "card roster matches the group frame");
+            assert_eq!(phases.len(), 1);
+            assert_eq!(phases[0].title, "Run");
+            assert!(phases[0].known >= 1 && phases[0].known <= 2);
+            assert!(phase.is_some(), "phase derives from the focus agent");
+            assert!(agent_label.is_some());
+            assert_eq!(agents.len(), *agents_count);
+            assert!(
+                p.card.description.as_deref().is_some_and(|d| d.contains("agents")),
+                "legacy description stays alongside progress"
+            );
+            let card_text = serde_json::to_string(&p.card).unwrap();
+            assert!(!card_text.contains(":null"), "card frame null-free: {card_text}");
+            for entry in &p.agents {
+                let ep = entry.progress.as_ref().expect("entry carries structured progress");
+                assert_eq!(ep.phase_index, Some(1));
+                assert_eq!(ep.phase_title.as_deref(), Some("Run"));
+                assert_eq!(ep.model.as_deref(), Some("opus-4-8"));
+                assert_eq!(ep.tokens, Some(8_600));
+                assert_eq!(ep.tool_calls, Some(1));
+                assert!(
+                    entry.description.as_deref().is_some_and(|d| d.contains("tok")),
+                    "legacy entry description stays: {:?}",
+                    entry.description
+                );
+                let entry_text = serde_json::to_string(entry).unwrap();
+                assert!(!entry_text.contains(":null"), "entry null-free: {entry_text}");
+            }
+        }
+
+        let last = progress.last().unwrap();
+        let Some(ToolProgress::Workflow {
+            tokens, agents, phases, ..
+        }) = last.card.progress.as_ref()
+        else {
+            panic!("last card frame must carry workflow progress");
+        };
+        assert_eq!(phases[0].done, 2, "settled phase counts both agents done");
+        assert_eq!(phases[0].known, 2);
+        assert_eq!(*tokens, Some(17_200), "sum of both agents' tokens");
+        assert!(agents.iter().all(|a| a.done), "settled roster reports done");
+        assert!(
+            last.agents
+                .iter()
+                .all(|e| { e.status.is_terminal() && e.progress.as_ref().is_some_and(|p| p.done) })
         );
     }
 

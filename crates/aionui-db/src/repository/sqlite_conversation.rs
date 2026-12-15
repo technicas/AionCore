@@ -2698,6 +2698,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upsert_message_merge_patch_retains_tool_progress_after_terminal_frame() {
+        let (repo, _db) = setup().await;
+        let conv = sample_conversation(SYSTEM_USER_ID);
+        repo.create(&conv).await.unwrap();
+
+        // First (Running) workflow card frame serialized from ToolCallEventData:
+        // structured progress rides beside the legacy description.
+        let progress = serde_json::json!({
+            "kind": "workflow",
+            "phase": {"index": 1, "title": "Run", "done": 0, "known": 1},
+            "agent_label": "run:A",
+            "agents_count": 1,
+            "tokens": 2000,
+            "elapsed_ms": 9000,
+            "phases": [{"index": 1, "title": "Run", "done": 0, "known": 1}],
+            "agents": [{
+                "label": "run:A", "model": "opus-4-8", "done": false, "tokens": 2000,
+                "tool_calls": 3, "last_tool": {"name": "Read", "summary": "/a/b/x.ts"},
+                "duration_ms": 1234, "phase_index": 1, "phase_title": "Run"
+            }]
+        });
+        let mut first = sample_message(&conv.id);
+        first.id = "toolu_wf".into();
+        first.msg_id = Some("toolu_wf".into());
+        first.r#type = "tool_call".into();
+        first.position = Some("left".into());
+        first.status = Some("work".into());
+        first.content = serde_json::json!({
+            "call_id": "toolu_wf",
+            "name": "Workflow",
+            "args": {"script": "phase('Run')"},
+            "status": "running",
+            "description": "Run [0/1] · run:A · 1 agents · 2.0k tok · 00:09",
+            "progress": progress,
+        })
+        .to_string();
+        repo.upsert_message(&conv.user_id, &first).await.unwrap();
+
+        // Terminal frame omits progress (serde skip) and flips status/output.
+        let mut terminal = first.clone();
+        terminal.status = Some("finish".into());
+        terminal.content = r#"{"call_id":"toolu_wf","status":"completed","output":"done"}"#.into();
+        repo.upsert_message(&conv.user_id, &terminal).await.unwrap();
+
+        let stored = repo
+            .get_message(&conv.user_id, &conv.id, "toolu_wf")
+            .await
+            .unwrap()
+            .expect("tool_call row exists");
+        assert_eq!(stored.status.as_deref(), Some("finish"));
+        let content: serde_json::Value = serde_json::from_str(&stored.content).unwrap();
+        assert_eq!(
+            content["progress"], progress,
+            "terminal frame without progress must not delete the stored progress"
+        );
+        assert!(content.get("progress").is_some_and(|v| !v.is_null()));
+        assert_eq!(content["name"], "Workflow", "legacy name survives the merge");
+        assert!(content["description"].as_str().unwrap().contains("2.0k tok"));
+        assert_eq!(content["output"], "done");
+
+        // Old persisted card without progress still reads normally.
+        let mut old = sample_message(&conv.id);
+        old.id = "toolu_old".into();
+        old.msg_id = Some("toolu_old".into());
+        old.r#type = "tool_call".into();
+        old.status = Some("finish".into());
+        old.content = r#"{"call_id":"toolu_old","name":"Bash","args":{},"status":"completed","description":"sleep 15 · bg task b1 · 00:01"}"#.into();
+        repo.upsert_message(&conv.user_id, &old).await.unwrap();
+        let old_row = repo
+            .get_message(&conv.user_id, &conv.id, "toolu_old")
+            .await
+            .unwrap()
+            .unwrap();
+        let old_content: serde_json::Value = serde_json::from_str(&old_row.content).unwrap();
+        assert!(old_content.get("progress").is_none());
+        assert_eq!(old_content["description"], "sleep 15 · bg task b1 · 00:01");
+    }
+
+    #[tokio::test]
     async fn update_message_not_found() {
         let (repo, _db) = setup().await;
         let err = repo
