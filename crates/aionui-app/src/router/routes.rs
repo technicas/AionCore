@@ -37,7 +37,9 @@ use aionui_file::file_routes;
 use aionui_mcp::mcp_routes;
 use aionui_office::{office_proxy_routes, office_routes};
 use aionui_project::project_routes;
-use aionui_realtime::{NoopMessageRouter, WebSocketManager, WsHandlerState, ws_upgrade_handler};
+use aionui_realtime::{
+    NoopMessageRouter, SESSION_REVALIDATION_INTERVAL, WebSocketManager, WsHandlerState, ws_upgrade_handler,
+};
 use aionui_shell::shell_routes;
 use aionui_sidebar::sidebar_routes;
 use aionui_system::{ClientPrefService, connection_test_routes, system_routes};
@@ -52,7 +54,7 @@ use aionui_skill_runtime::skill_runtime_routes;
 
 use super::runtime_team_tools::{RuntimeTeamToolsState, runtime_team_tools_routes};
 use super::scm_monitor::{CompositeMessageRouter, spawn_scm_monitor};
-use super::state::{ModuleStates, RouterBuildError, build_module_states, build_ws_state};
+use super::state::{ModuleStates, RouterBuildError, build_module_states, build_session_revalidator, build_ws_state};
 use super::trace::with_access_log;
 
 pub struct RouterRuntime {
@@ -61,11 +63,17 @@ pub struct RouterRuntime {
     /// Background realtime heartbeat loop. Aborted on drop so the loop never
     /// outlives the runtime that owns it.
     pub heartbeat_handle: Option<tokio::task::JoinHandle<()>>,
+    /// Background periodic WS session re-validation loop (BUG-145 low 3,
+    /// P5-687). Aborted on drop so it never outlives the runtime.
+    pub session_revalidation_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for RouterRuntime {
     fn drop(&mut self) {
         if let Some(handle) = self.heartbeat_handle.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.session_revalidation_handle.take() {
             handle.abort();
         }
     }
@@ -231,6 +239,19 @@ pub async fn create_router_with_runtime(services: &AppServices) -> Result<(Route
         "realtime heartbeat wiring"
     );
 
+    // BUG-145 low 3 (P5-687): periodic session re-validation for authenticated
+    // (non-local) modes, independent of `?heartbeat=1` and the heartbeat kill
+    // switch. Local mode returns None and never starts the loop.
+    let session_revalidation_handle = build_session_revalidator(services).and_then(|revalidator| {
+        ws_state
+            .manager
+            .start_session_revalidation_once(revalidator, SESSION_REVALIDATION_INTERVAL)
+    });
+    tracing::info!(
+        session_revalidation_started = session_revalidation_handle.is_some(),
+        "realtime session revalidation wiring"
+    );
+
     // Snapshot housekeeping: sweep leftover `aionui-snapshot-*` repos at boot,
     // then hourly. Blocking fs work goes to the blocking pool and a failure is
     // only logged — it must never block or fail startup.
@@ -256,6 +277,7 @@ pub async fn create_router_with_runtime(services: &AppServices) -> Result<(Route
             client_pref_service,
             team_service,
             heartbeat_handle,
+            session_revalidation_handle,
         },
     ))
 }

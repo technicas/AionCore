@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aionui_api_types::WebSocketMessage;
 use dashmap::DashMap;
@@ -11,8 +12,8 @@ use tracing::{debug, info, warn};
 
 use crate::broadcaster::EventBroadcaster;
 use crate::types::{
-    ClientInfo, ConnectionClose, ConnectionId, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT, RealtimeError,
-    WebSocketCloseCode, WsOutbound,
+    ClientInfo, ConnectionClose, ConnectionId, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT, RealtimeError, SessionCheck,
+    SessionRevalidator, WebSocketCloseCode, WsOutbound,
 };
 
 /// Validates whether a JWT token is still valid.
@@ -27,6 +28,9 @@ pub struct WebSocketManager {
     /// Set once the heartbeat loop has been started via
     /// [`Self::start_heartbeat_once`], so duplicate starts are rejected.
     heartbeat_started: AtomicBool,
+    /// Set once the session re-validation loop has been started via
+    /// [`Self::start_session_revalidation_once`].
+    session_revalidation_started: AtomicBool,
 }
 
 impl WebSocketManager {
@@ -35,6 +39,7 @@ impl WebSocketManager {
             connections: Arc::new(DashMap::new()),
             next_id: AtomicU64::new(1),
             heartbeat_started: AtomicBool::new(false),
+            session_revalidation_started: AtomicBool::new(false),
         }
     }
 
@@ -387,6 +392,43 @@ impl WebSocketManager {
         })
     }
 
+    /// Run one periodic session re-validation pass over the current connections.
+    ///
+    /// Returns the number of connections closed. Used by the periodic loop and
+    /// by tests to drive a single tick deterministically.
+    pub async fn revalidate_sessions_once(&self, revalidator: &SessionRevalidator) -> usize {
+        revalidate_tick(&self.connections, revalidator).await
+    }
+
+    /// Start the periodic session re-validation loop at most once per manager.
+    ///
+    /// Unlike the heartbeat loop this is independent of the `?heartbeat=1`
+    /// opt-in and the heartbeat kill switch; callers only invoke it for
+    /// authenticated (non-local) modes.
+    pub fn start_session_revalidation_once(
+        &self,
+        revalidator: SessionRevalidator,
+        interval: Duration,
+    ) -> Option<JoinHandle<()>> {
+        if self.session_revalidation_started.swap(true, Ordering::SeqCst) {
+            warn!("realtime session revalidation loop already started; ignoring duplicate start");
+            return None;
+        }
+        info!(
+            interval_ms = interval.as_millis() as u64,
+            "realtime session revalidation started"
+        );
+        let connections = Arc::clone(&self.connections);
+        Some(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                revalidate_tick(&connections, &revalidator).await;
+            }
+        }))
+    }
+
     /// Start the heartbeat loop at most once per manager.
     ///
     /// Returns `Some(handle)` on the first call; later calls log a warning and
@@ -531,6 +573,85 @@ fn heartbeat_tick(connections: &DashMap<ConnectionId, ClientInfo>, token_validat
         if let Some((_, client)) = connections.remove(&conn_id) {
             client.close_tx.send_replace(Some(close));
             debug!(%conn_id, "connection close requested by heartbeat");
+        }
+    }
+}
+
+/// One session re-validation pass over a snapshot of the current connections.
+///
+/// Connections are snapshotted without holding DashMap guards across awaits;
+/// concurrent connect/disconnect is tolerated (the terminal close is
+/// idempotent: only the call that removes the entry acts). Distinct tokens are
+/// checked once per pass — WebUI opens two `/ws` connections with the same
+/// access token.
+async fn revalidate_tick(connections: &DashMap<ConnectionId, ClientInfo>, revalidator: &SessionRevalidator) -> usize {
+    let snapshot: Vec<(ConnectionId, String, String)> = connections
+        .iter()
+        .map(|entry| (*entry.key(), entry.value().user_id.clone(), entry.value().token.clone()))
+        .collect();
+
+    let mut cache: HashMap<String, SessionCheck> = HashMap::new();
+    let mut closed = 0usize;
+
+    for (conn_id, user_id, token) in snapshot {
+        let check = match cache.get(&token) {
+            Some(check) => *check,
+            None => {
+                let check = revalidator(token.clone()).await;
+                cache.insert(token, check);
+                check
+            }
+        };
+        match check {
+            SessionCheck::Valid => {}
+            SessionCheck::Unavailable => {
+                tracing::warn!(
+                    %conn_id,
+                    user_id = %user_id,
+                    "session revalidation unavailable; retrying next interval"
+                );
+            }
+            SessionCheck::Invalid => {
+                tracing::info!(
+                    %conn_id,
+                    user_id = %user_id,
+                    reason = "session revoked",
+                    "websocket session revalidation closed connection"
+                );
+                terminate_session_connection(connections, conn_id, "session revoked");
+                closed += 1;
+            }
+        }
+    }
+    closed
+}
+
+/// Close one connection as a revoked session: enqueue the terminal
+/// `REALTIME_AUTH_EXPIRED` event + 1008 close (same shape as `disconnect_user`),
+/// removing it from the map. A saturated outbound queue falls back to a bare
+/// 1008 close signal so the socket is still really closed.
+fn terminate_session_connection(connections: &DashMap<ConnectionId, ClientInfo>, conn_id: ConnectionId, reason: &str) {
+    let Some((_, client)) = connections.remove(&conn_id) else {
+        return;
+    };
+    let outbound = terminal_realtime_error(
+        conn_id,
+        RealtimeError::AuthExpired,
+        WebSocketCloseCode::PolicyViolation,
+        reason,
+    );
+    match client.tx.try_send(outbound) {
+        Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            warn!(
+                %conn_id,
+                code = RealtimeError::Backpressure.code(),
+                "outbound channel full, session revalidation close dropped"
+            );
+            let _ = client.close_tx.send_replace(Some(ConnectionClose {
+                code: WebSocketCloseCode::PolicyViolation,
+                reason: reason.to_owned(),
+            }));
         }
     }
 }
@@ -1247,6 +1368,135 @@ mod tests {
             other => panic!("expected ping, got {other:?}"),
         }
         assert!(rx_old.try_recv().is_err(), "unmarked connection must not receive pings");
+
+        first.unwrap().abort();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    fn check_result(check: SessionCheck) -> SessionRevalidator {
+        Arc::new(move |_token: String| Box::pin(async move { check }))
+    }
+
+    fn assert_realtime_auth_expired_close(outbound: WsOutbound, expected_reason: &str) {
+        match outbound {
+            WsOutbound::TextThenClose(text, code, reason) => {
+                assert_realtime_auth_expired(&text);
+                assert_eq!(code, WebSocketCloseCode::PolicyViolation);
+                assert_eq!(reason, expected_reason);
+            }
+            other => panic!("expected realtime auth-expired terminal message, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn revalidate_sessions_once_closes_invalidated_opted_in_and_unmarked_connections() {
+        let mgr = WebSocketManager::new();
+        let (tx_a, mut rx_a) = new_client_tx();
+        let (id_a, close_a) = mgr.add_client_with_heartbeat("user-a".into(), "tok-a".into(), tx_a, true);
+        let (tx_b, mut rx_b) = new_client_tx();
+        let (id_b, close_b) = mgr.add_client_with_heartbeat("user-a".into(), "tok-a".into(), tx_b, false);
+
+        let closed = mgr.revalidate_sessions_once(&check_result(SessionCheck::Invalid)).await;
+        assert_eq!(closed, 2, "both opted-in and unmarked connections must be closed");
+        assert_eq!(mgr.client_count(), 0);
+        assert!(!mgr.connections.contains_key(&id_a));
+        assert!(!mgr.connections.contains_key(&id_b));
+        assert_realtime_auth_expired_close(rx_a.try_recv().unwrap(), "session revoked");
+        assert_realtime_auth_expired_close(rx_b.try_recv().unwrap(), "session revoked");
+        assert!(close_a.borrow().is_none());
+        assert!(close_b.borrow().is_none());
+    }
+
+    #[tokio::test]
+    async fn revalidate_sessions_once_keeps_valid_connections_and_dedups_by_token() {
+        let mgr = WebSocketManager::new();
+        let (tx1, _rx1) = new_client_tx();
+        mgr.add_client_with_heartbeat("user-a".into(), "same-token".into(), tx1, true);
+        let (tx2, _rx2) = new_client_tx();
+        mgr.add_client_with_heartbeat("user-a".into(), "same-token".into(), tx2, false);
+        let (tx3, _rx3) = new_client_tx();
+        mgr.add_client_with_heartbeat("user-b".into(), "other-token".into(), tx3, false);
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = calls.clone();
+        let revalidator: SessionRevalidator = Arc::new(move |_token: String| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { SessionCheck::Valid })
+        });
+
+        assert_eq!(mgr.revalidate_sessions_once(&revalidator).await, 0);
+        assert_eq!(mgr.client_count(), 3, "valid connections stay connected");
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "each distinct token is checked once per pass"
+        );
+    }
+
+    #[tokio::test]
+    async fn revalidate_sessions_once_unavailable_keeps_connection() {
+        let mgr = WebSocketManager::new();
+        let (tx, mut rx) = new_client_tx();
+        let (id, close_rx) = mgr.add_client_with_heartbeat("user-a".into(), "tok".into(), tx, false);
+
+        let closed = mgr
+            .revalidate_sessions_once(&check_result(SessionCheck::Unavailable))
+            .await;
+        assert_eq!(closed, 0, "a transient check failure must not close the connection");
+        assert_eq!(mgr.client_count(), 1);
+        assert!(mgr.connections.contains_key(&id));
+        assert!(rx.try_recv().is_err(), "no frame is sent on a transient check failure");
+        assert!(close_rx.borrow().is_none());
+    }
+
+    #[tokio::test]
+    async fn revalidate_sessions_once_full_queue_signals_policy_violation_close() {
+        let mgr = WebSocketManager::new();
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(WsOutbound::Text("queued".into())).unwrap();
+        let (_id, close_rx) = mgr.add_client_with_heartbeat("user-a".into(), "tok".into(), tx, false);
+
+        assert_eq!(
+            mgr.revalidate_sessions_once(&check_result(SessionCheck::Invalid)).await,
+            1
+        );
+        assert_eq!(mgr.client_count(), 0);
+        let close = close_rx
+            .borrow()
+            .clone()
+            .expect("full queue must still get a close signal");
+        assert_eq!(close.code, WebSocketCloseCode::PolicyViolation);
+        assert_eq!(close.reason, "session revoked");
+        assert_eq!(rx.try_recv().unwrap(), WsOutbound::Text("queued".into()));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn start_session_revalidation_once_is_idempotent_and_runs_periodically() {
+        let mgr = WebSocketManager::new();
+        let (tx, mut rx) = new_client_tx();
+        let (_id, _close) = mgr.add_client_with_heartbeat("user-a".into(), "tok".into(), tx, false);
+
+        let first = mgr.start_session_revalidation_once(
+            check_result(SessionCheck::Invalid),
+            std::time::Duration::from_millis(20),
+        );
+        assert!(first.is_some(), "first start returns the handle");
+        assert!(
+            mgr.start_session_revalidation_once(
+                check_result(SessionCheck::Invalid),
+                std::time::Duration::from_millis(20)
+            )
+            .is_none(),
+            "second start must be rejected"
+        );
+
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("revalidation close within 1s")
+            .expect("channel open");
+        assert_realtime_auth_expired_close(msg, "session revoked");
+        assert_eq!(mgr.client_count(), 0);
 
         first.unwrap().abort();
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;

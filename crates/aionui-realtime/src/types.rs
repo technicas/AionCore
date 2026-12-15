@@ -1,3 +1,6 @@
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
@@ -165,6 +168,25 @@ pub struct ClientInfo {
     /// old clients keep the previous no-heartbeat behavior.
     pub heartbeat: bool,
 }
+
+/// Outcome of one periodic WebSocket session re-validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionCheck {
+    /// Token is still a live access credential bound to the current session generation.
+    Valid,
+    /// Token expired/revoked, user inactive/missing, or session generation mismatch.
+    Invalid,
+    /// The check could not complete (e.g. transient DB error); retry next interval.
+    Unavailable,
+}
+
+/// Async session check injected by the composition layer (`aionui-realtime`
+/// does not depend on `aionui-auth` or the database). Receives the
+/// connection's JWT string.
+pub type SessionRevalidator = Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = SessionCheck> + Send>> + Send + Sync>;
+
+/// Period for periodic WebSocket session re-validation.
+pub const SESSION_REVALIDATION_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Server sends ping every 30 seconds.
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);

@@ -23,8 +23,11 @@
 //! `aioncore` server process already established (there is no cross-process
 //! revocation push); stop/restart that server or use the in-process WebUI
 //! flows, which also notify the local WS manager. `aionui-web resetpass`
-//! already fails fast when a server is detected running. Periodic WS token
-//! re-validation was considered and deferred as a follow-up (BUG-145 low 3).
+//! already fails fast when a server is detected running. Periodic WS session
+//! re-validation (BUG-145 low 3, P5-687): authenticated (non-local) processes
+//! re-validate live `/ws` connections every 30s and close revoked ones with
+//! `REALTIME_AUTH_EXPIRED` + close 1008 `session revoked`; `--local` is
+//! unaffected.
 
 use std::io::{self, IsTerminal};
 use std::process::ExitCode;

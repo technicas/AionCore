@@ -36,7 +36,7 @@ use aionui_mcp::{
 };
 use aionui_office::{ConversionService, OfficeRouterState, OfficecliWatchManager, ProxyService};
 use aionui_project::{ProjectRouterState, ProjectService};
-use aionui_realtime::{MessageRouter, TokenUserResolver, WsHandlerState};
+use aionui_realtime::{MessageRouter, SessionCheck, SessionRevalidator, TokenUserResolver, WsHandlerState};
 use aionui_session_message::drainer::Drainer;
 use aionui_session_message::state::SessionMessageRouterState;
 use aionui_session_message::targets::MentionableTargets;
@@ -1170,12 +1170,10 @@ pub fn build_ws_state(services: &AppServices, router: Arc<dyn MessageRouter>) ->
         let jwt_service = jwt_service.clone();
         let user_repo = user_repo.clone();
         Box::pin(async move {
-            let payload = jwt_service.verify_access(&token).ok()?;
-            let user = user_repo.find_active_by_id(&payload.user_id).await.ok()??;
-            if identity_mode == IdentityMode::AionPro && user.user_type != aionui_db::UserType::Aionpro {
-                return None;
-            }
-            (payload.session_generation == user.session_generation).then_some(user.id)
+            resolve_ws_token(&jwt_service, &user_repo, identity_mode, &token)
+                .await
+                .ok()
+                .flatten()
         })
     });
 
@@ -1188,6 +1186,57 @@ pub fn build_ws_state(services: &AppServices, router: Arc<dyn MessageRouter>) ->
         token_user_resolver,
         token_extractor,
     }
+}
+
+/// Resolve a WebSocket access token to its active Core user id.
+///
+/// Shared by the connect-time resolver and the periodic session re-validator
+/// so both enforce the same checks: access token, active user row, AionPro
+/// user type and `session_generation` match. A database error is returned as
+/// `Err` so the re-validator can distinguish a transient failure from a
+/// revoked session.
+async fn resolve_ws_token(
+    jwt_service: &aionui_auth::JwtService,
+    user_repo: &Arc<dyn aionui_db::IUserRepository>,
+    identity_mode: IdentityMode,
+    token: &str,
+) -> Result<Option<String>, aionui_db::DbError> {
+    let Ok(payload) = jwt_service.verify_access(token) else {
+        return Ok(None);
+    };
+    let Some(user) = user_repo.find_active_by_id(&payload.user_id).await? else {
+        return Ok(None);
+    };
+    if identity_mode == IdentityMode::AionPro && user.user_type != aionui_db::UserType::Aionpro {
+        return Ok(None);
+    }
+    Ok((payload.session_generation == user.session_generation).then_some(user.id))
+}
+
+/// Build the periodic WS session re-validator for authenticated modes.
+/// Returns `None` for `--local` so local desktop connections are never touched.
+pub fn build_session_revalidator(services: &AppServices) -> Option<SessionRevalidator> {
+    if services.local {
+        return None;
+    }
+    let jwt_service = services.jwt_service.clone();
+    let user_repo = services.user_repo.clone();
+    let identity_mode = services.identity_mode;
+    let revalidator: SessionRevalidator = Arc::new(move |token: String| {
+        let jwt_service = jwt_service.clone();
+        let user_repo = user_repo.clone();
+        Box::pin(async move {
+            match resolve_ws_token(&jwt_service, &user_repo, identity_mode, &token).await {
+                Ok(Some(_)) => SessionCheck::Valid,
+                Ok(None) => SessionCheck::Invalid,
+                Err(error) => {
+                    tracing::warn!(error = %error, "ws session revalidation database lookup failed");
+                    SessionCheck::Unavailable
+                }
+            }
+        })
+    });
+    Some(revalidator)
 }
 
 #[cfg(test)]
@@ -1432,6 +1481,222 @@ mod tests {
         assert_eq!(resolved, None);
 
         services.database.close().await;
+    }
+
+    #[tokio::test]
+    async fn session_revalidator_valid_then_invalid_after_generation_bump() {
+        let db = aionui_db::init_database_memory().await.unwrap();
+        let services = AppServices::from_config(db, &AppConfig::default()).await.unwrap();
+        let revalidator = build_session_revalidator(&services).expect("non-local builds a revalidator");
+        let token = services
+            .jwt_service
+            .sign_with_session_generation("system_default_user", "admin", 0)
+            .unwrap();
+
+        assert_eq!(revalidator(token.clone()).await, SessionCheck::Valid);
+
+        services
+            .user_repo
+            .increment_session_generation("system_default_user")
+            .await
+            .unwrap();
+
+        assert_eq!(revalidator(token).await, SessionCheck::Invalid);
+        services.database.close().await;
+    }
+
+    #[tokio::test]
+    async fn session_revalidator_rejects_refresh_token_unknown_user_and_disabled_user() {
+        let db = aionui_db::init_database_memory().await.unwrap();
+        let services = AppServices::from_config(db, &AppConfig::default()).await.unwrap();
+        let revalidator = build_session_revalidator(&services).expect("non-local builds a revalidator");
+
+        let refresh = services
+            .jwt_service
+            .sign_refresh("system_default_user", "admin", 0)
+            .unwrap();
+        assert_eq!(
+            revalidator(refresh).await,
+            SessionCheck::Invalid,
+            "refresh tokens must not pass session re-validation"
+        );
+
+        let ghost = services
+            .jwt_service
+            .sign_with_session_generation("ghost-user", "ghost", 0)
+            .unwrap();
+        assert_eq!(
+            revalidator(ghost).await,
+            SessionCheck::Invalid,
+            "unknown users must be invalid"
+        );
+
+        services
+            .user_repo
+            .set_status("system_default_user", aionui_db::UserStatus::Disabled)
+            .await
+            .unwrap();
+        let disabled_token = services
+            .jwt_service
+            .sign_with_session_generation("system_default_user", "admin", 0)
+            .unwrap();
+        assert_eq!(
+            revalidator(disabled_token).await,
+            SessionCheck::Invalid,
+            "disabled users must be invalid"
+        );
+        services.database.close().await;
+    }
+
+    #[tokio::test]
+    async fn session_revalidator_reports_unavailable_on_db_error() {
+        let db = aionui_db::init_database_memory().await.unwrap();
+        let mut services = AppServices::from_config(db, &AppConfig::default()).await.unwrap();
+        let inner = services.user_repo.clone();
+        services.user_repo = Arc::new(FailingFindRepo { inner });
+        let revalidator = build_session_revalidator(&services).expect("non-local builds a revalidator");
+        let token = services
+            .jwt_service
+            .sign_with_session_generation("system_default_user", "admin", 0)
+            .unwrap();
+
+        assert_eq!(revalidator(token).await, SessionCheck::Unavailable);
+        services.database.close().await;
+    }
+
+    #[tokio::test]
+    async fn local_mode_builds_no_session_revalidator() {
+        let db = aionui_db::init_database_memory().await.unwrap();
+        let config = AppConfig {
+            local: true,
+            ..AppConfig::default()
+        };
+        let services = AppServices::from_config(db, &config).await.unwrap();
+
+        assert!(
+            build_session_revalidator(&services).is_none(),
+            "--local must not build a session revalidator"
+        );
+        services.database.close().await;
+    }
+
+    struct FailingFindRepo {
+        inner: Arc<dyn aionui_db::IUserRepository>,
+    }
+
+    #[async_trait::async_trait]
+    impl aionui_db::IUserRepository for FailingFindRepo {
+        async fn has_users(&self) -> Result<bool, aionui_db::DbError> {
+            self.inner.has_users().await
+        }
+
+        async fn get_system_user(&self) -> Result<Option<aionui_db::models::User>, aionui_db::DbError> {
+            self.inner.get_system_user().await
+        }
+
+        async fn get_primary_webui_user(&self) -> Result<Option<aionui_db::models::User>, aionui_db::DbError> {
+            self.inner.get_primary_webui_user().await
+        }
+
+        async fn set_system_user_credentials(
+            &self,
+            username: &str,
+            password_hash: &str,
+        ) -> Result<(), aionui_db::DbError> {
+            self.inner.set_system_user_credentials(username, password_hash).await
+        }
+
+        async fn create_user(
+            &self,
+            username: &str,
+            password_hash: &str,
+        ) -> Result<aionui_db::models::User, aionui_db::DbError> {
+            self.inner.create_user(username, password_hash).await
+        }
+
+        async fn find_by_username(
+            &self,
+            username: &str,
+        ) -> Result<Option<aionui_db::models::User>, aionui_db::DbError> {
+            self.inner.find_by_username(username).await
+        }
+
+        async fn ensure_external_user(
+            &self,
+            user_type: aionui_db::UserType,
+            external_user_id: &str,
+            projection: aionui_db::models::ExternalUserProjection,
+        ) -> Result<aionui_db::models::User, aionui_db::DbError> {
+            self.inner
+                .ensure_external_user(user_type, external_user_id, projection)
+                .await
+        }
+
+        async fn find_by_external_user_id(
+            &self,
+            user_type: aionui_db::UserType,
+            external_user_id: &str,
+        ) -> Result<Option<aionui_db::models::User>, aionui_db::DbError> {
+            self.inner.find_by_external_user_id(user_type, external_user_id).await
+        }
+
+        async fn adopt_system_default_data(&self, owner_id: &str) -> Result<u64, aionui_db::DbError> {
+            self.inner.adopt_system_default_data(owner_id).await
+        }
+
+        async fn is_default_data_adopter(&self, owner_id: &str) -> Result<bool, aionui_db::DbError> {
+            self.inner.is_default_data_adopter(owner_id).await
+        }
+
+        async fn find_by_id(&self, id: &str) -> Result<Option<aionui_db::models::User>, aionui_db::DbError> {
+            self.inner.find_by_id(id).await
+        }
+
+        async fn find_active_by_id(&self, _id: &str) -> Result<Option<aionui_db::models::User>, aionui_db::DbError> {
+            Err(aionui_db::DbError::Init(
+                "injected session revalidation db failure".into(),
+            ))
+        }
+
+        async fn list_users(&self) -> Result<Vec<aionui_db::models::User>, aionui_db::DbError> {
+            self.inner.list_users().await
+        }
+
+        async fn count_users(&self) -> Result<i64, aionui_db::DbError> {
+            self.inner.count_users().await
+        }
+
+        async fn update_password(&self, user_id: &str, password_hash: &str) -> Result<(), aionui_db::DbError> {
+            self.inner.update_password(user_id, password_hash).await
+        }
+
+        async fn update_username(&self, user_id: &str, username: &str) -> Result<(), aionui_db::DbError> {
+            self.inner.update_username(user_id, username).await
+        }
+
+        async fn update_last_login(&self, user_id: &str) -> Result<(), aionui_db::DbError> {
+            self.inner.update_last_login(user_id).await
+        }
+
+        async fn update_jwt_secret(&self, user_id: &str, jwt_secret: &str) -> Result<(), aionui_db::DbError> {
+            self.inner.update_jwt_secret(user_id, jwt_secret).await
+        }
+
+        async fn update_encryption_secret(
+            &self,
+            user_id: &str,
+            encryption_secret: &str,
+        ) -> Result<(), aionui_db::DbError> {
+            self.inner.update_encryption_secret(user_id, encryption_secret).await
+        }
+
+        async fn set_status(&self, user_id: &str, status: aionui_db::UserStatus) -> Result<(), aionui_db::DbError> {
+            self.inner.set_status(user_id, status).await
+        }
+
+        async fn increment_session_generation(&self, user_id: &str) -> Result<i64, aionui_db::DbError> {
+            self.inner.increment_session_generation(user_id).await
+        }
     }
 
     #[tokio::test]
