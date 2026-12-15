@@ -177,6 +177,8 @@ pub(crate) struct AgyResult {
     pub num_turns: u64,
     #[serde(default)]
     pub usage: Option<AgyUsage>,
+    #[serde(default)]
+    pub finished_reason: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -338,5 +340,20 @@ mod tests {
         assert!(parse_line("jetski: no output produced").is_none());
         assert!(parse_line("").is_none());
         assert!(parse_line("   ").is_none());
+    }
+
+    #[test]
+    fn parses_finished_reason_when_present_and_defaults_to_none() {
+        let line = r#"{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"ok","finished_reason":"COMPLETED"}}"#;
+        let AgyEvent::Result(r) = parse_line(line).expect("parsed") else {
+            panic!("expected result");
+        };
+        assert_eq!(r.finished_reason.as_deref(), Some("COMPLETED"));
+
+        let line = r#"{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"ok"}}"#;
+        let AgyEvent::Result(r) = parse_line(line).expect("parsed") else {
+            panic!("expected result");
+        };
+        assert!(r.finished_reason.is_none());
     }
 }
