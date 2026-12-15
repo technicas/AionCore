@@ -35,6 +35,11 @@ pub(super) struct SlotState {
     pub(super) runtime_constraint: RuntimeConstraint,
     known_unread_message_ids: HashSet<String>,
     delivery_failure_counts: HashMap<String, u8>,
+    /// BUG-071: message ids retired by `abandon_batch` (side-effect failure or
+    /// exhausted start retries). Suppresses RecoveryDrain reprojection when a
+    /// failed mark-read leaves the row unread; cleared once the row disappears
+    /// from the unread snapshot.
+    abandoned_message_ids: HashSet<String>,
     applied_mcp_fingerprint: Option<String>,
     pending_mcp_fingerprint: Option<String>,
     mcp_refresh_in_progress: bool,
@@ -54,6 +59,7 @@ impl SlotState {
             runtime_constraint: RuntimeConstraint::Starting { operation_id: 0 },
             known_unread_message_ids: HashSet::new(),
             delivery_failure_counts: HashMap::new(),
+            abandoned_message_ids: HashSet::new(),
             applied_mcp_fingerprint: None,
             pending_mcp_fingerprint: None,
             mcp_refresh_in_progress: false,
@@ -491,6 +497,8 @@ impl SlotWorkCoordinator {
         slot.known_unread_message_ids = unread.clone();
         slot.delivery_failure_counts
             .retain(|message_id, _| unread.contains(message_id));
+        slot.abandoned_message_ids
+            .retain(|message_id| unread.contains(message_id));
 
         let candidates = slot.queued_ids().cloned().collect::<Vec<_>>();
         let mut retained_intent_ids = Vec::new();
@@ -516,8 +524,23 @@ impl SlotWorkCoordinator {
             }
         }
 
+        let abandoned_message_ids = state
+            .slots
+            .get(slot_id)
+            .map(|slot| slot.abandoned_message_ids.clone())
+            .unwrap_or_default();
         let mut created_recovery_intent_ids = Vec::new();
         for message_id in unread_message_ids {
+            if abandoned_message_ids.contains(message_id) {
+                debug!(
+                    team_id = %self.team_id,
+                    session_generation = %self.session_generation,
+                    slot_id,
+                    message_id,
+                    "team recovery drain suppressed for abandoned message"
+                );
+                continue;
+            }
             let already_owned = state.intents.values().any(|intent| {
                 intent.slot_id == slot_id
                     && intent.mailbox_message_id.as_deref() == Some(message_id.as_str())
@@ -989,6 +1012,21 @@ impl SlotWorkCoordinator {
             ack_message_ids,
             team_run_ids,
         }
+    }
+
+    /// BUG-071: retire the current batch after a failure that must not be
+    /// retried automatically (side effects already happened, or the independent
+    /// start-retry budget is exhausted). Unlike `fail_batch`, delivery retry
+    /// counters are cleared without incrementing, the slot is never paused, and
+    /// the claimed rows are guarded against RecoveryDrain resurrection.
+    pub(crate) fn abandon_batch(&self, batch: &WorkBatch, classification: &'static str) -> BatchFailureResult {
+        self.terminalize_batch_inner(
+            batch,
+            WorkIntentState::Failed { classification },
+            classification,
+            DeliveryOutcome::NotFailed,
+            true,
+        )
     }
 
     pub(crate) fn fail_batch(&self, batch: &WorkBatch, classification: &'static str) -> BatchFailureResult {
@@ -1635,7 +1673,7 @@ impl SlotWorkCoordinator {
     }
 
     #[cfg(test)]
-    pub(super) fn intents_for_slot(&self, slot_id: &str) -> Vec<WorkIntent> {
+    pub(crate) fn intents_for_slot(&self, slot_id: &str) -> Vec<WorkIntent> {
         let state = self.lock_state();
         let mut intents = state
             .intents
@@ -1660,6 +1698,17 @@ impl SlotWorkCoordinator {
         classification: &'static str,
         delivery: DeliveryOutcome,
     ) -> BatchFailureResult {
+        self.terminalize_batch_inner(batch, terminal_state, classification, delivery, false)
+    }
+
+    fn terminalize_batch_inner(
+        &self,
+        batch: &WorkBatch,
+        terminal_state: WorkIntentState,
+        classification: &'static str,
+        delivery: DeliveryOutcome,
+        abandon: bool,
+    ) -> BatchFailureResult {
         let mut state = self.lock_state();
         if !self.is_current_batch(&state, batch) {
             self.log_stale_batch(batch, "terminalize_batch");
@@ -1680,6 +1729,10 @@ impl SlotWorkCoordinator {
             DeliveryOutcome::NotFailed => {
                 for message_id in &batch.mailbox_message_ids {
                     slot.delivery_failure_counts.remove(message_id);
+                }
+                if abandon {
+                    slot.abandoned_message_ids
+                        .extend(batch.mailbox_message_ids.iter().cloned());
                 }
             }
             DeliveryOutcome::Failed => {

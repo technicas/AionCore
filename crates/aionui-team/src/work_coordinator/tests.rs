@@ -1289,3 +1289,108 @@ fn command_during_running_batch_queues_without_preemption() {
     assert!(second.is_command);
     assert_eq!(second.mailbox_message_ids, vec!["c2"]);
 }
+
+#[test]
+fn abandon_batch_does_not_consume_or_pause() {
+    let coordinator = coordinator();
+    coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+    enqueue(&coordinator, WorkSource::UserMessage, "m1");
+    let ReconcileDecision::Claim(batch) = coordinator.next("lead-1") else {
+        panic!("message must be claimable");
+    };
+    assert_eq!(coordinator.mark_started(&batch, "turn-1"), StartCommitResult::Accepted);
+
+    let abandoned = coordinator.abandon_batch(&batch, "turn_failed_after_side_effect");
+    assert_eq!(abandoned.commit_result, CommitResult::Committed);
+    assert!(abandoned.exhausted_message_ids.is_empty());
+    assert_ne!(coordinator.slot_snapshot("lead-1").unwrap().state, SlotPhase::Paused);
+    let intents = coordinator.intents_for_slot("lead-1");
+    assert_eq!(intents.len(), 1);
+    assert_eq!(
+        intents[0].state,
+        WorkIntentState::Failed {
+            classification: "turn_failed_after_side_effect"
+        }
+    );
+
+    // Simulate mark-read failure: the row is still unread, but the
+    // abandoned-message guard must suppress RecoveryDrain reprojection.
+    coordinator.reconcile_mailbox("lead-1", &["m1".into()], TeamRunTargetRole::Lead);
+    assert_eq!(
+        coordinator.intents_for_slot("lead-1").len(),
+        1,
+        "abandoned message must not be projected into a recovery intent"
+    );
+    assert_eq!(coordinator.next("lead-1"), ReconcileDecision::Quiescent);
+
+    // Mark-read eventually succeeds: the abandoned row disappears from unread
+    // and the suppression entry is cleared.
+    coordinator.reconcile_mailbox("lead-1", &[], TeamRunTargetRole::Lead);
+    assert_eq!(coordinator.next("lead-1"), ReconcileDecision::Quiescent);
+
+    // The abandoned batch neither incremented nor left behind a failure count:
+    // three fresh genuine failures are still required before pausing.
+    enqueue(&coordinator, WorkSource::UserMessage, "m1");
+    for attempt in 1..=MAX_MESSAGE_DELIVERY_FAILURES {
+        let ReconcileDecision::Claim(next) = coordinator.next("lead-1") else {
+            panic!("failure attempt {attempt} must be claimable");
+        };
+        let failure = coordinator.fail_batch(&next, "turn_failed");
+        assert_eq!(failure.commit_result, CommitResult::Committed);
+        if attempt < MAX_MESSAGE_DELIVERY_FAILURES {
+            assert!(
+                failure.exhausted_message_ids.is_empty(),
+                "abandon must not consume delivery budget (attempt {attempt})"
+            );
+            coordinator.reconcile_mailbox("lead-1", &["m1".into()], TeamRunTargetRole::Lead);
+        } else {
+            assert_eq!(failure.exhausted_message_ids, vec!["m1"]);
+        }
+    }
+    assert_eq!(coordinator.slot_snapshot("lead-1").unwrap().state, SlotPhase::Paused);
+}
+
+#[test]
+fn retry_start_never_consumes_delivery_budget() {
+    let coordinator = coordinator();
+    coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+    enqueue(&coordinator, WorkSource::UserMessage, "m1");
+    let original_intent_id = coordinator.intents_for_slot("lead-1")[0].intent_id.clone();
+
+    for attempt in 1..=3 {
+        let ReconcileDecision::Claim(batch) = coordinator.next("lead-1") else {
+            panic!("start attempt {attempt} must be claimable");
+        };
+        assert_eq!(
+            coordinator.retry_start(&batch, "turn_start_failed"),
+            CommitResult::Committed
+        );
+        assert_ne!(
+            coordinator.slot_snapshot("lead-1").unwrap().state,
+            SlotPhase::Paused,
+            "start retry {attempt} must not pause the slot"
+        );
+    }
+    let intents = coordinator.intents_for_slot("lead-1");
+    assert_eq!(intents.len(), 1);
+    assert_eq!(intents[0].intent_id, original_intent_id);
+    assert_eq!(intents[0].state, WorkIntentState::Queued);
+
+    for attempt in 1..=MAX_MESSAGE_DELIVERY_FAILURES {
+        let ReconcileDecision::Claim(batch) = coordinator.next("lead-1") else {
+            panic!("failure attempt {attempt} must be claimable");
+        };
+        let failure = coordinator.fail_batch(&batch, "turn_failed");
+        assert_eq!(failure.commit_result, CommitResult::Committed);
+        if attempt < MAX_MESSAGE_DELIVERY_FAILURES {
+            assert!(
+                failure.exhausted_message_ids.is_empty(),
+                "retry_start must not consume delivery budget (attempt {attempt})"
+            );
+            coordinator.reconcile_mailbox("lead-1", &["m1".into()], TeamRunTargetRole::Lead);
+        } else {
+            assert_eq!(failure.exhausted_message_ids, vec!["m1"]);
+        }
+    }
+    assert_eq!(coordinator.slot_snapshot("lead-1").unwrap().state, SlotPhase::Paused);
+}

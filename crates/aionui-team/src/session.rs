@@ -2574,6 +2574,97 @@ impl TeamSession {
             .await
     }
 
+    /// BUG-071: a turn failed after producing output or side effects. The batch
+    /// was abandoned instead of retried to avoid duplicate side effects; wake
+    /// the lead with the message/task ids so it can review and resend manually.
+    /// Mirrors `notify_leader_delivery_exhausted`.
+    pub(crate) async fn notify_leader_failed_after_side_effect(
+        &self,
+        slot_id: &str,
+        message_ids: &[String],
+        task_ids: &[String],
+        classification: &str,
+    ) -> Result<(), TeamError> {
+        let Some(lead_slot_id) = self.scheduler.find_lead_slot_id().await else {
+            warn!(
+                team_id = %self.team.id,
+                slot_id,
+                classification,
+                message_count = message_ids.len(),
+                "side-effect failure notice skipped because no lead exists"
+            );
+            return Ok(());
+        };
+        if lead_slot_id == slot_id {
+            warn!(
+                team_id = %self.team.id,
+                slot_id,
+                classification,
+                message_count = message_ids.len(),
+                "side-effect failure notice skipped because the failed slot is the lead"
+            );
+            return Ok(());
+        }
+        let content = side_effect_failure_notice(slot_id, message_ids, task_ids, classification);
+        self.mailbox
+            .write(
+                &self.team.id,
+                &lead_slot_id,
+                slot_id,
+                MailboxMessageType::Message,
+                &content,
+                Some("Failed after side effect"),
+            )
+            .await?;
+        self.wake_leader_after_recovery_message(slot_id, WorkSource::DeliveryFailedAfterSideEffect)
+            .await
+    }
+
+    /// BUG-071: the independent start-retry budget was exhausted. The affected
+    /// messages were abandoned without pausing the slot or consuming its
+    /// delivery retry budget; notify the lead with the message/task ids.
+    pub(crate) async fn notify_leader_start_retries_exhausted(
+        &self,
+        slot_id: &str,
+        message_ids: &[String],
+        task_ids: &[String],
+        attempts: u8,
+    ) -> Result<(), TeamError> {
+        let Some(lead_slot_id) = self.scheduler.find_lead_slot_id().await else {
+            warn!(
+                team_id = %self.team.id,
+                slot_id,
+                attempts,
+                message_count = message_ids.len(),
+                "start retry exhaustion notice skipped because no lead exists"
+            );
+            return Ok(());
+        };
+        if lead_slot_id == slot_id {
+            warn!(
+                team_id = %self.team.id,
+                slot_id,
+                attempts,
+                message_count = message_ids.len(),
+                "start retry exhaustion notice skipped because the failed slot is the lead"
+            );
+            return Ok(());
+        }
+        let content = start_retry_exhausted_notice(slot_id, message_ids, task_ids, attempts);
+        self.mailbox
+            .write(
+                &self.team.id,
+                &lead_slot_id,
+                slot_id,
+                MailboxMessageType::Message,
+                &content,
+                Some("Start retries exhausted"),
+            )
+            .await?;
+        self.wake_leader_after_recovery_message(slot_id, WorkSource::DeliveryFailureNotification)
+            .await
+    }
+
     /// Tell the lead that a teammate burned through its delivery retries and is
     /// now paused. Without this the slot stalls silently and the lead waits on a
     /// teammate that will never answer. Mirrors `notify_leader_spawn_attach_failed`.
@@ -3231,6 +3322,34 @@ async fn attach_member_runtime_inner(
 
 /// REQ-026 notice text for a message that never started. Pure so the
 /// correlation-id contract is unit-testable.
+fn side_effect_failure_notice(
+    slot_id: &str,
+    message_ids: &[String],
+    task_ids: &[String],
+    classification: &str,
+) -> String {
+    let messages = message_ids.join(", ");
+    let tasks = task_ids.join(", ");
+    format!(
+        "Teammate {slot_id} turn failed after producing output or side effects ({classification}). \
+         The batch was not retried automatically to avoid duplicate side effects. \
+         message_ids: [{messages}] task_ids: [{tasks}]. \
+         Review the teammate conversation and resend manually if the work is still needed."
+    )
+}
+
+fn start_retry_exhausted_notice(slot_id: &str, message_ids: &[String], task_ids: &[String], attempts: u8) -> String {
+    let messages = message_ids.join(", ");
+    let tasks = task_ids.join(", ");
+    format!(
+        "Teammate {slot_id} could not start its turn for {} message(s) after {attempts} start attempts. \
+         Those messages were abandoned, but the teammate was not paused and its delivery retry budget was not consumed. \
+         message_ids: [{messages}] task_ids: [{tasks}]. \
+         Check the teammate conversation and resend manually if the work is still needed.",
+        message_ids.len()
+    )
+}
+
 fn accept_timeout_notice(stuck_slot_id: &str, message_id: &str, task_id: Option<&str>, waited_secs: u64) -> String {
     let task_suffix = task_id.map(|id| format!(" (task {id})")).unwrap_or_default();
     format!(
@@ -7024,26 +7143,33 @@ mod tests {
             .await
             .unwrap();
 
-        // Exhaust the non-command delivery retries so every attempt fails before
-        // `on_started`, leaving the claimed full-board summary pending.
+        // BUG-071 (B): pre-start failures are retried from the same queued
+        // intents with backoff and, after the independent limit (3), abandoned
+        // without pausing the slot. Every attempt fails before `on_started`,
+        // leaving the claimed full-board summary pending.
         port.fail_next(3);
         session.send_message("first wake", None).await.unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            let paused = session
-                .work_coordinator
-                .slot_snapshot("lead-1")
-                .is_some_and(|slot| slot.state == SlotPhase::Paused);
-            if port.request_count() >= 3 && paused {
+            let slot = session.work_coordinator.slot_snapshot("lead-1");
+            let idle_after_abandon = slot.as_ref().is_some_and(|slot| slot.state == SlotPhase::Idle);
+            if port.request_count() >= 3 && idle_after_abandon {
                 break;
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "timed out waiting for the paused slot; got {} requests",
+                "timed out waiting for start retries to be abandoned; got {} requests",
                 port.request_count()
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+        assert!(
+            session
+                .work_coordinator
+                .slot_snapshot("lead-1")
+                .is_some_and(|slot| slot.state != SlotPhase::Paused),
+            "BUG-071: exhausted start retries must not pause the slot"
+        );
         assert!(
             session.scheduler().task_board_summary_cache("lead-1").await.is_none(),
             "failed starts must not commit the board summary"
@@ -7118,6 +7244,454 @@ mod tests {
             "a settled idle slot must become quiescent"
         );
         assert_eq!(port.request_count(), 0);
+        session.stop();
+    }
+
+    // -- BUG-071: delivery failure escalation, start retry backoff -----------
+
+    #[derive(Clone, Debug)]
+    enum ScriptedResponse {
+        Completed,
+        FailedOutcome { saw_tool_or_side_effect: bool },
+        ErrSkipped(String),
+        ErrFailed(String),
+    }
+
+    struct ScriptedTurnPort {
+        responses: Mutex<std::collections::VecDeque<ScriptedResponse>>,
+        requests: Mutex<Vec<(crate::ports::AgentTurnRequest, std::time::Instant)>>,
+    }
+
+    impl ScriptedTurnPort {
+        fn new(responses: Vec<ScriptedResponse>) -> Self {
+            Self {
+                responses: Mutex::new(responses.into()),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn request_count(&self) -> usize {
+            self.requests.lock().unwrap().len()
+        }
+
+        fn request_times(&self) -> Vec<std::time::Instant> {
+            self.requests.lock().unwrap().iter().map(|(_, at)| *at).collect()
+        }
+
+        fn delivered_message_ids(&self) -> Vec<Vec<String>> {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(request, _)| match &request.source {
+                    crate::ports::AgentTurnSource::Mailbox { unread_message_ids, .. } => unread_message_ids.clone(),
+                })
+                .collect()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::ports::AgentTurnExecutionPort for ScriptedTurnPort {
+        async fn run_agent_turn(
+            &self,
+            request: crate::ports::AgentTurnRequest,
+        ) -> Result<crate::ports::AgentTurnOutcome, crate::ports::AgentTurnExecutionError> {
+            let turn_index = {
+                let mut requests = self.requests.lock().unwrap();
+                requests.push((request.clone(), std::time::Instant::now()));
+                requests.len()
+            };
+            let response = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(ScriptedResponse::Completed);
+            match response {
+                ScriptedResponse::ErrSkipped(reason) => Err(crate::ports::AgentTurnExecutionError::Skipped { reason }),
+                ScriptedResponse::ErrFailed(reason) => Err(crate::ports::AgentTurnExecutionError::Failed { reason }),
+                ScriptedResponse::Completed | ScriptedResponse::FailedOutcome { .. } => {
+                    let turn_id = format!("turn-scripted-{turn_index}");
+                    if let Some(on_started) = request.on_started.as_ref() {
+                        on_started(crate::ports::AgentTurnStarted {
+                            team_run_id: request.team_run_id.clone(),
+                            slot_id: request.slot_id.clone(),
+                            role: request.role.clone(),
+                            conversation_id: request.conversation_id.clone(),
+                            turn_id: turn_id.clone(),
+                        })
+                        .await;
+                    }
+                    let (status, saw_tool_or_side_effect) = match response {
+                        ScriptedResponse::Completed => (crate::ports::AgentTurnStatus::Completed, false),
+                        ScriptedResponse::FailedOutcome {
+                            saw_tool_or_side_effect,
+                        } => (crate::ports::AgentTurnStatus::Failed, saw_tool_or_side_effect),
+                        _ => unreachable!(),
+                    };
+                    Ok(crate::ports::AgentTurnOutcome {
+                        conversation_id: request.conversation_id,
+                        turn_id,
+                        status,
+                        runtime: None,
+                        saw_tool_or_side_effect,
+                    })
+                }
+            }
+        }
+    }
+
+    fn scripted_retry_config(
+        base_ms: u64,
+        cap_ms: u64,
+        max_start_attempts: u8,
+    ) -> crate::event_loop::EventLoopRetryConfig {
+        crate::event_loop::EventLoopRetryConfig {
+            backoff_base: std::time::Duration::from_millis(base_ms),
+            backoff_cap: std::time::Duration::from_millis(cap_ms),
+            max_start_attempts,
+        }
+    }
+
+    async fn start_scripted_session(
+        responses: Vec<ScriptedResponse>,
+        config: crate::event_loop::EventLoopRetryConfig,
+    ) -> (Arc<TeamSession>, Arc<ScriptedTurnPort>, Arc<MockTeamRepo>) {
+        let repo = Arc::new(MockTeamRepo::new());
+        let repo_dyn: Arc<dyn ITeamRepository> = repo.clone();
+        let port = Arc::new(ScriptedTurnPort::new(responses));
+        let session = TeamSession::start(
+            make_team(),
+            repo_dyn,
+            Arc::new(NullBroadcaster),
+            backend_path(),
+            empty_task_manager(),
+            port.clone(),
+            noop_cancellation_port(),
+            noop_projection_store(),
+            "user-test".into(),
+            Weak::<TeamSessionService>::new(),
+        )
+        .await
+        .unwrap();
+        session.event_loops().set_retry_config(config);
+        (Arc::new(session), port, repo)
+    }
+
+    async fn queue_message_to_worker(session: &Arc<TeamSession>, content: &str) -> String {
+        session
+            .mailbox
+            .write("t1", "worker-1", "lead-1", MailboxMessageType::Message, content, None)
+            .await
+            .unwrap()
+            .id
+    }
+
+    async fn wait_for_scripted_state(
+        session: &Arc<TeamSession>,
+        port: &ScriptedTurnPort,
+        min_requests: usize,
+        label: &str,
+        condition: impl Fn(&Arc<TeamSession>, &ScriptedTurnPort) -> bool,
+    ) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if port.request_count() >= min_requests && condition(session, port) {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {label}; requests={}",
+                port.request_count()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    fn worker_not_paused(session: &Arc<TeamSession>) -> bool {
+        session
+            .work_coordinator
+            .slot_snapshot("worker-1")
+            .is_some_and(|slot| slot.state != SlotPhase::Paused)
+    }
+
+    #[tokio::test]
+    async fn side_effect_turn_failure_abandons_without_retry_and_notifies_lead() {
+        let (session, port, repo) = start_scripted_session(
+            vec![ScriptedResponse::FailedOutcome {
+                saw_tool_or_side_effect: true,
+            }],
+            scripted_retry_config(10, 20, 3),
+        )
+        .await;
+        let message_id = queue_message_to_worker(&session, "do work").await;
+        register_test_event_loop(&session, "worker-1");
+        session.event_loops().notify("worker-1");
+
+        wait_for_scripted_state(&session, &port, 1, "side-effect failure", |_, _| true).await;
+        wait_for_scripted_state(&session, &port, 1, "side-effect mark read", |_, _| {
+            message_read(&repo, &message_id)
+        })
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+        assert_eq!(
+            port.request_count(),
+            1,
+            "a failed turn that already produced side effects must not be retried"
+        );
+        assert!(
+            message_read(&repo, &message_id),
+            "abandoned message must be marked read"
+        );
+        assert!(
+            worker_not_paused(&session),
+            "side-effect failure must not pause the slot"
+        );
+        let intents = session.work_coordinator().intents_for_slot("worker-1");
+        assert!(
+            intents
+                .iter()
+                .all(|intent| !matches!(intent.state, crate::work_coordinator::WorkIntentState::Queued)),
+            "no RecoveryDrain intent may be queued for an abandoned message: {intents:?}"
+        );
+        assert_eq!(
+            session.work_coordinator().next("worker-1"),
+            crate::work_coordinator::ReconcileDecision::Quiescent
+        );
+
+        let lead_unread: Vec<_> = session
+            .mailbox
+            .peek_unread("t1", "lead-1")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|message| message.msg_type != MailboxMessageType::IdleNotification)
+            .collect();
+        assert_eq!(lead_unread.len(), 1, "lead must receive one escalation notice");
+        let notice = &lead_unread[0];
+        assert_eq!(notice.from_agent_id, "worker-1");
+        assert!(notice.content.contains("worker-1"), "{}", notice.content);
+        assert!(notice.content.contains(&message_id), "{}", notice.content);
+        assert!(
+            notice.content.contains("side effect") || notice.content.contains("side-effect"),
+            "{}",
+            notice.content
+        );
+        assert!(
+            !notice.content.contains("was not executed"),
+            "side-effect notice must not claim the work was not executed: {}",
+            notice.content
+        );
+        let lead_intents = session.work_coordinator().intents_for_slot("lead-1");
+        assert!(
+            lead_intents
+                .iter()
+                .any(|intent| intent.source == WorkSource::DeliveryFailedAfterSideEffect),
+            "lead wake must use DeliveryFailedAfterSideEffect: {lead_intents:?}"
+        );
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn side_effect_failure_on_lead_only_warns_without_self_notice() {
+        let (session, _port, _repo) = start_scripted_session(vec![], scripted_retry_config(10, 20, 3)).await;
+        let before = session.mailbox.peek_unread("t1", "lead-1").await.unwrap().len();
+        session
+            .notify_leader_failed_after_side_effect("lead-1", &["m-1".into()], &[], "turn_failed_after_side_effect")
+            .await
+            .unwrap();
+        assert_eq!(
+            session.mailbox.peek_unread("t1", "lead-1").await.unwrap().len(),
+            before,
+            "the lead must not send itself a side-effect escalation notice"
+        );
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn no_side_effect_failures_back_off_until_third_exhausts_and_pauses() {
+        let (session, port, repo) = start_scripted_session(
+            vec![
+                ScriptedResponse::FailedOutcome {
+                    saw_tool_or_side_effect: false,
+                },
+                ScriptedResponse::FailedOutcome {
+                    saw_tool_or_side_effect: false,
+                },
+                ScriptedResponse::FailedOutcome {
+                    saw_tool_or_side_effect: false,
+                },
+            ],
+            scripted_retry_config(30, 200, 3),
+        )
+        .await;
+        let message_id = queue_message_to_worker(&session, "retry me").await;
+        register_test_event_loop(&session, "worker-1");
+        session.event_loops().notify("worker-1");
+
+        wait_for_scripted_state(&session, &port, 3, "third delivery failure", |s, _| {
+            s.work_coordinator
+                .slot_snapshot("worker-1")
+                .is_some_and(|slot| slot.state == SlotPhase::Paused)
+        })
+        .await;
+        wait_for_scripted_state(&session, &port, 3, "exhausted mark read", |_, _| {
+            message_read(&repo, &message_id)
+        })
+        .await;
+
+        let times = port.request_times();
+        assert_eq!(times.len(), 3);
+        let first_gap = times[1].saturating_duration_since(times[0]);
+        let second_gap = times[2].saturating_duration_since(times[1]);
+        assert!(
+            first_gap >= std::time::Duration::from_millis(20),
+            "first retry must wait for the 30ms backoff, got {first_gap:?}"
+        );
+        assert!(
+            second_gap >= std::time::Duration::from_millis(40),
+            "second retry must wait for the 60ms backoff, got {second_gap:?}"
+        );
+        assert_eq!(
+            session.work_coordinator().slot_snapshot("worker-1").unwrap().state,
+            SlotPhase::Paused
+        );
+        assert!(message_read(&repo, &message_id));
+        let lead_unread: Vec<_> = session
+            .mailbox
+            .peek_unread("t1", "lead-1")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|message| message.msg_type != MailboxMessageType::IdleNotification)
+            .collect();
+        assert_eq!(lead_unread.len(), 1);
+        assert!(lead_unread[0].content.contains("paused"), "{}", lead_unread[0].content);
+
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert_eq!(port.request_count(), 3, "an exhausted slot must not retry again");
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn busy_skips_retry_with_backoff_without_consuming_delivery_budget() {
+        let (session, port, repo) = start_scripted_session(
+            vec![
+                ScriptedResponse::ErrSkipped("conversation c2 is already running".into()),
+                ScriptedResponse::ErrSkipped("conversation runtime is shutting down".into()),
+                ScriptedResponse::ErrSkipped("conversation c2 is being deleted".into()),
+                ScriptedResponse::Completed,
+            ],
+            scripted_retry_config(10, 50, 5),
+        )
+        .await;
+        let message_id = queue_message_to_worker(&session, "busy work").await;
+        register_test_event_loop(&session, "worker-1");
+        session.event_loops().notify("worker-1");
+
+        wait_for_scripted_state(&session, &port, 4, "busy retries then success", |s, _| {
+            message_read(&repo, &message_id)
+                && s.work_coordinator
+                    .slot_snapshot("worker-1")
+                    .is_some_and(|slot| slot.state == SlotPhase::Idle)
+        })
+        .await;
+
+        assert_eq!(port.request_count(), 4);
+        let delivered = port.delivered_message_ids();
+        for ids in &delivered {
+            assert_eq!(ids, &vec![message_id.clone()], "every retry must deliver the same row");
+        }
+        let times = port.request_times();
+        let first_gap = times[1].saturating_duration_since(times[0]);
+        let second_gap = times[2].saturating_duration_since(times[1]);
+        let third_gap = times[3].saturating_duration_since(times[2]);
+        assert!(
+            first_gap >= std::time::Duration::from_millis(7),
+            "first gap {first_gap:?}"
+        );
+        assert!(
+            second_gap >= std::time::Duration::from_millis(15),
+            "second gap {second_gap:?}"
+        );
+        assert!(
+            third_gap >= std::time::Duration::from_millis(30),
+            "third gap {third_gap:?}"
+        );
+        assert!(worker_not_paused(&session));
+        assert!(
+            session
+                .mailbox
+                .peek_unread("t1", "lead-1")
+                .await
+                .unwrap()
+                .into_iter()
+                .all(|message| message.msg_type == MailboxMessageType::IdleNotification),
+            "non-exhausted busy retries must not notify the lead"
+        );
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn start_failures_abandon_after_independent_limit_without_pausing() {
+        let (session, port, repo) = start_scripted_session(
+            vec![
+                ScriptedResponse::ErrFailed("spawn failed".into()),
+                ScriptedResponse::ErrFailed("spawn failed".into()),
+                ScriptedResponse::ErrFailed("spawn failed".into()),
+            ],
+            scripted_retry_config(10, 20, 3),
+        )
+        .await;
+        let message_id = queue_message_to_worker(&session, "start me").await;
+        register_test_event_loop(&session, "worker-1");
+        session.event_loops().notify("worker-1");
+
+        wait_for_scripted_state(&session, &port, 3, "start failures abandoned", |s, _| {
+            message_read(&repo, &message_id) && worker_not_paused(s)
+        })
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        assert_eq!(
+            port.request_count(),
+            3,
+            "start retries must stop at the independent limit"
+        );
+        assert!(
+            worker_not_paused(&session),
+            "start-retry exhaustion must not pause the slot"
+        );
+        assert!(message_read(&repo, &message_id));
+
+        let lead_unread: Vec<_> = session
+            .mailbox
+            .peek_unread("t1", "lead-1")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|message| message.msg_type != MailboxMessageType::IdleNotification)
+            .collect();
+        assert_eq!(
+            lead_unread.len(),
+            1,
+            "lead must be notified about abandoned start failures"
+        );
+        let notice = &lead_unread[0];
+        assert!(notice.content.contains("could not start"), "{}", notice.content);
+        assert!(notice.content.contains(&message_id), "{}", notice.content);
+        assert!(notice.content.contains("not paused"), "{}", notice.content);
+        assert!(notice.content.contains("delivery retry budget"), "{}", notice.content);
+
+        // The slot was never paused and its delivery budget was not consumed:
+        // a new message is processed normally.
+        let next_message_id = queue_message_to_worker(&session, "next work").await;
+        session.event_loops().notify("worker-1");
+        wait_for_scripted_state(&session, &port, 4, "next message after abandonment", |s, _| {
+            message_read(&repo, &next_message_id) && worker_not_paused(s)
+        })
+        .await;
+        assert_eq!(port.request_count(), 4);
         session.stop();
     }
 }

@@ -29,6 +29,12 @@ pub(crate) enum WorkSource {
     /// task (replied only, or the single retry was already spent). Wakes the
     /// lead with the message/task correlation ids for manual confirmation.
     TaskExecutionNotAccepted,
+    /// BUG-071: a turn failed after producing output or side effects, or after
+    /// exhausting its independent start-retry budget. The batch was abandoned
+    /// without retrying to avoid duplicate side effects; wakes the lead with
+    /// the message/task correlation ids for manual follow-up. Lead-addressed,
+    /// background lane, never resumes a paused slot.
+    DeliveryFailedAfterSideEffect,
     IdleNotification,
     InterruptedNotification,
     ShutdownRejected,
@@ -49,6 +55,7 @@ impl WorkSource {
             | Self::DeliveryFailureNotification
             | Self::DeliveryAcceptTimeout
             | Self::TaskExecutionNotAccepted
+            | Self::DeliveryFailedAfterSideEffect
             | Self::IdleNotification
             | Self::InterruptedNotification
             | Self::RecoveryDrain => WorkPriority::Background,
@@ -76,6 +83,7 @@ impl WorkSource {
                 | Self::DeliveryFailureNotification
                 | Self::DeliveryAcceptTimeout
                 | Self::TaskExecutionNotAccepted
+                | Self::DeliveryFailedAfterSideEffect
                 | Self::InterruptedNotification
                 | Self::ShutdownRejected
                 | Self::RecoveryDrain
@@ -98,6 +106,7 @@ impl fmt::Display for WorkSource {
             Self::DeliveryFailureNotification => "delivery_failure_notification",
             Self::DeliveryAcceptTimeout => "delivery_accept_timeout",
             Self::TaskExecutionNotAccepted => "task_execution_not_accepted",
+            Self::DeliveryFailedAfterSideEffect => "delivery_failed_after_side_effect",
             Self::IdleNotification => "idle_notification",
             Self::InterruptedNotification => "interrupted_notification",
             Self::ShutdownRejected => "shutdown_rejected",
@@ -151,6 +160,20 @@ mod tests {
         assert!(WorkSource::DeliveryAcceptTimeout.requires_mailbox_message());
         assert!(!WorkSource::DeliveryAcceptTimeout.resumes_paused_slot());
         assert_eq!(WorkSource::DeliveryAcceptTimeout.to_string(), "delivery_accept_timeout");
+    }
+
+    #[test]
+    fn delivery_failed_after_side_effect_wakes_lead_without_resuming_a_paused_slot() {
+        assert_eq!(
+            WorkSource::DeliveryFailedAfterSideEffect.priority(),
+            WorkPriority::Background
+        );
+        assert!(WorkSource::DeliveryFailedAfterSideEffect.requires_mailbox_message());
+        assert!(!WorkSource::DeliveryFailedAfterSideEffect.resumes_paused_slot());
+        assert_eq!(
+            WorkSource::DeliveryFailedAfterSideEffect.to_string(),
+            "delivery_failed_after_side_effect"
+        );
     }
 
     #[test]

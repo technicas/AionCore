@@ -857,7 +857,9 @@ async fn wait_for_event(broadcaster: &RecordingBroadcaster, name: &str) {
 }
 
 async fn wait_for_turn_request_count(requests: &Arc<Mutex<Vec<AgentTurnRequest>>>, count: usize) {
-    for _ in 0..100 {
+    // BUG-071: start-retry backoff defaults to 1s then 2s, so three attempts can
+    // take ~3s; keep the 20ms poll interval but allow 8s before failing.
+    for _ in 0..400 {
         if requests.lock().unwrap().len() >= count {
             return;
         }
@@ -1810,10 +1812,17 @@ async fn start_failure_preserves_unread_and_retries_successfully() {
         .await
         .expect("send_message must succeed");
 
-    wait_for_event(&broadcaster, "team.runFailed").await;
+    // BUG-071 (B): a pre-start failure is retried from the same queued intent
+    // without failing the run or burning the delivery budget; the run completes
+    // once the retry succeeds.
+    wait_for_event(&broadcaster, "team.runCompleted").await;
     wait_for_turn_request_count(&requests, 2).await;
     wait_for_unread_count(&session, "lead-1", 0).await;
     assert_eq!(session.team_run_manager().current_active_run_id(), None);
+    assert!(
+        broadcaster.events_named("team.runFailed").is_empty(),
+        "a pre-start failure retried within the independent budget must not mark the run failed"
+    );
     let requests = requests.lock().unwrap();
     let AgentTurnSource::Mailbox {
         unread_message_ids: first_ids,
@@ -1877,7 +1886,7 @@ async fn retryable_start_requeues_without_marking_mailbox_read() {
     assert_eq!(
         request_log.len(),
         1,
-        "Team event loop should not use a timer to retry retryable busy skips"
+        "Team event loop must honor the initial backoff before retrying busy skips"
     );
     drop(request_log);
 

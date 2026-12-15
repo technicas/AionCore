@@ -1,6 +1,7 @@
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
@@ -26,12 +27,41 @@ use crate::types::TeammateStatus;
 use crate::work_coordinator::{BatchFailureResult, CommitResult, StartCommitResult, WorkBatch};
 use crate::work_source::WorkSource;
 
+/// BUG-071: exponent backoff (base * 2^(attempt-1), capped) and the
+/// independent start-retry limit shared by Busy/skipped and pre-start Failed
+/// turns. Kept in memory per slot; a process restart resets both counters.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EventLoopRetryConfig {
+    pub(crate) backoff_base: Duration,
+    pub(crate) backoff_cap: Duration,
+    pub(crate) max_start_attempts: u8,
+}
+
+pub(crate) const DEFAULT_MAX_TURN_START_ATTEMPTS: u8 = 3;
+pub(crate) const DEFAULT_RETRY_BACKOFF_BASE: Duration = Duration::from_secs(1);
+pub(crate) const DEFAULT_RETRY_BACKOFF_CAP: Duration = Duration::from_secs(30);
+
+impl Default for EventLoopRetryConfig {
+    fn default() -> Self {
+        Self {
+            backoff_base: DEFAULT_RETRY_BACKOFF_BASE,
+            backoff_cap: DEFAULT_RETRY_BACKOFF_CAP,
+            max_start_attempts: DEFAULT_MAX_TURN_START_ATTEMPTS,
+        }
+    }
+}
+
 pub struct EventLoopRegistry {
     notifiers: DashMap<String, Arc<Notify>>,
     handles: DashMap<String, JoinHandle<()>>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
     lifecycle: Mutex<bool>,
+    retry_config: Mutex<EventLoopRetryConfig>,
+    start_retry_attempts: DashMap<String, u8>,
+    turn_failure_attempts: DashMap<String, u8>,
+    pending_retries: DashMap<String, u64>,
+    next_retry_seq: AtomicU64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +85,99 @@ impl EventLoopRegistry {
             shutdown_tx,
             shutdown_rx,
             lifecycle: Mutex::new(false),
+            retry_config: Mutex::new(EventLoopRetryConfig::default()),
+            start_retry_attempts: DashMap::new(),
+            turn_failure_attempts: DashMap::new(),
+            pending_retries: DashMap::new(),
+            next_retry_seq: AtomicU64::new(0),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_retry_config(&self, config: EventLoopRetryConfig) {
+        *self
+            .retry_config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = config;
+    }
+
+    pub(crate) fn retry_config(&self) -> EventLoopRetryConfig {
+        *self
+            .retry_config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn retry_delay(&self, attempt: u8) -> Duration {
+        let config = self.retry_config();
+        let base_ms = config.backoff_base.as_millis() as u64;
+        let cap_ms = config.backoff_cap.as_millis() as u64;
+        let shift = attempt.saturating_sub(1).min(30) as u32;
+        let delay = base_ms.saturating_mul(1u64 << shift).min(cap_ms);
+        Duration::from_millis(delay.max(1))
+    }
+
+    pub(crate) fn record_start_retry(&self, slot_id: &str) -> u8 {
+        let mut entry = self.start_retry_attempts.entry(slot_id.to_owned()).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    pub(crate) fn reset_start_retries(&self, slot_id: &str) {
+        self.start_retry_attempts.remove(slot_id);
+    }
+
+    pub(crate) fn record_turn_failure(&self, slot_id: &str) -> u8 {
+        let mut entry = self.turn_failure_attempts.entry(slot_id.to_owned()).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    pub(crate) fn reset_turn_failures(&self, slot_id: &str) {
+        self.turn_failure_attempts.remove(slot_id);
+    }
+
+    /// Schedule one delayed `notify` for a slot. A pending timer for the same
+    /// slot is deduplicated (keeps the earliest); a cancelled/removed slot's
+    /// timer is ignored when it fires.
+    pub(crate) fn schedule_slot_retry(self: &Arc<Self>, slot_id: &str, delay: Duration) -> bool {
+        let seq = self.next_retry_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        match self.pending_retries.entry(slot_id.to_owned()) {
+            Entry::Occupied(_) => {
+                debug!(
+                    slot_id,
+                    "team scheduled retry wakeup already pending; keeping the existing timer"
+                );
+                return false;
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(seq);
+            }
+        }
+        let weak = Arc::downgrade(self);
+        let scheduled_slot = slot_id.to_owned();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let Some(registry) = weak.upgrade() else {
+                return;
+            };
+            let fired = match registry.pending_retries.entry(scheduled_slot.clone()) {
+                Entry::Occupied(entry) if *entry.get() == seq => {
+                    entry.remove();
+                    true
+                }
+                _ => false,
+            };
+            if fired {
+                debug!(slot_id = %scheduled_slot, "team scheduled retry wakeup fired");
+                registry.notify(&scheduled_slot);
+            }
+        });
+        true
+    }
+
+    pub(crate) fn cancel_pending_retry(&self, slot_id: &str) {
+        self.pending_retries.remove(slot_id);
     }
 
     pub fn has(&self, slot_id: &str) -> bool {
@@ -100,6 +222,9 @@ impl EventLoopRegistry {
     pub fn remove(&self, slot_id: &str) {
         let _lifecycle = self.lock_lifecycle();
         self.notifiers.remove(slot_id);
+        self.start_retry_attempts.remove(slot_id);
+        self.turn_failure_attempts.remove(slot_id);
+        self.pending_retries.remove(slot_id);
         if let Some((_, handle)) = self.handles.remove(slot_id) {
             handle.abort();
         }
@@ -117,6 +242,9 @@ impl EventLoopRegistry {
         }
         self.handles.clear();
         self.notifiers.clear();
+        self.start_retry_attempts.clear();
+        self.turn_failure_attempts.clear();
+        self.pending_retries.clear();
     }
 
     fn lock_lifecycle(&self) -> MutexGuard<'_, bool> {
@@ -133,10 +261,6 @@ pub struct AgentLoopContext {
     pub mailbox: Arc<Mailbox>,
     pub turn_port: Arc<dyn AgentTurnExecutionPort>,
     pub registry: Arc<EventLoopRegistry>,
-}
-
-fn is_retryable_start_skip(error: &AgentTurnExecutionError) -> bool {
-    matches!(error, AgentTurnExecutionError::Skipped { reason } if reason.contains("already running"))
 }
 
 async fn run_event_loop(
@@ -195,6 +319,7 @@ enum ExecuteResult {
 }
 
 async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: WakeInput) -> ExecuteResult {
+    ctx.registry.cancel_pending_retry(&ctx.slot_id);
     ctx.session.mirror_unread_to_conversation(&input).await;
     let _ = ctx
         .scheduler
@@ -405,14 +530,9 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
     }
 
     let outcome = match ctx.turn_port.run_agent_turn(request).await {
-        Ok(outcome) => outcome,
-        Err(error) if !started_seen.load(Ordering::SeqCst) && is_retryable_start_skip(&error) => {
-            ctx.session.work_coordinator().retry_start(&batch, "already_running");
-            let _ = ctx
-                .scheduler
-                .set_status_with_reason(&ctx.slot_id, TeammateStatus::Idle, "start_skip")
-                .await;
-            return ExecuteResult::WaitForSignal;
+        Ok(outcome) => {
+            ctx.registry.reset_start_retries(&ctx.slot_id);
+            outcome
         }
         Err(error) => {
             if ctx.session.work_coordinator().is_batch_cancelled(&batch) {
@@ -431,6 +551,7 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
                         "interrupted team batch never started; interrupt metadata drained without a child-turn event"
                     );
                 }
+                ctx.registry.reset_turn_failures(&ctx.slot_id);
                 let _ = ctx
                     .scheduler
                     .set_status_with_reason(&ctx.slot_id, TeammateStatus::Idle, "cancelled")
@@ -438,30 +559,160 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
                 finalize_scheduler_turn(ctx).await;
                 return ExecuteResult::ContinueDraining;
             }
+            if started_seen.load(Ordering::SeqCst) {
+                // The turn already started before the error surfaced: it is not a
+                // pre-start failure, so keep the historical delivery-failure path
+                // rather than risking a duplicate replay through `retry_start`.
+                warn!(
+                    team_id = %ctx.team_id,
+                    slot_id = %ctx.slot_id,
+                    batch_id = %batch.batch_id,
+                    error = %error,
+                    "agent turn failed after start"
+                );
+                let failure = ctx.session.work_coordinator().fail_batch(&batch, "turn_start_failed");
+                finalize_failed_delivery(ctx, &batch, &failure).await;
+                let _ = ctx
+                    .scheduler
+                    .set_status_with_reason(&ctx.slot_id, TeammateStatus::Error, "turn_start_failed")
+                    .await;
+                return ExecuteResult::ContinueDraining;
+            }
+            // BUG-071 (B): pre-start failures (all Busy/Skipped reasons and a
+            // failed turn start) do not consume the delivery retry budget. They
+            // are retried from the same queued intents after an independent
+            // backoff, bounded by their own per-slot attempt counter.
+            let skipped = matches!(&error, AgentTurnExecutionError::Skipped { .. });
+            let classification = if skipped {
+                "turn_start_skipped"
+            } else {
+                "turn_start_failed"
+            };
             warn!(
                 team_id = %ctx.team_id,
                 slot_id = %ctx.slot_id,
                 batch_id = %batch.batch_id,
+                classification,
                 error = %error,
                 "agent turn start failed"
             );
-            let failure = ctx.session.work_coordinator().fail_batch(&batch, "turn_start_failed");
-            finalize_failed_delivery(ctx, &batch, &failure).await;
-            let _ = ctx
-                .scheduler
-                .set_status_with_reason(&ctx.slot_id, TeammateStatus::Error, "turn_start_failed")
-                .await;
-            return ExecuteResult::ContinueDraining;
+            let attempts = ctx.registry.record_start_retry(&ctx.slot_id);
+            if attempts >= ctx.registry.retry_config().max_start_attempts {
+                let abandoned = ctx
+                    .session
+                    .work_coordinator()
+                    .abandon_batch(&batch, "turn_start_failed");
+                if abandoned.commit_result == CommitResult::Committed {
+                    mark_message_ids_read(ctx, &batch, &batch.mailbox_message_ids).await;
+                    info!(
+                        team_id = %ctx.team_id,
+                        slot_id = %ctx.slot_id,
+                        batch_id = %batch.batch_id,
+                        attempts,
+                        message_count = batch.mailbox_message_ids.len(),
+                        "team batch start retries exhausted; messages abandoned without pausing slot"
+                    );
+                    if let Err(error) = ctx
+                        .session
+                        .notify_leader_start_retries_exhausted(
+                            &ctx.slot_id,
+                            &batch.mailbox_message_ids,
+                            &batch.task_ids,
+                            attempts,
+                        )
+                        .await
+                    {
+                        warn!(
+                            team_id = %ctx.team_id,
+                            slot_id = %ctx.slot_id,
+                            batch_id = %batch.batch_id,
+                            error = %error,
+                            "team start retry exhaustion notice to lead failed"
+                        );
+                    }
+                }
+                ctx.registry.reset_start_retries(&ctx.slot_id);
+                ctx.registry.reset_turn_failures(&ctx.slot_id);
+                let _ = ctx
+                    .scheduler
+                    .set_status_with_reason(&ctx.slot_id, TeammateStatus::Error, "turn_start_failed")
+                    .await;
+                return ExecuteResult::ContinueDraining;
+            }
+            match ctx.session.work_coordinator().retry_start(&batch, classification) {
+                CommitResult::Committed => {
+                    let delay = ctx.registry.retry_delay(attempts);
+                    ctx.registry.schedule_slot_retry(&ctx.slot_id, delay);
+                    let (status, reason) = if skipped {
+                        (TeammateStatus::Idle, "start_skip")
+                    } else {
+                        (TeammateStatus::Error, "turn_start_failed")
+                    };
+                    let _ = ctx.scheduler.set_status_with_reason(&ctx.slot_id, status, reason).await;
+                    info!(
+                        team_id = %ctx.team_id,
+                        slot_id = %ctx.slot_id,
+                        batch_id = %batch.batch_id,
+                        attempts,
+                        delay_ms = delay.as_millis() as u64,
+                        classification,
+                        "team batch turn start will retry after backoff"
+                    );
+                    return ExecuteResult::WaitForSignal;
+                }
+                CommitResult::StaleOwner | CommitResult::Rejected => {
+                    warn!(
+                        team_id = %ctx.team_id,
+                        slot_id = %ctx.slot_id,
+                        batch_id = %batch.batch_id,
+                        "team batch start retry lost ownership; abandoning without pause"
+                    );
+                    let abandoned = ctx
+                        .session
+                        .work_coordinator()
+                        .abandon_batch(&batch, "turn_start_failed");
+                    if abandoned.commit_result == CommitResult::Committed {
+                        mark_message_ids_read(ctx, &batch, &batch.mailbox_message_ids).await;
+                        if let Err(error) = ctx
+                            .session
+                            .notify_leader_start_retries_exhausted(
+                                &ctx.slot_id,
+                                &batch.mailbox_message_ids,
+                                &batch.task_ids,
+                                attempts,
+                            )
+                            .await
+                        {
+                            warn!(
+                                team_id = %ctx.team_id,
+                                slot_id = %ctx.slot_id,
+                                batch_id = %batch.batch_id,
+                                error = %error,
+                                "team start retry exhaustion notice to lead failed"
+                            );
+                        }
+                    }
+                    ctx.registry.reset_start_retries(&ctx.slot_id);
+                    let _ = ctx
+                        .scheduler
+                        .set_status_with_reason(&ctx.slot_id, TeammateStatus::Error, "turn_start_failed")
+                        .await;
+                    return ExecuteResult::WaitForSignal;
+                }
+            }
         }
     };
 
+    let mut wait_for_signal = false;
     let (terminal_status, terminal_team_run_ids) = if ctx.session.work_coordinator().is_batch_cancelled(&batch) {
+        ctx.registry.reset_turn_failures(&ctx.slot_id);
         let _ = ctx
             .scheduler
             .set_status_with_reason(&ctx.slot_id, TeammateStatus::Idle, "cancelled")
             .await;
         (None, batch.team_run_ids.clone())
     } else if outcome.status.is_success() {
+        ctx.registry.reset_turn_failures(&ctx.slot_id);
         // BUG-048: a task-assigned notice must not be acknowledged just because
         // the turn started and finished. If the model only replied, re-deliver
         // the same mailbox row once; if it used tools but never updated the task
@@ -525,17 +776,79 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
             (completion.commit_result == CommitResult::Committed).then_some(TeamRunStatus::Completed),
             completion.team_run_ids,
         )
+    } else if outcome.saw_tool_or_side_effect {
+        // BUG-071 (A): the turn already produced output or side effects. Do not
+        // replay the same prompt; retire the batch without touching the delivery
+        // retry budget or pausing the slot, and escalate to the lead.
+        let abandoned = ctx
+            .session
+            .work_coordinator()
+            .abandon_batch(&batch, "turn_failed_after_side_effect");
+        let committed = abandoned.commit_result == CommitResult::Committed;
+        if committed {
+            mark_message_ids_read(ctx, &batch, &batch.mailbox_message_ids).await;
+            info!(
+                team_id = %ctx.team_id,
+                slot_id = %ctx.slot_id,
+                batch_id = %batch.batch_id,
+                message_count = batch.mailbox_message_ids.len(),
+                classification = "turn_failed_after_side_effect",
+                "team batch abandoned after side-effecting turn failure"
+            );
+            if let Err(error) = ctx
+                .session
+                .notify_leader_failed_after_side_effect(
+                    &ctx.slot_id,
+                    &batch.mailbox_message_ids,
+                    &batch.task_ids,
+                    "turn_failed_after_side_effect",
+                )
+                .await
+            {
+                warn!(
+                    team_id = %ctx.team_id,
+                    slot_id = %ctx.slot_id,
+                    batch_id = %batch.batch_id,
+                    error = %error,
+                    "team side-effect failure notice to lead failed"
+                );
+            }
+        }
+        ctx.registry.reset_turn_failures(&ctx.slot_id);
+        let _ = ctx
+            .scheduler
+            .set_status_with_reason(&ctx.slot_id, TeammateStatus::Error, "turn_failed")
+            .await;
+        (committed.then_some(TeamRunStatus::Failed), batch.team_run_ids.clone())
     } else {
+        // BUG-071 (C): genuine no-side-effect turn failure keeps the 3-attempt
+        // delivery budget and exhaustion pause, but backs off between retries
+        // instead of immediately re-running the same message in one drain.
         let failure = ctx.session.work_coordinator().fail_batch(&batch, "turn_failed");
         finalize_failed_delivery(ctx, &batch, &failure).await;
         let _ = ctx
             .scheduler
             .set_status_with_reason(&ctx.slot_id, TeammateStatus::Error, "turn_failed")
             .await;
-        (
-            (failure.commit_result == CommitResult::Committed).then_some(TeamRunStatus::Failed),
-            batch.team_run_ids.clone(),
-        )
+        let committed = failure.commit_result == CommitResult::Committed;
+        let exhausted = !failure.exhausted_message_ids.is_empty();
+        if committed && !exhausted {
+            let attempts = ctx.registry.record_turn_failure(&ctx.slot_id);
+            let delay = ctx.registry.retry_delay(attempts);
+            ctx.registry.schedule_slot_retry(&ctx.slot_id, delay);
+            info!(
+                team_id = %ctx.team_id,
+                slot_id = %ctx.slot_id,
+                batch_id = %batch.batch_id,
+                attempts,
+                delay_ms = delay.as_millis() as u64,
+                "team batch delivery failure will retry after backoff"
+            );
+            wait_for_signal = true;
+        } else if committed {
+            ctx.registry.reset_turn_failures(&ctx.slot_id);
+        }
+        (committed.then_some(TeamRunStatus::Failed), batch.team_run_ids.clone())
     };
     if let Some(status) = terminal_status {
         let emitter = ctx.session.team_event_emitter();
@@ -560,7 +873,11 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
     }
 
     finalize_scheduler_turn(ctx).await;
-    ExecuteResult::ContinueDraining
+    if wait_for_signal {
+        ExecuteResult::WaitForSignal
+    } else {
+        ExecuteResult::ContinueDraining
+    }
 }
 
 async fn finalize_scheduler_turn(ctx: &AgentLoopContext) {

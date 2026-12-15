@@ -985,4 +985,31 @@ mod tests {
         assert!(a.starts_with("team-steer-"), "got {a}");
         assert_eq!(a.len(), "team-steer-".len() + 16);
     }
+
+    /// BUG-071: every Busy reason (not just "already running") must map to
+    /// Skipped so the event loop routes it through the Busy retry/backoff path
+    /// instead of treating it as a failed turn that burns the delivery budget.
+    #[test]
+    fn map_conversation_turn_error_maps_all_busy_reasons_to_skipped() {
+        for reason in [
+            "conversation c1 is already running",
+            "conversation runtime is shutting down",
+            "conversation c2 is being deleted",
+        ] {
+            let mapped = map_conversation_turn_error(ConversationError::Busy {
+                reason: reason.to_owned(),
+            });
+            match mapped {
+                AgentTurnExecutionError::Skipped { reason: mapped_reason } => {
+                    assert_eq!(mapped_reason, reason);
+                }
+                other => panic!("Busy must map to Skipped, got {other:?}"),
+            }
+        }
+        let failed = map_conversation_turn_error(ConversationError::NotFound { id: "c1".into() });
+        assert!(
+            matches!(failed, AgentTurnExecutionError::Failed { .. }),
+            "non-Busy errors must remain Failed: {failed:?}"
+        );
+    }
 }
