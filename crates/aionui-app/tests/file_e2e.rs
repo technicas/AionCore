@@ -18,6 +18,7 @@ async fn fs_endpoints_require_auth() {
     let (app, _services) = build_app().await;
     let endpoints = [
         "/api/fs/content",
+        "/api/fs/content/text",
         "/api/fs/content/metadata",
         "/api/fs/dir",
         "/api/fs/list",
@@ -1223,6 +1224,415 @@ async fn content_write_if_match_matches_and_conflicts() {
     assert_eq!(resp.status(), StatusCode::CONFLICT);
     // File is unchanged by the rejected write.
     assert_eq!(std::fs::read_to_string(&fp).unwrap(), "v1");
+}
+
+// ===========================================================================
+// BUG-151: text encoding detection read + original-encoding write-back
+// ===========================================================================
+
+const GBK_PHP_SOURCE: &str = "<?php\n// 中文注释\necho \"你好\";\n?>";
+#[rustfmt::skip]
+const GBK_PHP_BYTES: &[u8] = &[
+    0x3C, 0x3F, 0x70, 0x68, 0x70, 0x0A, 0x2F, 0x2F, 0x20, 0xD6, 0xD0, 0xCE, 0xC4, 0xD7, 0xA2, 0xCA, 0xCD,
+    0x0A, 0x65, 0x63, 0x68, 0x6F, 0x20, 0x22, 0xC4, 0xE3, 0xBA, 0xC3, 0x22, 0x3B, 0x0A, 0x3F, 0x3E,
+];
+
+fn utf16le_with_bom(text: &str) -> Vec<u8> {
+    let mut out = vec![0xFF, 0xFE];
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out
+}
+
+fn utf16be_with_bom(text: &str) -> Vec<u8> {
+    let mut out = vec![0xFE, 0xFF];
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&unit.to_be_bytes());
+    }
+    out
+}
+
+#[tokio::test]
+async fn content_text_reads_gbk_php_with_encoding_metadata() {
+    let (mut app, services) = build_app().await;
+    let (token, csrf) = setup_and_login(&mut app, &services, "admin", "StrongP@ss1").await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fp = dir.path().join("2.php");
+    std::fs::write(&fp, GBK_PHP_BYTES).unwrap();
+
+    let req = json_with_token(
+        "POST",
+        "/api/fs/content/text",
+        json!({ "file": local_ref(&fp) }),
+        &token,
+        &csrf,
+    );
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let j = body_json(resp).await;
+    assert_eq!(j["data"]["content"], GBK_PHP_SOURCE);
+    assert_eq!(j["data"]["encoding"], "gbk");
+    assert_eq!(j["data"]["bom"], false);
+}
+
+#[tokio::test]
+async fn content_text_reads_utf8_bom_utf16_boms_and_empty() {
+    let (mut app, services) = build_app().await;
+    let (token, csrf) = setup_and_login(&mut app, &services, "admin", "StrongP@ss1").await;
+    let dir = tempfile::tempdir().unwrap();
+
+    // UTF-8 with BOM: BOM stripped from content, bom=true.
+    let utf8_bom = dir.path().join("utf8bom.txt");
+    let mut bytes = vec![0xEF, 0xBB, 0xBF];
+    bytes.extend_from_slice("hello\n世界".as_bytes());
+    std::fs::write(&utf8_bom, &bytes).unwrap();
+    let req = json_with_token(
+        "POST",
+        "/api/fs/content/text",
+        json!({ "file": local_ref(&utf8_bom) }),
+        &token,
+        &csrf,
+    );
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let j = body_json(resp).await;
+    assert_eq!(j["data"]["content"], "hello\n世界");
+    assert_eq!(j["data"]["encoding"], "utf-8");
+    assert_eq!(j["data"]["bom"], true);
+
+    // UTF-16LE / UTF-16BE with BOM.
+    for (name, bytes, expected_encoding) in [
+        ("le.txt", utf16le_with_bom("hi 你好"), "utf-16le"),
+        ("be.txt", utf16be_with_bom("hi 你好"), "utf-16be"),
+    ] {
+        let fp = dir.path().join(name);
+        std::fs::write(&fp, &bytes).unwrap();
+        let req = json_with_token(
+            "POST",
+            "/api/fs/content/text",
+            json!({ "file": local_ref(&fp) }),
+            &token,
+            &csrf,
+        );
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let j = body_json(resp).await;
+        assert_eq!(j["data"]["content"], "hi 你好");
+        assert_eq!(j["data"]["encoding"], expected_encoding);
+        assert_eq!(j["data"]["bom"], true);
+    }
+
+    // Empty file → utf-8, no BOM.
+    let empty = dir.path().join("empty.txt");
+    std::fs::write(&empty, b"").unwrap();
+    let req = json_with_token(
+        "POST",
+        "/api/fs/content/text",
+        json!({ "file": local_ref(&empty) }),
+        &token,
+        &csrf,
+    );
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let j = body_json(resp).await;
+    assert_eq!(j["data"]["content"], "");
+    assert_eq!(j["data"]["encoding"], "utf-8");
+    assert_eq!(j["data"]["bom"], false);
+}
+
+#[tokio::test]
+async fn content_text_and_legacy_read_reject_binary_with_unsupported_encoding() {
+    let (mut app, services) = build_app().await;
+    let (token, csrf) = setup_and_login(&mut app, &services, "admin", "StrongP@ss1").await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fp = dir.path().join("secret-binary-name.png");
+    // PNG magic: invalid UTF-8 + NUL bytes → rejected by the text gate.
+    let png_magic: &[u8] = &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D];
+    std::fs::write(&fp, png_magic).unwrap();
+
+    let req = json_with_token(
+        "POST",
+        "/api/fs/content/text",
+        json!({ "file": local_ref(&fp) }),
+        &token,
+        &csrf,
+    );
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let raw = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let text = String::from_utf8(raw.to_vec()).unwrap();
+    assert!(
+        !text.contains("secret-binary-name"),
+        "response must not name the path: {text}"
+    );
+    let j: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(j["success"], false);
+    assert_eq!(j["code"], "UNSUPPORTED_ENCODING");
+    assert_eq!(j["error"], "The file's text encoding is not supported.");
+}
+
+#[tokio::test]
+async fn content_read_legacy_utf8_gbk_returns_422_unsupported_encoding() {
+    let (mut app, services) = build_app().await;
+    let (token, csrf) = setup_and_login(&mut app, &services, "admin", "StrongP@ss1").await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fp = dir.path().join("secret-gbk-name.php");
+    std::fs::write(&fp, GBK_PHP_BYTES).unwrap();
+
+    // Old route keeps strict UTF-8 decoding, now reporting 422 instead of 500.
+    let req = json_with_token(
+        "POST",
+        "/api/fs/content",
+        json!({ "file": local_ref(&fp), "encoding": "utf8" }),
+        &token,
+        &csrf,
+    );
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let raw = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let text = String::from_utf8(raw.to_vec()).unwrap();
+    assert!(
+        !text.contains("secret-gbk-name"),
+        "response must not name the path: {text}"
+    );
+    let j: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(j["code"], "UNSUPPORTED_ENCODING");
+    assert_eq!(j["error"], "The file's text encoding is not supported.");
+
+    // base64 on the same bytes is unchanged.
+    let req = json_with_token(
+        "POST",
+        "/api/fs/content",
+        json!({ "file": local_ref(&fp), "encoding": "base64" }),
+        &token,
+        &csrf,
+    );
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn content_write_supports_encoding_and_bom_roundtrip() {
+    let (mut app, services) = build_app().await;
+    let (token, csrf) = setup_and_login(&mut app, &services, "admin", "StrongP@ss1").await;
+    let dir = tempfile::tempdir().unwrap();
+
+    // GBK write-back: bytes equal the CP936 encoding, then read back as gbk.
+    let gbk = dir.path().join("gbk.php");
+    std::fs::write(&gbk, GBK_PHP_BYTES).unwrap();
+    let edited = "<?php\n// 中文注释已改\necho \"你好\";\n?>";
+    let expected = [
+        0x3C, 0x3F, 0x70, 0x68, 0x70, 0x0A, 0x2F, 0x2F, 0x20, 0xD6, 0xD0, 0xCE, 0xC4, 0xD7, 0xA2, 0xCA, 0xCD, 0xD2,
+        0xD1, 0xB8, 0xC4, 0x0A, 0x65, 0x63, 0x68, 0x6F, 0x20, 0x22, 0xC4, 0xE3, 0xBA, 0xC3, 0x22, 0x3B, 0x0A, 0x3F,
+        0x3E,
+    ];
+    let put = json_with_token(
+        "PUT",
+        "/api/fs/content",
+        json!({ "file": local_ref(&gbk), "data": edited, "encoding": "gbk" }),
+        &token,
+        &csrf,
+    );
+    let resp = app.clone().oneshot(put).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(std::fs::read(&gbk).unwrap(), expected);
+    let req = json_with_token(
+        "POST",
+        "/api/fs/content/text",
+        json!({ "file": local_ref(&gbk) }),
+        &token,
+        &csrf,
+    );
+    let j = body_json(app.clone().oneshot(req).await.unwrap()).await;
+    assert_eq!(j["data"]["content"], edited);
+    assert_eq!(j["data"]["encoding"], "gbk");
+
+    // Default write (no encoding/bom) stays raw UTF-8 without BOM.
+    let plain = dir.path().join("plain.txt");
+    std::fs::write(&plain, "old").unwrap();
+    let put = json_with_token(
+        "PUT",
+        "/api/fs/content",
+        json!({ "file": local_ref(&plain), "data": "plain utf8 中文" }),
+        &token,
+        &csrf,
+    );
+    let resp = app.clone().oneshot(put).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(std::fs::read(&plain).unwrap(), "plain utf8 中文".as_bytes());
+
+    // UTF-8 with BOM.
+    let put = json_with_token(
+        "PUT",
+        "/api/fs/content",
+        json!({ "file": local_ref(&plain), "data": "bom body", "encoding": "utf-8", "bom": true }),
+        &token,
+        &csrf,
+    );
+    let resp = app.clone().oneshot(put).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(std::fs::read(&plain).unwrap(), b"\xEF\xBB\xBFbom body");
+
+    // UTF-16LE with BOM.
+    let put = json_with_token(
+        "PUT",
+        "/api/fs/content",
+        json!({ "file": local_ref(&plain), "data": "u16 你好", "encoding": "utf-16le", "bom": true }),
+        &token,
+        &csrf,
+    );
+    let resp = app.clone().oneshot(put).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(std::fs::read(&plain).unwrap(), utf16le_with_bom("u16 你好"));
+
+    // UTF-16BE with BOM.
+    let put = json_with_token(
+        "PUT",
+        "/api/fs/content",
+        json!({ "file": local_ref(&plain), "data": "u16 你好", "encoding": "utf-16be", "bom": true }),
+        &token,
+        &csrf,
+    );
+    let resp = app.clone().oneshot(put).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(std::fs::read(&plain).unwrap(), utf16be_with_bom("u16 你好"));
+
+    // GB18030 can represent an astral character that GBK cannot.
+    let put = json_with_token(
+        "PUT",
+        "/api/fs/content",
+        json!({ "file": local_ref(&plain), "data": "四字节 \"😀\"", "encoding": "gb18030" }),
+        &token,
+        &csrf,
+    );
+    let resp = app.clone().oneshot(put).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let req = json_with_token(
+        "POST",
+        "/api/fs/content/text",
+        json!({ "file": local_ref(&plain) }),
+        &token,
+        &csrf,
+    );
+    let j = body_json(app.clone().oneshot(req).await.unwrap()).await;
+    assert_eq!(j["data"]["content"], "四字节 \"😀\"");
+    assert_eq!(j["data"]["encoding"], "gb18030");
+    assert_eq!(j["data"]["bom"], false);
+}
+
+#[tokio::test]
+async fn content_write_unmappable_gbk_returns_422_without_touching_file() {
+    let (mut app, services) = build_app().await;
+    let (token, csrf) = setup_and_login(&mut app, &services, "admin", "StrongP@ss1").await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fp = dir.path().join("secret-unmappable.php");
+    std::fs::write(&fp, GBK_PHP_BYTES).unwrap();
+    let before_mtime = std::fs::metadata(&fp).unwrap().modified().unwrap();
+
+    let put = json_with_token(
+        "PUT",
+        "/api/fs/content",
+        json!({ "file": local_ref(&fp), "data": "中文 😀 不可映射", "encoding": "gbk" }),
+        &token,
+        &csrf,
+    );
+    let resp = app.clone().oneshot(put).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let raw = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let text = String::from_utf8(raw.to_vec()).unwrap();
+    assert!(
+        !text.contains("secret-unmappable"),
+        "response must not name the path: {text}"
+    );
+    let j: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(j["code"], "ENCODING_UNMAPPABLE");
+    assert_eq!(j["details"]["encoding"], "gbk");
+    assert!(
+        j["error"]
+            .as_str()
+            .is_some_and(|m| !m.is_empty() && !m.contains("secret-unmappable")),
+        "path-free error message expected: {j}"
+    );
+    // The file is untouched (no partial write, no UTF-8 conversion, same mtime).
+    assert_eq!(std::fs::read(&fp).unwrap(), GBK_PHP_BYTES);
+    assert_eq!(std::fs::metadata(&fp).unwrap().modified().unwrap(), before_mtime);
+}
+
+#[tokio::test]
+async fn content_write_rejects_unknown_encoding_and_invalid_bom_combo() {
+    let (mut app, services) = build_app().await;
+    let (token, csrf) = setup_and_login(&mut app, &services, "admin", "StrongP@ss1").await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fp = dir.path().join("guard.txt");
+    std::fs::write(&fp, "keep me").unwrap();
+
+    // Unknown encoding value → 400 BAD_REQUEST, file untouched.
+    let put = json_with_token(
+        "PUT",
+        "/api/fs/content",
+        json!({ "file": local_ref(&fp), "data": "changed", "encoding": "big5" }),
+        &token,
+        &csrf,
+    );
+    let resp = app.clone().oneshot(put).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let j = body_json(resp).await;
+    assert_eq!(j["code"], "BAD_REQUEST");
+    assert_eq!(std::fs::read_to_string(&fp).unwrap(), "keep me");
+
+    // bom=true with gbk / gb18030 → 400 BAD_REQUEST, file untouched.
+    for encoding in ["gbk", "gb18030"] {
+        let put = json_with_token(
+            "PUT",
+            "/api/fs/content",
+            json!({ "file": local_ref(&fp), "data": "changed", "encoding": encoding, "bom": true }),
+            &token,
+            &csrf,
+        );
+        let resp = app.clone().oneshot(put).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "encoding={encoding}");
+        let j = body_json(resp).await;
+        assert_eq!(j["code"], "BAD_REQUEST");
+        assert_eq!(std::fs::read_to_string(&fp).unwrap(), "keep me");
+    }
+}
+
+#[tokio::test]
+async fn content_write_if_match_conflict_applies_with_encoding() {
+    let (mut app, services) = build_app().await;
+    let (token, csrf) = setup_and_login(&mut app, &services, "admin", "StrongP@ss1").await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fp = dir.path().join("concurrent-gbk.php");
+    std::fs::write(&fp, GBK_PHP_BYTES).unwrap();
+    let current = std::fs::metadata(&fp)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+
+    let body = json!({ "file": local_ref(&fp), "data": "x", "encoding": "gbk" });
+    let stale = Request::builder()
+        .method("PUT")
+        .uri("/api/fs/content")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {token}"))
+        .header("x-csrf-token", &csrf)
+        .header("cookie", format!("aionui-csrf-token={csrf}"))
+        .header("if-match", (current - 1).to_string())
+        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+        .unwrap();
+    let resp = app.clone().oneshot(stale).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert_eq!(std::fs::read(&fp).unwrap(), GBK_PHP_BYTES);
 }
 
 // ===========================================================================

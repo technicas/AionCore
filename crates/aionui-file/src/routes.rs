@@ -15,9 +15,10 @@ use aionui_api_types::{
     ApiResponse, ContentMetadataRequest, CopyFilesRequest, CopyFilesResponse, DirOrFileResponse,
     FetchRemoteImageRequest, FileChangeInfoResponse, FileMetadataResponse, GetFileMetadataRequest,
     GetFilesByDirRequest, GetImageBase64Request, ListWorkspaceFilesRequest, OpenSystemFileRequest, ReadContentRequest,
-    ReadFileRequest, RevealItemRequest, SnapshotBaselineRequest, SnapshotCompareResponse, SnapshotDiscardRequest,
-    SnapshotInfoResponse, SnapshotStageRequest, SnapshotWorkspaceRequest, StreamQuery, WorkspaceFlatFileResponse,
-    WriteContentRequest, WriteFileRequest,
+    ReadFileRequest, ReadTextContentRequest, ReadTextContentResponse, RevealItemRequest, SnapshotBaselineRequest,
+    SnapshotCompareResponse, SnapshotDiscardRequest, SnapshotInfoResponse, SnapshotStageRequest,
+    SnapshotWorkspaceRequest, StreamQuery, TextEncoding, WorkspaceFlatFileResponse, WriteContentRequest,
+    WriteFileRequest,
 };
 use aionui_auth::CurrentUser;
 use aionui_common::ApiError;
@@ -65,6 +66,22 @@ impl From<FileError> for ApiError {
                 "FILE_NOT_FOUND",
                 "The requested file no longer exists.",
                 None::<serde_json::Value>,
+            ),
+            // Fixed, path-free wording; the path and decode reason are logged at
+            // the source (BUG-151).
+            FileError::UnsupportedEncoding => ApiError::coded(
+                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                "UNSUPPORTED_ENCODING",
+                "The file's text encoding is not supported.",
+                None::<serde_json::Value>,
+            ),
+            // Nothing was written to disk: encoding happens before opening the
+            // file. `details.encoding` lets the client name the original encoding.
+            FileError::EncodingUnmappable { encoding } => ApiError::coded(
+                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                "ENCODING_UNMAPPABLE",
+                "The content contains characters that cannot be represented in the target text encoding.",
+                Some(serde_json::json!({ "encoding": encoding.as_str() })),
             ),
         }
     }
@@ -122,6 +139,7 @@ pub fn file_routes(state: FileRouterState) -> Router {
     // wider limit is harmless.
     let content_router = Router::new()
         .route("/api/fs/content", post(read_content).put(write_content))
+        .route("/api/fs/content/text", post(read_text_content))
         .layer(DefaultBodyLimit::disable())
         .layer(RequestBodyLimitLayer::new(CONTENT_MAX_SIZE))
         .with_state(state.clone());
@@ -474,6 +492,34 @@ async fn read_content(
     Ok(Json(ApiResponse::ok(content)))
 }
 
+/// `POST /api/fs/content/text` — read a text file with encoding detection
+/// (BUG-151). Returns the decoded text plus the detected encoding and BOM flag
+/// so the preview can render and write back in the original encoding. Binary
+/// or undecodable files answer 422 `UNSUPPORTED_ENCODING` (path-free).
+async fn read_text_content(
+    State(state): State<FileRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    body: Result<Json<ReadTextContentRequest>, JsonRejection>,
+) -> Result<Json<ApiResponse<ReadTextContentResponse>>, ApiError> {
+    let Json(req) = body.map_err(ApiError::from)?;
+    let abs = state
+        .project
+        .resolve_chat_file_ref(
+            &user.id,
+            &req.file,
+            &content_upload_root(),
+            aionui_project::FileOp::Read,
+        )
+        .await
+        .map_err(chat_file_resolve_error)?;
+    let decoded = state.file_service.read_resolved_text_content(Path::new(&abs)).await?;
+    Ok(Json(ApiResponse::ok(ReadTextContentResponse {
+        content: decoded.text,
+        encoding: decoded.encoding,
+        bom: decoded.bom,
+    })))
+}
+
 /// `PUT /api/fs/content` — write a file addressed by `ChatFileRef` identity
 /// (op = Write for the Project arm). Optimistic concurrency: when the client
 /// sends `If-Match: <last-modified ms>`, a mismatch against the current on-disk
@@ -486,6 +532,15 @@ async fn write_content(
     body: Result<Json<WriteContentRequest>, JsonRejection>,
 ) -> Result<Json<ApiResponse<bool>>, ApiError> {
     let Json(req) = body.map_err(ApiError::from)?;
+    // Missing `encoding` preserves the legacy raw UTF-8 behavior; a BOM with
+    // GBK/GB18030 is an invalid combination (400) rather than a silent drop.
+    let encoding = req.encoding.unwrap_or(TextEncoding::Utf8);
+    if req.bom && !encoding.supports_bom() {
+        return Err(ApiError::BadRequest(format!(
+            "bom is not supported for encoding '{}'",
+            encoding.as_str()
+        )));
+    }
     let abs = state
         .project
         .resolve_chat_file_ref(
@@ -509,7 +564,7 @@ async fn write_content(
 
     state
         .file_service
-        .write_resolved_content(path, req.data.as_bytes())
+        .write_resolved_text_content(path, &req.data, encoding, req.bom)
         .await?;
     Ok(Json(ApiResponse::ok(true)))
 }
@@ -1021,6 +1076,29 @@ mod tests {
         assert!(api_err.error_details().is_none(), "details must not carry path context");
     }
 
+    #[test]
+    fn unsupported_encoding_maps_to_422_path_free_code() {
+        let api_err = ApiError::from(FileError::UnsupportedEncoding);
+        assert_eq!(api_err.status_code(), axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(api_err.error_code(), "UNSUPPORTED_ENCODING");
+        assert_eq!(api_err.public_message(), "The file's text encoding is not supported.");
+        assert!(
+            api_err.error_details().is_none(),
+            "no path or decode detail in the response"
+        );
+    }
+
+    #[test]
+    fn encoding_unmappable_maps_to_422_with_encoding_details() {
+        let api_err = ApiError::from(FileError::EncodingUnmappable {
+            encoding: TextEncoding::Gbk,
+        });
+        assert_eq!(api_err.status_code(), axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(api_err.error_code(), "ENCODING_UNMAPPABLE");
+        assert_eq!(api_err.error_details().unwrap()["encoding"], "gbk");
+        assert!(!api_err.public_message().contains("gbk"), "message stays generic");
+    }
+
     // -- open_system_file: the system-open port seam ---------------------------
 
     /// Records the absolute paths handed to `open`, and optionally fails the way
@@ -1259,10 +1337,10 @@ mod tests {
         let sealed = handlers.matches(".map_err(chat_file_resolve_error)?").count();
 
         assert_eq!(
-            resolve_calls, 5,
-            "expected 5 ChatFileRef-addressed endpoints (content read/write, metadata, stream, \
-             open-system); found {resolve_calls} — a new one must be checked for identity \
-             addressing and sealed before bumping this"
+            resolve_calls, 6,
+            "expected 6 ChatFileRef-addressed endpoints (content read/write, content text read, \
+             metadata, stream, open-system); found {resolve_calls} — a new one must be checked \
+             for identity addressing and sealed before bumping this"
         );
         assert_eq!(
             sealed, resolve_calls,

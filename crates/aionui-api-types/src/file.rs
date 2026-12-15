@@ -35,10 +35,77 @@ pub struct ReadContentRequest {
 /// Request body for `PUT /api/fs/content` — write a file addressed by
 /// [`ChatFileRef`] identity. Optimistic-concurrency `If-Match` (last-modified
 /// ms) travels in the request header, not this body.
+///
+/// `encoding` / `bom` (BUG-151): optional write-back encoding. Missing
+/// `encoding` keeps the legacy behavior (raw UTF-8, no BOM); a `bom` with
+/// `gbk`/`gb18030` is rejected with 400.
 #[derive(Debug, Deserialize)]
 pub struct WriteContentRequest {
     pub file: ChatFileRef,
     pub data: String,
+    #[serde(default)]
+    pub encoding: Option<TextEncoding>,
+    #[serde(default)]
+    pub bom: bool,
+}
+
+/// Text encoding identified for preview and used to write the file back in its
+/// original encoding (BUG-151). Serialized names are the wire contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TextEncoding {
+    #[serde(rename = "utf-8")]
+    Utf8,
+    #[serde(rename = "utf-16le")]
+    Utf16Le,
+    #[serde(rename = "utf-16be")]
+    Utf16Be,
+    #[serde(rename = "gbk")]
+    Gbk,
+    #[serde(rename = "gb18030")]
+    Gb18030,
+}
+
+impl TextEncoding {
+    /// Wire name (also used in error `details.encoding`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Utf8 => "utf-8",
+            Self::Utf16Le => "utf-16le",
+            Self::Utf16Be => "utf-16be",
+            Self::Gbk => "gbk",
+            Self::Gb18030 => "gb18030",
+        }
+    }
+
+    /// Whether a BOM can be emitted for this encoding. GBK/GB18030 have no BOM;
+    /// `bom=true` with either is an invalid request combination (400).
+    pub const fn supports_bom(self) -> bool {
+        !matches!(self, Self::Gbk | Self::Gb18030)
+    }
+}
+
+impl std::fmt::Display for TextEncoding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Request body for `POST /api/fs/content/text` — read a text file with
+/// encoding detection.
+#[derive(Debug, Deserialize)]
+pub struct ReadTextContentRequest {
+    pub file: ChatFileRef,
+}
+
+/// Response data for `POST /api/fs/content/text`.
+///
+/// `encoding` + `bom` let the client preview in any supported text encoding
+/// and write back in the original encoding without changing bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadTextContentResponse {
+    pub content: String,
+    pub encoding: TextEncoding,
+    pub bom: bool,
 }
 
 /// Request body for `POST /api/fs/content/metadata` — metadata for a file
@@ -550,5 +617,71 @@ mod tests {
         assert_eq!(resp.staged.len(), 1);
         assert_eq!(resp.staged[0].operation, FileChangeOperation::Delete);
         assert!(resp.unstaged.is_empty());
+    }
+
+    #[test]
+    fn text_encoding_serde_uses_wire_names() {
+        for (encoding, wire) in [
+            (TextEncoding::Utf8, "utf-8"),
+            (TextEncoding::Utf16Le, "utf-16le"),
+            (TextEncoding::Utf16Be, "utf-16be"),
+            (TextEncoding::Gbk, "gbk"),
+            (TextEncoding::Gb18030, "gb18030"),
+        ] {
+            assert_eq!(serde_json::to_value(encoding).unwrap(), json!(wire));
+            let back: TextEncoding = serde_json::from_value(json!(wire)).unwrap();
+            assert_eq!(back, encoding);
+            assert_eq!(encoding.as_str(), wire);
+        }
+        assert!(TextEncoding::Utf8.supports_bom());
+        assert!(TextEncoding::Utf16Le.supports_bom());
+        assert!(TextEncoding::Utf16Be.supports_bom());
+        assert!(!TextEncoding::Gbk.supports_bom());
+        assert!(!TextEncoding::Gb18030.supports_bom());
+        assert!(serde_json::from_value::<TextEncoding>(json!("big5")).is_err());
+    }
+
+    #[test]
+    fn read_text_content_response_serialization() {
+        let resp = ReadTextContentResponse {
+            content: "<?php // 中文".into(),
+            encoding: TextEncoding::Gbk,
+            bom: false,
+        };
+        let v = serde_json::to_value(&resp).unwrap();
+        assert_eq!(v, json!({"content": "<?php // 中文", "encoding": "gbk", "bom": false}));
+        let back: ReadTextContentResponse = serde_json::from_value(v).unwrap();
+        assert_eq!(back, resp);
+    }
+
+    #[test]
+    fn write_content_request_encoding_bom_defaults_and_validation() {
+        let plain: WriteContentRequest = serde_json::from_value(json!({
+            "file": {"kind": "local", "path": "/tmp/a.txt"},
+            "data": "x"
+        }))
+        .unwrap();
+        assert_eq!(plain.encoding, None);
+        assert!(!plain.bom);
+
+        let gbk: WriteContentRequest = serde_json::from_value(json!({
+            "file": {"kind": "local", "path": "/tmp/a.txt"},
+            "data": "中文",
+            "encoding": "gbk",
+            "bom": false
+        }))
+        .unwrap();
+        assert_eq!(gbk.encoding, Some(TextEncoding::Gbk));
+        assert!(!gbk.bom);
+
+        // Unknown encoding values fail deserialization (→ 400 BAD_REQUEST).
+        assert!(
+            serde_json::from_value::<WriteContentRequest>(json!({
+                "file": {"kind": "local", "path": "/tmp/a.txt"},
+                "data": "x",
+                "encoding": "big5"
+            }))
+            .is_err()
+        );
     }
 }

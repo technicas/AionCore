@@ -698,6 +698,7 @@ dependencies = [
  "base64",
  "dashmap",
  "dirs",
+ "encoding_rs",
  "git2",
  "ignore",
  "mime_guess",

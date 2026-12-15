@@ -9,12 +9,13 @@ use ignore::WalkBuilder;
 use tracing::warn;
 
 use crate::error::FileError;
-use aionui_api_types::{ContentEncoding, WebSocketMessage};
+use aionui_api_types::{ContentEncoding, TextEncoding, WebSocketMessage};
 use aionui_realtime::EventBroadcaster;
 
 use crate::path_safety::{
     has_traversal, strip_verbatim_prefix, validate_path_for_write, validate_path_with_extra_root,
 };
+use crate::text_codec::{DecodeError, DecodedText, EncodeError, decode_text, encode_text_checked};
 use crate::types::{
     ContentUpdateEvent, ContentUpdateOperation, CopyResult, DirOrFile, FileMetadata, WorkspaceFlatFile,
 };
@@ -509,9 +510,7 @@ fn get_image_base64_sync(path: &Path) -> Result<String, FileError> {
 /// client-supplied paths and may echo them back.
 fn read_resolved_content_sync(path: &Path, encoding: ContentEncoding) -> Result<String, FileError> {
     match encoding {
-        ContentEncoding::Utf8 => read_file_sync(path)
-            .map_err(|err| resolved_read_error(path, err))?
-            .ok_or(FileError::TargetNotFound),
+        ContentEncoding::Utf8 => read_resolved_utf8(path),
         ContentEncoding::Base64 => {
             if validate_file_for_read(path)
                 .map_err(|err| resolved_read_error(path, err))?
@@ -527,6 +526,80 @@ fn read_resolved_content_sync(path: &Path, encoding: ContentEncoding) -> Result<
         }
         ContentEncoding::DataUrl => get_image_base64_sync(path).map_err(|err| resolved_read_error(path, err)),
     }
+}
+
+/// Strict UTF-8 read for the legacy `POST /api/fs/content` `utf8` mode.
+/// Decode failures map to `UnsupportedEncoding` (422) instead of `Internal`
+/// (500); the path/reason is logged, never returned.
+fn read_resolved_utf8(path: &Path) -> Result<String, FileError> {
+    if validate_file_for_read(path)
+        .map_err(|err| resolved_read_error(path, err))?
+        .is_none()
+    {
+        return Err(FileError::TargetNotFound);
+    }
+    let bytes = std::fs::read(path).map_err(|e| {
+        tracing::error!(target: "chat_file", path = %path.display(), error = %e, "cannot read resolved file");
+        FileError::Internal("cannot read file".to_owned())
+    })?;
+    std::str::from_utf8(&bytes).map(str::to_owned).map_err(|_| {
+        tracing::warn!(
+            target: "chat_file",
+            path = %path.display(),
+            reason = %DecodeError::UnsupportedEncoding,
+            "chat_file: unsupported text encoding"
+        );
+        FileError::UnsupportedEncoding
+    })
+}
+
+/// Read a resolved path as text with encoding detection (BUG-151). Successful
+/// reads guarantee `encode_text_checked(text, encoding, bom) == bytes`.
+fn read_resolved_text_content_sync(path: &Path) -> Result<DecodedText, FileError> {
+    if validate_file_for_read(path)
+        .map_err(|err| resolved_read_error(path, err))?
+        .is_none()
+    {
+        return Err(FileError::TargetNotFound);
+    }
+    let bytes = std::fs::read(path).map_err(|e| {
+        tracing::error!(target: "chat_file", path = %path.display(), error = %e, "cannot read resolved file");
+        FileError::Internal("cannot read file".to_owned())
+    })?;
+    decode_text(&bytes).map_err(|err| {
+        tracing::warn!(
+            target: "chat_file",
+            path = %path.display(),
+            reason = %err,
+            "chat_file: unsupported text encoding"
+        );
+        FileError::UnsupportedEncoding
+    })
+}
+
+/// Encode `text` in memory, then write the bytes to a resolved path. Encoding
+/// happens before the file is opened, so an unmappable character never touches
+/// the file on disk.
+fn write_resolved_text_content_sync(
+    path: &Path,
+    text: &str,
+    encoding: TextEncoding,
+    bom: bool,
+) -> Result<(), FileError> {
+    let bytes = encode_text_checked(text, encoding, bom).map_err(|err| match err {
+        EncodeError::EncodingUnmappable => FileError::EncodingUnmappable { encoding },
+        EncodeError::BomNotSupported => {
+            FileError::BadRequest(format!("bom is not supported for encoding '{encoding}'"))
+        }
+    })?;
+    write_file_sync(path, &bytes).map_err(|err| match err {
+        FileError::Internal(cause) => {
+            tracing::error!(target: "chat_file", path = %path.display(), error = %cause, "resolved write failed");
+            FileError::Internal("cannot write file".to_owned())
+        }
+        other => other,
+    })?;
+    Ok(())
 }
 
 /// Strip path detail from an error raised while reading an identity-addressed
@@ -630,6 +703,27 @@ impl crate::traits::IFileService for FileService {
         tokio::task::spawn_blocking(move || read_resolved_content_sync(&path, encoding))
             .await
             .map_err(|e| FileError::Internal(format!("read content task failed: {e}")))?
+    }
+
+    async fn read_resolved_text_content(&self, absolute_path: &Path) -> Result<DecodedText, FileError> {
+        let path = absolute_path.to_path_buf();
+        tokio::task::spawn_blocking(move || read_resolved_text_content_sync(&path))
+            .await
+            .map_err(|e| FileError::Internal(format!("read content task failed: {e}")))?
+    }
+
+    async fn write_resolved_text_content(
+        &self,
+        absolute_path: &Path,
+        text: &str,
+        encoding: TextEncoding,
+        bom: bool,
+    ) -> Result<(), FileError> {
+        let path = absolute_path.to_path_buf();
+        let text = text.to_owned();
+        tokio::task::spawn_blocking(move || write_resolved_text_content_sync(&path, &text, encoding, bom))
+            .await
+            .map_err(|e| FileError::Internal(format!("write content task failed: {e}")))?
     }
 
     async fn write_resolved_content(&self, absolute_path: &Path, data: &[u8]) -> Result<(), FileError> {
@@ -1756,6 +1850,126 @@ mod tests {
         let result = validate_remote_image_url("file:///etc/passwd");
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("unsupported protocol"));
+    }
+
+    // -- BUG-151 text encoding read/write -------------------------------------
+
+    const GBK_PHP_SOURCE: &str = "<?php\n// 中文注释\necho \"你好\";\n?>";
+    #[rustfmt::skip]
+    const GBK_PHP_BYTES: &[u8] = &[
+        0x3C, 0x3F, 0x70, 0x68, 0x70, 0x0A, 0x2F, 0x2F, 0x20, 0xD6, 0xD0, 0xCE, 0xC4, 0xD7, 0xA2, 0xCA, 0xCD,
+        0x0A, 0x65, 0x63, 0x68, 0x6F, 0x20, 0x22, 0xC4, 0xE3, 0xBA, 0xC3, 0x22, 0x3B, 0x0A, 0x3F, 0x3E,
+    ];
+
+    #[tokio::test]
+    async fn legacy_utf8_read_of_gbk_is_unsupported_encoding_not_internal() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = test_service(dir.path());
+        let file = dir.path().join("secret-gbk-name.php");
+        fs::write(&file, GBK_PHP_BYTES).unwrap();
+
+        let err = svc
+            .read_resolved_content(&file, ContentEncoding::Utf8)
+            .await
+            .expect_err("strict UTF-8 must reject GBK");
+        assert!(
+            matches!(err, FileError::UnsupportedEncoding),
+            "expected UnsupportedEncoding, got {err:?}"
+        );
+        assert_path_absent(&err, "secret-gbk-name");
+
+        // base64/dataurl semantics are untouched.
+        let encoded = svc.read_resolved_content(&file, ContentEncoding::Base64).await.unwrap();
+        use base64::Engine;
+        let decoded = base64::engine::general_purpose::STANDARD.decode(encoded).unwrap();
+        assert_eq!(decoded, GBK_PHP_BYTES);
+    }
+
+    #[tokio::test]
+    async fn read_resolved_text_content_detects_encoding_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = test_service(dir.path());
+        let gbk = dir.path().join("2.php");
+        fs::write(&gbk, GBK_PHP_BYTES).unwrap();
+
+        let decoded = svc.read_resolved_text_content(&gbk).await.unwrap();
+        assert_eq!(decoded.text, GBK_PHP_SOURCE);
+        assert_eq!(decoded.encoding, TextEncoding::Gbk);
+        assert!(!decoded.bom);
+        assert_eq!(
+            encode_text_checked(&decoded.text, decoded.encoding, decoded.bom).unwrap(),
+            GBK_PHP_BYTES
+        );
+
+        let utf16 = dir.path().join("u16.txt");
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in "u16 你好".encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(&utf16, &bytes).unwrap();
+        let decoded = svc.read_resolved_text_content(&utf16).await.unwrap();
+        assert_eq!(decoded.text, "u16 你好");
+        assert_eq!(decoded.encoding, TextEncoding::Utf16Le);
+        assert!(decoded.bom);
+
+        let missing = dir.path().join("secret-missing.txt");
+        let err = svc.read_resolved_text_content(&missing).await.expect_err("must fail");
+        assert!(matches!(err, FileError::TargetNotFound));
+        assert_path_absent(&err, "secret-missing");
+    }
+
+    #[tokio::test]
+    async fn write_resolved_text_content_encodes_gbk_utf8_and_rejects_unmappable() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = test_service(dir.path());
+        let file = dir.path().join("out.php");
+
+        // GBK write-back produces the exact GBK bytes.
+        svc.write_resolved_text_content(&file, "中文", TextEncoding::Gbk, false)
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&file).unwrap(), [0xD6, 0xD0, 0xCE, 0xC4]);
+
+        // Unmappable character: 422 at the boundary, error carries the encoding,
+        // and the file on disk is NOT touched.
+        let err = svc
+            .write_resolved_text_content(&file, "中文 😀", TextEncoding::Gbk, false)
+            .await
+            .expect_err("emoji cannot be represented in GBK");
+        assert!(
+            matches!(
+                err,
+                FileError::EncodingUnmappable {
+                    encoding: TextEncoding::Gbk
+                }
+            ),
+            "expected EncodingUnmappable(gbk), got {err:?}"
+        );
+        assert_eq!(fs::read(&file).unwrap(), [0xD6, 0xD0, 0xCE, 0xC4]);
+
+        // Default UTF-8 without BOM matches the legacy raw-bytes behavior.
+        svc.write_resolved_text_content(&file, "plain 中文", TextEncoding::Utf8, false)
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&file).unwrap(), "plain 中文".as_bytes());
+
+        // UTF-8 with BOM and UTF-16LE with BOM.
+        svc.write_resolved_text_content(&file, "bom", TextEncoding::Utf8, true)
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"\xEF\xBB\xBFbom");
+        svc.write_resolved_text_content(&file, "hi", TextEncoding::Utf16Le, true)
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&file).unwrap(), [0xFF, 0xFE, b'h', 0x00, b'i', 0x00]);
+
+        // bom=true with gbk is an invalid combination (400), file untouched.
+        let err = svc
+            .write_resolved_text_content(&file, "中文", TextEncoding::Gbk, true)
+            .await
+            .expect_err("bom+gbk must be rejected");
+        assert!(matches!(err, FileError::BadRequest(_)), "got {err:?}");
+        assert_eq!(fs::read(&file).unwrap(), [0xFF, 0xFE, b'h', 0x00, b'i', 0x00]);
     }
 
     // -- is_allowed_image_host tests --

@@ -382,6 +382,19 @@ fn file_error_to_api_error(error: FileError) -> ApiError {
             "The requested file no longer exists.",
             None::<serde_json::Value>,
         ),
+        // Not reachable from office path-validation; mirrors the file crate.
+        FileError::UnsupportedEncoding => ApiError::coded(
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "UNSUPPORTED_ENCODING",
+            "The file's text encoding is not supported.",
+            None::<serde_json::Value>,
+        ),
+        FileError::EncodingUnmappable { encoding } => ApiError::coded(
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "ENCODING_UNMAPPABLE",
+            "The content contains characters that cannot be represented in the target text encoding.",
+            Some(serde_json::json!({ "encoding": encoding.as_str() })),
+        ),
     }
 }
 

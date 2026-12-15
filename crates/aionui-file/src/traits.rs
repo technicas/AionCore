@@ -5,8 +5,9 @@ use aionui_common::FileChangeOperation;
 
 use crate::error::FileError;
 
-use aionui_api_types::ContentEncoding;
+use aionui_api_types::{ContentEncoding, TextEncoding};
 
+use crate::text_codec::DecodedText;
 use crate::types::{CompareResult, CopyResult, DirOrFile, FileMetadata, SnapshotInfo, WorkspaceFlatFile};
 
 /// Core file operations: directory browsing, file read/write, management,
@@ -30,6 +31,21 @@ pub trait IFileService: Send + Sync {
 
     /// Write `data` to a pre-resolved absolute path (full overwrite).
     async fn write_resolved_content(&self, absolute_path: &Path, data: &[u8]) -> Result<(), FileError>;
+
+    /// Read a pre-resolved path as text with encoding detection (BUG-151).
+    /// `NotFound` if the file is gone; `UnsupportedEncoding` if not decodable.
+    async fn read_resolved_text_content(&self, absolute_path: &Path) -> Result<DecodedText, FileError>;
+
+    /// Encode `text` in the requested encoding/BOM and write it to a
+    /// pre-resolved path (full overwrite). Unmappable characters fail with
+    /// [`FileError::EncodingUnmappable`] before touching the file.
+    async fn write_resolved_text_content(
+        &self,
+        absolute_path: &Path,
+        text: &str,
+        encoding: TextEncoding,
+        bom: bool,
+    ) -> Result<(), FileError>;
 
     /// Metadata for a pre-resolved absolute path.
     async fn resolved_metadata(&self, absolute_path: &Path) -> Result<FileMetadata, FileError>;

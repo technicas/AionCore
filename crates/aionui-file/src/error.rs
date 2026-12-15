@@ -42,4 +42,16 @@ pub enum FileError {
     /// into the response body. Maps to the stable API code `FILE_NOT_FOUND`.
     #[error("target not found")]
     TargetNotFound,
+
+    /// The file's bytes are not decodable as a supported text encoding
+    /// (BUG-151). Deliberately payload-free; maps to 422 `UNSUPPORTED_ENCODING`
+    /// with a fixed, path-free message. The path/reason go to the log.
+    #[error("unsupported text encoding")]
+    UnsupportedEncoding,
+
+    /// The new text contains a character the requested encoding cannot
+    /// represent (BUG-151). Nothing is written to disk. Maps to 422
+    /// `ENCODING_UNMAPPABLE` with `details.encoding`.
+    #[error("text cannot be represented in encoding {encoding}")]
+    EncodingUnmappable { encoding: aionui_api_types::TextEncoding },
 }
