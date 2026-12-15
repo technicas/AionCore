@@ -58,8 +58,8 @@ pub fn consult_prompt(percent: Option<u8>, offer_clear: bool) -> String {
         .unwrap_or_else(|| "unknown".to_owned());
     format!(
         "Context compaction check. Current context occupancy is {occupancy}. Reply with exactly one line and nothing else: \
-[COMPACT_NOW] if the task is still in progress or this context is still useful, \
-[CLEAR_NOW] if the task is finished or this context has no reuse value, \
+[CLEAR_NOW] if the current task is finished or there are no unfinished subtasks or pending follow-up, and this context is unlikely to be reused soon (prefer this for an idle team member session), \
+[COMPACT_NOW] only if you are in the middle of an active task or expect to continue the same work in this context soon, \
 or NO_COMPACT if you are not sure. \
 Do not call any tools. Do not explain your answer."
     )
@@ -875,7 +875,17 @@ mod tests {
         assert_eq!(legacy.as_bytes(), COMPACT_CONSULT_PROMPT.as_bytes());
         assert!(!legacy.contains(CLEAR_MARKER));
 
+        // Direction A (REQ-034 §9): the team prompt prefers CLEAR for an idle or
+        // finished member and reserves COMPACT for active/soon-continuing work.
         let team = consult_prompt(Some(72), true);
+        assert_eq!(
+            team,
+            "Context compaction check. Current context occupancy is 72%. Reply with exactly one line and nothing else: \
+[CLEAR_NOW] if the current task is finished or there are no unfinished subtasks or pending follow-up, and this context is unlikely to be reused soon (prefer this for an idle team member session), \
+[COMPACT_NOW] only if you are in the middle of an active task or expect to continue the same work in this context soon, \
+or NO_COMPACT if you are not sure. \
+Do not call any tools. Do not explain your answer."
+        );
         assert!(team.contains("72%"), "{team}");
         assert!(team.contains(COMPACT_MARKER), "{team}");
         assert!(team.contains(CLEAR_MARKER), "{team}");
@@ -883,8 +893,36 @@ mod tests {
         assert!(team.contains("exactly one line"), "{team}");
         assert!(team.contains("Do not call any tools"), "{team}");
         assert!(team.contains("Do not explain"), "{team}");
+        assert!(team.contains("prefer this for an idle team member session"), "{team}");
+        assert!(
+            team.contains("there are no unfinished subtasks or pending follow-up"),
+            "{team}"
+        );
+        assert!(
+            team.contains("only if you are in the middle of an active task"),
+            "{team}"
+        );
+        let clear_at = team.find(CLEAR_MARKER).expect("CLEAR marker in prompt");
+        let compact_at = team.find(COMPACT_MARKER).expect("COMPACT marker in prompt");
+        assert!(clear_at < compact_at, "CLEAR must be offered before COMPACT: {team}");
+        // The old team wording (task still in progress → COMPACT) is gone.
+        assert!(
+            !team.contains("if the task is still in progress or this context is still useful"),
+            "{team}"
+        );
+        assert!(team.as_bytes() != legacy.as_bytes(), "team prompt changed from legacy");
+
         let unknown = consult_prompt(None, true);
         assert!(unknown.contains("unknown"), "{unknown}");
+        assert!(!unknown.contains("72%"), "{unknown}");
+        assert_eq!(
+            unknown,
+            "Context compaction check. Current context occupancy is unknown. Reply with exactly one line and nothing else: \
+[CLEAR_NOW] if the current task is finished or there are no unfinished subtasks or pending follow-up, and this context is unlikely to be reused soon (prefer this for an idle team member session), \
+[COMPACT_NOW] only if you are in the middle of an active task or expect to continue the same work in this context soon, \
+or NO_COMPACT if you are not sure. \
+Do not call any tools. Do not explain your answer."
+        );
     }
 
     #[test]
