@@ -618,6 +618,7 @@ pub(crate) mod workspace_harness {
     pub(crate) struct FullMockTeamRepo {
         teams: Mutex<Vec<TeamRow>>,
         messages: Mutex<Vec<aionui_db::models::MailboxMessageRow>>,
+        fail_next_message_write: std::sync::atomic::AtomicBool,
     }
 
     impl FullMockTeamRepo {
@@ -625,7 +626,14 @@ pub(crate) mod workspace_harness {
             Self {
                 teams: Mutex::new(Vec::new()),
                 messages: Mutex::new(Vec::new()),
+                fail_next_message_write: std::sync::atomic::AtomicBool::new(false),
             }
+        }
+
+        /// P5-724 L1 test seam: fail the next mailbox write once.
+        pub(crate) fn arm_message_write_failure(&self) {
+            self.fail_next_message_write
+                .store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -703,6 +711,12 @@ pub(crate) mod workspace_harness {
             _user_id: &str,
             row: &aionui_db::models::MailboxMessageRow,
         ) -> Result<(), DbError> {
+            if self
+                .fail_next_message_write
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(DbError::Init("forced mailbox write failure".into()));
+            }
             self.messages.lock().unwrap().push(row.clone());
             Ok(())
         }

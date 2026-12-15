@@ -355,56 +355,138 @@ impl TeamSession {
     /// #4269: switch the live team's leader.
     ///
     /// The caller has already persisted the new roster; this updates the
-    /// in-memory slots and leaves both leaders a mailbox note (the new one with
-    /// the current roster) so the next wake states the new duties. Both slots
-    /// re-arm `needs_role_prompt`; waking is left to the mailbox/event-loop
-    /// path, so a Dormant new leader gets the prompt on its next attach.
+    /// in-memory slots, leaves both leaders a `team_system` mailbox note (the
+    /// new one with the current roster; also projected into each chat), and
+    /// wakes both slots: a dormant new leader is lazily attached and both event
+    /// loops are notified via a `TeamMembershipChanged` system enqueue so each
+    /// consumes its unread notice and re-armed role prompt. Validation and the
+    /// mailbox writes happen before any role swap so a failure leaves the live
+    /// scheduler on the old leader (P5-724 L1).
     pub(crate) async fn set_leader(&self, slot_id: &str) -> Result<TeamAgent, TeamError> {
         let previous = self.scheduler.find_lead_slot_id().await.filter(|id| id != slot_id);
-        let promoted = self.scheduler.set_role(slot_id, TeammateRole::Lead).await?;
-        if let Some(old_id) = previous.as_deref() {
-            self.scheduler.set_role(old_id, TeammateRole::Teammate).await?;
-        }
+        // Validate both slots before writing anything or mutating roles, so a
+        // failure leaves the live scheduler untouched.
+        let target_before = self.scheduler.get_agent(slot_id).await?;
+        let old_before = match previous.as_deref() {
+            Some(old_id) => Some(self.scheduler.get_agent(old_id).await?),
+            None => None,
+        };
 
-        // `system` is the host sender: this instruction comes from the product,
-        // not from another member, and must not look like a peer message.
         let roster = self
             .scheduler
             .list_agents()
             .await
             .iter()
-            .map(|agent| format!("- {} ({}) — {}", agent.name, agent.slot_id, agent.role))
+            .map(|agent| {
+                let role = if agent.slot_id == slot_id {
+                    TeammateRole::Lead
+                } else if previous.as_deref() == Some(agent.slot_id.as_str()) {
+                    TeammateRole::Teammate
+                } else {
+                    agent.role
+                };
+                format!("- {} ({}) — {}", agent.name, agent.slot_id, role)
+            })
             .collect::<Vec<_>>()
             .join("\n");
         let content = format!(
             "You are now the leader of team \"{}\". Lead the team, assign work, and keep this roster in mind:\n{roster}",
             self.team.name
         );
-        self.mailbox
+        // `team_system` is the membership-change sender used by add/remove and
+        // is projected into the chat stream; both leaders see the notice.
+        let promoted_notice = self
+            .mailbox
             .write(
                 &self.team.id,
-                &promoted.slot_id,
-                "system",
+                &target_before.slot_id,
+                "team_system",
                 MailboxMessageType::Message,
                 &content,
                 Some("You are now the team leader"),
             )
             .await?;
-        if let Some(old_id) = previous.as_deref() {
+        let demoted_notice = if let Some(old_agent) = &old_before {
             let content = format!(
                 "You are no longer the leader of team \"{}\"; {} now leads. Continue as a teammate.",
-                self.team.name, promoted.name
+                self.team.name, target_before.name
             );
-            self.mailbox
-                .write(
-                    &self.team.id,
-                    old_id,
-                    "system",
-                    MailboxMessageType::Message,
-                    &content,
-                    Some("Leadership changed"),
-                )
-                .await?;
+            Some(
+                self.mailbox
+                    .write(
+                        &self.team.id,
+                        &old_agent.slot_id,
+                        "team_system",
+                        MailboxMessageType::Message,
+                        &content,
+                        Some("Leadership changed"),
+                    )
+                    .await?,
+            )
+        } else {
+            None
+        };
+
+        // Both slots were validated above and membership mutations are
+        // serialized by the service lock. Restore the target's previous role if
+        // the second swap fails unexpectedly.
+        let promoted = self.scheduler.set_role(slot_id, TeammateRole::Lead).await?;
+        if let Some(old_agent) = &old_before
+            && let Err(error) = self
+                .scheduler
+                .set_role(&old_agent.slot_id, TeammateRole::Teammate)
+                .await
+        {
+            let _ = self.scheduler.set_role(slot_id, target_before.role).await;
+            return Err(error);
+        }
+
+        self.project_team_system_message(
+            &promoted.slot_id,
+            &promoted.conversation_id,
+            &promoted_notice.id,
+            &promoted_notice.content,
+        )
+        .await;
+        if let (Some(old_agent), Some(notice)) = (&old_before, &demoted_notice) {
+            self.project_team_system_message(
+                &old_agent.slot_id,
+                &old_agent.conversation_id,
+                &notice.id,
+                &notice.content,
+            )
+            .await;
+        }
+
+        // P5-724 M1: wake both leaders. A dormant promoted member is attached
+        // through the existing lazy-attach path; the system enqueue notifies
+        // each event loop (and resumes once a background attach completes).
+        // Failures are logged: the role swap is already committed and the
+        // unread notices remain for the next wake.
+        let mut wakes = vec![(promoted.slot_id.clone(), promoted_notice.id)];
+        if let (Some(old_agent), Some(notice)) = (&old_before, &demoted_notice) {
+            wakes.push((old_agent.slot_id.clone(), notice.id.clone()));
+        }
+        for (slot, notice_id) in wakes {
+            if let Err(error) = self.ensure_member_runtime_lazy(&slot, false).await {
+                warn!(
+                    team_id = %self.team.id,
+                    slot_id = %slot,
+                    error = %error,
+                    "team leader change lazy attach failed"
+                );
+            }
+            if let Err(error) = self
+                .enqueue_system_work(&slot, WorkSource::TeamMembershipChanged, Some(notice_id), None)
+                .await
+            {
+                warn!(
+                    team_id = %self.team.id,
+                    slot_id = %slot,
+                    error = %error,
+                    "team leader change wake enqueue failed"
+                );
+            }
         }
         Ok(promoted)
     }
@@ -6468,6 +6550,112 @@ mod tests {
             session.mailbox.peek_unread("t1", "worker-1").await.unwrap().is_empty(),
             "the escalated notice must finally be acknowledged"
         );
+        session.stop();
+    }
+
+    async fn start_session_with_recording_turn_port_and_repo()
+    -> (Arc<TeamSession>, Arc<RecordingTurnPort>, Arc<MockTeamRepo>) {
+        let repo = Arc::new(MockTeamRepo::new());
+        let repo_dyn: Arc<dyn ITeamRepository> = repo.clone();
+        let broadcaster: Arc<dyn EventBroadcaster> = Arc::new(NullBroadcaster);
+        let port = Arc::new(RecordingTurnPort::default());
+        let session = TeamSession::start(
+            make_team(),
+            repo_dyn,
+            broadcaster,
+            backend_path(),
+            empty_task_manager(),
+            port.clone(),
+            noop_cancellation_port(),
+            noop_projection_store(),
+            "user-test".into(),
+            Weak::<TeamSessionService>::new(),
+        )
+        .await
+        .unwrap();
+        (Arc::new(session), port, repo)
+    }
+
+    /// P5-724 M1: `set_leader` must wake BOTH slots, re-arm role prompts for
+    /// the new roles, and persist `team_system` notices that the wake consumes.
+    #[tokio::test]
+    async fn set_leader_wakes_both_slots_with_new_role_prompts_and_team_system_notices() {
+        let (session, port, repo) = start_session_with_recording_turn_port_and_repo().await;
+        // Clear the initial role-prompt flags so what the wake carries is the
+        // re-arm caused by the role swap itself.
+        assert!(session.scheduler().take_needs_role_prompt("lead-1").await);
+        assert!(session.scheduler().take_needs_role_prompt("worker-1").await);
+        register_test_event_loop(&session, "lead-1");
+        register_test_event_loop(&session, "worker-1");
+
+        let promoted = session.set_leader("worker-1").await.unwrap();
+        assert_eq!(promoted.slot_id, "worker-1");
+        assert_eq!(promoted.role, TeammateRole::Lead);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if port.requests.lock().unwrap().len() >= 2 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "set_leader must wake both slots; requests={}",
+                port.requests.lock().unwrap().len()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let requests = port.requests.lock().unwrap().clone();
+        let new_lead = requests
+            .iter()
+            .find(|request| request.slot_id == "worker-1")
+            .expect("the promoted leader must be woken");
+        let old_lead = requests
+            .iter()
+            .find(|request| request.slot_id == "lead-1")
+            .expect("the demoted leader must be woken");
+        assert!(
+            new_lead.content.contains("# You are the Team Leader"),
+            "new leader must receive the lead role prompt: {}",
+            new_lead.content
+        );
+        assert!(
+            new_lead.content.contains("You are now the leader of team"),
+            "new leader wake must carry the promotion notice: {}",
+            new_lead.content
+        );
+        assert!(
+            old_lead.content.contains("# You are a Team Member"),
+            "old leader must receive the teammate role prompt: {}",
+            old_lead.content
+        );
+        assert!(
+            old_lead.content.contains("You are no longer the leader of team"),
+            "old leader wake must carry the demotion notice: {}",
+            old_lead.content
+        );
+        assert_eq!(new_lead.role, TeamRunTargetRole::Lead);
+        assert_eq!(old_lead.role, TeamRunTargetRole::Teammate);
+
+        {
+            let state = repo.state.lock().unwrap();
+            let to_new = state
+                .messages
+                .iter()
+                .find(|message| message.to_agent_id == "worker-1" && message.content.contains("You are now the leader"))
+                .expect("promotion notice must be persisted");
+            assert_eq!(to_new.from_agent_id, "team_system");
+            let to_old = state
+                .messages
+                .iter()
+                .find(|message| {
+                    message.to_agent_id == "lead-1" && message.content.contains("You are no longer the leader")
+                })
+                .expect("demotion notice must be persisted");
+            assert_eq!(to_old.from_agent_id, "team_system");
+        }
+        assert!(!session.scheduler().take_needs_role_prompt("lead-1").await);
+        assert!(!session.scheduler().take_needs_role_prompt("worker-1").await);
         session.stop();
     }
 

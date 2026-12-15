@@ -1284,6 +1284,13 @@ impl TeamSessionService {
             });
         }
 
+        let old_lead = team
+            .agents
+            .iter()
+            .find(|agent| agent.role == crate::types::TeammateRole::Lead)
+            .cloned();
+        let old_lead_slot = old_lead.as_ref().map(|agent| agent.slot_id.clone());
+
         let session = self.sessions.get(team_id).map(|entry| Arc::clone(&entry.session));
         if let Some(session) = &session {
             let snapshot = session.member_runtimes().snapshot(slot_id);
@@ -1301,13 +1308,41 @@ impl TeamSessionService {
                     conversation_id: target.conversation_id.clone(),
                 });
             }
+            // P5-724 M2a: a paused (BUG-071 delivery-exhaustion) slot serves
+            // Quiescent from the coordinator, so promoting it would silently
+            // stall the team.
+            if session.work_coordinator().is_slot_paused(slot_id) {
+                return Err(TeamError::MemberBusy {
+                    team_id: team_id.to_owned(),
+                    slot_id: slot_id.to_owned(),
+                    conversation_id: target.conversation_id.clone(),
+                });
+            }
         }
 
-        let old_lead_slot = team
-            .agents
-            .iter()
-            .find(|agent| agent.role == crate::types::TeammateRole::Lead)
-            .map(|agent| agent.slot_id.clone());
+        // P5-724 M2b: reject while the target or the old leader has a running
+        // conversation turn — including single-chat / orphan turns that never
+        // entered the team-run queues (same Running probe used to protect
+        // running turns from runtime rebuilds).
+        if crate::session::conversation_turn_active(self.task_manager.as_ref(), &target.conversation_id) {
+            return Err(TeamError::MemberBusy {
+                team_id: team_id.to_owned(),
+                slot_id: slot_id.to_owned(),
+                conversation_id: target.conversation_id.clone(),
+            });
+        }
+        if let Some(old_lead) = &old_lead
+            && crate::session::conversation_turn_active(self.task_manager.as_ref(), &old_lead.conversation_id)
+        {
+            return Err(TeamError::MemberBusy {
+                team_id: team_id.to_owned(),
+                slot_id: old_lead.slot_id.clone(),
+                conversation_id: old_lead.conversation_id.clone(),
+            });
+        }
+
+        let previous_agents_json = serde_json::to_string(&team.agents)?;
+        let previous_lead_agent_id = team.lead_agent_id.clone();
         for agent in &mut team.agents {
             if agent.slot_id == slot_id {
                 agent.role = crate::types::TeammateRole::Lead;
@@ -1330,8 +1365,35 @@ impl TeamSessionService {
             )
             .await?;
 
-        if let Some(session) = &session {
-            session.set_leader(slot_id).await?;
+        if let Some(session) = &session
+            && let Err(error) = session.set_leader(slot_id).await
+        {
+            // P5-724 L1: the live session rejected the swap after the DB update.
+            // Compensate the persisted roster/lead so DB and memory stay on the
+            // old leader and the request can be retried; never swallow the error.
+            warn!(
+                team_id,
+                slot_id,
+                previous_leader = old_lead_slot.as_deref().unwrap_or(""),
+                error = %error,
+                "team leader change failed after persistence; rolling back team row"
+            );
+            let rollback_lead_agent_id = previous_lead_agent_id.or_else(|| old_lead_slot.clone());
+            let rollback = UpdateTeamParams {
+                agents: Some(previous_agents_json),
+                lead_agent_id: rollback_lead_agent_id,
+                ..Default::default()
+            };
+            if let Err(rollback_error) = self.repo.update_team(user_id, team_id, &rollback).await {
+                warn!(
+                    team_id,
+                    slot_id,
+                    previous_leader = old_lead_slot.as_deref().unwrap_or(""),
+                    error = %rollback_error,
+                    "team leader rollback failed after set_leader error"
+                );
+            }
+            return Err(error);
         }
 
         // Reuse the agent-upsert event so the frontend replaces both changed
@@ -4694,6 +4756,35 @@ mod tests {
         );
     }
 
+    /// Seed a BUG-071 paused slot (delivery failure budget exhausted) without
+    /// creating an active team run, so M2 can reject it for the paused reason.
+    fn seed_paused_slot(session: &Arc<TeamSession>, slot_id: &str) {
+        let coordinator = session.work_coordinator();
+        coordinator.set_runtime_constraint(slot_id, RuntimeConstraint::Ready);
+        for attempt in 1..=crate::work_coordinator::MAX_MESSAGE_DELIVERY_FAILURES {
+            let lease = coordinator
+                .acquire_enqueue(EnqueueRequest {
+                    slot_id: slot_id.to_owned(),
+                    role: TeamRunTargetRole::Teammate,
+                    source: WorkSource::TeamMembershipChanged,
+                    binding: CausalBinding::Background,
+                })
+                .expect("paused seed enqueue lease");
+            coordinator
+                .commit_enqueue(&lease, Some(format!("msg-paused-{slot_id}")))
+                .expect("paused seed commit enqueue");
+            let ReconcileDecision::Claim(batch) = coordinator.next(slot_id) else {
+                panic!("paused seed attempt {attempt} must be claimable");
+            };
+            let failure = coordinator.fail_batch(&batch, "turn_failed");
+            assert_eq!(failure.commit_result, crate::work_coordinator::CommitResult::Committed);
+        }
+        assert_eq!(
+            coordinator.slot_snapshot(slot_id).unwrap().state,
+            crate::work_coordinator::SlotPhase::Paused
+        );
+    }
+
     // #4269: the leader is a role marker; the runtime derives permissions from
     // `find_lead_slot_id`, so swapping the role is enough to move authority.
     #[tokio::test]
@@ -4814,6 +4905,235 @@ mod tests {
             .await
             .expect_err("an unknown slot must be a 404");
         assert!(matches!(err, TeamError::AgentNotFound(_)), "{err:?}");
+    }
+
+    /// P5-724 M1: swapping in a dormant leader must attach/wake it and let both
+    /// leaders consume their role notices.
+    #[tokio::test]
+    async fn change_leader_attaches_dormant_new_leader_and_consumes_notices() {
+        let (svc, _repo, _task_manager, _conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+        let created = svc
+            .create_team("user-test", two_agent_team_request("Leader Swap Wake"))
+            .await
+            .unwrap();
+        svc.ensure_session("user-test", &created.id).await.unwrap();
+        let lead = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "lead")
+            .unwrap()
+            .slot_id
+            .clone();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .unwrap()
+            .slot_id
+            .clone();
+        let session = Arc::clone(&svc.sessions.get(&created.id).unwrap().session);
+        assert!(
+            !session.event_loops().has(&worker),
+            "the promoted teammate must start dormant in this harness"
+        );
+
+        svc.change_leader("user-test", &created.id, &worker).await.unwrap();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let attached = session.event_loops().has(&worker);
+            let worker_unread = session.mailbox().peek_unread(&created.id, &worker).await.unwrap();
+            let lead_unread = session.mailbox().peek_unread(&created.id, &lead).await.unwrap();
+            if attached && worker_unread.is_empty() && lead_unread.is_empty() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "dormant leader must be attached/woken: attached={attached}, worker_unread={}, lead_unread={}",
+                worker_unread.len(),
+                lead_unread.len()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            session.scheduler().find_lead_slot_id().await.as_deref(),
+            Some(worker.as_str())
+        );
+    }
+
+    /// P5-724 M2a: a BUG-071 paused target cannot lead (its next() is Quiescent,
+    /// so the team would stall silently).
+    #[tokio::test]
+    async fn change_leader_rejects_a_paused_target_slot() {
+        let (svc, _repo, _task_manager, _conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+        let created = svc
+            .create_team("user-test", two_agent_team_request("Leader Swap Paused"))
+            .await
+            .unwrap();
+        svc.ensure_session("user-test", &created.id).await.unwrap();
+        let lead = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "lead")
+            .unwrap()
+            .slot_id
+            .clone();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .unwrap()
+            .slot_id
+            .clone();
+        let session = Arc::clone(&svc.sessions.get(&created.id).unwrap().session);
+        seed_paused_slot(&session, &worker);
+
+        let err = svc
+            .change_leader("user-test", &created.id, &worker)
+            .await
+            .expect_err("a paused target must not become leader");
+        assert!(matches!(err, TeamError::MemberBusy { .. }), "{err:?}");
+        assert_eq!(
+            session.scheduler().find_lead_slot_id().await.as_deref(),
+            Some(lead.as_str())
+        );
+        let persisted = svc.load_owned_team("user-test", &created.id).await.unwrap();
+        assert_eq!(persisted.lead_agent_id.as_deref(), Some(lead.as_str()));
+    }
+
+    /// P5-724 M2b: a running conversation turn (including a non-team-run single
+    /// chat turn) on the target or the old leader rejects the swap with 409
+    /// MemberBusy.
+    #[tokio::test]
+    async fn change_leader_rejects_active_conversation_turns() {
+        let task_manager = Arc::new(MutableTaskManager::new());
+        let (svc, _repo, _task_manager, _conv_repo, _broadcaster) =
+            setup_with_factory_metadata_team_repo_conversation_repo_broadcaster_and_task_manager(task_manager.clone());
+        let created = svc
+            .create_team("user-test", two_agent_team_request("Leader Swap Turn Busy"))
+            .await
+            .unwrap();
+        svc.ensure_session("user-test", &created.id).await.unwrap();
+        let lead = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "lead")
+            .unwrap()
+            .clone();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .unwrap()
+            .clone();
+        let session = Arc::clone(&svc.sessions.get(&created.id).unwrap().session);
+
+        task_manager.insert_running_agent(&worker.conversation_id);
+        let err = svc
+            .change_leader("user-test", &created.id, &worker.slot_id)
+            .await
+            .expect_err("a running target turn must reject the swap");
+        assert!(matches!(err, TeamError::MemberBusy { .. }), "{err:?}");
+        assert_eq!(
+            session.scheduler().find_lead_slot_id().await.as_deref(),
+            Some(lead.slot_id.as_str())
+        );
+
+        task_manager.insert_idle_finished_agent(&worker.conversation_id);
+        task_manager.insert_running_agent(&lead.conversation_id);
+        let err = svc
+            .change_leader("user-test", &created.id, &worker.slot_id)
+            .await
+            .expect_err("a running old-leader turn must reject the swap");
+        assert!(matches!(err, TeamError::MemberBusy { .. }), "{err:?}");
+        assert_eq!(
+            session.scheduler().find_lead_slot_id().await.as_deref(),
+            Some(lead.slot_id.as_str())
+        );
+
+        // Both idle → the swap goes through.
+        task_manager.insert_idle_finished_agent(&lead.conversation_id);
+        let updated = svc
+            .change_leader("user-test", &created.id, &worker.slot_id)
+            .await
+            .unwrap();
+        assert_eq!(updated.leader_assistant_id.as_deref(), Some(worker.slot_id.as_str()));
+    }
+
+    /// P5-724 L1: if the live session rejects the swap after the DB write, the
+    /// team row is rolled back so DB and memory keep the old leader and a retry
+    /// succeeds.
+    #[tokio::test]
+    async fn change_leader_rolls_back_db_on_set_leader_failure_and_retry_succeeds() {
+        let (svc, repo, _task_manager, _conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+        let created = svc
+            .create_team("user-test", two_agent_team_request("Leader Swap Rollback"))
+            .await
+            .unwrap();
+        svc.ensure_session("user-test", &created.id).await.unwrap();
+        let lead = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "lead")
+            .unwrap()
+            .slot_id
+            .clone();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .unwrap()
+            .slot_id
+            .clone();
+        let session = Arc::clone(&svc.sessions.get(&created.id).unwrap().session);
+
+        repo.arm_message_write_failure();
+        let err = svc
+            .change_leader("user-test", &created.id, &worker)
+            .await
+            .expect_err("a set_leader failure must surface");
+        assert!(
+            matches!(err, TeamError::Database(_)) || err.to_string().contains("mailbox"),
+            "unexpected error: {err:?}"
+        );
+
+        let persisted = svc.load_owned_team("user-test", &created.id).await.unwrap();
+        assert_eq!(
+            persisted.lead_agent_id.as_deref(),
+            Some(lead.as_str()),
+            "failed swap must roll the DB lead_agent_id back"
+        );
+        let role_in_db = |slot: &str| {
+            persisted
+                .agents
+                .iter()
+                .find(|agent| agent.slot_id == slot)
+                .unwrap()
+                .role
+        };
+        assert_eq!(role_in_db(&lead), crate::types::TeammateRole::Lead);
+        assert_eq!(role_in_db(&worker), crate::types::TeammateRole::Teammate);
+        assert_eq!(
+            session.scheduler().find_lead_slot_id().await.as_deref(),
+            Some(lead.as_str()),
+            "failed swap must leave the live scheduler on the old leader"
+        );
+        assert_eq!(
+            session.scheduler().get_agent(&lead).await.unwrap().role,
+            crate::types::TeammateRole::Lead
+        );
+        assert_eq!(
+            session.scheduler().get_agent(&worker).await.unwrap().role,
+            crate::types::TeammateRole::Teammate
+        );
+
+        let updated = svc
+            .change_leader("user-test", &created.id, &worker)
+            .await
+            .expect("retry after rollback must succeed");
+        assert_eq!(updated.leader_assistant_id.as_deref(), Some(worker.as_str()));
+        let persisted = svc.load_owned_team("user-test", &created.id).await.unwrap();
+        assert_eq!(persisted.lead_agent_id.as_deref(), Some(worker.as_str()));
     }
 
     /// Upstream #4279: removing a member mid-batch must terminalize its work

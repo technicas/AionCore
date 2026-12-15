@@ -1635,6 +1635,13 @@ impl SlotWorkCoordinator {
         Self::slot_snapshot_locked(&self.lock_state(), slot_id)
     }
 
+    /// Read-only paused query (BUG-071 delivery-exhaustion pause). A paused slot
+    /// returns `Quiescent` from `next()`, so promoting one to leader would stall
+    /// the team; `change_leader` rejects it as busy.
+    pub(crate) fn is_slot_paused(&self, slot_id: &str) -> bool {
+        self.lock_state().slots.get(slot_id).is_some_and(|slot| slot.paused)
+    }
+
     pub(crate) fn snapshot(&self) -> CoordinatorSnapshot {
         let state = self.lock_state();
         let slots = state
