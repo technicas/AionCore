@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use aionui_api_types::WebSocketMessage;
 use aionui_realtime::{
-    ConnectionId, MessageRouter, NoopMessageRouter, WebSocketManager, WsHandlerState, ws_upgrade_handler,
+    ConnectionId, MessageRouter, NoopMessageRouter, WebSocketCloseCode, WebSocketManager, WsHandlerState,
+    ws_upgrade_handler,
 };
 use axum::Router;
 use axum::routing::get;
@@ -441,4 +442,136 @@ async fn multiple_concurrent_connections() {
 
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(manager.client_count(), 10);
+}
+
+// ---------------------------------------------------------------------------
+// Server-initiated close / cleanup (BUG-150)
+// ---------------------------------------------------------------------------
+
+struct RecordingRouter {
+    disconnected: std::sync::Mutex<Vec<ConnectionId>>,
+}
+
+impl RecordingRouter {
+    fn new() -> Self {
+        Self {
+            disconnected: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn disconnected(&self) -> Vec<ConnectionId> {
+        self.disconnected.lock().unwrap().clone()
+    }
+}
+
+impl MessageRouter for RecordingRouter {
+    fn route(&self, _conn_id: ConnectionId, _user_id: &str, _name: &str, _data: Value) -> bool {
+        false
+    }
+
+    fn on_disconnect(&self, conn_id: ConnectionId) {
+        self.disconnected.lock().unwrap().push(conn_id);
+    }
+}
+
+fn recording_state() -> (WsHandlerState, Arc<WebSocketManager>, Arc<RecordingRouter>) {
+    let manager = Arc::new(WebSocketManager::new());
+    let router = Arc::new(RecordingRouter::new());
+    let state = WsHandlerState {
+        manager: manager.clone(),
+        router: router.clone(),
+        token_validator: Arc::new(|t| t == "valid-token"),
+        token_user_resolver: Arc::new(|t| {
+            Box::pin(async move { (t == "valid-token").then(|| "test-user".to_owned()) })
+        }),
+        token_extractor: Arc::new(|headers| {
+            headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.strip_prefix("Bearer "))
+                .map(|s| s.to_owned())
+        }),
+    };
+    (state, manager, router)
+}
+
+async fn wait_for(predicate: impl Fn() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if predicate() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("condition not met within 3s");
+}
+
+#[tokio::test]
+async fn forced_close_delivers_close_frame_1013_and_cleans_up() {
+    let (state, manager, router) = recording_state();
+    let addr = start_server(state).await;
+
+    let (_tx, mut rx) = connect_with_token(addr, "valid-token").await;
+    wait_for(|| manager.client_count() == 1).await;
+
+    let conn_ids = manager.connection_ids_for_user("test-user");
+    assert_eq!(conn_ids.len(), 1);
+    let conn_id = conn_ids[0];
+
+    assert!(manager.close_client(
+        conn_id,
+        WebSocketCloseCode::TryAgainLater,
+        "ordered stream backpressure"
+    ));
+    assert_eq!(manager.client_count(), 0, "close_client removes the connection");
+
+    let code = read_close(&mut rx).await;
+    assert_eq!(
+        code,
+        Some(1013),
+        "forced close must deliver a 1013 TryAgainLater close frame"
+    );
+    wait_for(|| router.disconnected().contains(&conn_id)).await;
+
+    // The server accepts a fresh connection after the forced close.
+    let (_tx2, _rx2) = connect_with_token(addr, "valid-token").await;
+    wait_for(|| manager.client_count() == 1).await;
+}
+
+#[tokio::test]
+async fn disconnect_user_delivers_auth_error_then_1008_and_cleans_up() {
+    let (state, manager, router) = recording_state();
+    let addr = start_server(state).await;
+
+    let (_tx, mut rx) = connect_with_token(addr, "valid-token").await;
+    wait_for(|| manager.client_count() == 1).await;
+    let conn_id = manager.connection_ids_for_user("test-user")[0];
+
+    assert_eq!(manager.disconnect_user("test-user", "session revoked"), 1);
+    assert_eq!(manager.client_count(), 0);
+
+    let msg = read_text(&mut rx).await;
+    assert_realtime_error(&msg, "REALTIME_AUTH_EXPIRED", false);
+    let code = read_close(&mut rx).await;
+    assert_eq!(code, Some(1008), "session revocation keeps the auth 1008 close code");
+    wait_for(|| router.disconnected().contains(&conn_id)).await;
+}
+
+#[tokio::test]
+async fn silent_remove_still_closes_and_cleans_up() {
+    let (state, manager, router) = recording_state();
+    let addr = start_server(state).await;
+
+    let (_tx, mut rx) = connect_with_token(addr, "valid-token").await;
+    wait_for(|| manager.client_count() == 1).await;
+    let conn_id = manager.connection_ids_for_user("test-user")[0];
+
+    // Even a bare remove (no close signal) must not leave a half-open socket:
+    // the send loop drains and emits the fallback close frame.
+    manager.remove_client(conn_id);
+    assert_eq!(manager.client_count(), 0);
+
+    let code = read_close(&mut rx).await;
+    assert_eq!(code, Some(1013), "silent removal falls back to a 1013 close frame");
+    wait_for(|| router.disconnected().contains(&conn_id)).await;
 }

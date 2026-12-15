@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 use std::{future::Future, pin::Pin};
 
 use aionui_api_types::WebSocketMessage;
@@ -8,12 +9,14 @@ use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{debug, info};
 
 use crate::manager::{TokenValidator, WebSocketManager};
 use crate::router::MessageRouter;
-use crate::types::{ConnectionId, PER_CONNECTION_BUFFER, RealtimeError, WebSocketCloseCode, WsOutbound};
+use crate::types::{
+    ConnectionClose, ConnectionId, PER_CONNECTION_BUFFER, RealtimeError, WebSocketCloseCode, WsOutbound,
+};
 
 /// Extracts a JWT token from WebSocket upgrade request headers.
 ///
@@ -86,21 +89,38 @@ async fn handle_socket(socket: WebSocket, token: Option<String>, state: WsHandle
     };
 
     let (tx, rx) = mpsc::channel::<WsOutbound>(PER_CONNECTION_BUFFER);
-    let conn_id = state.manager.add_client_for_user(user_id.clone(), token, tx);
+    let (conn_id, close_rx) = state.manager.add_client_with_shutdown(user_id.clone(), token, tx);
 
     info!(%conn_id, user_id = %user_id, "websocket connection established");
 
     let (ws_sender, ws_receiver) = socket.split();
+    let close_observer = close_rx.clone();
 
-    let send_handle = tokio::spawn(send_loop(conn_id, rx, ws_sender));
-    recv_loop(conn_id, &user_id, ws_receiver, &state).await;
+    let mut send_handle = tokio::spawn(send_loop(conn_id, rx, ws_sender, close_rx));
 
-    // Recv loop exited — client disconnected or errored.
-    send_handle.abort();
+    // Whichever side finishes first tears the whole connection down: a
+    // server-initiated close (sent by send_loop) must end recv_loop too,
+    // otherwise the receiver stays parked on a half-open socket forever.
+    let send_finished = tokio::select! {
+        _ = recv_loop(conn_id, &user_id, ws_receiver, &state) => false,
+        _ = &mut send_handle => true,
+    };
+    if !send_finished {
+        send_handle.abort();
+        let _ = send_handle.await;
+    }
+
     state.manager.remove_client(conn_id);
     // Let stateful routers release per-connection state (e.g. fs subscriptions).
     state.router.on_disconnect(conn_id);
-    info!(%conn_id, user_id = %user_id, "websocket connection closed");
+    let close = close_observer.borrow().clone();
+    info!(
+        %conn_id,
+        user_id = %user_id,
+        close_code = ?close.as_ref().map(|c| c.code),
+        close_reason = %close.as_ref().map(|c| c.reason.as_str()).unwrap_or(""),
+        "websocket connection closed"
+    );
 }
 
 /// Send a realtime boundary error event, then close with 1008.
@@ -119,35 +139,125 @@ async fn send_realtime_error_and_close(mut socket: WebSocket, error: RealtimeErr
 // Send loop
 // -------------------------------------------------------------------
 
-/// Reads `WsOutbound` from the per-connection channel and forwards
-/// them to the WebSocket sink.
+/// Upper bound for writing the final WebSocket Close frame while a connection
+/// is being torn down. A peer that stops reading must not pin teardown.
+const CLOSE_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Reads `WsOutbound` from the per-connection channel and forwards them to the
+/// WebSocket sink, and honors server-initiated close requests on `close_rx`.
+///
+/// `Close` / `TextThenClose` frames and server-initiated closes are terminal:
+/// after sending the Close frame (bounded by [`CLOSE_WRITE_TIMEOUT`]) the loop
+/// returns so `handle_socket` drops the receive half and tears the socket down.
 async fn send_loop(
     conn_id: ConnectionId,
     mut rx: mpsc::Receiver<WsOutbound>,
     mut sender: futures_util::stream::SplitSink<WebSocket, Message>,
+    mut close_rx: watch::Receiver<Option<ConnectionClose>>,
 ) {
-    while let Some(outbound) = rx.recv().await {
-        let msg = match outbound {
-            WsOutbound::Text(text) => Message::Text(text.into()),
-            WsOutbound::Close(code, reason) => Message::Close(Some(CloseFrame {
-                code: code.as_u16(),
-                reason: reason.into(),
-            })),
+    // A close request may have arrived between registration and this task starting.
+    let initial_close = close_rx.borrow_and_update().clone();
+    if let Some(close) = initial_close {
+        send_close(&mut sender, conn_id, close.code, close.reason).await;
+        return;
+    }
+
+    let mut watch_open = true;
+    loop {
+        let next = if watch_open {
+            tokio::select! {
+                biased;
+                changed = close_rx.changed() => {
+                    match changed {
+                        // Explicit close request (close_client / terminal handling).
+                        Ok(()) => None,
+                        // close_tx dropped (bare remove_client): stop watching for close
+                        // requests and keep draining whatever is already queued in `rx`.
+                        Err(_) => {
+                            watch_open = false;
+                            continue;
+                        }
+                    }
+                }
+                outbound = rx.recv() => outbound,
+            }
+        } else {
+            rx.recv().await
+        };
+        let Some(outbound) = next else { break };
+        match outbound {
+            WsOutbound::Text(text) => {
+                if !watch_open {
+                    if sender.send(Message::Text(text.into())).await.is_err() {
+                        debug!(%conn_id, "send loop: socket write failed, exiting");
+                        return;
+                    }
+                    continue;
+                }
+                let send_fut = sender.send(Message::Text(text.into()));
+                tokio::pin!(send_fut);
+                tokio::select! {
+                    biased;
+                    changed = close_rx.changed() => {
+                        match changed {
+                            // Explicit close requested while this frame was in flight.
+                            Ok(()) => break,
+                            // close_tx dropped mid-send: drop this frame and drain the rest.
+                            Err(_) => {
+                                watch_open = false;
+                            }
+                        }
+                    }
+                    res = &mut send_fut => {
+                        if res.is_err() {
+                            debug!(%conn_id, "send loop: socket write failed, exiting");
+                            return;
+                        }
+                    }
+                }
+            }
+            WsOutbound::Close(code, reason) => {
+                send_close(&mut sender, conn_id, code, reason).await;
+                return;
+            }
             WsOutbound::TextThenClose(text, code, reason) => {
                 if sender.send(Message::Text(text.into())).await.is_err() {
                     debug!(%conn_id, "send loop: socket write failed, exiting");
-                    break;
+                    return;
                 }
-                Message::Close(Some(CloseFrame {
-                    code: code.as_u16(),
-                    reason: reason.into(),
-                }))
+                send_close(&mut sender, conn_id, code, reason).await;
+                return;
             }
-        };
-        if sender.send(msg).await.is_err() {
-            debug!(%conn_id, "send loop: socket write failed, exiting");
-            break;
         }
+    }
+
+    // Close path: explicit close request (or sender dropped / channel drained).
+    let close = { close_rx.borrow().clone() }.unwrap_or(ConnectionClose {
+        code: WebSocketCloseCode::TryAgainLater,
+        reason: "connection closed".to_owned(),
+    });
+    send_close(&mut sender, conn_id, close.code, close.reason).await;
+}
+
+/// Write a WebSocket Close frame and flush, bounded by [`CLOSE_WRITE_TIMEOUT`].
+async fn send_close(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    conn_id: ConnectionId,
+    code: WebSocketCloseCode,
+    reason: String,
+) {
+    let frame = Message::Close(Some(CloseFrame {
+        code: code.as_u16(),
+        reason: reason.into(),
+    }));
+    let timed_out = tokio::time::timeout(CLOSE_WRITE_TIMEOUT, async {
+        let _ = sender.send(frame).await;
+        let _ = sender.flush().await;
+    })
+    .await
+    .is_err();
+    if timed_out {
+        debug!(%conn_id, "send loop: close frame write timed out");
     }
 }
 

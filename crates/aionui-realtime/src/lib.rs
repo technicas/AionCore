@@ -12,6 +12,6 @@ pub use handler::{TokenExtractor, TokenUserResolver, WsHandlerState, ws_upgrade_
 pub use manager::{TokenValidator, WebSocketManager};
 pub use router::{MessageRouter, NoopMessageRouter};
 pub use types::{
-    ClientInfo, ConnectionId, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT, PER_CONNECTION_BUFFER, WebSocketCloseCode,
-    WsOutbound,
+    ClientInfo, ConnectionClose, ConnectionId, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT, PER_CONNECTION_BUFFER,
+    WebSocketCloseCode, WsOutbound,
 };

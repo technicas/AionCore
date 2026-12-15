@@ -5,13 +5,14 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use aionui_api_types::WebSocketMessage;
 use dashmap::DashMap;
 use serde_json::json;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::broadcaster::EventBroadcaster;
 use crate::types::{
-    ClientInfo, ConnectionId, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT, RealtimeError, WebSocketCloseCode, WsOutbound,
+    ClientInfo, ConnectionClose, ConnectionId, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT, RealtimeError,
+    WebSocketCloseCode, WsOutbound,
 };
 
 /// Validates whether a JWT token is still valid.
@@ -35,28 +36,75 @@ impl WebSocketManager {
 
     /// Register a new client connection and return its assigned ID.
     pub fn add_client(&self, token: String, tx: mpsc::Sender<WsOutbound>) -> ConnectionId {
-        self.add_client_for_user("system_default_user".to_owned(), token, tx)
+        self.add_client_with_shutdown("system_default_user".to_owned(), token, tx)
+            .0
     }
 
     /// Register a new authenticated client connection for an internal user ID.
     pub fn add_client_for_user(&self, user_id: String, token: String, tx: mpsc::Sender<WsOutbound>) -> ConnectionId {
+        self.add_client_with_shutdown(user_id, token, tx).0
+    }
+
+    /// Register a new authenticated client connection and return the receiver
+    /// that observes server-initiated close requests for it.
+    pub fn add_client_with_shutdown(
+        &self,
+        user_id: String,
+        token: String,
+        tx: mpsc::Sender<WsOutbound>,
+    ) -> (ConnectionId, watch::Receiver<Option<ConnectionClose>>) {
         let id = ConnectionId(self.next_id.fetch_add(1, Ordering::Relaxed));
+        let (close_tx, close_rx) = watch::channel::<Option<ConnectionClose>>(None);
         let info = ClientInfo {
             user_id,
             token,
             last_ping: Instant::now(),
             tx,
+            close_tx,
         };
         self.connections.insert(id, info);
         debug!(%id, "client added");
-        id
+        (id, close_rx)
     }
 
-    /// Remove a client connection by ID.
+    /// Force-close a connection: remove it from the manager and signal its
+    /// send loop to write a Close frame and tear down the socket.
+    ///
+    /// Idempotent: returns `true` only for the call that removed the
+    /// connection; later calls return `false`.
+    pub fn close_client(&self, conn_id: ConnectionId, code: WebSocketCloseCode, reason: impl Into<String>) -> bool {
+        let Some((_, client)) = self.connections.remove(&conn_id) else {
+            return false;
+        };
+        let close = ConnectionClose {
+            code,
+            reason: reason.into(),
+        };
+        debug!(%conn_id, ?code, "client close requested");
+        client.close_tx.send_replace(Some(close));
+        true
+    }
+
+    /// Remove a client connection by ID without signalling its socket.
+    ///
+    /// For transport-ended cleanup only: dropping the outbound sender closes
+    /// the channel, so the send loop still exits and emits a fallback Close.
+    /// Server-initiated disconnects must use [`Self::close_client`] so the
+    /// peer receives the intended close code/reason.
     pub fn remove_client(&self, conn_id: ConnectionId) {
         if self.connections.remove(&conn_id).is_some() {
             debug!(%conn_id, "client removed");
         }
+    }
+
+    /// Snapshot of the connection IDs authenticated as `user_id`
+    /// (diagnostics / tests).
+    pub fn connection_ids_for_user(&self, user_id: &str) -> Vec<ConnectionId> {
+        self.connections
+            .iter()
+            .filter(|entry| entry.value().user_id == user_id)
+            .map(|entry| *entry.key())
+            .collect()
     }
 
     /// Update the last heartbeat timestamp for a connection.
@@ -81,11 +129,13 @@ impl WebSocketManager {
 
     /// Close and remove every active connection authenticated as `user_id`.
     ///
-    /// Returns the number of connections removed. The close is best-effort:
-    /// saturated or already-closed outbound queues are still removed from the
-    /// manager so no future events are delivered to revoked sessions.
+    /// Returns the number of connections removed. Connections with room in
+    /// their outbound queue receive the `REALTIME_AUTH_EXPIRED` event followed
+    /// by a 1008 close; a saturated queue gets a bare 1008 close signal so the
+    /// connection is still really closed.
     pub fn disconnect_user(&self, user_id: &str, reason: &str) -> usize {
         let mut to_remove = Vec::new();
+        let mut to_close = Vec::new();
 
         for entry in self.connections.iter() {
             let conn_id = *entry.key();
@@ -94,7 +144,12 @@ impl WebSocketManager {
                 continue;
             }
 
-            let outbound = terminal_realtime_error(conn_id, RealtimeError::AuthExpired, reason);
+            let outbound = terminal_realtime_error(
+                conn_id,
+                RealtimeError::AuthExpired,
+                WebSocketCloseCode::PolicyViolation,
+                reason,
+            );
             match client.tx.try_send(outbound) {
                 Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {
                     to_remove.push(conn_id);
@@ -106,16 +161,26 @@ impl WebSocketManager {
                         code = RealtimeError::Backpressure.code(),
                         "outbound channel full, user disconnect close dropped"
                     );
-                    to_remove.push(conn_id);
+                    to_close.push((
+                        conn_id,
+                        ConnectionClose {
+                            code: WebSocketCloseCode::PolicyViolation,
+                            reason: reason.to_owned(),
+                        },
+                    ));
                 }
             }
         }
 
+        let removed_close = to_close.len();
         for conn_id in &to_remove {
             self.remove_client(*conn_id);
         }
+        for (conn_id, close) in to_close {
+            self.close_client(conn_id, close.code, close.reason);
+        }
 
-        let removed = to_remove.len();
+        let removed = to_remove.len() + removed_close;
         if removed > 0 {
             info!(user_id = %user_id, removed, "websocket user connections disconnected");
         }
@@ -216,16 +281,17 @@ impl WebSocketManager {
     }
 
     /// Strict scoped delivery for **ordered** streams: on backpressure the
-    /// connection is dropped rather than the frame.
+    /// connection is closed rather than the frame dropped.
     ///
     /// For a feed whose consumer applies frames in arrival order with no
     /// gap/version detection (the fs monitor protocol), silently dropping one
     /// frame on a full channel desyncs the client with no way to notice or
-    /// recover. So a `Full` (or `Closed`) channel removes the client instead —
-    /// the connection tears down and the client reconnects and re-declares its
-    /// subscriptions, restoring consistency. Unlike [`Self::send_to`], which
-    /// keeps the connection alive and logs the drop (fine for the fire-and-forget
-    /// broadcast path, not for an ordered stream).
+    /// recover. So a `Full` (or `Closed`) channel force-closes the connection
+    /// with 1013 `TryAgainLater` — the send loop emits the Close frame and the
+    /// handler tears the socket down, so the client reconnects and re-declares
+    /// its subscriptions, restoring consistency. Unlike [`Self::send_to`],
+    /// which keeps the connection alive and logs the drop (fine for the
+    /// fire-and-forget broadcast path, not for an ordered stream).
     pub fn send_to_or_disconnect(&self, conn_id: ConnectionId, msg: WebSocketMessage<serde_json::Value>) {
         let text = match serde_json::to_string(&msg) {
             Ok(t) => t,
@@ -249,7 +315,11 @@ impl WebSocketManager {
                 code = RealtimeError::Backpressure.code(),
                 "ordered stream backpressure, closing connection to force resync"
             );
-            self.remove_client(conn_id);
+            self.close_client(
+                conn_id,
+                WebSocketCloseCode::TryAgainLater,
+                "ordered stream backpressure",
+            );
         }
     }
 
@@ -325,27 +395,52 @@ impl EventBroadcaster for WebSocketManager {
 fn heartbeat_tick(connections: &DashMap<ConnectionId, ClientInfo>, token_validator: &TokenValidator) {
     let now = Instant::now();
     let mut to_remove = Vec::new();
+    let mut to_close = Vec::new();
 
     for entry in connections.iter() {
         let conn_id = *entry.key();
         let client = entry.value();
 
-        // 1. Heartbeat timeout
+        // 1. Heartbeat timeout — 1013 (retryable, never the auth-refresh path).
         if now.duration_since(client.last_ping) > HEARTBEAT_TIMEOUT {
             info!(%conn_id, "heartbeat timeout, closing connection");
-            let _ = client.tx.try_send(terminal_realtime_error(
+            let outbound = terminal_realtime_error(
                 conn_id,
                 RealtimeError::HeartbeatTimeout,
+                WebSocketCloseCode::TryAgainLater,
                 "heartbeat timeout",
-            ));
-            to_remove.push(conn_id);
+            );
+            match client.tx.try_send(outbound) {
+                Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {
+                    to_remove.push(conn_id);
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    warn!(
+                        %conn_id,
+                        code = RealtimeError::Backpressure.code(),
+                        "outbound channel full, terminal heartbeat close dropped"
+                    );
+                    to_close.push((
+                        conn_id,
+                        ConnectionClose {
+                            code: WebSocketCloseCode::TryAgainLater,
+                            reason: "heartbeat timeout".to_owned(),
+                        },
+                    ));
+                }
+            }
             continue;
         }
 
-        // 2. Token expiry
+        // 2. Token expiry — 1008 (auth semantics).
         if !token_validator(&client.token) {
             info!(%conn_id, "token expired, closing connection");
-            let outbound = terminal_realtime_error(conn_id, RealtimeError::AuthExpired, "token expired");
+            let outbound = terminal_realtime_error(
+                conn_id,
+                RealtimeError::AuthExpired,
+                WebSocketCloseCode::PolicyViolation,
+                "token expired",
+            );
 
             match client.tx.try_send(outbound) {
                 Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -357,7 +452,13 @@ fn heartbeat_tick(connections: &DashMap<ConnectionId, ClientInfo>, token_validat
                         code = RealtimeError::Backpressure.code(),
                         "outbound channel full, terminal auth close dropped"
                     );
-                    to_remove.push(conn_id);
+                    to_close.push((
+                        conn_id,
+                        ConnectionClose {
+                            code: WebSocketCloseCode::PolicyViolation,
+                            reason: "token expired".to_owned(),
+                        },
+                    ));
                 }
             }
             continue;
@@ -385,14 +486,25 @@ fn heartbeat_tick(connections: &DashMap<ConnectionId, ClientInfo>, token_validat
         connections.remove(&conn_id);
         debug!(%conn_id, "connection removed by heartbeat");
     }
+    for (conn_id, close) in to_close {
+        if let Some((_, client)) = connections.remove(&conn_id) {
+            client.close_tx.send_replace(Some(close));
+            debug!(%conn_id, "connection close requested by heartbeat");
+        }
+    }
 }
 
-fn terminal_realtime_error(conn_id: ConnectionId, error: RealtimeError, reason: &str) -> WsOutbound {
+fn terminal_realtime_error(
+    conn_id: ConnectionId,
+    error: RealtimeError,
+    close_code: WebSocketCloseCode,
+    reason: &str,
+) -> WsOutbound {
     match serde_json::to_string(&error.into_event()) {
-        Ok(text) => WsOutbound::TextThenClose(text, WebSocketCloseCode::PolicyViolation, reason.into()),
+        Ok(text) => WsOutbound::TextThenClose(text, close_code, reason.into()),
         Err(e) => {
             warn!(%conn_id, error = %e, code = error.code(), "failed to serialize terminal realtime error");
-            WsOutbound::Close(WebSocketCloseCode::PolicyViolation, reason.into())
+            WsOutbound::Close(close_code, reason.into())
         }
     }
 }
@@ -412,6 +524,25 @@ mod tests {
 
     fn new_client_tx() -> (mpsc::Sender<WsOutbound>, mpsc::Receiver<WsOutbound>) {
         mpsc::channel(PER_CONNECTION_BUFFER)
+    }
+
+    fn client_info(
+        user_id: &str,
+        token: &str,
+        last_ping: Instant,
+        tx: mpsc::Sender<WsOutbound>,
+    ) -> (ClientInfo, watch::Receiver<Option<ConnectionClose>>) {
+        let (close_tx, close_rx) = watch::channel(None);
+        (
+            ClientInfo {
+                user_id: user_id.into(),
+                token: token.into(),
+                last_ping,
+                tx,
+                close_tx,
+            },
+            close_rx,
+        )
     }
 
     fn assert_realtime_auth_expired(text: &str) {
@@ -568,12 +699,18 @@ mod tests {
         let mgr = WebSocketManager::new();
         let (tx, mut rx) = mpsc::channel(1);
         tx.try_send(WsOutbound::Text("queued".into())).unwrap();
-        mgr.add_client_for_user("user-a".into(), "token".into(), tx);
+        let (_id, close_rx) = mgr.add_client_with_shutdown("user-a".into(), "token".into(), tx);
 
         let removed = mgr.disconnect_user("user-a", "session revoked");
 
         assert_eq!(removed, 1);
         assert_eq!(mgr.client_count(), 0);
+        let close = close_rx
+            .borrow()
+            .clone()
+            .expect("full queue must still get a close signal");
+        assert_eq!(close.code, WebSocketCloseCode::PolicyViolation);
+        assert_eq!(close.reason, "session revoked");
         assert_eq!(rx.try_recv().unwrap(), WsOutbound::Text("queued".into()));
         assert!(rx.try_recv().is_err());
     }
@@ -650,12 +787,13 @@ mod tests {
     fn send_to_or_disconnect_delivers_when_capacity_available() {
         let mgr = WebSocketManager::new();
         let (tx, mut rx) = new_client_tx();
-        let id = mgr.add_client("tok".into(), tx);
+        let (id, close_rx) = mgr.add_client_with_shutdown("system_default_user".into(), "tok".into(), tx);
 
         mgr.send_to_or_disconnect(id, WebSocketMessage::new("fs", json!({"ok": true})));
 
         assert!(rx.try_recv().is_ok(), "frame delivered");
         assert_eq!(mgr.client_count(), 1, "connection kept when it fits");
+        assert!(close_rx.borrow().is_none(), "no close requested when the frame fits");
     }
 
     #[test]
@@ -663,10 +801,11 @@ mod tests {
         let mgr = WebSocketManager::new();
         // Capacity 1 so the second send saturates the channel.
         let (tx, _rx) = mpsc::channel(1);
-        let id = mgr.add_client("tok".into(), tx);
+        let (id, close_rx) = mgr.add_client_with_shutdown("system_default_user".into(), "tok".into(), tx);
 
         mgr.send_to_or_disconnect(id, WebSocketMessage::new("fs", json!({})));
         assert_eq!(mgr.client_count(), 1, "first send fills the buffer, connection alive");
+        assert!(close_rx.borrow().is_none());
 
         // Second send hits a full channel → backpressure close (no silent drop).
         mgr.send_to_or_disconnect(id, WebSocketMessage::new("fs", json!({})));
@@ -675,17 +814,25 @@ mod tests {
             0,
             "ordered-stream backpressure closes the connection"
         );
+        let close = close_rx.borrow().clone().expect("backpressure must signal a close");
+        assert_eq!(close.code, WebSocketCloseCode::TryAgainLater);
+        assert_eq!(close.reason, "ordered stream backpressure");
     }
 
     #[test]
     fn send_to_or_disconnect_removes_on_closed() {
         let mgr = WebSocketManager::new();
         let (tx, rx) = new_client_tx();
-        let id = mgr.add_client("tok".into(), tx);
+        let (id, close_rx) = mgr.add_client_with_shutdown("system_default_user".into(), "tok".into(), tx);
         drop(rx);
 
         mgr.send_to_or_disconnect(id, WebSocketMessage::new("fs", json!({})));
         assert_eq!(mgr.client_count(), 0);
+        let close = close_rx
+            .borrow()
+            .clone()
+            .expect("closed channel must still signal a close");
+        assert_eq!(close.code, WebSocketCloseCode::TryAgainLater);
     }
 
     #[test]
@@ -693,15 +840,8 @@ mod tests {
         let connections = Arc::new(DashMap::new());
         let (tx, mut rx) = new_client_tx();
 
-        connections.insert(
-            ConnectionId(1),
-            ClientInfo {
-                user_id: "user-a".into(),
-                token: "valid".into(),
-                last_ping: Instant::now(),
-                tx,
-            },
-        );
+        let (info, _close_rx) = client_info("user-a", "valid", Instant::now(), tx);
+        connections.insert(ConnectionId(1), info);
 
         heartbeat_tick(&connections, &always_valid());
 
@@ -728,15 +868,8 @@ mod tests {
         // Set last_ping to well past the timeout
         let old_ping = Instant::now() - (HEARTBEAT_TIMEOUT * 2);
 
-        connections.insert(
-            ConnectionId(1),
-            ClientInfo {
-                user_id: "user-a".into(),
-                token: "valid".into(),
-                last_ping: old_ping,
-                tx,
-            },
-        );
+        let (info, _close_rx) = client_info("user-a", "valid", old_ping, tx);
+        connections.insert(ConnectionId(1), info);
 
         heartbeat_tick(&connections, &always_valid());
 
@@ -748,7 +881,7 @@ mod tests {
         match msg {
             WsOutbound::TextThenClose(text, code, reason) => {
                 assert_realtime_heartbeat_timeout(&text);
-                assert_eq!(code, WebSocketCloseCode::PolicyViolation);
+                assert_eq!(code, WebSocketCloseCode::TryAgainLater);
                 assert_eq!(reason, "heartbeat timeout");
             }
             other => panic!("expected realtime heartbeat-timeout terminal message, got {other:?}"),
@@ -760,15 +893,8 @@ mod tests {
         let connections = Arc::new(DashMap::new());
         let (tx, mut rx) = new_client_tx();
 
-        connections.insert(
-            ConnectionId(1),
-            ClientInfo {
-                user_id: "user-a".into(),
-                token: "expired-token".into(),
-                last_ping: Instant::now(),
-                tx,
-            },
-        );
+        let (info, _close_rx) = client_info("user-a", "expired-token", Instant::now(), tx);
+        connections.insert(ConnectionId(1), info);
 
         heartbeat_tick(&connections, &always_expired());
 
@@ -794,19 +920,18 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
 
         tx.try_send(WsOutbound::Text("queued".into())).unwrap();
-        connections.insert(
-            ConnectionId(1),
-            ClientInfo {
-                user_id: "user-a".into(),
-                token: "expired-token".into(),
-                last_ping: Instant::now(),
-                tx,
-            },
-        );
+        let (info, close_rx) = client_info("user-a", "expired-token", Instant::now(), tx);
+        connections.insert(ConnectionId(1), info);
 
         heartbeat_tick(&connections, &always_expired());
 
         assert_eq!(connections.len(), 0);
+        let close = close_rx
+            .borrow()
+            .clone()
+            .expect("full queue must still get a close signal");
+        assert_eq!(close.code, WebSocketCloseCode::PolicyViolation);
+        assert_eq!(close.reason, "token expired");
         assert_eq!(rx.try_recv().unwrap(), WsOutbound::Text("queued".into()));
         assert!(rx.try_recv().is_err());
     }
@@ -818,15 +943,8 @@ mod tests {
 
         // Both timed out AND expired token
         let old_ping = Instant::now() - (HEARTBEAT_TIMEOUT * 2);
-        connections.insert(
-            ConnectionId(1),
-            ClientInfo {
-                user_id: "user-a".into(),
-                token: "expired".into(),
-                last_ping: old_ping,
-                tx,
-            },
-        );
+        let (info, _close_rx) = client_info("user-a", "expired", old_ping, tx);
+        connections.insert(ConnectionId(1), info);
 
         heartbeat_tick(&connections, &always_expired());
 
@@ -837,7 +955,7 @@ mod tests {
         match msg {
             WsOutbound::TextThenClose(text, code, reason) => {
                 assert_realtime_heartbeat_timeout(&text);
-                assert_eq!(code, WebSocketCloseCode::PolicyViolation);
+                assert_eq!(code, WebSocketCloseCode::TryAgainLater);
                 assert_eq!(reason, "heartbeat timeout");
             }
             other => panic!("expected realtime heartbeat-timeout terminal message, got {other:?}"),
@@ -852,27 +970,13 @@ mod tests {
 
         // Healthy connection
         let (tx1, _rx1) = new_client_tx();
-        connections.insert(
-            ConnectionId(1),
-            ClientInfo {
-                user_id: "user-a".into(),
-                token: "good".into(),
-                last_ping: Instant::now(),
-                tx: tx1,
-            },
-        );
+        let (info1, _close_rx1) = client_info("user-a", "good", Instant::now(), tx1);
+        connections.insert(ConnectionId(1), info1);
 
         // Timed-out connection
         let (tx2, _rx2) = new_client_tx();
-        connections.insert(
-            ConnectionId(2),
-            ClientInfo {
-                user_id: "user-a".into(),
-                token: "good".into(),
-                last_ping: Instant::now() - (HEARTBEAT_TIMEOUT * 2),
-                tx: tx2,
-            },
-        );
+        let (info2, _close_rx2) = client_info("user-a", "good", Instant::now() - (HEARTBEAT_TIMEOUT * 2), tx2);
+        connections.insert(ConnectionId(2), info2);
 
         let selective_validator: TokenValidator = Arc::new(|_| true);
         heartbeat_tick(&connections, &selective_validator);
@@ -918,6 +1022,119 @@ mod tests {
     #[test]
     fn default_creates_empty_manager() {
         let mgr = WebSocketManager::default();
+        assert_eq!(mgr.client_count(), 0);
+    }
+
+    #[test]
+    fn close_client_removes_and_signals_shutdown() {
+        let mgr = WebSocketManager::new();
+        let (tx, _rx) = new_client_tx();
+        let (id, close_rx) = mgr.add_client_with_shutdown("user-a".into(), "tok".into(), tx);
+
+        assert!(mgr.close_client(id, WebSocketCloseCode::TryAgainLater, "ordered stream backpressure"));
+        assert_eq!(mgr.client_count(), 0);
+        let close = close_rx.borrow().clone().expect("close_client must signal the close");
+        assert_eq!(close.code, WebSocketCloseCode::TryAgainLater);
+        assert_eq!(close.reason, "ordered stream backpressure");
+    }
+
+    #[test]
+    fn close_client_is_idempotent() {
+        let mgr = WebSocketManager::new();
+        let (tx, _rx) = new_client_tx();
+        let (id, close_rx) = mgr.add_client_with_shutdown("user-a".into(), "tok".into(), tx);
+
+        assert!(mgr.close_client(id, WebSocketCloseCode::TryAgainLater, "first"));
+        assert!(!mgr.close_client(id, WebSocketCloseCode::PolicyViolation, "second"));
+        assert!(!mgr.close_client(ConnectionId(999), WebSocketCloseCode::TryAgainLater, "ghost"));
+
+        // The second call must not overwrite the first close request.
+        let close = close_rx.borrow().clone().expect("close signal present");
+        assert_eq!(close.code, WebSocketCloseCode::TryAgainLater);
+        assert_eq!(close.reason, "first");
+    }
+
+    #[test]
+    fn connection_ids_for_user_returns_matching_ids() {
+        let mgr = WebSocketManager::new();
+        let (tx1, _rx1) = new_client_tx();
+        let (tx2, _rx2) = new_client_tx();
+        let (tx3, _rx3) = new_client_tx();
+        let id1 = mgr.add_client_for_user("user-a".into(), "t1".into(), tx1);
+        let _id2 = mgr.add_client_for_user("user-b".into(), "t2".into(), tx2);
+        let id3 = mgr.add_client_for_user("user-a".into(), "t3".into(), tx3);
+
+        let mut ids = mgr.connection_ids_for_user("user-a");
+        ids.sort_by_key(|id| id.0);
+        assert_eq!(ids, vec![id1, id3]);
+        assert!(mgr.connection_ids_for_user("nobody").is_empty());
+    }
+
+    #[test]
+    fn heartbeat_tick_timeout_full_queue_signals_try_again_later_close() {
+        let connections = Arc::new(DashMap::new());
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(WsOutbound::Text("queued".into())).unwrap();
+        let old_ping = Instant::now() - (HEARTBEAT_TIMEOUT * 2);
+        let (info, close_rx) = client_info("user-a", "valid", old_ping, tx);
+        connections.insert(ConnectionId(1), info);
+
+        heartbeat_tick(&connections, &always_valid());
+
+        assert_eq!(connections.len(), 0);
+        let close = close_rx
+            .borrow()
+            .clone()
+            .expect("full queue must still get close signal");
+        assert_eq!(close.code, WebSocketCloseCode::TryAgainLater);
+        assert_eq!(close.reason, "heartbeat timeout");
+        assert_eq!(rx.try_recv().unwrap(), WsOutbound::Text("queued".into()));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn broadcast_to_user_handles_full_channel_without_closing() {
+        let mgr = WebSocketManager::new();
+        let (tx, _rx) = mpsc::channel(1);
+        let (_id, close_rx) = mgr.add_client_with_shutdown("user-a".into(), "tok".into(), tx);
+
+        mgr.broadcast_to_user("user-a", WebSocketMessage::new("e1", json!(null)));
+        mgr.broadcast_to_user("user-a", WebSocketMessage::new("e2", json!(null)));
+
+        assert_eq!(mgr.client_count(), 1, "broadcast backpressure keeps the connection");
+        assert!(close_rx.borrow().is_none(), "broadcast Full must not signal a close");
+    }
+
+    #[test]
+    fn concurrent_close_and_broadcast_does_not_panic() {
+        use std::thread;
+
+        let mgr = Arc::new(WebSocketManager::new());
+        let mut ids = Vec::new();
+        for i in 0..16 {
+            let (tx, _rx) = new_client_tx();
+            ids.push(mgr.add_client_with_shutdown(format!("user-{i}"), "tok".into(), tx).0);
+        }
+
+        let mut handles = Vec::new();
+        for (i, id) in ids.into_iter().enumerate() {
+            let mgr_a = Arc::clone(&mgr);
+            let mgr_b = Arc::clone(&mgr);
+            handles.push(thread::spawn(move || {
+                for n in 0..20 {
+                    mgr_a.broadcast_to_user(&format!("user-{i}"), WebSocketMessage::new("e", json!({"n": n})));
+                    let _ = mgr_a.close_client(id, WebSocketCloseCode::TryAgainLater, "race");
+                }
+            }));
+            handles.push(thread::spawn(move || {
+                for _ in 0..20 {
+                    mgr_b.broadcast_all(WebSocketMessage::new("all", json!(null)));
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("thread panicked");
+        }
         assert_eq!(mgr.client_count(), 0);
     }
 }

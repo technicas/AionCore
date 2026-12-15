@@ -33,8 +33,10 @@ pub enum WsOutbound {
 pub enum WebSocketCloseCode {
     /// 1000 — normal closure.
     NormalClosure = 1000,
-    /// 1008 — policy violation (auth failure, heartbeat timeout).
+    /// 1008 — policy violation (auth failure, session revoked, expired token).
     PolicyViolation = 1008,
+    /// 1013 — try again later (ordered-stream backpressure, heartbeat timeout).
+    TryAgainLater = 1013,
 }
 
 impl WebSocketCloseCode {
@@ -42,6 +44,15 @@ impl WebSocketCloseCode {
     pub fn as_u16(self) -> u16 {
         self as u16
     }
+}
+
+/// Server-initiated close request delivered to a connection's handler / send loop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionClose {
+    /// Close code sent on the wire.
+    pub code: WebSocketCloseCode,
+    /// Human-readable close reason.
+    pub reason: String,
 }
 
 /// Realtime transport/envelope boundary errors.
@@ -146,6 +157,8 @@ pub struct ClientInfo {
     pub last_ping: Instant,
     /// Sender for outbound messages to this connection.
     pub tx: mpsc::Sender<WsOutbound>,
+    /// Server-initiated close request observed by the connection's send loop.
+    pub close_tx: tokio::sync::watch::Sender<Option<ConnectionClose>>,
 }
 
 /// Server sends ping every 30 seconds.
@@ -202,6 +215,23 @@ mod tests {
     fn close_code_values() {
         assert_eq!(WebSocketCloseCode::NormalClosure.as_u16(), 1000);
         assert_eq!(WebSocketCloseCode::PolicyViolation.as_u16(), 1008);
+        assert_eq!(WebSocketCloseCode::TryAgainLater.as_u16(), 1013);
+    }
+
+    #[test]
+    fn connection_close_equality() {
+        let close = ConnectionClose {
+            code: WebSocketCloseCode::TryAgainLater,
+            reason: "ordered stream backpressure".into(),
+        };
+        assert_eq!(close.clone(), close);
+        assert_ne!(
+            close,
+            ConnectionClose {
+                code: WebSocketCloseCode::PolicyViolation,
+                reason: "ordered stream backpressure".into(),
+            }
+        );
     }
 
     #[test]
