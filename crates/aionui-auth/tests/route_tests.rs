@@ -13,8 +13,8 @@ use http_body_util::BodyExt;
 use tower::ServiceExt;
 
 use aionui_auth::{
-    AuthIdentityMode, AuthRouterState, CookieConfig, JwtService, QrTokenStore, RefreshCoalescer, SessionRevokedHook,
-    auth_routes, hash_password,
+    AuthIdentityMode, AuthRouterState, CookieConfig, JwtService, OwnerReadyHook, QrTokenStore, RefreshCoalescer,
+    SessionRevokedHook, auth_routes, hash_password,
 };
 use aionui_db::models::{ExternalUserProjection, User};
 use aionui_db::{DbError, IUserRepository, SqliteUserRepository, UserStatus, UserType, init_database_memory};
@@ -67,6 +67,7 @@ async fn test_app_with_options_and_hook(
         },
         bootstrap_secret: bootstrap_secret.map(Arc::<str>::from),
         session_revoked_hook,
+        owner_ready_hook: None,
         local,
         aionpro_mode,
     };
@@ -1661,9 +1662,53 @@ fn non_local_state(
         identity_mode: AuthIdentityMode::UserSession,
         bootstrap_secret: None,
         session_revoked_hook,
+        owner_ready_hook: None,
         local: false,
         aionpro_mode: false,
     }
+}
+
+async fn test_app_with_owner_ready_hook(
+    aionpro_mode: bool,
+    bootstrap_secret: Option<&str>,
+    owner_ready_hook: Option<Arc<OwnerReadyHook>>,
+) -> (Router, TestContext) {
+    let db = init_database_memory().await.unwrap();
+    let user_repo = Arc::new(SqliteUserRepository::new(db.pool().clone())) as Arc<dyn IUserRepository>;
+    let jwt_service = Arc::new(JwtService::new("test_secret_for_routes".into()));
+    let cookie_config = Arc::new(CookieConfig {
+        secure: false,
+        same_site: "Lax",
+    });
+    let qr_token_store = Arc::new(QrTokenStore::new());
+
+    let state = AuthRouterState {
+        jwt_service: jwt_service.clone(),
+        refresh_coalescer: RefreshCoalescer::new(),
+        user_repo: user_repo.clone(),
+        fs_adopter: None,
+        cookie_config,
+        qr_token_store: qr_token_store.clone(),
+        identity_mode: if aionpro_mode {
+            AuthIdentityMode::AionPro
+        } else {
+            AuthIdentityMode::UserSession
+        },
+        bootstrap_secret: bootstrap_secret.map(Arc::<str>::from),
+        session_revoked_hook: None,
+        owner_ready_hook,
+        local: false,
+        aionpro_mode,
+    };
+
+    let app = auth_routes(state);
+    let ctx = TestContext {
+        jwt_service,
+        user_repo,
+        qr_token_store,
+        _db: db,
+    };
+    (app, ctx)
 }
 
 #[tokio::test]
@@ -1773,4 +1818,105 @@ async fn logout_bump_success_calls_hook_and_returns_200() {
         .unwrap()
         .session_generation;
     assert_eq!(generation_after, generation_before + 1);
+}
+
+// ===========================================================================
+// Owner ready hook (BUG-121)
+// ===========================================================================
+
+#[tokio::test]
+async fn owner_ready_hook_called_after_external_user_and_session_success() {
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let hook_calls = calls.clone();
+    let hook: Arc<OwnerReadyHook> = Arc::new(move |user_id: &str| {
+        hook_calls.lock().unwrap().push(user_id.to_owned());
+    });
+    let (app, _ctx) = test_app_with_owner_ready_hook(true, Some("bootstrap-secret"), Some(hook)).await;
+
+    let provision = app
+        .clone()
+        .oneshot(json_put_with_bootstrap_secret(
+            "/api/auth/internal/external-users/pro-hook",
+            r#"{"user_type":"aionpro","username":"Pro Hook"}"#,
+            "bootstrap-secret",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(provision.status(), StatusCode::OK);
+    let provision_json = body_json(provision).await;
+    let user_id = provision_json["data"]["user_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        &*calls.lock().unwrap(),
+        std::slice::from_ref(&user_id),
+        "external user provisioning success must notify the owner-ready hook"
+    );
+
+    let session = app
+        .clone()
+        .oneshot(json_post_with_bootstrap_secret(
+            "/api/auth/internal/external-sessions",
+            r#"{"user_type":"aionpro","external_user_id":"pro-hook"}"#,
+            "bootstrap-secret",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(session.status(), StatusCode::OK);
+    assert_eq!(
+        &*calls.lock().unwrap(),
+        &[user_id.clone(), user_id],
+        "external session exchange success must notify the owner-ready hook"
+    );
+}
+
+#[tokio::test]
+async fn owner_ready_hook_not_called_on_failed_or_rejected_requests() {
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let hook_calls = calls.clone();
+    let hook: Arc<OwnerReadyHook> = Arc::new(move |user_id: &str| {
+        hook_calls.lock().unwrap().push(user_id.to_owned());
+    });
+    let (app, _ctx) = test_app_with_owner_ready_hook(true, Some("bootstrap-secret"), Some(hook)).await;
+
+    let missing_secret = app
+        .clone()
+        .oneshot(json_put_anonymous(
+            "/api/auth/internal/external-users/pro-no-secret",
+            r#"{"user_type":"aionpro","username":"No Secret"}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(missing_secret.status(), StatusCode::UNAUTHORIZED);
+
+    let unprovisioned = app
+        .clone()
+        .oneshot(json_post_with_bootstrap_secret(
+            "/api/auth/internal/external-sessions",
+            r#"{"user_type":"aionpro","external_user_id":"missing"}"#,
+            "bootstrap-secret",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(unprovisioned.status(), StatusCode::UNAUTHORIZED);
+
+    // AionPro rejects web password login and QR login up front; the rejection
+    // must not notify the owner-ready hook.
+    let login = app
+        .clone()
+        .oneshot(json_post("/login", r#"{"username":"admin","password":"whatever"}"#))
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(body_json(login).await["code"], "USER_CONTEXT_REQUIRED");
+
+    let qr = app
+        .oneshot(json_post("/api/auth/qr-login", r#"{"qr_token":"invalid"}"#))
+        .await
+        .unwrap();
+    assert_eq!(qr.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(body_json(qr).await["code"], "USER_CONTEXT_REQUIRED");
+
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "failed or rejected requests must not notify the owner-ready hook"
+    );
 }

@@ -55,6 +55,7 @@ use aionui_team::{
 };
 
 use crate::config::{IdentityMode, derive_encryption_key};
+use crate::router::channel_restore::{ChannelOwnerResolution, resolve_channel_owner};
 use crate::router::team_capability_resolver::TeamCapabilityResolver;
 use crate::router::team_conversation_adapters::TeamConversationAdapters;
 use crate::services::AppServices;
@@ -177,6 +178,8 @@ pub struct ChannelOrchestratorComponents {
     pub manager: Arc<aionui_channel::manager::ChannelManager>,
     pub plugin_factory: Arc<aionui_channel::manager::PluginFactory>,
     pub owner_user_id: Option<String>,
+    /// Four-state owner resolution for the channel restore coordinator (BUG-121).
+    pub owner_resolution: ChannelOwnerResolution,
 }
 
 /// Build all default `ModuleStates` from application services.
@@ -732,22 +735,6 @@ async fn build_channel_message_service(
     ))
 }
 
-async fn startup_channel_owner_user_id(services: &AppServices) -> Option<String> {
-    if services.identity_mode == IdentityMode::AionPro {
-        return None;
-    }
-
-    let owner_user_id = services
-        .user_repo
-        .get_primary_webui_user()
-        .await
-        .ok()
-        .flatten()
-        .map(|u| u.id)
-        .unwrap_or_else(|| "system_default_user".to_string());
-    Some(owner_user_id)
-}
-
 /// Build the default `ChannelRouterState` and orchestrator components.
 pub async fn build_channel_state(
     services: &AppServices,
@@ -783,7 +770,8 @@ pub async fn build_channel_state(
 
     // Build channel settings service for per-plugin agent/model configuration.
     let channel_settings = build_channel_settings_service(services, generated_assistant_materializer);
-    let startup_owner_user_id = startup_channel_owner_user_id(services).await;
+    let owner_resolution = resolve_channel_owner(&services.user_repo, services.identity_mode).await;
+    let startup_owner_user_id = owner_resolution.owner_user_id().map(str::to_owned);
 
     // Build orchestrator dependencies
     let action_executor = Arc::new(aionui_channel::action::ActionExecutor::new(
@@ -833,6 +821,7 @@ pub async fn build_channel_state(
         manager,
         plugin_factory,
         owner_user_id: startup_owner_user_id,
+        owner_resolution,
     };
 
     (state, components)

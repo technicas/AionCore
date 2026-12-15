@@ -21,8 +21,8 @@ use aionui_assets::{AssetRouterState, asset_routes};
 use aionui_assistant::assistant_routes;
 use aionui_auth::{
     AuthIdentityMode, AuthRouterState, AuthState, CORS_ORIGINS_ENV, IRuntimeTokenVerifier, OriginCheckState,
-    RefreshCoalescer, SystemDefaultFilesystemAdopter, auth_middleware, auth_phase_header_middleware, auth_routes,
-    csrf_middleware, origin_check_middleware, parse_allowed_origins, security_headers_middleware,
+    OwnerReadyHook, RefreshCoalescer, SystemDefaultFilesystemAdopter, auth_middleware, auth_phase_header_middleware,
+    auth_routes, csrf_middleware, origin_check_middleware, parse_allowed_origins, security_headers_middleware,
 };
 use aionui_channel::channel_routes;
 #[cfg(feature = "weixin")]
@@ -47,6 +47,7 @@ use aionui_team::{TeamSessionService, team_routes};
 
 use crate::services::AppServices;
 
+use super::channel_restore::ChannelRestoreCoordinator;
 use super::fs_monitor::spawn_fs_monitor;
 use super::health::health_check;
 use aionui_session_message::{session_message_routes, session_message_user_routes};
@@ -66,6 +67,10 @@ pub struct RouterRuntime {
     /// Background periodic WS session re-validation loop (BUG-145 low 3,
     /// P5-687). Aborted on drop so it never outlives the runtime.
     pub session_revalidation_handle: Option<tokio::task::JoinHandle<()>>,
+    /// Background channel plugin restore coordinator (BUG-121). Aborted on
+    /// drop so a pending-owner wait or reconcile loop never outlives the
+    /// runtime.
+    pub channel_restore_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for RouterRuntime {
@@ -74,6 +79,9 @@ impl Drop for RouterRuntime {
             handle.abort();
         }
         if let Some(handle) = self.session_revalidation_handle.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.channel_restore_handle.take() {
             handle.abort();
         }
     }
@@ -164,45 +172,27 @@ pub async fn create_router_with_runtime(services: &AppServices) -> Result<(Route
         "startup: channel orchestrator spawned"
     );
 
-    // Restore enabled channel plugins (starts receiving IM messages)
+    // Restore enabled channel plugins (starts receiving IM messages).
+    // BUG-121: the coordinator resolves the owner (AionPro four states), waits
+    // for a login/provisioning notification while pending, restores each owner
+    // at most once, then reconciles enabled plugins every 60s. The task handle
+    // lives on RouterRuntime so Drop aborts it.
     let chan_mgr = channel_components.manager;
     let chan_factory = channel_components.plugin_factory;
-    let chan_owner_user_id = channel_components.owner_user_id;
-    tokio::spawn(async move {
-        if let Some(chan_owner_user_id) = chan_owner_user_id {
-            if let Err(e) = chan_mgr.restore_plugins(&chan_owner_user_id, &chan_factory).await {
-                tracing::warn!(
-                    code = "BOOTSTRAP_DEGRADED_CHANNEL_RESTORE",
-                    stage = "channel.restore",
-                    owner_user_id = %chan_owner_user_id,
-                    error = %e,
-                    "failed to restore channel plugins"
-                );
-            }
-
-            // Periodic self-healing: a slow network at boot (retry budget is
-            // seconds) or a WS loop that gives up later would otherwise leave
-            // an enabled plugin dead until the user toggles it. User-disabled
-            // plugins are skipped by the manager, so this never fights an
-            // explicit "off".
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-                if let Err(e) = chan_mgr.reconcile_plugins(&chan_owner_user_id, &chan_factory).await {
-                    tracing::warn!(
-                        stage = "channel.reconcile",
-                        owner_user_id = %chan_owner_user_id,
-                        error = %e,
-                        "periodic channel reconcile failed"
-                    );
-                }
-            }
-        } else {
-            tracing::info!(
-                stage = "channel.restore",
-                "skipping channel plugin restore until an owner user is available"
-            );
-        }
-    });
+    let owner_resolution = channel_components.owner_resolution;
+    let channel_restore_coordinator = Arc::new(ChannelRestoreCoordinator::production(
+        services.user_repo.clone(),
+        services.identity_mode,
+        chan_mgr,
+        chan_factory,
+    ));
+    let owner_ready_hook: Arc<OwnerReadyHook> = {
+        let coordinator = Arc::clone(&channel_restore_coordinator);
+        Arc::new(move |_user_id: &str| coordinator.notify_owner_ready())
+    };
+    let channel_restore_handle = Some(tokio::spawn(
+        Arc::clone(&channel_restore_coordinator).run(owner_resolution),
+    ));
     tracing::info!(
         elapsed_ms = boot.elapsed().as_millis(),
         "startup: channel plugin restore scheduled"
@@ -266,7 +256,7 @@ pub async fn create_router_with_runtime(services: &AppServices) -> Result<(Route
         }
     });
 
-    let router = create_router_with_all_state(services, states, ws_state);
+    let router = create_router_with_all_state_and_owner_hook(services, states, ws_state, Some(owner_ready_hook));
     tracing::info!(
         elapsed_ms = boot.elapsed().as_millis(),
         "startup: router assembly completed"
@@ -278,6 +268,7 @@ pub async fn create_router_with_runtime(services: &AppServices) -> Result<(Route
             team_service,
             heartbeat_handle,
             session_revalidation_handle,
+            channel_restore_handle,
         },
     ))
 }
@@ -298,6 +289,18 @@ pub fn create_router_with_states(services: &AppServices, states: ModuleStates) -
 /// Full-control variant used by tests that need to override
 /// module services and WebSocket behaviour.
 pub fn create_router_with_all_state(services: &AppServices, states: ModuleStates, ws_state: WsHandlerState) -> Router {
+    create_router_with_all_state_and_owner_hook(services, states, ws_state, None)
+}
+
+/// Same as [`create_router_with_all_state`], with an optional owner-ready hook
+/// wired into the auth routes (BUG-121). Only the runtime assembly path passes
+/// a hook; test/sync paths pass `None`.
+fn create_router_with_all_state_and_owner_hook(
+    services: &AppServices,
+    states: ModuleStates,
+    ws_state: WsHandlerState,
+    owner_ready_hook: Option<Arc<OwnerReadyHook>>,
+) -> Router {
     let boot = Instant::now();
     tracing::info!("startup: route tree build with states started");
     // BUG-145 R1: explicit Origin allowlist for non-local CORS/CSRF guards.
@@ -357,6 +360,7 @@ pub fn create_router_with_all_state(services: &AppServices, states: ModuleStates
                 });
             }))
         },
+        owner_ready_hook,
         local: services.local,
         aionpro_mode: services.identity_mode == crate::config::IdentityMode::AionPro,
     };
@@ -842,6 +846,45 @@ mod tests {
             tokio::task::yield_now().await;
         }
         panic!("RouterRuntime::drop must abort the heartbeat task");
+    }
+
+    #[tokio::test]
+    async fn router_runtime_drop_aborts_channel_restore_task() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let db = aionui_db::init_database_memory().await.unwrap();
+        let services = AppServices::from_config(db, &AppConfig::default()).await.unwrap();
+        let (_router, mut runtime) = create_router_with_runtime(&services)
+            .await
+            .expect("router runtime should build");
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = dropped.clone();
+        let handle = tokio::spawn(async move {
+            let _flag = DropFlag(flag);
+            std::future::pending::<()>().await;
+        });
+        // Let the spawned task run once so the DropFlag guard is created.
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        if let Some(previous) = runtime.channel_restore_handle.replace(handle) {
+            previous.abort();
+        }
+
+        drop(runtime);
+        for _ in 0..100 {
+            if dropped.load(Ordering::SeqCst) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("RouterRuntime::drop must abort the channel restore task");
     }
 
     #[tokio::test]

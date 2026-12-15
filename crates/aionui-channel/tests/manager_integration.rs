@@ -623,6 +623,29 @@ async fn restore_starts_enabled_plugins() {
     assert!(mgr.is_plugin_running(OWNER_ID, "telegram"));
 }
 
+// BUG-121 I1: a login-time restore racing a manual enable must keep one instance.
+#[tokio::test]
+async fn restore_skips_plugin_already_running() {
+    let (mgr, _repo, _bc) = setup().await;
+    let (factory, start_calls) = make_counting_factory();
+
+    mgr.enable_plugin(OWNER_ID, "telegram", &make_telegram_config(), &factory)
+        .await
+        .unwrap();
+    assert_eq!(start_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(mgr.active_plugin_count(), 1);
+
+    mgr.restore_plugins(OWNER_ID, &factory).await.unwrap();
+
+    assert_eq!(mgr.active_plugin_count(), 1, "running instance must not be duplicated");
+    assert_eq!(
+        start_calls.load(Ordering::SeqCst),
+        1,
+        "running plugin must not be started again"
+    );
+    assert!(mgr.is_plugin_running(OWNER_ID, "telegram"));
+}
+
 // ── Restore: disabled plugins are skipped ─────────────────────────
 
 #[tokio::test]

@@ -77,6 +77,6 @@ pub use qr_token::QrTokenStore;
 pub use singleflight::RefreshCoalescer;
 
 // Routes
-pub use routes::{AuthRouterState, SessionRevokedHook, auth_routes};
+pub use routes::{AuthRouterState, OwnerReadyHook, SessionRevokedHook, auth_routes};
 
 pub use service::{AuthProvisionService, ProvisionError, SystemDefaultFilesystemAdopter};

@@ -713,6 +713,29 @@ impl ChannelManager {
         row: &ChannelPluginRow,
         factory: &PluginFactory,
     ) -> Result<(), ChannelError> {
+        // BUG-121 I1: never start a second instance over a live one. A login-time
+        // restore can race a manual enable on the same owner; keep the running
+        // instance as-is. A terminal-error instance is stopped and replaced.
+        // Both callers hold the lifecycle lock.
+        let key = Self::runtime_key(owner_user_id, &row.id);
+        let existing_status = self.plugins.get(&key).map(|plugin| plugin.status());
+        match existing_status {
+            Some(status) if status != PluginStatus::Error => {
+                info!(
+                    owner_user_id = %owner_user_id,
+                    plugin_id = %row.id,
+                    "plugin already running; skipping restore"
+                );
+                return Ok(());
+            }
+            Some(_) => {
+                if let Some((_, mut dead)) = self.plugins.remove(&key) {
+                    let _ = dead.stop().await;
+                }
+            }
+            None => {}
+        }
+
         let plugin_type =
             PluginType::from_str_opt(&row.r#type).ok_or_else(|| ChannelError::InvalidPluginType(row.r#type.clone()))?;
 
@@ -1948,6 +1971,53 @@ mod tests {
 
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(mgr.is_plugin_running(OWNER_ID, "telegram"));
+    }
+
+    #[tokio::test]
+    async fn restore_skips_already_running_instance() {
+        let (mgr, repo, _bc) = make_manager();
+        seed_enabled_plugin(&repo, "telegram", "telegram");
+        let (factory, calls) = make_counting_factory();
+
+        mgr.restore_plugins(OWNER_ID, &factory).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mgr.active_plugin_count(), 1);
+
+        // A second restore (e.g. login-time trigger racing a manual enable)
+        // must keep the running instance and not construct a new plugin.
+        mgr.restore_plugins(OWNER_ID, &factory).await.unwrap();
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "running plugin must not be constructed twice"
+        );
+        assert_eq!(mgr.active_plugin_count(), 1, "running instance must not be duplicated");
+        assert!(mgr.is_plugin_running(OWNER_ID, "telegram"));
+    }
+
+    #[tokio::test]
+    async fn restore_replaces_error_instance_after_stopping_it() {
+        let (mgr, repo, _bc) = make_manager();
+        seed_enabled_plugin(&repo, "telegram", "telegram");
+        let (factory, calls) = make_counting_factory();
+
+        mgr.restore_plugins(OWNER_ID, &factory).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Mark the running instance terminal-error: the next restore must stop
+        // it and construct a fresh instance.
+        let key = ChannelManager::runtime_key(OWNER_ID, "telegram");
+        mgr.plugins.insert(
+            key.clone(),
+            Box::new(MockPlugin::with_status(PluginType::Telegram, PluginStatus::Error)),
+        );
+        mgr.restore_plugins(OWNER_ID, &factory).await.unwrap();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "error instance must be rebuilt");
+        assert_eq!(mgr.active_plugin_count(), 1);
+        let status = mgr.plugins.get(&key).map(|plugin| plugin.status());
+        assert_eq!(status, Some(PluginStatus::Running));
     }
 
     #[test]

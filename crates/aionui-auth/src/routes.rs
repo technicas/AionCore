@@ -39,6 +39,10 @@ use crate::{CookieConfig, JwtService};
 const BOOTSTRAP_SECRET_HEADER: &str = "x-aioncore-bootstrap-secret";
 
 pub type SessionRevokedHook = dyn Fn(&str) + Send + Sync;
+/// Notified after login / external provisioning succeeds so the channel
+/// restore coordinator can re-check the database for an owner (BUG-121).
+/// Must be non-blocking.
+pub type OwnerReadyHook = dyn Fn(&str) + Send + Sync;
 
 impl From<AuthError> for ApiError {
     fn from(err: AuthError) -> Self {
@@ -89,8 +93,19 @@ pub struct AuthRouterState {
     pub identity_mode: AuthIdentityMode,
     pub bootstrap_secret: Option<Arc<str>>,
     pub session_revoked_hook: Option<Arc<SessionRevokedHook>>,
+    /// Notified after a successful login / external user provisioning / external
+    /// session exchange (BUG-121). The coordinator re-reads the database.
+    pub owner_ready_hook: Option<Arc<OwnerReadyHook>>,
     pub local: bool,
     pub aionpro_mode: bool,
+}
+
+/// Notify the owner-ready hook (BUG-121). The hook only signals the channel
+/// restore coordinator, which re-reads the database on wake.
+fn notify_owner_ready(state: &AuthRouterState, user_id: &str) {
+    if let Some(hook) = state.owner_ready_hook.as_ref() {
+        hook(user_id);
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -394,6 +409,7 @@ async fn ensure_external_user_handler(
     body: Result<Json<EnsureExternalUserRequest>, JsonRejection>,
 ) -> Result<Json<ApiResponse<EnsureExternalUserResponse>>, ApiError> {
     require_bootstrap_secret(&headers, state.bootstrap_secret.as_deref().map(AsRef::as_ref))?;
+    let owner_ready_hook = state.owner_ready_hook.clone();
     let Json(req) = body.map_err(ApiError::from)?;
     let mut service = AuthProvisionService::new(state.user_repo, state.jwt_service);
     if let Some(fs_adopter) = state.fs_adopter {
@@ -408,6 +424,9 @@ async fn ensure_external_user_handler(
         user_type = ?response.user_type,
         "external user provision succeeded"
     );
+    if let Some(hook) = owner_ready_hook.as_ref() {
+        hook(&response.user_id);
+    }
     Ok(Json(ApiResponse::ok(response)))
 }
 
@@ -421,6 +440,7 @@ async fn create_external_session_handler(
     body: Result<Json<EnsureExternalSessionRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     require_bootstrap_secret(&headers, state.bootstrap_secret.as_deref().map(AsRef::as_ref))?;
+    let owner_ready_hook = state.owner_ready_hook.clone();
     let Json(req) = body.map_err(ApiError::from)?;
     let service = AuthProvisionService::new(state.user_repo, state.jwt_service);
     let exchange = service
@@ -431,6 +451,9 @@ async fn create_external_session_handler(
         user_id = %exchange.response.user.id,
         "external core session exchange succeeded"
     );
+    if let Some(hook) = owner_ready_hook.as_ref() {
+        hook(&exchange.response.user.id);
+    }
     let session_cookie = state.cookie_config.build_session_cookie(&exchange.token);
     let refresh_cookie = state.cookie_config.build_refresh_cookie(&exchange.refresh_token);
     Ok((
@@ -549,6 +572,7 @@ async fn login_handler(
     if let Err(e) = state.user_repo.update_last_login(&user.id).await {
         tracing::warn!("Failed to update last login for {}: {e}", user.id);
     }
+    notify_owner_ready(&state, &user.id);
 
     let session_cookie = state.cookie_config.build_session_cookie(&token);
     let refresh_cookie = state.cookie_config.build_refresh_cookie(&refresh_token);
@@ -1060,6 +1084,7 @@ async fn qr_login_handler(
     if let Err(e) = state.user_repo.update_last_login(&user.id).await {
         tracing::warn!("Failed to update last login for {}: {e}", user.id);
     }
+    notify_owner_ready(&state, &user.id);
 
     let session_cookie = state.cookie_config.build_session_cookie(&token);
     let refresh_cookie = state.cookie_config.build_refresh_cookie(&refresh_token);
