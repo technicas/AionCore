@@ -12,9 +12,12 @@
 //!   (`Suspended`) or there are multiple active ones (`Ambiguous`);
 //! - reconciles enabled plugins every 60s once an owner has been started.
 //!
-//! Each owner is restored at most once per process: `restore_plugins` replaces
-//! a running plugin instance if called again, whereas `reconcile_plugins` is
-//! idempotent (it only restarts missing/error plugins).
+//! Each owner is restored at most once per process: a second restore would
+//! re-enter `restore_plugins` (which before the I1 guard replaced a running
+//! plugin instance). Since BUG-121 I1, `restore_single_plugin` keeps an
+//! already-running instance and only stops/replaces a terminal-error one;
+//! `reconcile_plugins` remains idempotent (it only restarts missing/error
+//! plugins).
 
 use std::future::Future;
 use std::pin::Pin;
