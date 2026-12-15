@@ -742,33 +742,6 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
 
         let completion = ctx.session.work_coordinator().complete_batch_with_ack(&batch);
         if completion.commit_result == CommitResult::Committed {
-            // REQ-033: count only successful terminal turns; failures and
-            // cancellations take other branches and never reach here.
-            match ctx.session.scheduler().record_successful_turn(&ctx.slot_id).await {
-                Ok(Some(trigger)) => {
-                    if let Err(error) = ctx
-                        .session
-                        .notify_leader_context_reset_advisory(&ctx.slot_id, trigger.turns, trigger.threshold)
-                        .await
-                    {
-                        warn!(
-                            team_id = %ctx.team_id,
-                            slot_id = %ctx.slot_id,
-                            turns = trigger.turns,
-                            threshold = trigger.threshold,
-                            error = %error,
-                            "team context reset advisory notification failed"
-                        );
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => warn!(
-                    team_id = %ctx.team_id,
-                    slot_id = %ctx.slot_id,
-                    error = %error,
-                    "team context turn counter update failed"
-                ),
-            }
             let ack_ids = crate::session::ack_ids_excluding(&completion.ack_message_ids, &retry_message_ids);
             mark_message_ids_read(ctx, &batch, &ack_ids).await;
 

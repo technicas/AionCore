@@ -220,6 +220,16 @@ struct SessionRuntime {
     wire_rules_injected: std::sync::atomic::AtomicBool,
     /// A compaction rewrote the history: re-inject before the next user turn.
     wire_rules_reinject_pending: std::sync::atomic::AtomicBool,
+    /// REQ-034: this conversation is bound to a team (ordinary sessions never
+    /// touch the port or the CLEAR option).
+    belongs_to_team: bool,
+    /// REQ-034: optional host port for team-members-only context-clear advice.
+    team_context_reset_port: Option<Arc<dyn crate::team_context_reset::TeamContextResetPort>>,
+    /// REQ-034: whether the in-flight consultation offered `[CLEAR_NOW]`.
+    consult_offer_clear: std::sync::atomic::AtomicBool,
+    /// REQ-034: one-shot guard: a CLEAR decision spawns at most one reset task
+    /// per consultation (reset when the next consultation is dispatched).
+    consult_clear_dispatched: std::sync::atomic::AtomicBool,
 }
 
 /// BUG-043: clears `user_send_active` on every exit path of `send_message`
@@ -328,6 +338,7 @@ impl SessionRuntime {
         self.consult_in_flight.store(false, Ordering::SeqCst);
         self.consult_epoch.store(0, Ordering::SeqCst);
         self.consult_preempted.store(false, Ordering::SeqCst);
+        self.consult_offer_clear.store(false, Ordering::SeqCst);
     }
 
     /// After a turn's terminal: dispatch `/compact` when the model asked
@@ -517,31 +528,43 @@ impl SessionRuntime {
     fn resolve_consult_on_terminal(
         &self,
         requested: bool,
+        clear_requested: bool,
         reply: &str,
         is_error: bool,
         source: &'static str,
         conversation_id: &str,
-    ) -> bool {
+    ) -> Option<ConsultDecision> {
         // BUG-042: a marker that only rode the terminal/delta text is as valid as
         // one the streaming filter consumed — the filter holds a marker that ends
         // the turn without a trailing newline.
-        let requested = requested || crate::compact_policy::answers_compact_now(reply);
+        let compact = requested || crate::compact_policy::answers_compact_now(reply);
+        let clear_marker = clear_requested || crate::compact_policy::answers_clear_now(reply);
         // BUG-041 defence: an empty, non-error terminal is not an answer — it is
         // typically the previous turn's delayed result. Keep the consultation in
         // flight so the real answer (or the hard timeout) decides.
-        if !requested && !is_error && reply.trim().is_empty() {
+        if !compact && !clear_marker && !is_error && reply.trim().is_empty() {
             tracing::warn!(
                 conversation_id,
                 source,
                 reply_len = reply.len(),
                 "compact consult: empty terminal ignored; still awaiting the model's answer"
             );
-            return false;
+            return None;
         }
+        let offer_clear = self.consult_offer_clear.swap(false, Ordering::SeqCst);
         self.consult_in_flight.store(false, Ordering::SeqCst);
         self.consult_epoch.store(0, Ordering::SeqCst);
         let percent = self.last_usage_percent();
-        if requested {
+        if compact {
+            if clear_marker {
+                tracing::warn!(
+                    conversation_id,
+                    percent = ?percent,
+                    source,
+                    reply_len = reply.len(),
+                    "compact consult: both COMPACT and CLEAR markers present; choosing COMPACT"
+                );
+            }
             tracing::info!(
                 conversation_id,
                 percent = ?percent,
@@ -551,7 +574,20 @@ impl SessionRuntime {
                 "compact consult: model approved compaction"
             );
             self.compact_on_terminal(true, conversation_id);
-        } else if crate::compact_policy::answers_no_compact(reply) {
+            return Some(ConsultDecision::Compact);
+        }
+        if offer_clear && clear_marker {
+            tracing::info!(
+                conversation_id,
+                percent = ?percent,
+                source,
+                reply_len = reply.len(),
+                result = "clear_now",
+                "compact consult: model chose clear"
+            );
+            return Some(ConsultDecision::Clear);
+        }
+        if crate::compact_policy::answers_no_compact(reply) {
             tracing::info!(
                 conversation_id,
                 percent = ?percent,
@@ -571,7 +607,7 @@ impl SessionRuntime {
                 "compact consult: no clear answer; treating as NO_COMPACT"
             );
         }
-        true
+        Some(ConsultDecision::None)
     }
 
     fn set_live_background_tasks(&self, count: usize) {
@@ -898,6 +934,8 @@ impl SessionAgentTask {
             // No broadcaster: this ctor is the test/simple path, which has no
             // conversation WebSocket to push a late usage frame to.
             None,
+            false,
+            None,
         )
     }
 
@@ -928,9 +966,43 @@ impl SessionAgentTask {
             CatalogPreload::from_handshake(handshake),
             prompt_dump,
             broadcaster,
+            false,
+            None,
         )
     }
 
+    /// REQ-034: same as [`Self::new_with_preload`], plus the team-membership
+    /// flag and optional context-reset port used by the consultation pump.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_preload_and_team(
+        agent_type: AgentType,
+        conversation_id: String,
+        user_id: String,
+        workspace: String,
+        backend: Arc<dyn SessionBackend>,
+        session_repo: Option<Arc<dyn IAcpSessionRepository>>,
+        handshake: &aionui_api_types::AgentHandshake,
+        prompt_dump: Option<SessionPromptDump>,
+        broadcaster: Option<Arc<dyn EventBroadcaster>>,
+        belongs_to_team: bool,
+        team_context_reset_port: Option<Arc<dyn crate::team_context_reset::TeamContextResetPort>>,
+    ) -> Arc<Self> {
+        Self::build(
+            agent_type,
+            conversation_id,
+            user_id,
+            workspace,
+            backend,
+            session_repo,
+            CatalogPreload::from_handshake(handshake),
+            prompt_dump,
+            broadcaster,
+            belongs_to_team,
+            team_context_reset_port,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     fn build(
         agent_type: AgentType,
@@ -942,6 +1014,8 @@ impl SessionAgentTask {
         catalog_preload: CatalogPreload,
         prompt_dump: Option<SessionPromptDump>,
         broadcaster: Option<Arc<dyn EventBroadcaster>>,
+        belongs_to_team: bool,
+        team_context_reset_port: Option<Arc<dyn crate::team_context_reset::TeamContextResetPort>>,
     ) -> Arc<Self> {
         let (tx, _rx) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let (compact_tx, compact_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -981,6 +1055,10 @@ impl SessionAgentTask {
             wire_rules: std::sync::Mutex::new(None),
             wire_rules_injected: std::sync::atomic::AtomicBool::new(false),
             wire_rules_reinject_pending: std::sync::atomic::AtomicBool::new(false),
+            belongs_to_team,
+            team_context_reset_port,
+            consult_offer_clear: std::sync::atomic::AtomicBool::new(false),
+            consult_clear_dispatched: std::sync::atomic::AtomicBool::new(false),
         });
         // Subscribe to the backend's event stream HERE (sync), then hand ONLY the
         // stream to the pump — never a backend Arc (see `spawn_event_pump` for why
@@ -1110,7 +1188,23 @@ impl SessionAgentTask {
                             // A fresh consultation starts un-preempted; a stale
                             // flag from the previous one must not settle this turn.
                             task.runtime.consult_preempted.store(false, Ordering::SeqCst);
+                            task.runtime.consult_clear_dispatched.store(false, Ordering::SeqCst);
                             task.runtime.last_consult_percent.store(percent, Ordering::SeqCst);
+                            // REQ-034: ask the host only for team-bound sessions;
+                            // ordinary sessions keep the byte-identical old
+                            // prompt (offer_clear=false). Query errors fail
+                            // closed inside the port's bool result.
+                            let offer_clear = if task.runtime.belongs_to_team {
+                                match task.runtime.team_context_reset_port.clone() {
+                                    Some(port) => {
+                                        port.offer_clear_for_conversation(&task.user_id, &task.conversation_id).await
+                                    }
+                                    None => false,
+                                }
+                            } else {
+                                false
+                            };
+                            task.runtime.consult_offer_clear.store(offer_clear, Ordering::SeqCst);
                             let timeout_secs = task
                                 .runtime
                                 .consult_timeout_secs
@@ -1122,7 +1216,7 @@ impl SessionAgentTask {
                             );
                             let cmd = Command::Send {
                                 content: vec![ContentBlock::Text(
-                                    crate::compact_policy::COMPACT_CONSULT_PROMPT.to_owned(),
+                                    crate::compact_policy::consult_prompt(Some(percent), offer_clear),
                                 )],
                                 metadata: CommandMeta {
                                     command_id: task.next_command_id(),
@@ -1145,6 +1239,7 @@ impl SessionAgentTask {
                                     tracing::info!(
                                         conversation_id = %task.conversation_id,
                                         percent,
+                                        offer_clear,
                                         timeout_secs,
                                         turn_gen = receipt.turn_gen,
                                         "compact consult: invisible turn dispatched"
@@ -2326,6 +2421,23 @@ impl IAgentTask for SessionAgentTask {
             });
             return Ok(());
         }
+        if reason == Some(AgentKillReason::TeamContextReset) {
+            // REQ-034: an automatic/reset rebuild must not depend on the last
+            // `Arc<SessionAgentTask>` dropping — a residual Arc (e.g. a
+            // detached consult/stream consumer) would keep the old CLI alive
+            // while the replacement runtime attaches. Terminate the old backend
+            // directly; no Finish is synthesized because the reset path is
+            // entered only for an idle member.
+            tracing::info!(
+                conversation_id = %self.conversation_id,
+                "session kill: team context reset is terminating the backend directly"
+            );
+            let backend = self.backend.clone();
+            tokio::spawn(async move {
+                backend.terminate().await;
+            });
+            return Ok(());
+        }
         // Non-`UserCancelTimeout` (idle cleanup): unchanged Drop-driven teardown. The
         // `SessionBackend` trait exposes no close/shutdown command; the sole reaper is
         // `Drop for ClaudeSessionBackend` / `CodexSessionBackend`, which aborts the
@@ -2361,6 +2473,15 @@ impl SessionAgentTask {
             self.runtime.emit_finish_once(); // clean converge FIRST (sync)
             let backend = self.backend.clone();
             Box::pin(async move { backend.terminate().await }) // then terminate
+        } else if reason == Some(AgentKillReason::TeamContextReset) {
+            // REQ-034: a context reset must terminate the old CLI without
+            // waiting for the last task Arc to drop (see `kill` above).
+            tracing::info!(
+                conversation_id = %self.conversation_id,
+                "session kill_and_wait: team context reset is awaiting backend termination"
+            );
+            let backend = self.backend.clone();
+            Box::pin(async move { backend.terminate().await })
         } else {
             Box::pin(std::future::ready(())) // unchanged (Drop-driven)
         }
@@ -2440,6 +2561,11 @@ pub struct SessionBuildInputs<'a> {
     /// Antigravity only: the prepared `.agents/hooks.json` body, so a session
     /// switched out of full auto can restore its approval gate.
     pub permission_hook_body: Option<String>,
+    /// REQ-034: whether this conversation is bound to a team (gates the
+    /// context-clear offer; ordinary sessions keep the old prompt byte-for-byte).
+    pub belongs_to_team: bool,
+    /// REQ-034: optional host port for the team context-clear offer/reset.
+    pub team_context_reset_port: Option<Arc<dyn crate::team_context_reset::TeamContextResetPort>>,
 }
 
 /// The mode a session actually starts on.
@@ -2643,6 +2769,10 @@ pub async fn build_antigravity_instance(
         // claude/codex label); skip it rather than mislabel the dump.
         prompt_dump_dir: _,
         permission_hook_body,
+        // REQ-034: agy is non-ACP and never supports context reset; keep the
+        // old prompt/behavior untouched.
+        belongs_to_team: _,
+        team_context_reset_port: _,
     } = inputs;
 
     let (spec, mode, model) = spec_mode_model(&conversation_id, backend_session_id, config, session_snapshot, metadata);
@@ -2770,6 +2900,8 @@ pub async fn build_session_instance(
         prompt_dump_dir,
         // claude/codex gate through CLI flags, not an installed hook file.
         permission_hook_body: _,
+        belongs_to_team,
+        team_context_reset_port,
     } = inputs;
 
     // GAP #1/#2 — the pure spec + mode/model mapping (resume anchor → Resume/Fresh,
@@ -3065,7 +3197,7 @@ pub async fn build_session_instance(
         backend: if backend_label == "claude" { "claude" } else { "codex" },
     });
 
-    let task = SessionAgentTask::new_with_preload(
+    let task = SessionAgentTask::new_with_preload_and_team(
         AgentType::Acp,
         conversation_id,
         user_id,
@@ -3077,6 +3209,8 @@ pub async fn build_session_instance(
         // Lets the pump push a usage frame that arrives after the turn's relay has
         // already stopped listening — the claude case (usage rides `result`).
         Some(broadcaster),
+        belongs_to_team,
+        team_context_reset_port,
     );
     if wire_rules.is_some() {
         tracing::info!(
@@ -3651,11 +3785,59 @@ enum CompactTerminalOutcome {
     Scheduled,
 }
 
+/// REQ-034: decision of one consultation terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConsultDecision {
+    /// Model declined, gave no clear answer, or `[CLEAR_NOW]` without offer.
+    None,
+    /// Standalone `[COMPACT_NOW]` (wins over CLEAR when both are present).
+    Compact,
+    /// Standalone `[CLEAR_NOW]` on a consultation that offered CLEAR.
+    Clear,
+}
+
 /// REQ-023/BUG-041: does this terminal belong to the invisible consultation?
 /// `consult_epoch` is the `turn_gen` reported by the dispatch receipt; `0`
 /// means the receipt has not landed yet, so no terminal can be trusted.
 fn consult_terminal_is_current(consult_epoch: u64, envelope_turn_gen: u64) -> bool {
     consult_epoch != 0 && envelope_turn_gen == consult_epoch
+}
+
+/// REQ-034: act on a resolved consultation decision. CLEAR schedules a
+/// detached reset task that holds only the port and ids (no task/runtime Arc).
+fn dispatch_team_context_auto_clear(runtime: &Arc<SessionRuntime>, user_id: &str, conversation_id: &str) {
+    if runtime.consult_clear_dispatched.swap(true, Ordering::SeqCst) {
+        tracing::warn!(conversation_id, "team context auto clear skipped: duplicate dispatch");
+        return;
+    }
+    let Some(port) = runtime.team_context_reset_port.clone() else {
+        tracing::warn!(conversation_id, "team context auto clear skipped: port unavailable");
+        return;
+    };
+    let user_id = user_id.to_owned();
+    let conversation_id = conversation_id.to_owned();
+    tokio::spawn(async move {
+        // Let the pump finish this terminal and drop any transient borrows before
+        // the host rebuilds the runtime.
+        tokio::task::yield_now().await;
+        tracing::info!(conversation_id = %conversation_id, "team context auto clear requested");
+        match port.reset_team_member_context(&user_id, &conversation_id).await {
+            Ok(crate::team_context_reset::TeamContextResetOutcome::Completed) => tracing::info!(
+                conversation_id = %conversation_id,
+                "team context auto clear completed"
+            ),
+            Ok(crate::team_context_reset::TeamContextResetOutcome::Skipped { reason }) => tracing::warn!(
+                conversation_id = %conversation_id,
+                reason = %reason,
+                "team context auto clear skipped"
+            ),
+            Err(error) => tracing::warn!(
+                conversation_id = %conversation_id,
+                error = %error,
+                "team context auto clear failed"
+            ),
+        }
+    });
 }
 
 fn spawn_event_pump(
@@ -3889,11 +4071,12 @@ fn spawn_event_pump(
                         {
                             let _ = compact_filter.finish();
                             let requested = compact_filter.requested;
+                            let clear_requested = compact_filter.clear_requested;
                             compact_filter = crate::compact_policy::CompactMarkerFilter::new();
                             let reply = if result_text.trim().is_empty() {
-                                consult_reply.as_str()
+                                consult_reply.clone()
                             } else {
-                                result_text.as_str()
+                                result_text.clone()
                             };
                             let source = if requested {
                                 "marker"
@@ -3911,14 +4094,19 @@ fn spawn_event_pump(
                                 source,
                                 "compact consult: resolving on the deferred result frame"
                             );
-                            if runtime.resolve_consult_on_terminal(
+                            let decision = runtime.resolve_consult_on_terminal(
                                 requested,
-                                reply,
+                                clear_requested,
+                                &reply,
                                 *is_error,
                                 source,
                                 &conversation_id,
-                            ) {
+                            );
+                            if let Some(decision) = decision {
                                 consult_reply.clear();
+                                if decision == ConsultDecision::Clear {
+                                    dispatch_team_context_auto_clear(&runtime, &user_id, &conversation_id);
+                                }
                             }
                             continue;
                         }
@@ -4554,6 +4742,7 @@ fn spawn_event_pump(
                     // first made every `[COMPACT_NOW]`-at-EOF look like prose.
                     let tail = compact_filter.finish();
                     let requested = compact_filter.requested;
+                    let clear_requested = compact_filter.clear_requested;
                     compact_filter = crate::compact_policy::CompactMarkerFilter::new();
                     if consult_turn {
                         // BUG-043: a user message preempted the consultation.
@@ -4595,16 +4784,27 @@ fn spawn_event_pump(
                             .map(|(text, is_error)| (text.as_str(), *is_error))
                             .unwrap_or(("", false));
                         let (reply, source) = if requested {
-                            (text, "marker")
+                            (text.to_owned(), "marker")
                         } else if !text.trim().is_empty() {
-                            (text, "result")
+                            (text.to_owned(), "result")
                         } else if !consult_reply.trim().is_empty() {
-                            (consult_reply.as_str(), "delta")
+                            (consult_reply.clone(), "delta")
                         } else {
-                            ("", "none")
+                            (String::new(), "none")
                         };
-                        if runtime.resolve_consult_on_terminal(requested, reply, is_error, source, &conversation_id) {
+                        let decision = runtime.resolve_consult_on_terminal(
+                            requested,
+                            clear_requested,
+                            &reply,
+                            is_error,
+                            source,
+                            &conversation_id,
+                        );
+                        if let Some(decision) = decision {
                             consult_reply.clear();
+                            if decision == ConsultDecision::Clear {
+                                dispatch_team_context_auto_clear(&runtime, &user_id, &conversation_id);
+                            }
                         }
                         continue;
                     }
@@ -6470,6 +6670,8 @@ mod build_mapping_tests {
                 acp_session_repo: None,
                 prompt_dump_dir: None,
                 permission_hook_body: None,
+                belongs_to_team: false,
+                team_context_reset_port: None,
             },
             spawner.clone(),
         )
@@ -9220,8 +9422,10 @@ mod pump_tests {
         task.runtime.record_usage(61_000, 100_000);
         task.runtime.last_consult_percent.store(61, Ordering::SeqCst);
         task.runtime.consult_in_flight.store(true, Ordering::SeqCst);
-        task.runtime
-            .resolve_consult_on_terminal(false, "I might compact later", false, "result", "c");
+        let decision =
+            task.runtime
+                .resolve_consult_on_terminal(false, false, "I might compact later", false, "result", "c");
+        assert_eq!(decision, Some(ConsultDecision::None));
         assert!(!task.runtime.consult_in_flight.load(Ordering::SeqCst));
         assert!(
             !task.runtime.has_compacted.load(Ordering::SeqCst),
@@ -9231,9 +9435,10 @@ mod pump_tests {
         // BUG-042: a marker that only rode the terminal/delta text (the streaming
         // filter never saw it) must resolve exactly like the filter's verdict.
         task.runtime.consult_in_flight.store(true, Ordering::SeqCst);
-        assert!(
+        assert_eq!(
             task.runtime
-                .resolve_consult_on_terminal(false, "[COMPACT_NOW]", false, "result", "c"),
+                .resolve_consult_on_terminal(false, false, "[COMPACT_NOW]", false, "result", "c"),
+            Some(ConsultDecision::Compact),
             "a standalone marker in the reply is a valid approval"
         );
         assert!(
@@ -9248,7 +9453,11 @@ mod pump_tests {
         // A duplicate approval while the first compaction is still pending must
         // not stack a second one.
         task.runtime.consult_in_flight.store(true, Ordering::SeqCst);
-        task.runtime.resolve_consult_on_terminal(true, "", false, "marker", "c");
+        assert_eq!(
+            task.runtime
+                .resolve_consult_on_terminal(true, false, "", false, "marker", "c"),
+            Some(ConsultDecision::Compact)
+        );
         assert!(
             task.runtime.compact_pending.load(Ordering::SeqCst),
             "the pending compaction stays recorded"
@@ -9301,8 +9510,10 @@ mod pump_tests {
 
         // Even a terminal with the RIGHT epoch but an empty, non-error reply is
         // not an answer (that is exactly how the old result was mislabelled).
-        let resolved = task.runtime.resolve_consult_on_terminal(false, "", false, "none", "c");
-        assert!(!resolved, "an empty terminal must not resolve");
+        let resolved = task
+            .runtime
+            .resolve_consult_on_terminal(false, false, "", false, "none", "c");
+        assert_eq!(resolved, None, "an empty terminal must not resolve");
         assert!(
             task.runtime.consult_in_flight.load(Ordering::SeqCst),
             "the consultation stays in flight awaiting the real answer"
@@ -9313,8 +9524,8 @@ mod pump_tests {
         // The real answer resolves normally and clears the epoch.
         let resolved = task
             .runtime
-            .resolve_consult_on_terminal(false, "NO_COMPACT", false, "delta", "c");
-        assert!(resolved);
+            .resolve_consult_on_terminal(false, false, "NO_COMPACT", false, "delta", "c");
+        assert_eq!(resolved, Some(ConsultDecision::None));
         assert!(!task.runtime.consult_in_flight.load(Ordering::SeqCst));
         assert_eq!(task.runtime.consult_epoch.load(Ordering::SeqCst), 0);
         assert!(!task.runtime.has_compacted.load(Ordering::SeqCst));
@@ -11083,6 +11294,8 @@ mod pump_tests {
                 backend: "claude",
             }),
             None,
+            false,
+            None,
         );
         crate::agent_task::IAgentTask::send_message(
             task.as_ref(),
@@ -11126,6 +11339,8 @@ mod pump_tests {
                 backend: "codex",
             }),
             None,
+            false,
+            None,
         );
         // Inject an image directly onto the task's dump path via a content slice
         // containing an Image block.
@@ -11161,6 +11376,8 @@ mod pump_tests {
             None,
             CatalogPreload::default(),
             None,
+            None,
+            false,
             None,
         );
         crate::agent_task::IAgentTask::send_message(
@@ -13406,6 +13623,413 @@ mod pump_tests {
         );
         assert_eq!(task.mode().await.unwrap().mode, "default");
     }
+
+    // -- REQ-034: team context-clear consultation ----------------------------
+
+    use crate::team_context_reset::{TeamContextResetOutcome, TeamContextResetPort};
+    use std::sync::atomic::AtomicUsize;
+
+    struct FakeTeamContextResetPort {
+        offer: bool,
+        offer_calls: AtomicUsize,
+        reset_calls: AtomicUsize,
+        outcome: std::sync::Mutex<Result<TeamContextResetOutcome, String>>,
+    }
+
+    impl FakeTeamContextResetPort {
+        fn new(offer: bool, outcome: Result<TeamContextResetOutcome, String>) -> Arc<Self> {
+            Arc::new(Self {
+                offer,
+                offer_calls: AtomicUsize::new(0),
+                reset_calls: AtomicUsize::new(0),
+                outcome: std::sync::Mutex::new(outcome),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl TeamContextResetPort for FakeTeamContextResetPort {
+        async fn offer_clear_for_conversation(&self, _user_id: &str, _conversation_id: &str) -> bool {
+            self.offer_calls.fetch_add(1, Ordering::SeqCst);
+            self.offer
+        }
+
+        async fn reset_team_member_context(
+            &self,
+            _user_id: &str,
+            _conversation_id: &str,
+        ) -> Result<TeamContextResetOutcome, String> {
+            self.reset_calls.fetch_add(1, Ordering::SeqCst);
+            self.outcome.lock().unwrap().clone()
+        }
+    }
+
+    /// Backend whose event stream is fed over an unbounded channel; the consult
+    /// `Send` is answered after a short delay with the configured marker line.
+    struct ConsultReplyBackend {
+        commands: std::sync::Mutex<Vec<Command>>,
+        tx: tokio::sync::mpsc::UnboundedSender<SessionEnvelope>,
+        rx: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<SessionEnvelope>>>,
+        next_gen: std::sync::atomic::AtomicU64,
+        reply: String,
+    }
+
+    impl ConsultReplyBackend {
+        fn new(reply: &str) -> Arc<Self> {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            Arc::new(Self {
+                commands: std::sync::Mutex::new(Vec::new()),
+                tx,
+                rx: std::sync::Mutex::new(Some(rx)),
+                next_gen: std::sync::atomic::AtomicU64::new(0),
+                reply: reply.to_owned(),
+            })
+        }
+
+        fn prompt_texts(&self) -> Vec<String> {
+            self.commands
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|command| match command {
+                    Command::Send { content, .. } => content.iter().find_map(|block| match block {
+                        ContentBlock::Text(text) => Some(text.clone()),
+                        _ => None,
+                    }),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SessionBackend for ConsultReplyBackend {
+        async fn dispatch(&self, command: Command) -> Result<CommandReceipt, BackendError> {
+            self.commands.lock().unwrap().push(command.clone());
+            match command {
+                Command::Send { content, .. } => {
+                    let text = content
+                        .iter()
+                        .find_map(|block| match block {
+                            ContentBlock::Text(text) => Some(text.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    let turn_gen = self.next_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                    if text.contains("Context compaction check") {
+                        let tx = self.tx.clone();
+                        let reply = self.reply.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                            let _ = tx.send(env_gen(
+                                turn_gen,
+                                SessionEvent::MessageDelta {
+                                    item_id: "consult".into(),
+                                    text: format!("{reply}\n"),
+                                },
+                            ));
+                            let _ = tx.send(env_gen(
+                                turn_gen,
+                                SessionEvent::TurnResult {
+                                    is_error: false,
+                                    api_error_status: None,
+                                    result_text: String::new(),
+                                    epoch: 0,
+                                    outcome: aionui_session::TurnOutcome::EndTurn,
+                                },
+                            ));
+                        });
+                    }
+                    Ok(CommandReceipt {
+                        accepted: true,
+                        admission: Admission::Started,
+                        turn_gen,
+                    })
+                }
+                _ => Ok(CommandReceipt {
+                    accepted: true,
+                    admission: Admission::NoTurn,
+                    turn_gen: 0,
+                }),
+            }
+        }
+
+        fn events(&self) -> BoxStream<'static, SessionEnvelope> {
+            use futures_util::StreamExt as _;
+            let rx = self.rx.lock().unwrap().take().expect("events called once");
+            futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|env| (env, rx)) }).boxed()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                prompt_blocks: aionui_session::BlockSet {
+                    text: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        }
+    }
+
+    fn build_team_consult_task(
+        conversation_id: &str,
+        backend: Arc<dyn SessionBackend>,
+        belongs_to_team: bool,
+        port: Option<Arc<dyn TeamContextResetPort>>,
+    ) -> Arc<SessionAgentTask> {
+        let handshake = aionui_api_types::AgentHandshake::default();
+        SessionAgentTask::new_with_preload_and_team(
+            AgentType::Acp,
+            conversation_id.into(),
+            "user-1".into(),
+            "/w".into(),
+            backend,
+            None,
+            &handshake,
+            None,
+            None,
+            belongs_to_team,
+            port,
+        )
+    }
+
+    async fn wait_for_reset_calls(port: &FakeTeamContextResetPort, expected: usize) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if port.reset_calls.load(Ordering::SeqCst) >= expected {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "auto clear was not dispatched in time (calls={})",
+                port.reset_calls.load(Ordering::SeqCst)
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn team_member_consult_offers_three_way_prompt_with_occupancy() {
+        let backend = Arc::new(RecordingBackend {
+            commands: std::sync::Mutex::new(Vec::new()),
+            blocks: aionui_session::BlockSet {
+                text: true,
+                ..Default::default()
+            },
+        });
+        let port = FakeTeamContextResetPort::new(true, Ok(TeamContextResetOutcome::Completed));
+        let dyn_port: Arc<dyn TeamContextResetPort> = port.clone();
+        let task = build_team_consult_task(
+            "conv-team-prompt",
+            backend.clone() as Arc<dyn SessionBackend>,
+            true,
+            Some(dyn_port),
+        );
+        task.runtime.record_usage(70_000, 100_000);
+        task.runtime.maybe_consult_on_terminal("c");
+        wait_for_consult_dispatch(&backend, 1).await;
+
+        let prompt = sent_text(&backend.commands.lock().unwrap());
+        assert!(prompt.contains("70%"), "{prompt}");
+        assert!(prompt.contains("[COMPACT_NOW]"), "{prompt}");
+        assert!(prompt.contains("[CLEAR_NOW]"), "{prompt}");
+        assert!(prompt.contains("NO_COMPACT"), "{prompt}");
+        assert_eq!(port.offer_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(port.reset_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ordinary_session_and_non_offered_member_keep_the_legacy_prompt() {
+        // Ordinary session: port is never called even if wired.
+        let backend = Arc::new(RecordingBackend {
+            commands: std::sync::Mutex::new(Vec::new()),
+            blocks: aionui_session::BlockSet {
+                text: true,
+                ..Default::default()
+            },
+        });
+        let port = FakeTeamContextResetPort::new(true, Ok(TeamContextResetOutcome::Completed));
+        let dyn_port: Arc<dyn TeamContextResetPort> = port.clone();
+        let task = build_team_consult_task(
+            "conv-plain",
+            backend.clone() as Arc<dyn SessionBackend>,
+            false,
+            Some(dyn_port),
+        );
+        task.runtime.record_usage(70_000, 100_000);
+        task.runtime.maybe_consult_on_terminal("c");
+        wait_for_consult_dispatch(&backend, 1).await;
+        assert_eq!(
+            sent_text(&backend.commands.lock().unwrap()),
+            crate::compact_policy::COMPACT_CONSULT_PROMPT
+        );
+        assert_eq!(port.offer_calls.load(Ordering::SeqCst), 0);
+
+        // Team-bound member whose host says not eligible (Lead/aionrs/etc.).
+        let backend2 = Arc::new(RecordingBackend {
+            commands: std::sync::Mutex::new(Vec::new()),
+            blocks: aionui_session::BlockSet {
+                text: true,
+                ..Default::default()
+            },
+        });
+        let refused_port = FakeTeamContextResetPort::new(false, Ok(TeamContextResetOutcome::Completed));
+        let dyn_refused: Arc<dyn TeamContextResetPort> = refused_port.clone();
+        let task2 = build_team_consult_task(
+            "conv-team-refused",
+            backend2.clone() as Arc<dyn SessionBackend>,
+            true,
+            Some(dyn_refused),
+        );
+        task2.runtime.record_usage(70_000, 100_000);
+        task2.runtime.maybe_consult_on_terminal("c");
+        wait_for_consult_dispatch(&backend2, 1).await;
+        assert_eq!(
+            sent_text(&backend2.commands.lock().unwrap()),
+            crate::compact_policy::COMPACT_CONSULT_PROMPT
+        );
+        assert_eq!(refused_port.offer_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clear_reply_dispatches_team_reset_once_and_never_leaks_frames() {
+        let backend = ConsultReplyBackend::new("[CLEAR_NOW]");
+        let port = FakeTeamContextResetPort::new(true, Ok(TeamContextResetOutcome::Completed));
+        let dyn_port: Arc<dyn TeamContextResetPort> = port.clone();
+        let task = build_team_consult_task(
+            "conv-team-clear",
+            backend.clone() as Arc<dyn SessionBackend>,
+            true,
+            Some(dyn_port),
+        );
+        let mut rx = task.runtime.tx.subscribe();
+        task.runtime.record_usage(70_000, 100_000);
+        task.runtime.maybe_consult_on_terminal("c");
+        wait_for_reset_calls(&port, 1).await;
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        assert_eq!(
+            port.reset_calls.load(Ordering::SeqCst),
+            1,
+            "CLEAR dispatches exactly once"
+        );
+        assert!(!task.runtime.consult_in_flight.load(Ordering::SeqCst));
+        assert!(!task.runtime.consult_offer_clear.load(Ordering::SeqCst));
+        let prompts = backend.prompt_texts();
+        assert!(prompts.iter().any(|text| text.contains("[CLEAR_NOW]")));
+        while let Ok(event) = rx.try_recv() {
+            let json = serde_json::to_string(&event).unwrap();
+            assert!(!json.contains("[CLEAR_NOW]"), "consult marker leaked: {json}");
+            assert!(!json.contains("[COMPACT_NOW]"), "consult marker leaked: {json}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clear_reply_is_ignored_when_offer_is_absent() {
+        let backend = ConsultReplyBackend::new("[CLEAR_NOW]");
+        let port = FakeTeamContextResetPort::new(false, Ok(TeamContextResetOutcome::Completed));
+        let dyn_port: Arc<dyn TeamContextResetPort> = port.clone();
+        let task = build_team_consult_task(
+            "conv-team-no-offer",
+            backend.clone() as Arc<dyn SessionBackend>,
+            true,
+            Some(dyn_port),
+        );
+        let mut rx = task.runtime.tx.subscribe();
+        task.runtime.record_usage(70_000, 100_000);
+        task.runtime.maybe_consult_on_terminal("c");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if !task.runtime.consult_in_flight.load(Ordering::SeqCst) && !backend.prompt_texts().is_empty() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "consult did not resolve");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert_eq!(port.reset_calls.load(Ordering::SeqCst), 0, "CLEAR must be ignored");
+        while let Ok(event) = rx.try_recv() {
+            let json = serde_json::to_string(&event).unwrap();
+            assert!(!json.contains("[CLEAR_NOW]"), "consult marker leaked: {json}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clear_outcomes_skip_or_fail_are_logged_and_not_retried() {
+        for outcome in [
+            Ok(TeamContextResetOutcome::Skipped { reason: "Busy".into() }),
+            Err("boom".to_owned()),
+        ] {
+            let backend = ConsultReplyBackend::new("[CLEAR_NOW]");
+            let port = FakeTeamContextResetPort::new(true, outcome);
+            let dyn_port: Arc<dyn TeamContextResetPort> = port.clone();
+            let task = build_team_consult_task(
+                "conv-team-clear-outcome",
+                backend.clone() as Arc<dyn SessionBackend>,
+                true,
+                Some(dyn_port),
+            );
+            task.runtime.record_usage(70_000, 100_000);
+            task.runtime.maybe_consult_on_terminal("c");
+            wait_for_reset_calls(&port, 1).await;
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            assert_eq!(
+                port.reset_calls.load(Ordering::SeqCst),
+                1,
+                "a skipped/failed clear must not be retried"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn resolver_prioritizes_compact_over_clear_and_offers_clear_only_when_enabled() {
+        let backend = Arc::new(RecordingBackend {
+            commands: std::sync::Mutex::new(Vec::new()),
+            blocks: aionui_session::BlockSet::default(),
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-resolve-clear".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend,
+            None,
+        );
+        task.runtime.record_usage(70_000, 100_000);
+
+        // Both markers present → COMPACT wins, and a warning is logged.
+        task.runtime.consult_in_flight.store(true, Ordering::SeqCst);
+        task.runtime.consult_offer_clear.store(true, Ordering::SeqCst);
+        assert_eq!(
+            task.runtime
+                .resolve_consult_on_terminal(true, true, "", false, "marker", "c"),
+            Some(ConsultDecision::Compact)
+        );
+        assert!(task.runtime.compact_pending.load(Ordering::SeqCst));
+        assert!(!task.runtime.consult_offer_clear.load(Ordering::SeqCst));
+        task.runtime.compact_pending.store(false, Ordering::SeqCst);
+
+        // CLEAR alone on an offered consultation → Clear, no compaction.
+        task.runtime.consult_in_flight.store(true, Ordering::SeqCst);
+        task.runtime.consult_offer_clear.store(true, Ordering::SeqCst);
+        assert_eq!(
+            task.runtime
+                .resolve_consult_on_terminal(false, false, "[CLEAR_NOW]", false, "result", "c"),
+            Some(ConsultDecision::Clear)
+        );
+        assert!(!task.runtime.compact_pending.load(Ordering::SeqCst));
+        assert!(!task.runtime.consult_offer_clear.load(Ordering::SeqCst));
+
+        // CLEAR without offer → no action.
+        task.runtime.consult_in_flight.store(true, Ordering::SeqCst);
+        task.runtime.consult_offer_clear.store(false, Ordering::SeqCst);
+        assert_eq!(
+            task.runtime
+                .resolve_consult_on_terminal(false, false, "[CLEAR_NOW]", false, "result", "c"),
+            Some(ConsultDecision::None)
+        );
+        assert!(!task.runtime.compact_pending.load(Ordering::SeqCst));
+    }
 }
 
 /// Layer D force-kill regression (spec §10.1/§10.2/§10.3/§10.7, plan §5 T4–T6):
@@ -13666,6 +14290,23 @@ mod force_kill_tests {
             "non-UserCancel kill must not broadcast Finish/Error, got {terminal:?}"
         );
         assert_eq!(IAgentTask::status(task.as_ref()), Some(ConversationStatus::Running));
+    }
+
+    #[tokio::test]
+    async fn team_context_reset_terminates_backend_with_residual_arc() {
+        let (task, counter) = build_task_with_counter();
+        let residual = task.clone();
+        task.kill_and_wait(Some(AgentKillReason::TeamContextReset)).await;
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            1,
+            "TeamContextReset must terminate the backend without waiting for the last Arc"
+        );
+        assert!(Arc::strong_count(&task) >= 2, "a residual Arc is still held");
+        task.kill(Some(AgentKillReason::TeamContextReset)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(counter.load(Ordering::SeqCst), 2);
+        drop(residual);
     }
 }
 

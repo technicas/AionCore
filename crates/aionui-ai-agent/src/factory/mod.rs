@@ -58,6 +58,10 @@ pub struct AgentFactoryDeps {
     /// Per-conversation tokens authenticating the permission hook's callback.
     /// Shared with the HTTP endpoint that answers those callbacks.
     pub antigravity_hook_tokens: Arc<crate::antigravity_hook::HookTokenRegistry>,
+    /// REQ-034: optional host bridge for offering/executing team-member context
+    /// clear from the consultation pump. `None` keeps every session on the old
+    /// compaction-only prompt.
+    pub team_context_reset_port: Option<Arc<dyn crate::team_context_reset::TeamContextResetPort>>,
 }
 
 /// Build a production agent factory that dispatches to concrete agent types.

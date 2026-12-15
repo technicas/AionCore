@@ -986,6 +986,9 @@ pub fn build_team_state(
         backend_binary_path,
         aionui_team::TeamPromptDumpConfig::from_data_dir(&services.data_dir, services.dump_prompts),
     );
+    // REQ-034: the factory was built before the team service; bind the
+    // consultation pump's team context-clear bridge now that it exists.
+    services.team_context_reset_bridge.bind(&service);
     spawn_assistant_mcp_binding_watcher(services.event_bus.subscribe(), Arc::clone(&service));
     service.with_project_service(Arc::new(services.project_service.clone()));
     // Path-2 cascade: removing a team drops its `user_order` row (sidebar §4.3).

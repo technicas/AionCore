@@ -97,6 +97,7 @@ fn make_factory(
         // Antigravity permission path.
         antigravity_hook_base_url: None,
         antigravity_hook_tokens: Arc::new(aionui_ai_agent::antigravity_hook::HookTokenRegistry::new()),
+        team_context_reset_port: None,
     })
 }
 

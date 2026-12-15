@@ -153,6 +153,8 @@ pub(super) async fn build(
                 // claude/codex gate permissions through their own CLI flags, not
                 // through an installed hook file.
                 permission_hook_body: None,
+                belongs_to_team: build_context.belongs_to_team,
+                team_context_reset_port: deps.team_context_reset_port.clone(),
             },
             deps.session_spawner.clone(),
         )

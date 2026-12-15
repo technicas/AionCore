@@ -456,12 +456,6 @@ pub(crate) mod workspace_harness {
             self.set_extra_flag(id, "runtime_attach_failed");
         }
 
-        /// REQ-033 test seam: capability still reports supported, but the
-        /// anchor clear returns false (clear_agent_context -> NotApplied).
-        pub(crate) fn mark_clear_anchor_not_applied(&self, id: &str) {
-            self.set_extra_flag(id, "mock_clear_anchor_not_applied");
-        }
-
         fn set_extra_flag(&self, id: &str, key: &str) {
             let mut conversations = self.conversations.lock().unwrap();
             let conversation = conversations
@@ -1250,18 +1244,6 @@ pub(crate) mod workspace_harness {
             if !self.supports_context_reset(user_id, conversation_id).await? {
                 return Ok(false);
             }
-            if self
-                .repo
-                .get_extra(conversation_id)
-                .and_then(|extra| {
-                    extra
-                        .get("mock_clear_anchor_not_applied")
-                        .and_then(serde_json::Value::as_bool)
-                })
-                .unwrap_or(false)
-            {
-                return Ok(false);
-            }
             self.patch_runtime_config(conversation_id, serde_json::json!({ "mock_acp_session_id": null }))
                 .await?;
             Ok(true)
@@ -1282,6 +1264,38 @@ pub(crate) mod workspace_harness {
                 return Err(TeamError::InvalidRequest("forced runtime attach failure".to_owned()));
             }
             Ok(())
+        }
+
+        async fn lookup_team_binding_by_conversation(
+            &self,
+            conversation_id: &str,
+        ) -> Result<Option<TeamConversationBindingLookup>, TeamError> {
+            let Some(user_id) = self.repo.owner_user_id(conversation_id).await? else {
+                return Ok(None);
+            };
+            let Some(row) = self.repo.get(&user_id, conversation_id).await? else {
+                return Ok(None);
+            };
+            let extra: serde_json::Value = serde_json::from_str(&row.extra).unwrap_or(serde_json::Value::Null);
+            Ok(Some(TeamConversationBindingLookup {
+                conversation_id: row.id,
+                user_id: row.user_id,
+                team_id: extra
+                    .get("teamId")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                slot_id: extra
+                    .get("slot_id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                role: extra
+                    .get("role")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            }))
         }
 
         async fn delete_team_conversation(&self, user_id: &str, conversation_id: &str) -> Result<(), TeamError> {

@@ -162,6 +162,9 @@ pub(super) async fn build(
             acp_session_repo: Some(deps.acp_agent_service.repo()),
             prompt_dump_dir: None,
             permission_hook_body,
+            belongs_to_team: build_context.belongs_to_team,
+            // agy is non-ACP and never supports context reset (REQ-034).
+            team_context_reset_port: None,
         },
         deps.session_spawner.clone(),
     )

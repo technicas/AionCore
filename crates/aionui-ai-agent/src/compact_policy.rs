@@ -39,9 +39,31 @@ pub const COMPACT_CONSULT_TIMEOUT_SECS: u64 = 60;
 /// Prompt for the invisible consultation turn. It asks for exactly one marker
 /// line and forbids tool use (the turn has no user behind it to answer
 /// permission cards).
+pub const CLEAR_MARKER: &str = "[CLEAR_NOW]";
+
 pub const COMPACT_CONSULT_PROMPT: &str = "Context compaction check. Reply with exactly one line and nothing else: \
 [COMPACT_NOW] if this is a good moment to compact this conversation, or NO_COMPACT if it is not. \
 Do not call any tools. Do not explain your answer.";
+
+/// REQ-034: prompt for an invisible consultation turn. `offer_clear=false`
+/// returns [`COMPACT_CONSULT_PROMPT`] byte-for-byte (ordinary sessions keep
+/// the old prompt); `offer_clear=true` adds the current occupancy and the
+/// three-way choice for non-lead ACP team members.
+pub fn consult_prompt(percent: Option<u8>, offer_clear: bool) -> String {
+    if !offer_clear {
+        return COMPACT_CONSULT_PROMPT.to_owned();
+    }
+    let occupancy = percent
+        .map(|value| format!("{value}%"))
+        .unwrap_or_else(|| "unknown".to_owned());
+    format!(
+        "Context compaction check. Current context occupancy is {occupancy}. Reply with exactly one line and nothing else: \
+[COMPACT_NOW] if the task is still in progress or this context is still useful, \
+[CLEAR_NOW] if the task is finished or this context has no reuse value, \
+or NO_COMPACT if you are not sure. \
+Do not call any tools. Do not explain your answer."
+    )
+}
 
 /// Compile-time sanity: the soft threshold must stay below the hard one.
 const _: () = assert!(COMPACT_PROMPT_PERCENT < COMPACT_FORCE_PERCENT);
@@ -192,6 +214,11 @@ pub fn answers_compact_now(text: &str) -> bool {
     text.lines().any(|line| line.trim() == COMPACT_MARKER)
 }
 
+/// Whether a consultation reply carries a standalone [`CLEAR_MARKER`] line.
+pub fn answers_clear_now(text: &str) -> bool {
+    text.lines().any(|line| line.trim() == CLEAR_MARKER)
+}
+
 /// Rounded percentage, or `None` when the window is unknown/zero (a zero window
 /// must never read as "0% — safe").
 pub fn usage_percent(used: u64, window: u64) -> Option<u8> {
@@ -229,8 +256,10 @@ pub struct CompactMarkerFilter {
     pending: String,
     /// Nothing but whitespace has been seen since the last newline.
     at_line_start: bool,
-    /// Sticky for the turn: set once a standalone marker was consumed.
+    /// Sticky for the turn: set once a standalone `[COMPACT_NOW]` was consumed.
     pub requested: bool,
+    /// Sticky for the turn: set once a standalone `[CLEAR_NOW]` was consumed.
+    pub clear_requested: bool,
 }
 
 impl Default for CompactMarkerFilter {
@@ -245,6 +274,7 @@ impl CompactMarkerFilter {
             pending: String::new(),
             at_line_start: true,
             requested: false,
+            clear_requested: false,
         }
     }
 
@@ -315,20 +345,28 @@ impl CompactMarkerFilter {
                 self.at_line_start = false;
                 continue;
             }
-            // A line that starts with '[' may be a marker. Decide once enough
-            // characters (or the end of input) are available.
-            if !rest.starts_with(COMPACT_MARKER) {
-                if COMPACT_MARKER.starts_with(rest) && !final_chunk {
+            // A line that starts with '[' may be a marker. `[COMPACT_NOW]` and
+            // `[CLEAR_NOW]` share the `[C` prefix, so hold an undecided prefix
+            // until it can be one of them (or is disproved).
+            let marker: Option<(&'static str, bool)> = if rest.starts_with(COMPACT_MARKER) {
+                Some((COMPACT_MARKER, true))
+            } else if rest.starts_with(CLEAR_MARKER) {
+                Some((CLEAR_MARKER, false))
+            } else {
+                None
+            };
+            let Some((matched_marker, is_compact)) = marker else {
+                if !final_chunk && (COMPACT_MARKER.starts_with(rest) || CLEAR_MARKER.starts_with(rest)) {
                     return out; // undecided prefix; wait for more
                 }
                 out.push_str(&self.pending[..ws_len]);
                 self.pending.drain(..ws_len);
                 self.at_line_start = false;
                 continue;
-            }
+            };
             // Full marker at line start: standalone only if the rest of the line
             // is whitespace (or the turn ended).
-            let after = &rest[COMPACT_MARKER.len()..];
+            let after = &rest[matched_marker.len()..];
             // Trailing spaces/tabs may pad the line, but a newline TERMINATES it —
             // it must stay in `remainder` so "marker then newline" is decidable.
             let trailing_ws = after.len() - after.trim_start_matches([' ', '\t']).len();
@@ -340,15 +378,23 @@ impl CompactMarkerFilter {
                 // EOF right after the marker: standalone.
                 self.pending.clear();
                 self.at_line_start = true;
-                self.requested = true;
+                if is_compact {
+                    self.requested = true;
+                } else {
+                    self.clear_requested = true;
+                }
                 return out;
             }
             if remainder.starts_with('\n') {
                 // Standalone marker line: suppress marker, trailing whitespace
                 // and its newline.
-                self.pending.drain(..ws_len + COMPACT_MARKER.len() + trailing_ws + 1);
+                self.pending.drain(..ws_len + matched_marker.len() + trailing_ws + 1);
                 self.at_line_start = true;
-                self.requested = true;
+                if is_compact {
+                    self.requested = true;
+                } else {
+                    self.clear_requested = true;
+                }
                 continue;
             }
             // Inline use (e.g. "use [COMPACT_NOW] here"): ordinary text.
@@ -818,5 +864,87 @@ mod tests {
         latch.reset_force_latch();
         assert!(!latch.has_compacted());
         assert!(latch.should_force());
+    }
+
+    // -- REQ-034: three-way consultation prompt and multi-marker filter -------
+
+    #[test]
+    fn three_way_consult_prompt_and_legacy_prompt_bytes() {
+        let legacy = consult_prompt(Some(72), false);
+        assert_eq!(legacy, COMPACT_CONSULT_PROMPT);
+        assert_eq!(legacy.as_bytes(), COMPACT_CONSULT_PROMPT.as_bytes());
+        assert!(!legacy.contains(CLEAR_MARKER));
+
+        let team = consult_prompt(Some(72), true);
+        assert!(team.contains("72%"), "{team}");
+        assert!(team.contains(COMPACT_MARKER), "{team}");
+        assert!(team.contains(CLEAR_MARKER), "{team}");
+        assert!(team.contains(NO_COMPACT_MARKER), "{team}");
+        assert!(team.contains("exactly one line"), "{team}");
+        assert!(team.contains("Do not call any tools"), "{team}");
+        assert!(team.contains("Do not explain"), "{team}");
+        let unknown = consult_prompt(None, true);
+        assert!(unknown.contains("unknown"), "{unknown}");
+    }
+
+    #[test]
+    fn answers_clear_now_requires_a_standalone_line() {
+        assert!(answers_clear_now("[CLEAR_NOW]"));
+        assert!(answers_clear_now("  [CLEAR_NOW]  \n"));
+        assert!(answers_clear_now("Sure.\n[CLEAR_NOW]\n"));
+        assert!(!answers_clear_now("use [CLEAR_NOW] here"));
+        assert!(!answers_clear_now("[CLEAR_NOW] means clear"));
+        assert!(!answers_clear_now("[COMPACT_NOW]"));
+        assert!(!answers_clear_now(""));
+    }
+
+    #[test]
+    fn filter_strips_clear_marker_and_tracks_both_markers() {
+        let mut f = CompactMarkerFilter::new();
+        assert_eq!(f.filter("[CLEAR_NOW]\n"), "");
+        assert!(f.clear_requested);
+        assert!(!f.requested);
+        assert_eq!(f.finish(), "");
+
+        let mut both = CompactMarkerFilter::new();
+        assert_eq!(both.filter("done\n[COMPACT_NOW]\n[CLEAR_NOW]\nnext"), "done\nnext");
+        assert!(both.requested && both.clear_requested);
+        assert_eq!(both.finish(), "");
+
+        // Reverse order keeps both flags too (the resolver picks COMPACT).
+        let mut reversed = CompactMarkerFilter::new();
+        assert_eq!(reversed.filter("x\n[CLEAR_NOW]\n[COMPACT_NOW]\n"), "x\n");
+        assert!(reversed.requested && reversed.clear_requested);
+    }
+
+    #[test]
+    fn filter_handles_shared_prefix_split_chunks_and_eof() {
+        // `[CL` then `EAR_NOW]` shares the `[C` prefix with COMPACT.
+        let mut f = CompactMarkerFilter::new();
+        assert_eq!(f.filter("done\n[CL"), "done\n");
+        assert_eq!(f.filter("EAR_NOW]\nnext"), "next");
+        assert!(f.clear_requested && !f.requested);
+        assert_eq!(f.finish(), "");
+
+        // Ambiguous `[C` resolves to COMPACT when the rest arrives.
+        let mut c = CompactMarkerFilter::new();
+        assert_eq!(c.filter("a\n[C"), "a\n");
+        assert_eq!(c.filter("OMPACT_NOW]\nb"), "b");
+        assert!(c.requested && !c.clear_requested);
+
+        // EOF right after CLEAR with no trailing newline.
+        let mut eof = CompactMarkerFilter::new();
+        assert_eq!(eof.filter("done\n[CLEAR_NOW]"), "done\n");
+        assert_eq!(eof.finish(), "");
+        assert!(eof.clear_requested);
+
+        // Inline mentions and trailing prose stay ordinary text.
+        let mut inline = CompactMarkerFilter::new();
+        assert_eq!(
+            inline.filter("see [CLEAR_NOW] here\n[CLEAR_NOW] means clear"),
+            "see [CLEAR_NOW] here\n[CLEAR_NOW] means clear"
+        );
+        assert!(!inline.clear_requested);
+        assert_eq!(inline.finish(), "");
     }
 }

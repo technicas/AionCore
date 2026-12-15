@@ -10,6 +10,7 @@ mod config;
 mod fs_sandbox;
 mod router;
 mod services;
+mod team_context_reset_bridge;
 
 pub use config::{AppConfig, IdentityMode, derive_encryption_key};
 pub use router::{

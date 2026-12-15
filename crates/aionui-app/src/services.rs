@@ -87,6 +87,9 @@ pub struct AppServices {
     runtime_base_url: String,
     /// Shared with the Antigravity hook endpoint so it can authenticate callbacks.
     pub(crate) antigravity_hook_tokens: Arc<aionui_ai_agent::antigravity_hook::HookTokenRegistry>,
+    /// REQ-034: late-bound bridge injected into the agent factory for the
+    /// consultation pump's team context-clear port.
+    pub(crate) team_context_reset_bridge: Arc<crate::team_context_reset_bridge::TeamContextResetBridge>,
 }
 
 /// ELECTRON-3T0 decision: must startup be refused because a fresh signing
@@ -363,6 +366,7 @@ impl AppServices {
             machine_id,
         ));
 
+        let team_context_reset_bridge = Arc::new(crate::team_context_reset_bridge::TeamContextResetBridge::new());
         let factory = build_agent_factory(AgentFactoryDeps {
             skill_manager: AcpSkillManager::new_with_repo(skill_paths.clone(), skill_repo.clone()),
             provider_repo,
@@ -381,6 +385,7 @@ impl AppServices {
             // back here to raise the user's permission card.
             antigravity_hook_base_url: Some(runtime_base_url.clone()),
             antigravity_hook_tokens: antigravity_hook_tokens.clone(),
+            team_context_reset_port: Some(team_context_reset_bridge.clone()),
         });
 
         // Agent factory is now wired. Future extension/custom agents
@@ -443,6 +448,7 @@ impl AppServices {
             database,
             jwt_service: Arc::new(JwtService::new(secret.clone())),
             antigravity_hook_tokens,
+            team_context_reset_bridge,
             user_repo,
             cookie_config: Arc::new(CookieConfig::from_env()),
             qr_token_store: Arc::new(QrTokenStore::new()),

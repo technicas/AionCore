@@ -15,8 +15,6 @@ impl TeammateManager {
                 needs_role_prompt: true,
                 last_task_board_summary: None,
                 pending_task_board_summary: None,
-                completed_turns: 0,
-                last_context_advisory_turn: 0,
             },
         );
         self.events.broadcast_agent_spawned(agent);

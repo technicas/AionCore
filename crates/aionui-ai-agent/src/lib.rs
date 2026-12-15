@@ -34,6 +34,7 @@ pub mod session_context;
 pub mod shared_kernel;
 pub mod skill_delivery_plan;
 pub mod task_manager;
+pub mod team_context_reset;
 pub mod terminal;
 pub(crate) mod tool_images;
 pub mod types;

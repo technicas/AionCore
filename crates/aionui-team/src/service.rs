@@ -3196,6 +3196,105 @@ impl TeamSessionService {
         self.clear_agent_context_inner(user_id, team_id, slot_id).await
     }
 
+    /// REQ-034: whether a conversation is a live non-lead ACP team member that
+    /// may be offered `[CLEAR_NOW]`. Resolves the team through the persisted
+    /// binding and reads the CURRENT roster (never the stale extra role). Any
+    /// lookup/capability error fails closed.
+    pub async fn context_reset_offer_for_conversation(&self, user_id: &str, conversation_id: &str) -> bool {
+        let binding = match self
+            .conversation_port
+            .lookup_team_binding_by_conversation(conversation_id)
+            .await
+        {
+            Ok(Some(binding)) => binding,
+            Ok(None) => return false,
+            Err(error) => {
+                debug!(
+                    user_id,
+                    conversation_id,
+                    error = %error,
+                    "team context clear offer lookup failed; failing closed"
+                );
+                return false;
+            }
+        };
+        if binding.user_id != user_id {
+            return false;
+        }
+        let Some(team_id) = binding.team_id.as_deref() else {
+            return false;
+        };
+        let team = match self.load_owned_team(user_id, team_id).await {
+            Ok(team) => team,
+            Err(error) => {
+                debug!(
+                    user_id,
+                    conversation_id,
+                    team_id,
+                    error = %error,
+                    "team context clear offer roster lookup failed; failing closed"
+                );
+                return false;
+            }
+        };
+        let Some(agent) = team
+            .agents
+            .iter()
+            .find(|agent| agent.conversation_id == conversation_id)
+        else {
+            return false;
+        };
+        if agent.role == TeammateRole::Lead {
+            return false;
+        }
+        let session = self.sessions.get(team_id).map(|entry| Arc::clone(&entry.session));
+        match self
+            .context_reset_capability_for_session(user_id, agent, session.as_deref())
+            .await
+        {
+            Ok(capability) => capability.supported,
+            Err(error) => {
+                debug!(
+                    user_id,
+                    conversation_id,
+                    team_id,
+                    error = %error,
+                    "team context clear offer capability check failed; failing closed"
+                );
+                false
+            }
+        }
+    }
+
+    /// REQ-034: execute the existing team context-reset semantics for the
+    /// conversation's current team member. Reuses every capability/availability
+    /// check in [`Self::clear_agent_context_inner`]; never notifies the lead.
+    pub async fn clear_agent_context_for_conversation(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+    ) -> Result<TeamContextResetResponse, TeamError> {
+        let binding = self
+            .conversation_port
+            .lookup_team_binding_by_conversation(conversation_id)
+            .await?
+            .ok_or_else(|| TeamError::AgentNotFound(conversation_id.to_owned()))?;
+        if binding.user_id != user_id {
+            return Err(TeamError::AgentNotFound(conversation_id.to_owned()));
+        }
+        let team_id = binding
+            .team_id
+            .ok_or_else(|| TeamError::AgentNotFound(conversation_id.to_owned()))?;
+        let team = self.load_owned_team(user_id, &team_id).await?;
+        let agent = team
+            .agents
+            .iter()
+            .find(|agent| agent.conversation_id == conversation_id)
+            .cloned()
+            .ok_or_else(|| TeamError::AgentNotFound(conversation_id.to_owned()))?;
+        self.clear_agent_context_inner(user_id, &team_id, &agent.slot_id).await
+    }
+
     async fn clear_agent_context_inner(
         &self,
         user_id: &str,
@@ -3444,24 +3543,6 @@ impl TeamSessionService {
                 preserved_unread_count,
                 "team member context reset completed but runtime attach failed"
             );
-        }
-        // REQ-033: a Completed reset restarts the successful-turn advisory
-        // counter; the NotApplied early return above keeps it untouched.
-        match session.scheduler().reset_context_advisory_counter(slot_id).await {
-            Ok(previous_completed_turns) => info!(
-                team_id,
-                slot_id,
-                conversation_id = %agent.conversation_id,
-                previous_completed_turns,
-                "team context counter reset"
-            ),
-            Err(error) => warn!(
-                team_id,
-                slot_id,
-                conversation_id = %agent.conversation_id,
-                error = %error,
-                "team context counter reset failed"
-            ),
         }
         Ok(TeamContextResetResponse {
             reset_status: TeamContextResetStatus::Completed,
@@ -5677,7 +5758,7 @@ mod tests {
             .clear_agent_context("user-test", &created.id, &butler.slot_id)
             .await
             .unwrap_err();
-        assert!(matches!(unsupported, TeamError::MemberUnsupported { backend, .. } if backend == "aionrs"));
+        assert!(matches!(&unsupported, TeamError::MemberUnsupported { backend, .. } if backend == "aionrs"));
         assert!(task_manager.kills().is_empty());
     }
 
@@ -6917,136 +6998,236 @@ mod tests {
         );
     }
 
-    // -- REQ-033: clear_agent_context resets the advisory counter -------------
+    // -- REQ-034: conversation-scoped team context clear -----------------------
 
-    struct ServiceLogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+    #[tokio::test]
+    async fn context_reset_offer_uses_live_roster_and_excludes_lead_non_acp_and_non_team() {
+        let (svc, _repo, _task_manager, _conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+        let created = svc
+            .create_team("user-test", two_agent_team_request("Offer Roster"))
+            .await
+            .unwrap();
+        svc.ensure_session("user-test", &created.id).await.unwrap();
+        let lead = created.assistants.iter().find(|a| a.role == "lead").unwrap().clone();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|a| a.role == "teammate")
+            .unwrap()
+            .clone();
 
-    impl std::io::Write for ServiceLogBuf {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
+        assert!(
+            svc.context_reset_offer_for_conversation("user-test", &worker.conversation_id)
+                .await,
+            "non-lead ACP member must be offered CLEAR"
+        );
+        assert!(
+            !svc.context_reset_offer_for_conversation("user-test", &lead.conversation_id)
+                .await,
+            "the lead is never offered CLEAR"
+        );
+        assert!(
+            !svc.context_reset_offer_for_conversation("user-test", "no-such-conversation")
+                .await,
+            "unknown/non-team conversations must fail closed"
+        );
+        assert!(
+            !svc.context_reset_offer_for_conversation("other-user", &worker.conversation_id)
+                .await,
+            "a foreign user must not get an offer"
+        );
 
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
+        // Live roster flip: after change_leader the old lead becomes eligible and
+        // the promoted member is no longer offered CLEAR (extra.role is stale).
+        svc.change_leader("user-test", &created.id, &worker.slot_id)
+            .await
+            .unwrap();
+        assert!(
+            !svc.context_reset_offer_for_conversation("user-test", &worker.conversation_id)
+                .await,
+            "the new lead must not be offered CLEAR"
+        );
+        assert!(
+            svc.context_reset_offer_for_conversation("user-test", &lead.conversation_id)
+                .await,
+            "the demoted former lead is now a non-lead ACP member"
+        );
 
-    fn install_service_log_capture() -> (tracing::subscriber::DefaultGuard, Arc<std::sync::Mutex<Vec<u8>>>) {
-        use tracing_subscriber::fmt;
-        let buffer = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-        let make_writer = {
-            let buffer = Arc::clone(&buffer);
-            move || ServiceLogBuf(Arc::clone(&buffer))
-        };
-        let subscriber = fmt::Subscriber::builder()
-            .with_max_level(tracing::Level::INFO)
-            .with_writer(make_writer)
-            .with_ansi(false)
-            .finish();
-        let guard = tracing::subscriber::set_default(subscriber);
-        // Parallel tests may have cached a disabled interest for these
-        // callsites; force tracing to re-evaluate against this subscriber.
-        tracing::callsite::rebuild_interest_cache();
-        (guard, buffer)
+        // aionrs (unsupported backend) is never eligible.
+        let aionrs_team = svc
+            .create_team("user-test", team_with_aionrs_worker_request("Offer Aionrs"))
+            .await
+            .unwrap();
+        svc.ensure_session("user-test", &aionrs_team.id).await.unwrap();
+        let butler = aionrs_team.assistants.iter().find(|a| a.name == "Butler").unwrap();
+        assert!(
+            !svc.context_reset_offer_for_conversation("user-test", &butler.conversation_id)
+                .await
+        );
     }
 
     #[tokio::test]
-    async fn clear_agent_context_completed_resets_context_advisory_counter() {
+    async fn clear_agent_context_for_conversation_completes_and_preserves_state() {
         let task_manager = Arc::new(MutableTaskManager::new());
-        let (svc, _repo, _task_manager, _conv_repo, _broadcaster) =
+        let (svc, _repo, _task_manager, conv_repo, broadcaster) =
             setup_with_factory_metadata_team_repo_conversation_repo_broadcaster_and_task_manager(task_manager.clone());
         let created = svc
-            .create_team("user-test", two_agent_team_request("Context Advisory Reset"))
+            .create_team("user-test", two_agent_team_request("Conversation Clear"))
             .await
             .unwrap();
         let worker = created
             .assistants
             .iter()
             .find(|agent| agent.role == "teammate")
-            .unwrap();
+            .unwrap()
+            .clone();
         svc.ensure_session("user-test", &created.id).await.unwrap();
         let session = Arc::clone(&svc.sessions.get(&created.id).unwrap().session);
         mark_member_runtime_ready(&session, &worker.slot_id);
         task_manager.insert_mode_agent(&worker.conversation_id);
+        task_manager.reset_kills();
+        let _ = session.scheduler().take_needs_role_prompt(&worker.slot_id).await;
         session
-            .scheduler()
-            .set_context_advisory_config(crate::scheduler::ContextAdvisoryConfig { turns: 2, step: 2 });
-        for _ in 0..4 {
-            session
-                .scheduler()
-                .record_successful_turn(&worker.slot_id)
-                .await
-                .unwrap();
-        }
-        assert_eq!(
-            session.scheduler().context_advisory_state(&worker.slot_id).await,
-            Some((4, 4))
-        );
-
-        let (guard, logs) = install_service_log_capture();
-        let outcome = svc
-            .clear_agent_context_in_session("user-test", &created.id, &worker.slot_id)
+            .mailbox()
+            .write(
+                &created.id,
+                &worker.slot_id,
+                "lead",
+                MailboxMessageType::Message,
+                "keep me unread",
+                None,
+            )
             .await
             .unwrap();
-        drop(guard);
+        let notices_before = broadcaster.events_by_name("team.teammateMessage").len();
+
+        let outcome = svc
+            .clear_agent_context_for_conversation("user-test", &worker.conversation_id)
+            .await
+            .unwrap();
 
         assert_eq!(outcome.reset_status, TeamContextResetStatus::Completed);
+        assert_eq!(outcome.runtime_status, TeamContextResetRuntimeStatus::Ready);
+        assert_eq!(outcome.preserved_unread_count, 1);
+        assert_eq!(task_manager.kills(), vec![worker.conversation_id.clone()]);
         assert_eq!(
-            session.scheduler().context_advisory_state(&worker.slot_id).await,
-            Some((0, 0)),
-            "a Completed context reset must clear the successful-turn counter"
+            conv_repo.get_extra(&worker.conversation_id).unwrap()["mock_acp_session_id"],
+            serde_json::Value::Null
         );
-        let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
-        assert!(logs.contains("team context counter reset"), "{logs}");
-        assert!(logs.contains("slot_id="), "{logs}");
-        assert!(logs.contains(&worker.slot_id), "{logs}");
+        assert_eq!(
+            session
+                .mailbox()
+                .peek_unread(&created.id, &worker.slot_id)
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "visible unread rows are preserved"
+        );
+        assert!(session.scheduler().take_needs_role_prompt(&worker.slot_id).await);
+        assert_eq!(
+            broadcaster.events_by_name("team.teammateMessage").len(),
+            notices_before + 1,
+            "the existing context-reset notice is projected"
+        );
     }
 
     #[tokio::test]
-    async fn clear_agent_context_not_applied_keeps_context_advisory_counter() {
+    async fn clear_agent_context_for_conversation_rejects_busy_stopped_unsupported_leader() {
         let task_manager = Arc::new(MutableTaskManager::new());
         let (svc, _repo, _task_manager, conv_repo, _broadcaster) =
             setup_with_factory_metadata_team_repo_conversation_repo_broadcaster_and_task_manager(task_manager.clone());
         let created = svc
-            .create_team("user-test", two_agent_team_request("Context Advisory Not Applied"))
+            .create_team("user-test", two_agent_team_request("Conversation Clear Preconditions"))
             .await
             .unwrap();
+        let lead = created.assistants.iter().find(|a| a.role == "lead").unwrap().clone();
         let worker = created
             .assistants
             .iter()
-            .find(|agent| agent.role == "teammate")
-            .unwrap();
+            .find(|a| a.role == "teammate")
+            .unwrap()
+            .clone();
+
+        // SessionStopped: no live session → reject before killing/mutating.
+        let stopped = svc
+            .clear_agent_context_for_conversation("user-test", &worker.conversation_id)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                stopped,
+                TeamError::ContextResetUnavailable {
+                    availability: TeamContextResetAvailability::SessionStopped,
+                    ..
+                }
+            ),
+            "{stopped:?}"
+        );
+        assert_eq!(
+            conv_repo.get_extra(&worker.conversation_id).unwrap()["mock_acp_session_id"],
+            "anchor"
+        );
+        assert!(task_manager.kills().is_empty());
+
         svc.ensure_session("user-test", &created.id).await.unwrap();
         let session = Arc::clone(&svc.sessions.get(&created.id).unwrap().session);
         mark_member_runtime_ready(&session, &worker.slot_id);
-        task_manager.insert_mode_agent(&worker.conversation_id);
-        conv_repo.mark_clear_anchor_not_applied(&worker.conversation_id);
-        session
-            .scheduler()
-            .set_context_advisory_config(crate::scheduler::ContextAdvisoryConfig { turns: 2, step: 2 });
-        for _ in 0..3 {
-            session
-                .scheduler()
-                .record_successful_turn(&worker.slot_id)
-                .await
-                .unwrap();
-        }
+        task_manager.insert_mode_agent(&lead.conversation_id);
+        task_manager.reset_kills();
+
+        // Busy: active batch on the target.
+        seed_running_batch(&session, &worker.slot_id);
+        let busy = svc
+            .clear_agent_context_for_conversation("user-test", &worker.conversation_id)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                busy,
+                TeamError::ContextResetUnavailable {
+                    availability: TeamContextResetAvailability::Busy,
+                    ..
+                }
+            ),
+            "{busy:?}"
+        );
         assert_eq!(
-            session.scheduler().context_advisory_state(&worker.slot_id).await,
-            Some((3, 2))
+            conv_repo.get_extra(&worker.conversation_id).unwrap()["mock_acp_session_id"],
+            "anchor"
+        );
+        assert!(task_manager.kills().is_empty());
+
+        let leader = svc
+            .clear_agent_context_for_conversation("user-test", &lead.conversation_id)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(leader, TeamError::ContextResetLeaderNotTargetable { .. }),
+            "{leader:?}"
         );
 
-        let outcome = svc
-            .clear_agent_context_in_session("user-test", &created.id, &worker.slot_id)
+        let aionrs_team = svc
+            .create_team(
+                "user-test",
+                team_with_aionrs_worker_request("Conversation Clear Unsupported"),
+            )
             .await
             .unwrap();
-
-        assert_eq!(outcome.reset_status, TeamContextResetStatus::NotApplied);
-        assert_eq!(
-            session.scheduler().context_advisory_state(&worker.slot_id).await,
-            Some((3, 2)),
-            "NotApplied must not reset the successful-turn counter"
+        let butler = aionrs_team
+            .assistants
+            .iter()
+            .find(|a| a.name == "Butler")
+            .unwrap()
+            .clone();
+        let unsupported = svc
+            .clear_agent_context_for_conversation("user-test", &butler.conversation_id)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&unsupported, TeamError::MemberUnsupported { backend, .. } if backend == "aionrs"),
+            "{unsupported:?}"
         );
+        assert!(task_manager.kills().is_empty());
     }
 }
