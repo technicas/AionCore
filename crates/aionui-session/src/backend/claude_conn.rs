@@ -2863,6 +2863,42 @@ fn sniff_session_info(
     });
 }
 
+// Markers of the first-turn block the agent layer prepends to the user's text
+// (`aionui-ai-agent` `capability/first_message_injector.rs` and
+// `capability/skill_manager/prompt_builder.rs`):
+// `[Assistant Rules]\n…\n[/Assistant Rules]\n\n<what the user typed>`.
+// Keep in sync with those emitters.
+const INJECTED_RULES_OPEN: &str = "[Assistant Rules]";
+const INJECTED_RULES_CLOSE: &str = "[/Assistant Rules]";
+
+/// The text a session title should be generated from: the first prompt's text
+/// blocks, minus a leading injected `[Assistant Rules]` block, bounded to 1000
+/// chars. Without the strip, an assistant with long rules filled the whole
+/// bound with them, and the generated title described the rules ("Assistant
+/// rules and skills") instead of the user's request. `None` when nothing of
+/// the user's own text is left.
+fn title_description_from_prompt(content: &[super::types::ContentBlock]) -> Option<String> {
+    let text = content
+        .iter()
+        .filter_map(|b| match b {
+            super::types::ContentBlock::Text(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let bounded: String = strip_injected_rules(&text).chars().take(1000).collect();
+    (!bounded.trim().is_empty()).then_some(bounded)
+}
+
+fn strip_injected_rules(text: &str) -> &str {
+    if let Some(rest) = text.trim_start().strip_prefix(INJECTED_RULES_OPEN)
+        && let Some(end) = rest.find(INJECTED_RULES_CLOSE)
+    {
+        return rest[end + INJECTED_RULES_CLOSE.len()..].trim_start_matches(['\r', '\n']);
+    }
+    text
+}
+
 /// Sniff the control_response for our one-shot `generate_session_title` request
 /// (keyed by the `ctl-title-N` request_id we minted, spec 2026-08-04) →
 /// `SessionEvent::SessionTitle`. A success reply with an empty/missing title,
@@ -3118,18 +3154,7 @@ impl SessionBackend for ClaudeSessionBackend {
                 if self.title_gen.pending.load(Ordering::SeqCst) {
                     let mut description = self.title_gen.description.lock().unwrap_or_else(|e| e.into_inner());
                     if description.is_none() {
-                        let text = content
-                            .iter()
-                            .filter_map(|b| match b {
-                                super::types::ContentBlock::Text(t) => Some(t.as_str()),
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        let bounded: String = text.chars().take(1000).collect();
-                        if !bounded.is_empty() {
-                            *description = Some(bounded);
-                        }
+                        *description = title_description_from_prompt(&content);
                     }
                 }
                 // F-4: ensure the process is awake before any wire write. When
@@ -7178,6 +7203,146 @@ mod tests {
         })
         .await;
         assert!(!saw_title, "error/empty title replies must not emit SessionTitle");
+    }
+
+    #[test]
+    fn title_description_skips_the_injected_rules_block() {
+        // A long rules block used to fill the whole 1000-char bound.
+        let rules = "You are a helpful project assistant. ".repeat(80);
+        let first = format!("[Assistant Rules]\n{rules}\n[/Assistant Rules]\n\nPlan a trip to Lisbon");
+        assert_eq!(
+            title_description_from_prompt(&[ContentBlock::Text(first)]).as_deref(),
+            Some("Plan a trip to Lisbon")
+        );
+        // The skills-index layout (prompt_builder) ends with the same marker.
+        let indexed = "[Assistant Rules]\nctx\n## Skills\n- a: b\n[/Assistant Rules]\n\nhello".to_owned();
+        assert_eq!(
+            title_description_from_prompt(&[ContentBlock::Text(indexed)]).as_deref(),
+            Some("hello")
+        );
+        // Rules only: nothing to title from yet (a later prompt may fill it).
+        let only = "[Assistant Rules]\nctx\n[/Assistant Rules]\n\n".to_owned();
+        assert_eq!(title_description_from_prompt(&[ContentBlock::Text(only)]), None);
+    }
+
+    #[test]
+    fn title_description_keeps_ordinary_prompts_unchanged() {
+        assert_eq!(
+            title_description_from_prompt(&[ContentBlock::Text("hello".into())]).as_deref(),
+            Some("hello")
+        );
+        // The marker only counts as the leading injected block.
+        let quoted = "What does [Assistant Rules] mean? [/Assistant Rules]".to_owned();
+        assert_eq!(
+            title_description_from_prompt(&[ContentBlock::Text(quoted.clone())]).as_deref(),
+            Some(quoted.as_str())
+        );
+        // An unterminated block is left alone rather than guessed at.
+        let open = "[Assistant Rules]\nno end".to_owned();
+        assert_eq!(
+            title_description_from_prompt(&[ContentBlock::Text(open.clone())]).as_deref(),
+            Some(open.as_str())
+        );
+        // Still bounded.
+        let long = "x".repeat(5000);
+        assert_eq!(
+            title_description_from_prompt(&[ContentBlock::Text(long)]).map(|d| d.chars().count()),
+            Some(1000)
+        );
+        assert_eq!(title_description_from_prompt(&[]), None);
+    }
+
+    #[test]
+    fn title_description_handles_rules_edge_cases() {
+        // Rules + more than 1000 chars of user text: the bound applies to the
+        // user text AFTER the strip, not to the rules.
+        let rules = "rule ".repeat(300);
+        let body = "y".repeat(1500);
+        let prompt = format!("[Assistant Rules]\n{rules}\n[/Assistant Rules]\n\n{body}");
+        let got = title_description_from_prompt(&[ContentBlock::Text(prompt)]).expect("user text remains");
+        assert_eq!(got, "y".repeat(1000));
+        assert!(
+            !got.contains("rule"),
+            "injected rules must not leak into the description"
+        );
+
+        // CRLF injected block (Windows prompt layout).
+        let crlf = "[Assistant Rules]\r\nctx\r\n[/Assistant Rules]\r\n\r\nhello".to_owned();
+        assert_eq!(
+            title_description_from_prompt(&[ContentBlock::Text(crlf)]).as_deref(),
+            Some("hello")
+        );
+
+        // Leading whitespace before the marker is tolerated (`trim_start`).
+        let padded = "  \n\t[Assistant Rules]\nctx\n[/Assistant Rules]\n\nhello".to_owned();
+        assert_eq!(
+            title_description_from_prompt(&[ContentBlock::Text(padded)]).as_deref(),
+            Some("hello")
+        );
+
+        // Multiple text blocks are joined with '\n' before the strip.
+        let blocks = vec![
+            ContentBlock::Text("[Assistant Rules]\nctx\n[/Assistant Rules]".into()),
+            ContentBlock::Text("line one".into()),
+            ContentBlock::Text("line two".into()),
+        ];
+        assert_eq!(
+            title_description_from_prompt(&blocks).as_deref(),
+            Some("line one\nline two")
+        );
+
+        // Whitespace-only remainder / whitespace-only prompt: nothing to title
+        // from (old code wrote Some("   "); the new code leaves it for a later prompt).
+        let blank_after = "[Assistant Rules]\nctx\n[/Assistant Rules]\n\n   \n".to_owned();
+        assert_eq!(title_description_from_prompt(&[ContentBlock::Text(blank_after)]), None);
+        assert_eq!(
+            title_description_from_prompt(&[ContentBlock::Text("   \n\t".to_owned())]),
+            None
+        );
+
+        // Non-text blocks are ignored, not joined in.
+        let mixed = vec![
+            ContentBlock::Image {
+                data: vec![1, 2, 3],
+                media_type: "image/png".into(),
+            },
+            ContentBlock::Text("hello".into()),
+        ];
+        assert_eq!(title_description_from_prompt(&mixed).as_deref(), Some("hello"));
+    }
+
+    #[tokio::test]
+    async fn dispatch_strips_injected_rules_from_title_description() {
+        // Wiring test: the dispatch path must use the same stripped description
+        // for generate_session_title (helper-only tests would miss this).
+        let frames = "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"hi\"}\n";
+        let fake = FakeAgentIo::never_exits(frames.as_bytes().to_vec());
+        let captured = fake.captured_stdin();
+        let backend = ClaudeSessionBackend::build_with_io_fresh("s-rules-title", Box::new(fake)).await;
+        let rules = "You are a helpful project assistant. ".repeat(80);
+        let prompt = format!("[Assistant Rules]\n{rules}\n[/Assistant Rules]\n\nPlan a trip to Lisbon");
+        backend
+            .dispatch(Command::Send {
+                content: vec![ContentBlock::Text(prompt)],
+                metadata: CommandMeta::default(),
+            })
+            .await
+            .expect("dispatch accepted");
+
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let written = String::from_utf8_lossy(&captured.lock().await.clone()).to_string();
+        let title_line = written
+            .lines()
+            .find(|line| line.contains("generate_session_title"))
+            .unwrap_or_else(|| panic!("no generate_session_title request on wire: {written:?}"));
+        assert!(
+            title_line.contains("Plan a trip to Lisbon"),
+            "title description must carry the user's prompt: {title_line:?}"
+        );
+        assert!(
+            !title_line.contains("helpful project assistant"),
+            "title description must not carry the injected rules: {title_line:?}"
+        );
     }
 
     #[tokio::test]
