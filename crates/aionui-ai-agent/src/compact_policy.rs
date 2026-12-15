@@ -14,6 +14,8 @@
 //! stream filtering, post-terminal dispatch), which keeps every rule here
 //! unit-testable.
 
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
+
 /// Default occupancy (%) at which proactive consultation starts.
 pub const COMPACT_PROMPT_PERCENT: u8 = 60;
 
@@ -357,6 +359,140 @@ impl CompactMarkerFilter {
     }
 }
 
+/// Result of feeding one usage reading into [`UsageLatch::record_usage`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UsageLatchUpdate {
+    /// False when the reading was ignored (zero tokens or zero/unknown window).
+    pub accepted: bool,
+    /// Percentage measured from this reading, or `None` when ignored.
+    pub percent: Option<u8>,
+    /// True when a reading below the force threshold re-armed the force latch
+    /// and settled the pending-compaction markers.
+    pub compact_effect_settled: bool,
+}
+
+/// Shared usage latch (REQ-021 / REQ-023 / BUG-037 / BUG-089).
+///
+/// Mirrors `SessionRuntime`'s `record_usage`/`last_usage_percent` semantics for
+/// consumers that have no `SessionEvent` pump (the aionrs manager). A reading
+/// below [`COMPACT_FORCE_PERCENT`] proves a compaction took effect: reset the
+/// force latch and clear the pending-compaction markers.
+#[derive(Debug, Default)]
+pub struct UsageLatch {
+    last_usage: std::sync::Mutex<Option<(u64, u64)>>,
+    /// Force-compaction latch: true after a compaction took effect; a reading
+    /// below the force threshold re-arms it (BUG-089).
+    has_compacted: AtomicBool,
+    /// BUG-089: a compaction was dispatched and its effect has not been
+    /// observed yet.
+    compact_pending: AtomicBool,
+    /// BUG-089: silent-failure retries since the last effect/terminal.
+    compact_retries: AtomicU8,
+    /// BUG-089: occupancy when the pending compaction was scheduled (0 = unknown).
+    compact_scheduled_percent: AtomicU8,
+    /// BUG-089: schedule timestamp (ms since epoch), 0 = none.
+    compact_scheduled_at_ms: AtomicI64,
+}
+
+impl UsageLatch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Latch one `(total_tokens, context_window)` reading.
+    ///
+    /// Mirrors `SessionRuntime::record_usage`: zero tokens or a zero window is
+    /// ignored; a reading below [`COMPACT_FORCE_PERCENT`] proves a compaction
+    /// took effect, so the force latch is re-armed and every pending marker is
+    /// settled (BUG-089).
+    pub fn record_usage(&self, total_tokens: u64, context_window: u64) -> UsageLatchUpdate {
+        if total_tokens == 0 || context_window == 0 {
+            return UsageLatchUpdate {
+                accepted: false,
+                percent: None,
+                compact_effect_settled: false,
+            };
+        }
+        *self.last_usage.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((total_tokens, context_window));
+        let percent = usage_percent(total_tokens, context_window);
+        let compact_effect_settled = percent.is_some_and(|pct| pct < COMPACT_FORCE_PERCENT);
+        if compact_effect_settled {
+            self.has_compacted.store(false, Ordering::SeqCst);
+            self.settle_compact_effect();
+        }
+        UsageLatchUpdate {
+            accepted: true,
+            percent,
+            compact_effect_settled,
+        }
+    }
+
+    pub fn last_usage_percent(&self) -> Option<u8> {
+        let (used, window) = (*self.last_usage.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))?;
+        usage_percent(used, window)
+    }
+
+    pub fn last_usage(&self) -> Option<(u64, u64)> {
+        *self.last_usage.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn has_compacted(&self) -> bool {
+        self.has_compacted.load(Ordering::SeqCst)
+    }
+
+    /// Mark the force latch as spent after a compaction took effect.
+    pub fn mark_compacted(&self) {
+        self.has_compacted.store(true, Ordering::SeqCst);
+    }
+
+    /// Explicit force-latch reset: the next at/above-threshold reading may
+    /// force compaction again.
+    pub fn reset_force_latch(&self) {
+        self.has_compacted.store(false, Ordering::SeqCst);
+    }
+
+    pub fn should_force(&self) -> bool {
+        should_force(self.last_usage_percent(), self.has_compacted())
+    }
+
+    /// BUG-089: record a dispatched compaction as pending until its effect is
+    /// observed.
+    pub fn mark_compact_pending(&self, percent: Option<u8>, now_ms: i64) {
+        self.compact_pending.store(true, Ordering::SeqCst);
+        self.compact_scheduled_percent
+            .store(percent.unwrap_or(0), Ordering::SeqCst);
+        self.compact_scheduled_at_ms.store(now_ms, Ordering::SeqCst);
+    }
+
+    pub fn record_compact_retry(&self) -> u8 {
+        self.compact_retries.fetch_add(1, Ordering::SeqCst).saturating_add(1)
+    }
+
+    /// BUG-089: clear every in-memory pending-compaction marker.
+    pub fn settle_compact_effect(&self) {
+        self.compact_pending.store(false, Ordering::SeqCst);
+        self.compact_retries.store(0, Ordering::SeqCst);
+        self.compact_scheduled_percent.store(0, Ordering::SeqCst);
+        self.compact_scheduled_at_ms.store(0, Ordering::SeqCst);
+    }
+
+    pub fn compact_pending(&self) -> bool {
+        self.compact_pending.load(Ordering::SeqCst)
+    }
+
+    pub fn compact_retries(&self) -> u8 {
+        self.compact_retries.load(Ordering::SeqCst)
+    }
+
+    pub fn compact_scheduled_percent(&self) -> u8 {
+        self.compact_scheduled_percent.load(Ordering::SeqCst)
+    }
+
+    pub fn compact_scheduled_at_ms(&self) -> i64 {
+        self.compact_scheduled_at_ms.load(Ordering::SeqCst)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -590,5 +726,97 @@ mod tests {
         assert_eq!(f.filter("The quick brown fox"), "The quick brown fox");
         assert_eq!(f.filter(" jumps over"), " jumps over");
         assert_eq!(f.finish(), "");
+    }
+
+    // -- BUG-037 Phase 1: shared UsageLatch ----------------------------------
+
+    #[test]
+    fn usage_latch_thresholds_and_zero_window_guard() {
+        let latch = UsageLatch::new();
+        assert_eq!(latch.last_usage_percent(), None);
+        assert_eq!(latch.last_usage(), None);
+        assert!(!latch.should_force());
+
+        // Rounding and clamping match compact_policy::usage_percent.
+        let update = latch.record_usage(6000, 10_000);
+        assert!(update.accepted);
+        assert_eq!(update.percent, Some(60));
+        assert_eq!(latch.last_usage_percent(), Some(60));
+        assert_eq!(latch.last_usage(), Some((6000, 10_000)));
+
+        // A zero/unknown window is ignored, never "0% safe".
+        let ignored = latch.record_usage(9999, 0);
+        assert!(!ignored.accepted, "a zero context window must be ignored");
+        assert_eq!(ignored.percent, None);
+        assert_eq!(
+            latch.last_usage_percent(),
+            Some(60),
+            "an ignored reading must not overwrite the previous occupancy"
+        );
+        let zero_usage = latch.record_usage(0, 10_000);
+        assert!(!zero_usage.accepted, "a zero token reading must be ignored");
+        assert_eq!(latch.last_usage(), Some((6000, 10_000)));
+    }
+
+    #[test]
+    fn usage_latch_below_force_threshold_resets_latch_and_settles_effect() {
+        let latch = UsageLatch::new();
+        latch.record_usage(80_000, 100_000);
+        latch.mark_compacted();
+        latch.mark_compact_pending(Some(80), 1234);
+        assert_eq!(latch.record_compact_retry(), 1);
+        assert!(latch.has_compacted());
+        assert!(latch.compact_pending());
+        assert_eq!(latch.compact_retries(), 1);
+        assert_eq!(latch.compact_scheduled_percent(), 80);
+        assert_eq!(latch.compact_scheduled_at_ms(), 1234);
+        assert!(!latch.should_force(), "the force latch suppresses a second force");
+
+        // Still at/above the force threshold: no effect proof, latch untouched.
+        let high = latch.record_usage(75_000, 100_000);
+        assert_eq!(high.percent, Some(75));
+        assert!(!high.compact_effect_settled);
+        assert!(latch.has_compacted());
+        assert!(latch.compact_pending());
+
+        // Below the force threshold: effect observed -> force latch re-armed
+        // and every pending-compaction marker settled (BUG-089 equivalent).
+        let low = latch.record_usage(74_000, 100_000);
+        assert_eq!(low.percent, Some(74));
+        assert!(low.compact_effect_settled);
+        assert!(!latch.has_compacted(), "below force threshold must re-arm the latch");
+        assert!(!latch.compact_pending(), "pending compaction must be settled");
+        assert_eq!(latch.compact_retries(), 0);
+        assert_eq!(latch.compact_scheduled_percent(), 0);
+        assert_eq!(latch.compact_scheduled_at_ms(), 0);
+        assert!(!latch.should_force(), "74% is below the force threshold");
+
+        // Climbing back to the threshold forces again.
+        latch.record_usage(75_000, 100_000);
+        assert!(latch.should_force(), "75% must force again after the latch re-armed");
+    }
+
+    #[test]
+    fn usage_latch_force_latch_reset_and_zero_window_keep_state() {
+        let latch = UsageLatch::new();
+        latch.record_usage(75_000, 100_000);
+        assert!(latch.should_force(), "75% must request a forced compaction");
+        latch.mark_compacted();
+        assert!(
+            !latch.should_force(),
+            "after a compaction the force latch suppresses repeats"
+        );
+
+        // Zero window must not reset or overwrite the force/latch state.
+        let ignored = latch.record_usage(1000, 0);
+        assert!(!ignored.accepted);
+        assert!(latch.has_compacted());
+        assert!(!latch.should_force());
+        assert_eq!(latch.last_usage_percent(), Some(75));
+
+        // Explicit force reset re-arms the backstop.
+        latch.reset_force_latch();
+        assert!(!latch.has_compacted());
+        assert!(latch.should_force());
     }
 }

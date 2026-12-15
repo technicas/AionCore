@@ -6,6 +6,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use aion_agent::bootstrap::AgentBootstrap;
+use aion_agent::context_usage::ContextUsageSource;
 use aion_agent::engine::AgentEngine;
 use aion_agent::output::OutputSink;
 use aion_agent::session::Session;
@@ -31,6 +32,7 @@ use crate::agent_task::IAgentTask;
 use crate::capability::backend_output_sink::BackendOutputSink;
 use crate::capability::backend_protocol_sink::BackendProtocolSink;
 use crate::capability::image_input::resolve_image_input_capability;
+use crate::compact_policy::UsageLatch;
 use crate::dev_prompt_dump::{AgentFinalInputDump, dump_agent_final_input};
 use crate::error::AgentError;
 use crate::protocol::events::AgentStreamEvent;
@@ -124,6 +126,10 @@ pub struct AionrsAgentManager {
     cancel_notify: Arc<Notify>,
     /// Signalled after an in-flight turn emits its terminal event.
     turn_finished_notify: Arc<Notify>,
+    /// BUG-037 Phase 1: per-instance context-usage latch fed from the engine's
+    /// terminal `context_status()` (mirrors SessionRuntime's pump latch; does
+    /// not trigger consultation or compaction by itself).
+    usage_latch: UsageLatch,
 }
 
 impl Drop for AionrsAgentManager {
@@ -297,6 +303,7 @@ impl AionrsAgentManager {
             final_input_dump,
             cancel_notify: Arc::new(Notify::new()),
             turn_finished_notify: Arc::new(Notify::new()),
+            usage_latch: UsageLatch::new(),
         })
     }
 
@@ -459,13 +466,20 @@ impl IAgentTask for AionrsAgentManager {
                 // engine's own estimate, refreshed by `/compact`; its window
                 // also gives the indicator a percentage.
                 let status = engine.context_status();
+                latch_terminal_context_usage(
+                    &self.usage_latch,
+                    self.runtime.conversation_id(),
+                    status.context_usage,
+                    status.context_window,
+                    status.source,
+                );
                 // BUG-037: emit BEFORE Finish so the usage indicator sees it on
                 // this turn. The frame is still emitted when this turn reported
                 // zero provider tokens (the compact command), as long as an
                 // occupancy estimate exists.
-                // REQ-023 remains unreachable for aionrs: its percent is latched
-                // in SessionAgentTask's pump via `record_usage`, which this
-                // manager never runs.
+                // REQ-023 consultation remains unreachable for aionrs: this
+                // manager feeds the shared UsageLatch above (BUG-037 Phase 1)
+                // but runs no SessionAgentTask pump / invisible consult turn.
                 if let Some(frame) = crate::capability::backend_output_sink::usage_delta_frame(
                     status.context_usage,
                     Some(status.context_window),
@@ -696,6 +710,34 @@ fn aionrs_mode_select_option(value: &str, name: &str) -> AcpConfigSelectOptionDt
         label: None,
         description: None,
     }
+}
+
+fn context_usage_source_label(source: ContextUsageSource) -> &'static str {
+    match source {
+        ContextUsageSource::ProviderExact => "provider_exact",
+        ContextUsageSource::LocalProjected => "local_projected",
+    }
+}
+
+/// BUG-037 Phase 1: feed one terminal `context_status()` reading into the
+/// manager's usage latch and log the outcome (production runs at info).
+fn latch_terminal_context_usage(
+    latch: &UsageLatch,
+    conversation_id: &str,
+    context_usage: u64,
+    context_window: u64,
+    source: ContextUsageSource,
+) {
+    let update = latch.record_usage(context_usage, context_window);
+    info!(
+        conversation_id = %conversation_id,
+        percent = ?update.percent,
+        source = %context_usage_source_label(source),
+        context_usage,
+        context_window,
+        recorded = update.accepted,
+        "Aionrs context usage latched"
+    );
 }
 
 fn parse_session_mode(s: &str) -> SessionMode {

@@ -420,6 +420,12 @@ async fn compact_turn_emits_context_status_usage_frame_before_finish() {
         .send_message(compact_turn_data("conv-compact-usage"))
         .await
         .expect("the /compact command turn must complete");
+    let expected_percent = crate::compact_policy::usage_percent(status.context_usage, status.context_window);
+    assert_eq!(
+        agent.usage_latch.last_usage_percent(),
+        expected_percent,
+        "terminal context_status must feed the manager's usage latch"
+    );
     let events = drain_events(&mut rx);
     let frame = assert_usage_before_finish(&events);
 
@@ -482,4 +488,89 @@ async fn compact_turn_reports_provider_context_limit_as_usage_window() {
         serde_json::json!(64_000),
         "the frame must carry the provider-sized window: {frame}"
     );
+}
+
+// -- BUG-037 Phase 1: terminal context usage feed ---------------------------
+
+fn capture_logs(max_level: tracing::Level, f: impl FnOnce()) -> String {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::fmt;
+
+    #[derive(Clone)]
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let buffer = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let make_writer = {
+        let buffer = Arc::clone(&buffer);
+        move || SharedBuf(Arc::clone(&buffer))
+    };
+
+    let subscriber = fmt::Subscriber::builder()
+        .with_max_level(max_level)
+        .with_writer(make_writer)
+        .with_ansi(false)
+        .finish();
+
+    tracing::subscriber::with_default(subscriber, f);
+
+    String::from_utf8(buffer.lock().unwrap().clone()).unwrap()
+}
+
+#[test]
+fn terminal_context_usage_feeds_latch_and_logs_fields() {
+    let latch = UsageLatch::new();
+    let captured = capture_logs(tracing::Level::INFO, || {
+        latch_terminal_context_usage(&latch, "conv-usage", 64_000, 100_000, ContextUsageSource::ProviderExact);
+    });
+
+    assert_eq!(latch.last_usage_percent(), Some(64));
+    assert_eq!(latch.last_usage(), Some((64_000, 100_000)));
+    assert!(captured.contains("Aionrs context usage latched"), "{captured}");
+    assert!(captured.contains("conversation_id=conv-usage"), "{captured}");
+    assert!(captured.contains("percent=Some(64)"), "{captured}");
+    assert!(captured.contains("source=provider_exact"), "{captured}");
+    assert!(captured.contains("context_usage=64000"), "{captured}");
+    assert!(captured.contains("context_window=100000"), "{captured}");
+    assert!(captured.contains("recorded=true"), "{captured}");
+}
+
+#[test]
+fn terminal_context_usage_ignores_zero_window_without_panic() {
+    let latch = UsageLatch::new();
+    latch.record_usage(50_000, 100_000);
+    let captured = capture_logs(tracing::Level::INFO, || {
+        latch_terminal_context_usage(&latch, "conv-zero", 9_000, 0, ContextUsageSource::LocalProjected);
+    });
+
+    assert_eq!(
+        latch.last_usage_percent(),
+        Some(50),
+        "a zero window must not overwrite the previous reading"
+    );
+    assert_eq!(latch.last_usage(), Some((50_000, 100_000)));
+    assert!(captured.contains("Aionrs context usage latched"), "{captured}");
+    assert!(captured.contains("recorded=false"), "{captured}");
+    assert!(captured.contains("source=local_projected"), "{captured}");
+    assert!(captured.contains("context_window=0"), "{captured}");
+}
+
+#[tokio::test]
+async fn aionrs_manager_starts_with_empty_usage_latch() {
+    let agent = AionrsAgentManager::new("conv-latch-empty".into(), "/project".into(), make_test_config(), None)
+        .await
+        .unwrap();
+    assert_eq!(agent.usage_latch.last_usage_percent(), None);
+    assert_eq!(agent.usage_latch.last_usage(), None);
 }

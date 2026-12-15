@@ -189,10 +189,10 @@ impl OutputSink for BackendOutputSink {
 /// All-zero with no context status returns `None` so a 0-value frame never
 /// paints an empty indicator.
 ///
-/// REQ-023 does NOT start firing for aionrs with this frame: the consultation
-/// latches its percentage in `SessionAgentTask`'s pump via `record_usage`, and
-/// `AionrsAgentManager` never feeds it (it emits `AgentStreamEvent` directly,
-/// with no `SessionEvent::UsageDelta`).
+/// REQ-023 consultation does NOT start firing for aionrs with this frame: the
+/// frame only reaches the UI. `AionrsAgentManager` feeds the shared
+/// `UsageLatch` from `context_status()` separately (BUG-037 Phase 1) but has
+/// no consultation turn of its own.
 pub(crate) fn usage_delta_frame(
     context_usage: u64,
     context_window: Option<u64>,
