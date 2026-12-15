@@ -16,8 +16,15 @@
 //! resolution) lives here.
 //!
 //! `set-password` bumps `session_generation` for existing accounts since
-//! BUG-145 Phase 1, so it can be used as an offline resetpass/bootstrap path
-//! that revokes live sessions.
+//! BUG-145 Phase 1, so it can be used as an offline resetpass/bootstrap path.
+//! The bump is durable: it revokes later HTTP requests, token refreshes and
+//! new WebSocket handshakes by any process reading the same database. It does
+//! NOT immediately close WebSocket connections that another running
+//! `aioncore` server process already established (there is no cross-process
+//! revocation push); stop/restart that server or use the in-process WebUI
+//! flows, which also notify the local WS manager. `aionui-web resetpass`
+//! already fails fast when a server is detected running. Periodic WS token
+//! re-validation was considered and deferred as a follow-up (BUG-145 low 3).
 
 use std::io::{self, IsTerminal};
 use std::process::ExitCode;

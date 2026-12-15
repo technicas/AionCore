@@ -590,6 +590,24 @@ async fn logout_handler(
     if !state.local {
         if let Err(error) = state.user_repo.increment_session_generation(&current_user.id).await {
             tracing::warn!(error = %error, "logout: failed to bump session generation");
+            // Fail closed (BUG-145 low 2): the durable revocation did not
+            // happen, so do not report success and do not notify the
+            // revocation hook. Cookies are still cleared so the browser drops
+            // the invalidated session instead of replaying it.
+            let error = ApiError::coded(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "SESSION_REVOCATION_FAILED",
+                "Failed to revoke all sessions.",
+                None,
+            );
+            return Ok((
+                AppendHeaders([
+                    (header::SET_COOKIE, state.cookie_config.clear_session_cookie()),
+                    (header::SET_COOKIE, state.cookie_config.clear_refresh_cookie()),
+                ]),
+                error,
+            )
+                .into_response());
         }
         if let Some(hook) = state.session_revoked_hook.as_ref() {
             hook(&current_user.id);

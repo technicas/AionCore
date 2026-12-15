@@ -16,7 +16,8 @@ use aionui_auth::{
     AuthIdentityMode, AuthRouterState, CookieConfig, JwtService, QrTokenStore, RefreshCoalescer, SessionRevokedHook,
     auth_routes, hash_password,
 };
-use aionui_db::{IUserRepository, SqliteUserRepository, UserStatus, init_database_memory};
+use aionui_db::models::{ExternalUserProjection, User};
+use aionui_db::{DbError, IUserRepository, SqliteUserRepository, UserStatus, UserType, init_database_memory};
 
 // ---------------------------------------------------------------------------
 // Test helpers
@@ -1532,4 +1533,244 @@ async fn reset_password_rejects_empty_bootstrap_secret_configuration() {
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     let json = body_json(resp).await;
     assert_eq!(json["code"], "BOOTSTRAP_SECRET_REQUIRED");
+}
+
+// ---------------------------------------------------------------------------
+// BUG-145 low 2: logout bump failure must fail closed
+// ---------------------------------------------------------------------------
+
+/// Thin wrapper over the real repository whose `increment_session_generation`
+/// fails (DB error during logout revocation); every other call delegates.
+struct FailingBumpRepo {
+    inner: Arc<dyn IUserRepository>,
+}
+
+#[async_trait::async_trait]
+impl IUserRepository for FailingBumpRepo {
+    async fn has_users(&self) -> Result<bool, DbError> {
+        self.inner.has_users().await
+    }
+
+    async fn get_system_user(&self) -> Result<Option<User>, DbError> {
+        self.inner.get_system_user().await
+    }
+
+    async fn get_primary_webui_user(&self) -> Result<Option<User>, DbError> {
+        self.inner.get_primary_webui_user().await
+    }
+
+    async fn set_system_user_credentials(&self, username: &str, password_hash: &str) -> Result<(), DbError> {
+        self.inner.set_system_user_credentials(username, password_hash).await
+    }
+
+    async fn create_user(&self, username: &str, password_hash: &str) -> Result<User, DbError> {
+        self.inner.create_user(username, password_hash).await
+    }
+
+    async fn find_by_username(&self, username: &str) -> Result<Option<User>, DbError> {
+        self.inner.find_by_username(username).await
+    }
+
+    async fn ensure_external_user(
+        &self,
+        user_type: UserType,
+        external_user_id: &str,
+        projection: ExternalUserProjection,
+    ) -> Result<User, DbError> {
+        self.inner
+            .ensure_external_user(user_type, external_user_id, projection)
+            .await
+    }
+
+    async fn find_by_external_user_id(
+        &self,
+        user_type: UserType,
+        external_user_id: &str,
+    ) -> Result<Option<User>, DbError> {
+        self.inner.find_by_external_user_id(user_type, external_user_id).await
+    }
+
+    async fn adopt_system_default_data(&self, owner_id: &str) -> Result<u64, DbError> {
+        self.inner.adopt_system_default_data(owner_id).await
+    }
+
+    async fn is_default_data_adopter(&self, owner_id: &str) -> Result<bool, DbError> {
+        self.inner.is_default_data_adopter(owner_id).await
+    }
+
+    async fn find_by_id(&self, id: &str) -> Result<Option<User>, DbError> {
+        self.inner.find_by_id(id).await
+    }
+
+    async fn find_active_by_id(&self, id: &str) -> Result<Option<User>, DbError> {
+        self.inner.find_active_by_id(id).await
+    }
+
+    async fn list_users(&self) -> Result<Vec<User>, DbError> {
+        self.inner.list_users().await
+    }
+
+    async fn count_users(&self) -> Result<i64, DbError> {
+        self.inner.count_users().await
+    }
+
+    async fn update_password(&self, user_id: &str, password_hash: &str) -> Result<(), DbError> {
+        self.inner.update_password(user_id, password_hash).await
+    }
+
+    async fn update_username(&self, user_id: &str, username: &str) -> Result<(), DbError> {
+        self.inner.update_username(user_id, username).await
+    }
+
+    async fn update_last_login(&self, user_id: &str) -> Result<(), DbError> {
+        self.inner.update_last_login(user_id).await
+    }
+
+    async fn update_jwt_secret(&self, user_id: &str, jwt_secret: &str) -> Result<(), DbError> {
+        self.inner.update_jwt_secret(user_id, jwt_secret).await
+    }
+
+    async fn update_encryption_secret(&self, user_id: &str, encryption_secret: &str) -> Result<(), DbError> {
+        self.inner.update_encryption_secret(user_id, encryption_secret).await
+    }
+
+    async fn set_status(&self, user_id: &str, status: UserStatus) -> Result<(), DbError> {
+        self.inner.set_status(user_id, status).await
+    }
+
+    async fn increment_session_generation(&self, _user_id: &str) -> Result<i64, DbError> {
+        Err(DbError::Init("injected session generation failure".into()))
+    }
+}
+
+fn non_local_state(
+    user_repo: Arc<dyn IUserRepository>,
+    jwt_service: Arc<JwtService>,
+    session_revoked_hook: Option<Arc<SessionRevokedHook>>,
+) -> AuthRouterState {
+    AuthRouterState {
+        jwt_service,
+        refresh_coalescer: RefreshCoalescer::new(),
+        user_repo,
+        fs_adopter: None,
+        cookie_config: Arc::new(CookieConfig {
+            secure: false,
+            same_site: "Lax",
+        }),
+        qr_token_store: Arc::new(QrTokenStore::new()),
+        identity_mode: AuthIdentityMode::UserSession,
+        bootstrap_secret: None,
+        session_revoked_hook,
+        local: false,
+        aionpro_mode: false,
+    }
+}
+
+#[tokio::test]
+async fn logout_bump_failure_returns_internal_error_skips_hook_and_clears_cookies() {
+    let db = init_database_memory().await.unwrap();
+    let inner: Arc<dyn IUserRepository> = Arc::new(SqliteUserRepository::new(db.pool().clone()));
+    let failing: Arc<dyn IUserRepository> = Arc::new(FailingBumpRepo { inner: inner.clone() });
+    inner
+        .set_system_user_credentials("admin", &hash_password("StrongP@ss1").unwrap())
+        .await
+        .unwrap();
+
+    let hook_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls = hook_calls.clone();
+    let hook: Arc<SessionRevokedHook> = Arc::new(move |_user_id: &str| {
+        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    let jwt_service = Arc::new(JwtService::new("test_secret_for_routes".into()));
+    let app = auth_routes(non_local_state(failing.clone(), jwt_service.clone(), Some(hook)));
+
+    let generation_before = inner
+        .find_by_id("system_default_user")
+        .await
+        .unwrap()
+        .unwrap()
+        .session_generation;
+    let token = jwt_service.sign("system_default_user", "admin").unwrap();
+
+    let resp = app
+        .clone()
+        .oneshot(json_post_with_token("/logout", "{}", &token))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let cookies: Vec<String> = resp
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok().map(str::to_owned))
+        .collect();
+    assert_eq!(cookies.len(), 2, "clear session and refresh cookies: {cookies:?}");
+    assert!(
+        cookies
+            .iter()
+            .any(|c| c.starts_with("aionui-session=") && c.contains("Max-Age=0")),
+        "{cookies:?}"
+    );
+    assert!(
+        cookies
+            .iter()
+            .any(|c| c.starts_with("aionui-refresh=") && c.contains("Max-Age=0")),
+        "{cookies:?}"
+    );
+    let json = body_json(resp).await;
+    assert_eq!(json["success"], false);
+    assert_eq!(json["code"], "SESSION_REVOCATION_FAILED");
+
+    assert_eq!(
+        hook_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "revocation hook must not run when the durable bump failed"
+    );
+    let generation_after = inner
+        .find_by_id("system_default_user")
+        .await
+        .unwrap()
+        .unwrap()
+        .session_generation;
+    assert_eq!(generation_after, generation_before, "generation must stay unchanged");
+
+    // The current token was still blacklisted before the failed bump.
+    let user_resp = app.oneshot(get_with_token("/api/auth/user", &token)).await.unwrap();
+    assert_eq!(user_resp.status(), StatusCode::UNAUTHORIZED);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn logout_bump_success_calls_hook_and_returns_200() {
+    let hook_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls = hook_calls.clone();
+    let hook: Arc<SessionRevokedHook> = Arc::new(move |_user_id: &str| {
+        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    let (app, ctx) = test_app_with_options_and_hook(false, None, false, Some(hook)).await;
+    create_test_user(&ctx, "admin", "StrongP@ss1").await;
+    let generation_before = ctx
+        .user_repo
+        .find_by_id("system_default_user")
+        .await
+        .unwrap()
+        .unwrap()
+        .session_generation;
+    let token = ctx.jwt_service.sign("system_default_user", "admin").unwrap();
+
+    let resp = app
+        .oneshot(json_post_with_token("/logout", "{}", &token))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(hook_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let generation_after = ctx
+        .user_repo
+        .find_by_id("system_default_user")
+        .await
+        .unwrap()
+        .unwrap()
+        .session_generation;
+    assert_eq!(generation_after, generation_before + 1);
 }

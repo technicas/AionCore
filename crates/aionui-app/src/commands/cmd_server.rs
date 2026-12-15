@@ -374,7 +374,7 @@ pub(crate) async fn run_server(
     // between us and process exit.
     let drain_started = shutdown_tx.subscribe();
 
-    let serve_future = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
+    let serve_future = axum::serve(listener, http_service(router))
         .with_graceful_shutdown(async move {
             let signal_result = shutdown_signal(parent_exit).await;
             // From here on the process must exit in bounded time so the
@@ -513,6 +513,17 @@ pub(crate) async fn run_server(
     drop(env);
 
     finish_server_shutdown(shutdown_error)
+}
+
+/// Build the axum serve service with the peer-address `ConnectInfo` attached.
+///
+/// Named so the production wiring is covered by a real HTTP test: client-IP
+/// extraction and rate limiting only trust `ConnectInfo<SocketAddr>` when the
+/// server injects it (BUG-145 R3).
+fn http_service(
+    router: axum::Router,
+) -> axum::extract::connect_info::IntoMakeServiceWithConnectInfo<axum::Router, SocketAddr> {
+    router.into_make_service_with_connect_info::<SocketAddr>()
 }
 
 fn router_build_error_to_bootstrap(error: RouterBuildError) -> BootstrapError {
@@ -810,5 +821,38 @@ mod tests {
                 .starts_with("BOOTSTRAP_SERVER_FAILED stage=router.file_watch")
         );
         assert!(!err.stderr_line().contains("raw watch backend unavailable"));
+    }
+
+    #[tokio::test]
+    async fn http_service_injects_peer_connect_info() {
+        use axum::extract::ConnectInfo;
+        use axum::routing::get;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let app = axum::Router::new().route(
+            "/peer",
+            get(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move { peer.to_string() }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind test listener");
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, http_service(app)).await;
+        });
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect test server");
+        stream
+            .write_all(b"GET /peer HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("write request");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.expect("read response");
+        let body = response.split("\r\n\r\n").nth(1).unwrap_or("");
+        let peer: SocketAddr = body
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| panic!("handler must receive the real peer ConnectInfo, got body: {body:?}"));
+        assert_eq!(peer.ip(), addr.ip());
+        assert_ne!(peer.port(), 0);
+        server.abort();
     }
 }

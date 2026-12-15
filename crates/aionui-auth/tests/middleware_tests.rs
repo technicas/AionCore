@@ -1,8 +1,10 @@
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
+use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode, header};
 use axum::middleware;
 use axum::routing::{get, post};
@@ -1039,4 +1041,65 @@ async fn origin_guard_rejects_cross_origin_websocket_upgrade_in_http_mode() {
         .await
         .unwrap();
     assert_eq!(allowlisted.status(), StatusCode::OK);
+}
+
+// ============================================================
+// BUG-145 R3 — ConnectInfo peer address vs forwarded headers (rate limiter)
+// ============================================================
+
+fn rate_limit_request_with_peer(xff: &str, peer: SocketAddr) -> Request<Body> {
+    let mut req = Request::get("/test")
+        .header("x-forwarded-for", xff)
+        .body(Body::empty())
+        .unwrap();
+    req.extensions_mut().insert(ConnectInfo(peer));
+    req
+}
+
+#[tokio::test]
+async fn non_loopback_peer_rate_limit_ignores_spoofed_xff() {
+    let limiter = Arc::new(RateLimiter::new(1, Duration::from_secs(60)));
+    let app = rate_limit_app(limiter);
+    let peer: SocketAddr = "10.0.0.5:5555".parse().unwrap();
+
+    let resp = app
+        .clone()
+        .oneshot(rate_limit_request_with_peer("1.1.1.1", peer))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // A non-loopback peer cannot rotate its rate-limit bucket with a spoofed
+    // X-Forwarded-For: the key must stay the socket peer address.
+    let resp = app
+        .oneshot(rate_limit_request_with_peer("2.2.2.2", peer))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn loopback_peer_rate_limit_keys_on_forwarded_xff() {
+    let limiter = Arc::new(RateLimiter::new(1, Duration::from_secs(60)));
+    let app = rate_limit_app(limiter);
+    let peer: SocketAddr = "127.0.0.1:5555".parse().unwrap();
+
+    // Loopback is the local proxy: forwarded XFF is trusted as the key.
+    let resp = app
+        .clone()
+        .oneshot(rate_limit_request_with_peer("1.1.1.1", peer))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = app
+        .clone()
+        .oneshot(rate_limit_request_with_peer("2.2.2.2", peer))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = app
+        .oneshot(rate_limit_request_with_peer("1.1.1.1", peer))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
 }

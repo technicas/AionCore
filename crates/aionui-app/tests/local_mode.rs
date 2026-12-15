@@ -188,3 +188,44 @@ async fn non_local_mode_auth_user_requires_auth() {
     assert_eq!(json["code"], "UNAUTHORIZED");
     services.database.close().await;
 }
+
+#[tokio::test]
+async fn non_local_origin_rejection_403_keeps_auth_phase_header() {
+    // BUG-145 low 4: the capability header must survive the 403 responses
+    // emitted by the origin/CSRF guards (not only 401s).
+    let db = aionui_db::init_database_memory().await.unwrap();
+    let config = aionui_app::AppConfig {
+        identity_mode: aionui_app::IdentityMode::WebUi,
+        bootstrap_secret: Some("bootstrap-secret".to_owned()),
+        ..Default::default()
+    };
+    let services = aionui_app::AppServices::from_config(db, &config).await.unwrap();
+    let router = aionui_app::create_router(&services).await.expect("build router");
+
+    let response = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/login")
+                .header("host", "webui.example:25808")
+                .header("origin", "http://evil.example:25808")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"username":"admin","password":"x"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        response
+            .headers()
+            .get("x-aioncore-auth-phase")
+            .and_then(|value| value.to_str().ok()),
+        Some("1"),
+        "403 origin/CSRF rejections must keep the Phase 1 capability header"
+    );
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["code"], "CSRF_INVALID");
+    services.database.close().await;
+}
