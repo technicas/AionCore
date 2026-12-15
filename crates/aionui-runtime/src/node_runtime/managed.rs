@@ -21,6 +21,11 @@ use super::types::{
 
 // Bump together with the `PlatformSpec::sha256` values from nodejs.org/dist/v<version>/SHASUMS256.txt.
 const MANAGED_NODE_VERSION: &str = "24.11.0";
+/// Minimum macOS version supported by the managed Node runtime (BUG-147).
+/// `13.5` is inferred from the upstream issue report and the Node 24.11.0
+/// build; confirm against the official binary / a real device before release
+/// and keep it in sync with the 13 locale copy, README and BUG-147 notes.
+const MACOS_MIN_SUPPORTED_NODE_VERSION: (u64, u64) = (13, 5);
 const MANAGED_NODE_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const MANAGED_NODE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 const MANAGED_NODE_DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -107,12 +112,28 @@ pub async fn install_and_validate() -> Result<ResolvedNodeRuntime, NodeRuntimeEr
 pub async fn install_and_validate_with_reporter(
     reporter: Option<&dyn NodeRuntimeProgressReporter>,
 ) -> Result<ResolvedNodeRuntime, NodeRuntimeError> {
+    install_and_validate_with_reporter_and_os(reporter, None).await
+}
+
+async fn install_and_validate_with_reporter_and_os(
+    reporter: Option<&dyn NodeRuntimeProgressReporter>,
+    os_override: Option<Option<&str>>,
+) -> Result<ResolvedNodeRuntime, NodeRuntimeError> {
     let spec = platform_spec().inspect_err(|error| {
         emit_progress(
             reporter,
             NodeRuntimeProgress::failed(NodeRuntimeFailureKind::UnsupportedPlatform, error.to_string()),
         );
     })?;
+    // BUG-147: macOS version preflight. Runs after `platform_spec()` so an
+    // unsupported platform keeps its own classification, and before any
+    // directory/lock/validation work so the first reporter event is the OS
+    // failure (no `validation_failed` / `bundled_resource_invalid`).
+    let detected_os_version = match os_override {
+        Some(version) => version.map(str::to_owned),
+        None => current_macos_version().await,
+    };
+    preflight_os_support_with(detected_os_version.as_deref()).map_err(|error| install_error(error, reporter))?;
     let runtime_root = cache::node_runtime_root()
         .ok_or_else(|| NodeRuntimeError::managed_invalid("managed node runtime root unavailable"))?;
     fs::create_dir_all(&runtime_root).map_err(NodeRuntimeError::io_system)?;
@@ -210,6 +231,111 @@ pub(crate) async fn validate_managed_runtime(
     super::validate_runtime(runtime, None)
         .await
         .map_err(|error| validation_error(error, reporter))
+}
+
+/// Whether the given macOS `sw_vers -productVersion` string satisfies the
+/// minimum macOS version required by the managed Node runtime. Accepts `X`,
+/// `X.Y` and `X.Y.Z` (a single component is treated as `(X, 0)`). Returns
+/// `None` when unparseable so the caller can fail open.
+fn macos_version_supports_managed_node(version: &str) -> Option<bool> {
+    let first_line = version.trim().lines().next()?.trim();
+    let mut parts = first_line.split('.');
+    let major: u64 = parts.next()?.parse().ok()?;
+    let minor: u64 = match parts.next() {
+        Some(part) => part.parse().ok()?,
+        None => 0,
+    };
+    if let Some(patch) = parts.next() {
+        let _: u64 = patch.parse().ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    let (min_major, min_minor) = MACOS_MIN_SUPPORTED_NODE_VERSION;
+    Some((major, minor) >= (min_major, min_minor))
+}
+
+/// Preflight the host OS version. `None` (non-macOS or a failed probe) fails
+/// open; a parsed version below the minimum is rejected with a message that
+/// carries both the current and the required version.
+fn preflight_os_support_with(version: Option<&str>) -> Result<(), NodeRuntimeError> {
+    let Some(current) = version else {
+        return Ok(());
+    };
+    let current = current.trim();
+    match macos_version_supports_managed_node(current) {
+        Some(true) => Ok(()),
+        Some(false) => {
+            let (major, minor) = MACOS_MIN_SUPPORTED_NODE_VERSION;
+            Err(NodeRuntimeError::os_version_unsupported(format!(
+                "macOS {current} is below the minimum supported version {major}.{minor} required by managed Node {MANAGED_NODE_VERSION}"
+            )))
+        }
+        None => {
+            warn!(
+                version = %current,
+                "could not parse macOS version; skipping managed Node OS preflight"
+            );
+            Ok(())
+        }
+    }
+}
+
+/// Read the host macOS version via `sw_vers -productVersion` (macOS only).
+/// Any failure to start, timeout, non-zero exit, non-UTF-8 or empty output
+/// logs a warning and returns `None` so the preflight fails open.
+#[cfg(target_os = "macos")]
+async fn current_macos_version() -> Option<String> {
+    use super::ResolvedCommand;
+
+    const SW_VERS_TIMEOUT: Duration = Duration::from_secs(2);
+    let command = ResolvedCommand::plain(PathBuf::from("/usr/bin/sw_vers"));
+    let mut builder = crate::Builder::from_resolved(&command);
+    builder.arg("-productVersion");
+    let output = match tokio::time::timeout(SW_VERS_TIMEOUT, builder.output()).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => {
+            warn!(
+                error = %error,
+                "sw_vers -productVersion failed to start; skipping managed Node OS preflight"
+            );
+            return None;
+        }
+        Err(_) => {
+            warn!("sw_vers -productVersion timed out; skipping managed Node OS preflight");
+            return None;
+        }
+    };
+    if !output.status.success() {
+        warn!(
+            status = %output.status,
+            "sw_vers -productVersion exited unsuccessfully; skipping managed Node OS preflight"
+        );
+        return None;
+    }
+    match std::str::from_utf8(&output.stdout) {
+        Ok(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                warn!("sw_vers -productVersion returned empty output; skipping managed Node OS preflight");
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        Err(error) => {
+            warn!(
+                error = %error,
+                "sw_vers -productVersion returned non-UTF-8 output; skipping managed Node OS preflight"
+            );
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn current_macos_version() -> Option<String> {
+    None
 }
 
 fn platform_spec() -> Result<PlatformSpec, NodeRuntimeError> {

@@ -811,3 +811,126 @@ fn missing_managed_node_executable_error_message_is_unchanged() {
         "the diagnostic snapshot must not alter the message classify_error matches on"
     );
 }
+
+// ── BUG-147: macOS version preflight ────────────────────────────────────
+
+#[test]
+fn macos_version_threshold_parsing() {
+    for (version, expected) in [
+        ("11.7.11", false),
+        ("12.7", false),
+        ("13.4.9", false),
+        ("13.5", true),
+        ("13.5.1", true),
+        ("14.0", true),
+        ("10.15.7", false),
+        ("13", false),
+        ("14", true),
+        (" 13.5 \n", true),
+    ] {
+        assert_eq!(
+            macos_version_supports_managed_node(version),
+            Some(expected),
+            "version {version:?}"
+        );
+    }
+}
+
+#[test]
+fn macos_version_unparseable_returns_none_for_fail_open() {
+    for version in ["", "   ", "abc", "13.", "13.x", "13.5.1.2", "-1", "v13.5"] {
+        assert_eq!(
+            macos_version_supports_managed_node(version),
+            None,
+            "version {version:?}"
+        );
+    }
+}
+
+#[test]
+fn preflight_rejects_old_macos_with_both_versions_in_message() {
+    let error = preflight_os_support_with(Some("11.7.11")).expect_err("macOS 11.7.11 must be rejected");
+    assert_eq!(error.failure_kind(), Some(NodeRuntimeFailureKind::OsVersionUnsupported));
+    let message = error.to_string();
+    assert!(
+        message.contains("11.7.11"),
+        "message must contain current version: {message}"
+    );
+    assert!(
+        message.contains("13.5"),
+        "message must contain required version: {message}"
+    );
+    assert!(
+        message.contains(MANAGED_NODE_VERSION),
+        "message must contain managed Node version: {message}"
+    );
+}
+
+#[test]
+fn preflight_accepts_supported_or_unavailable_macos_versions() {
+    assert!(preflight_os_support_with(Some("13.5")).is_ok());
+    assert!(preflight_os_support_with(Some("14.5")).is_ok());
+    assert!(
+        preflight_os_support_with(None).is_ok(),
+        "missing version must fail open"
+    );
+    assert!(
+        preflight_os_support_with(Some("not-a-version")).is_ok(),
+        "unparseable version must fail open"
+    );
+}
+
+#[test]
+fn classify_error_prefers_explicit_os_version_unsupported_tag() {
+    let error = preflight_os_support_with(Some("11.7.11")).expect_err("macOS 11.7.11 must be rejected");
+    let (kind, status_code) = classify_error(&error);
+    assert_eq!(kind, NodeRuntimeFailureKind::OsVersionUnsupported);
+    assert_eq!(status_code, None);
+}
+
+#[tokio::test]
+async fn preflight_failure_reports_only_os_version_unsupported_event() {
+    let updates = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let reporter_updates = updates.clone();
+    let reporter = move |update: NodeRuntimeProgress| {
+        reporter_updates.lock().unwrap().push(update);
+    };
+
+    let result = install_and_validate_with_reporter_and_os(Some(&reporter), Some(Some("11.7.11"))).await;
+    let error = result.expect_err("macOS 11.7.11 must be rejected by the preflight");
+    assert_eq!(error.failure_kind(), Some(NodeRuntimeFailureKind::OsVersionUnsupported));
+    let updates = updates.lock().unwrap();
+    assert_eq!(
+        updates.len(),
+        1,
+        "the preflight must emit exactly one progress event: {updates:?}"
+    );
+    assert_eq!(updates[0].phase, crate::NodeRuntimeProgressPhase::Failed);
+    assert_eq!(
+        updates[0].failure_kind,
+        Some(NodeRuntimeFailureKind::OsVersionUnsupported)
+    );
+    assert!(
+        !updates.iter().any(|update| matches!(
+            update.failure_kind,
+            Some(NodeRuntimeFailureKind::ValidationFailed | NodeRuntimeFailureKind::BundledResourceInvalid)
+        )),
+        "preflight failure must not fall through to validation/bundled classification: {updates:?}"
+    );
+    let message = updates[0].message.as_deref().unwrap_or_default();
+    assert!(
+        message.contains("11.7.11") && message.contains("13.5"),
+        "event message must contain both versions: {message}"
+    );
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn non_macos_hosts_are_not_preflight_checked() {
+    let version = current_macos_version().await;
+    assert_eq!(version, None);
+    assert!(
+        preflight_os_support_with(version.as_deref()).is_ok(),
+        "Windows/Linux hosts must always pass the macOS-only preflight"
+    );
+}

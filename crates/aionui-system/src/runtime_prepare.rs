@@ -95,6 +95,7 @@ fn map_failure_kind(kind: NodeRuntimeFailureKind) -> RuntimeFailureKind {
         NodeRuntimeFailureKind::BundledResourceMissing => RuntimeFailureKind::BundledResourceMissing,
         NodeRuntimeFailureKind::BundledResourceInvalid => RuntimeFailureKind::BundledResourceInvalid,
         NodeRuntimeFailureKind::ActivationIoFailed => RuntimeFailureKind::ActivationIoFailed,
+        NodeRuntimeFailureKind::OsVersionUnsupported => RuntimeFailureKind::OsVersionUnsupported,
         NodeRuntimeFailureKind::Unknown => RuntimeFailureKind::Unknown,
     }
 }
@@ -106,6 +107,14 @@ mod tests {
     use aionui_api_types::{RuntimeStatusScopeKind, WebSocketMessage};
 
     use super::*;
+
+    #[test]
+    fn map_failure_kind_maps_os_version_unsupported() {
+        assert_eq!(
+            map_failure_kind(NodeRuntimeFailureKind::OsVersionUnsupported),
+            RuntimeFailureKind::OsVersionUnsupported
+        );
+    }
 
     #[derive(Default)]
     struct RecordingBroadcaster {

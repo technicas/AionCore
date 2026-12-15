@@ -457,6 +457,7 @@ fn map_failure_kind(kind: NodeRuntimeFailureKind) -> RuntimeFailureKind {
         NodeRuntimeFailureKind::BundledResourceMissing => RuntimeFailureKind::BundledResourceMissing,
         NodeRuntimeFailureKind::BundledResourceInvalid => RuntimeFailureKind::BundledResourceInvalid,
         NodeRuntimeFailureKind::ActivationIoFailed => RuntimeFailureKind::ActivationIoFailed,
+        NodeRuntimeFailureKind::OsVersionUnsupported => RuntimeFailureKind::OsVersionUnsupported,
         NodeRuntimeFailureKind::Unknown => RuntimeFailureKind::Unknown,
     }
 }
@@ -548,6 +549,14 @@ mod tests {
     use std::sync::Mutex;
     use tracing::Level;
     use tracing_subscriber::fmt;
+
+    #[test]
+    fn map_failure_kind_maps_os_version_unsupported() {
+        assert_eq!(
+            map_failure_kind(NodeRuntimeFailureKind::OsVersionUnsupported),
+            RuntimeFailureKind::OsVersionUnsupported
+        );
+    }
 
     #[derive(Clone)]
     struct SharedBuf(Arc<Mutex<Vec<u8>>>);

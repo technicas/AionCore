@@ -96,6 +96,8 @@ pub enum NodeRuntimeFailureKind {
     /// retry budget. Distinct from a missing/corrupt bundled resource: the
     /// resource is present and may self-heal, so this must NOT drive a reinstall.
     ActivationIoFailed,
+    /// macOS host version is below what the managed Node runtime requires (BUG-147).
+    OsVersionUnsupported,
     Unknown,
 }
 
@@ -247,6 +249,16 @@ impl NodeRuntimeError {
         Self {
             message: message.into(),
             failure_kind: Some(NodeRuntimeFailureKind::ActivationIoFailed),
+        }
+    }
+
+    /// Host macOS version is below the minimum required by the managed Node
+    /// runtime (BUG-147). Carries an explicit failure kind so `classify_error`
+    /// never re-derives it from the message string.
+    pub fn os_version_unsupported(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            failure_kind: Some(NodeRuntimeFailureKind::OsVersionUnsupported),
         }
     }
 

@@ -43,6 +43,7 @@ pub enum RuntimeFailureKind {
     BundledResourceMissing,
     BundledResourceInvalid,
     ActivationIoFailed,
+    OsVersionUnsupported,
     Unknown,
 }
 
@@ -116,6 +117,14 @@ mod tests {
         assert_eq!(json, "\"activation_io_failed\"");
         let parsed: RuntimeFailureKind = serde_json::from_str("\"activation_io_failed\"").unwrap();
         assert_eq!(parsed, RuntimeFailureKind::ActivationIoFailed);
+    }
+
+    #[test]
+    fn os_version_unsupported_serializes_to_snake_case() {
+        let json = serde_json::to_string(&RuntimeFailureKind::OsVersionUnsupported).unwrap();
+        assert_eq!(json, "\"os_version_unsupported\"");
+        let parsed: RuntimeFailureKind = serde_json::from_str("\"os_version_unsupported\"").unwrap();
+        assert_eq!(parsed, RuntimeFailureKind::OsVersionUnsupported);
     }
 
     #[test]
