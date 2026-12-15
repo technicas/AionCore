@@ -65,7 +65,24 @@ async fn connect_with_token(
         tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
     >,
 ) {
-    let url = format!("ws://{addr}/ws");
+    connect_with_token_query(addr, token, "").await
+}
+
+/// Connect with an Authorization header and an optional query string (e.g. `?heartbeat=1`).
+async fn connect_with_token_query(
+    addr: SocketAddr,
+    token: &str,
+    query: &str,
+) -> (
+    futures_util::stream::SplitSink<
+        tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+        tungstenite::Message,
+    >,
+    futures_util::stream::SplitStream<
+        tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    >,
+) {
+    let url = format!("ws://{addr}/ws{query}");
     let request = tungstenite::http::Request::builder()
         .uri(&url)
         .header("Host", addr.to_string())
@@ -574,4 +591,78 @@ async fn silent_remove_still_closes_and_cleans_up() {
     let code = read_close(&mut rx).await;
     assert_eq!(code, Some(1013), "silent removal falls back to a 1013 close frame");
     wait_for(|| router.disconnected().contains(&conn_id)).await;
+}
+
+// ---------------------------------------------------------------------------
+// Heartbeat opt-in (`?heartbeat=1`) — BUG-150 submission B
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn heartbeat_opt_in_connection_receives_ping_pongs_and_cleans_up() {
+    let (state, manager) = default_state();
+    let addr = start_server(state).await;
+
+    let (mut tx, mut rx) = connect_with_token_query(addr, "valid-token", "?heartbeat=1").await;
+    wait_for(|| manager.client_count() == 1).await;
+
+    // Starting the heartbeat loop ticks immediately; the opt-in connection
+    // receives the application-level ping.
+    let heartbeat = manager.start_heartbeat_once(Arc::new(|_| true));
+    assert!(heartbeat.is_some(), "first start returns the heartbeat handle");
+    let msg = read_text(&mut rx).await;
+    assert_eq!(msg["name"], "ping");
+
+    // Replying with pong keeps the connection alive.
+    tx.send(send_json(r#"{"name":"pong","data":{}}"#)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(manager.client_count(), 1);
+
+    // Closing still cleans up the connection.
+    tx.send(tungstenite::Message::Close(None)).await.unwrap();
+    wait_for(|| manager.client_count() == 0).await;
+}
+
+#[tokio::test]
+async fn unmarked_connection_is_skipped_by_heartbeat() {
+    let (state, manager) = default_state();
+    let addr = start_server(state).await;
+
+    let (_tx, mut rx) = connect_with_token(addr, "valid-token").await;
+    wait_for(|| manager.client_count() == 1).await;
+
+    // Even with an always-expired validator, the heartbeat loop must skip a
+    // connection that did not opt in — old clients see zero behavior change.
+    let heartbeat = manager.start_heartbeat_once(Arc::new(|_| false));
+    assert!(heartbeat.is_some());
+
+    let no_message = tokio::time::timeout(Duration::from_millis(300), rx.next()).await;
+    assert!(
+        no_message.is_err(),
+        "unmarked connection must not receive heartbeat pings"
+    );
+    assert_eq!(
+        manager.client_count(),
+        1,
+        "unmarked connection must not be closed by heartbeat"
+    );
+}
+
+#[tokio::test]
+async fn heartbeat_closes_expired_token_opt_in_connection_with_1008() {
+    let (state, manager) = default_state();
+    let addr = start_server(state).await;
+
+    let (_tx, mut rx) = connect_with_token_query(addr, "valid-token", "?heartbeat=true").await;
+    wait_for(|| manager.client_count() == 1).await;
+
+    // Heartbeat runs with an expired-token validator: the opt-in connection is
+    // closed with the auth 1008 code (token expiry keeps auth semantics).
+    let heartbeat = manager.start_heartbeat_once(Arc::new(|_| false));
+    assert!(heartbeat.is_some());
+
+    let msg = read_text(&mut rx).await;
+    assert_realtime_error(&msg, "REALTIME_AUTH_EXPIRED", false);
+    let code = read_close(&mut rx).await;
+    assert_eq!(code, Some(1008));
+    wait_for(|| manager.client_count() == 0).await;
 }

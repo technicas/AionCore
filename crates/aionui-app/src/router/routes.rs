@@ -58,6 +58,28 @@ use super::trace::with_access_log;
 pub struct RouterRuntime {
     pub client_pref_service: ClientPrefService,
     pub team_service: Arc<TeamSessionService>,
+    /// Background realtime heartbeat loop. Aborted on drop so the loop never
+    /// outlives the runtime that owns it.
+    pub heartbeat_handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for RouterRuntime {
+    fn drop(&mut self) {
+        if let Some(handle) = self.heartbeat_handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Env kill switch for the realtime heartbeat loop: enabled by default; only
+/// explicit `0` / `false` / `off` / `no` disables it.
+const REALTIME_HEARTBEAT_ENV: &str = "AIONUI_REALTIME_HEARTBEAT";
+
+fn heartbeat_enabled_from(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
 }
 
 async fn forward_event_bus_to_websocket(
@@ -195,6 +217,20 @@ pub async fn create_router_with_runtime(services: &AppServices) -> Result<(Route
     };
     let ws_state = build_ws_state(services, inbound_router);
 
+    // BUG-150: run the realtime heartbeat loop for connections that opted in
+    // (`?heartbeat=1`); unmarked connections are skipped by heartbeat_tick.
+    // `create_router` drops the returned runtime immediately, which aborts
+    // this loop — only `create_router_with_runtime` (production) keeps it alive.
+    let heartbeat_handle = if heartbeat_enabled_from(std::env::var(REALTIME_HEARTBEAT_ENV).ok().as_deref()) {
+        ws_state.manager.start_heartbeat_once(ws_state.token_validator.clone())
+    } else {
+        None
+    };
+    tracing::info!(
+        heartbeat_started = heartbeat_handle.is_some(),
+        "realtime heartbeat wiring"
+    );
+
     // Snapshot housekeeping: sweep leftover `aionui-snapshot-*` repos at boot,
     // then hourly. Blocking fs work goes to the blocking pool and a failure is
     // only logged — it must never block or fail startup.
@@ -219,6 +255,7 @@ pub async fn create_router_with_runtime(services: &AppServices) -> Result<(Route
         RouterRuntime {
             client_pref_service,
             team_service,
+            heartbeat_handle,
         },
     ))
 }
@@ -677,7 +714,7 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        boundary_error_for_status, create_router_with_runtime, forward_event_bus_to_websocket,
+        boundary_error_for_status, create_router_with_runtime, forward_event_bus_to_websocket, heartbeat_enabled_from,
         is_global_websocket_event,
     };
     use crate::config::AppConfig;
@@ -719,9 +756,70 @@ mod tests {
         let db = aionui_db::init_database_memory().await.unwrap();
         let services = AppServices::from_config(db, &AppConfig::default()).await.unwrap();
 
-        let (_router, _runtime) = create_router_with_runtime(&services)
+        let (_router, runtime) = create_router_with_runtime(&services)
             .await
             .expect("router runtime should build");
+        assert!(
+            runtime.heartbeat_handle.is_some(),
+            "heartbeat loop starts by default when AIONUI_REALTIME_HEARTBEAT is unset"
+        );
+    }
+
+    #[test]
+    fn heartbeat_enabled_from_defaults_on_and_only_kill_switch_disables() {
+        for enabled in [
+            None,
+            Some(""),
+            Some("1"),
+            Some("true"),
+            Some("on"),
+            Some("yes"),
+            Some("anything"),
+        ] {
+            assert!(heartbeat_enabled_from(enabled), "{enabled:?}");
+        }
+        for disabled in ["0", "false", "FALSE", " off ", "No"] {
+            assert!(!heartbeat_enabled_from(Some(disabled)), "{disabled:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn router_runtime_drop_aborts_heartbeat_task() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let db = aionui_db::init_database_memory().await.unwrap();
+        let services = AppServices::from_config(db, &AppConfig::default()).await.unwrap();
+        let (_router, mut runtime) = create_router_with_runtime(&services)
+            .await
+            .expect("router runtime should build");
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = dropped.clone();
+        let handle = tokio::spawn(async move {
+            let _flag = DropFlag(flag);
+            std::future::pending::<()>().await;
+        });
+        // Let the spawned task run once so the DropFlag guard is created.
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        if let Some(previous) = runtime.heartbeat_handle.replace(handle) {
+            previous.abort();
+        }
+
+        drop(runtime);
+        for _ in 0..100 {
+            if dropped.load(Ordering::SeqCst) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("RouterRuntime::drop must abort the heartbeat task");
     }
 
     #[tokio::test]

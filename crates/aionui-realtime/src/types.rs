@@ -159,6 +159,11 @@ pub struct ClientInfo {
     pub tx: mpsc::Sender<WsOutbound>,
     /// Server-initiated close request observed by the connection's send loop.
     pub close_tx: tokio::sync::watch::Sender<Option<ConnectionClose>>,
+    /// Whether the heartbeat loop (ping / timeout / token check) applies to
+    /// this connection. Defaults to `true` for manager-level callers; the
+    /// WebSocket handler sets it from the client's `?heartbeat=1` opt-in so
+    /// old clients keep the previous no-heartbeat behavior.
+    pub heartbeat: bool,
 }
 
 /// Server sends ping every 30 seconds.

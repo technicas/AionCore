@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use aionui_api_types::WebSocketMessage;
@@ -24,6 +24,9 @@ pub type TokenValidator = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 pub struct WebSocketManager {
     connections: Arc<DashMap<ConnectionId, ClientInfo>>,
     next_id: AtomicU64,
+    /// Set once the heartbeat loop has been started via
+    /// [`Self::start_heartbeat_once`], so duplicate starts are rejected.
+    heartbeat_started: AtomicBool,
 }
 
 impl WebSocketManager {
@@ -31,6 +34,7 @@ impl WebSocketManager {
         Self {
             connections: Arc::new(DashMap::new()),
             next_id: AtomicU64::new(1),
+            heartbeat_started: AtomicBool::new(false),
         }
     }
 
@@ -47,11 +51,27 @@ impl WebSocketManager {
 
     /// Register a new authenticated client connection and return the receiver
     /// that observes server-initiated close requests for it.
+    ///
+    /// The connection participates in the heartbeat loop (legacy/default
+    /// behavior). WebSocket handler callers pass the client's opt-in flag via
+    /// [`Self::add_client_with_heartbeat`].
     pub fn add_client_with_shutdown(
         &self,
         user_id: String,
         token: String,
         tx: mpsc::Sender<WsOutbound>,
+    ) -> (ConnectionId, watch::Receiver<Option<ConnectionClose>>) {
+        self.add_client_with_heartbeat(user_id, token, tx, true)
+    }
+
+    /// Register a new authenticated client connection with an explicit
+    /// heartbeat participation flag.
+    pub fn add_client_with_heartbeat(
+        &self,
+        user_id: String,
+        token: String,
+        tx: mpsc::Sender<WsOutbound>,
+        heartbeat: bool,
     ) -> (ConnectionId, watch::Receiver<Option<ConnectionClose>>) {
         let id = ConnectionId(self.next_id.fetch_add(1, Ordering::Relaxed));
         let (close_tx, close_rx) = watch::channel::<Option<ConnectionClose>>(None);
@@ -61,9 +81,10 @@ impl WebSocketManager {
             last_ping: Instant::now(),
             tx,
             close_tx,
+            heartbeat,
         };
         self.connections.insert(id, info);
-        debug!(%id, "client added");
+        debug!(%id, heartbeat, "client added");
         (id, close_rx)
     }
 
@@ -365,6 +386,19 @@ impl WebSocketManager {
             }
         })
     }
+
+    /// Start the heartbeat loop at most once per manager.
+    ///
+    /// Returns `Some(handle)` on the first call; later calls log a warning and
+    /// return `None` so repeated router assembly cannot spawn duplicate ticks.
+    pub fn start_heartbeat_once(&self, token_validator: TokenValidator) -> Option<JoinHandle<()>> {
+        if self.heartbeat_started.swap(true, Ordering::SeqCst) {
+            warn!("realtime heartbeat loop already started; ignoring duplicate start");
+            return None;
+        }
+        info!("realtime heartbeat started");
+        Some(self.start_heartbeat(token_validator))
+    }
 }
 
 impl Default for WebSocketManager {
@@ -400,6 +434,13 @@ fn heartbeat_tick(connections: &DashMap<ConnectionId, ClientInfo>, token_validat
     for entry in connections.iter() {
         let conn_id = *entry.key();
         let client = entry.value();
+
+        // Connections that did not opt in to heartbeat (`?heartbeat=1`) are
+        // skipped completely — no ping, no timeout, no token check — so old
+        // clients keep the exact previous behavior.
+        if !client.heartbeat {
+            continue;
+        }
 
         // 1. Heartbeat timeout — 1013 (retryable, never the auth-refresh path).
         if now.duration_since(client.last_ping) > HEARTBEAT_TIMEOUT {
@@ -526,11 +567,12 @@ mod tests {
         mpsc::channel(PER_CONNECTION_BUFFER)
     }
 
-    fn client_info(
+    fn client_info_with_heartbeat(
         user_id: &str,
         token: &str,
         last_ping: Instant,
         tx: mpsc::Sender<WsOutbound>,
+        heartbeat: bool,
     ) -> (ClientInfo, watch::Receiver<Option<ConnectionClose>>) {
         let (close_tx, close_rx) = watch::channel(None);
         (
@@ -540,9 +582,19 @@ mod tests {
                 last_ping,
                 tx,
                 close_tx,
+                heartbeat,
             },
             close_rx,
         )
+    }
+
+    fn client_info(
+        user_id: &str,
+        token: &str,
+        last_ping: Instant,
+        tx: mpsc::Sender<WsOutbound>,
+    ) -> (ClientInfo, watch::Receiver<Option<ConnectionClose>>) {
+        client_info_with_heartbeat(user_id, token, last_ping, tx, true)
     }
 
     fn assert_realtime_auth_expired(text: &str) {
@@ -1136,5 +1188,67 @@ mod tests {
             handle.join().expect("thread panicked");
         }
         assert_eq!(mgr.client_count(), 0);
+    }
+
+    #[test]
+    fn heartbeat_tick_skips_connections_that_did_not_opt_in() {
+        let connections = Arc::new(DashMap::new());
+        let (tx, mut rx) = new_client_tx();
+        let old_ping = Instant::now() - (HEARTBEAT_TIMEOUT * 2);
+        let (info, close_rx) = client_info_with_heartbeat("user-a", "expired", old_ping, tx, false);
+        connections.insert(ConnectionId(1), info);
+
+        // Timed out AND token expired, but the connection never opted in.
+        heartbeat_tick(&connections, &always_expired());
+
+        assert_eq!(connections.len(), 1, "unmarked connection must be skipped entirely");
+        assert!(rx.try_recv().is_err(), "no ping / timeout / auth message");
+        assert!(close_rx.borrow().is_none(), "no close signal");
+    }
+
+    #[test]
+    fn add_client_with_heartbeat_stores_flag_and_defaults_true() {
+        let mgr = WebSocketManager::new();
+        let (tx1, _rx1) = new_client_tx();
+        let (id1, _close1) = mgr.add_client_with_heartbeat("user-a".into(), "t".into(), tx1, false);
+        let (tx2, _rx2) = new_client_tx();
+        let (id2, _close2) = mgr.add_client_with_shutdown("user-a".into(), "t".into(), tx2);
+
+        assert!(!mgr.connections.get(&id1).unwrap().heartbeat);
+        assert!(mgr.connections.get(&id2).unwrap().heartbeat);
+    }
+
+    #[tokio::test]
+    async fn start_heartbeat_once_is_idempotent_and_pings_opt_in_connections() {
+        let mgr = WebSocketManager::new();
+        let (tx, mut rx) = new_client_tx();
+        let (_id, _close) = mgr.add_client_with_heartbeat("user-a".into(), "valid".into(), tx, true);
+        let (tx_old, mut rx_old) = new_client_tx();
+        let (_id_old, _close_old) = mgr.add_client_with_heartbeat("user-a".into(), "valid".into(), tx_old, false);
+
+        let first = mgr.start_heartbeat_once(always_valid());
+        assert!(first.is_some(), "first start returns the handle");
+        assert!(
+            mgr.start_heartbeat_once(always_valid()).is_none(),
+            "second start must be rejected"
+        );
+
+        // The first interval tick fires immediately: only the opted-in
+        // connection receives the ping.
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("ping within 1s")
+            .expect("channel open");
+        match msg {
+            WsOutbound::Text(text) => {
+                let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(parsed["name"], "ping");
+            }
+            other => panic!("expected ping, got {other:?}"),
+        }
+        assert!(rx_old.try_recv().is_err(), "unmarked connection must not receive pings");
+
+        first.unwrap().abort();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 }

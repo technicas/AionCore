@@ -48,9 +48,11 @@ pub struct WsHandlerState {
 pub async fn ws_upgrade_handler(
     ws: WebSocketUpgrade,
     headers: HeaderMap,
+    uri: axum::http::Uri,
     axum::extract::State(state): axum::extract::State<WsHandlerState>,
 ) -> impl IntoResponse {
     let token = (state.token_extractor)(&headers);
+    let heartbeat = heartbeat_opt_in_from_query(uri.query());
 
     // Echo Sec-WebSocket-Protocol so clients using it for auth
     // receive a valid subprotocol negotiation response.
@@ -65,14 +67,29 @@ pub async fn ws_upgrade_handler(
     };
 
     ws.on_upgrade(move |socket| async move {
-        handle_socket(socket, token, state).await;
+        handle_socket(socket, token, heartbeat, state).await;
     })
+}
+
+/// Whether the upgrade request opted into server heartbeats via the query
+/// string (`?heartbeat=1` or `?heartbeat=true`). Unknown/extra parameters are
+/// ignored; without the flag the connection keeps the previous no-heartbeat
+/// behavior (old clients see zero change).
+fn heartbeat_opt_in_from_query(query: Option<&str>) -> bool {
+    query
+        .map(|q| {
+            q.split('&').any(|kv| {
+                let (key, value) = kv.split_once('=').unwrap_or((kv, ""));
+                key == "heartbeat" && matches!(value, "1" | "true")
+            })
+        })
+        .unwrap_or(false)
 }
 
 /// Post-upgrade connection handler.
 ///
 /// Validates the token, registers the client, spawns send/recv loops.
-async fn handle_socket(socket: WebSocket, token: Option<String>, state: WsHandlerState) {
+async fn handle_socket(socket: WebSocket, token: Option<String>, heartbeat: bool, state: WsHandlerState) {
     let Some(token) = token else {
         send_realtime_error_and_close(socket, RealtimeError::AuthMissing, "authentication required").await;
         return;
@@ -89,7 +106,9 @@ async fn handle_socket(socket: WebSocket, token: Option<String>, state: WsHandle
     };
 
     let (tx, rx) = mpsc::channel::<WsOutbound>(PER_CONNECTION_BUFFER);
-    let (conn_id, close_rx) = state.manager.add_client_with_shutdown(user_id.clone(), token, tx);
+    let (conn_id, close_rx) = state
+        .manager
+        .add_client_with_heartbeat(user_id.clone(), token, tx, heartbeat);
 
     info!(%conn_id, user_id = %user_id, "websocket connection established");
 
@@ -678,5 +697,28 @@ mod tests {
         // Should not panic — client will be removed
         send_error_response(&state, conn_id);
         assert_eq!(manager.client_count(), 0);
+    }
+
+    #[test]
+    fn heartbeat_opt_in_query_parsing() {
+        for yes in [
+            "heartbeat=1",
+            "heartbeat=true",
+            "foo=bar&heartbeat=1",
+            "heartbeat=true&x=y",
+        ] {
+            assert!(heartbeat_opt_in_from_query(Some(yes)), "{yes}");
+        }
+        for no in [
+            "",
+            "heartbeat=0",
+            "heartbeat=false",
+            "heartbeat",
+            "foo=heartbeat=1",
+            "x=1",
+        ] {
+            assert!(!heartbeat_opt_in_from_query(Some(no)), "{no}");
+        }
+        assert!(!heartbeat_opt_in_from_query(None));
     }
 }
