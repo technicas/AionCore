@@ -69,8 +69,11 @@ impl ProjectService {
     ///   realpath containment; read paths pass `Read`, the write endpoint passes `Write`); must exist
     ///   (file or folder).
     /// - `Upload` → an existing regular file under the managed `upload_root` (D2 invariant).
-    /// - `Local` → a canonicalized existing regular file; **no sandbox** (the host picker that
-    ///   produced it already exposes the whole filesystem).
+    /// - `Local` → a canonicalized existing regular file; **no sandbox** in the
+    ///   default (trusted) mode — the host picker that produced it already exposes the
+    ///   whole filesystem. When strict registration roots are configured, the
+    ///   canonical path must also lie inside those roots (`folder_permission_denied`
+    ///   otherwise).
     ///
     /// `op` only affects the `Project` arm's containment mode; `Upload`/`Local` are path-based and
     /// identical regardless of op.
@@ -118,12 +121,15 @@ impl ProjectService {
                 // which already exposes the whole filesystem. No managed-root
                 // restriction (that is the upload channel's D2 invariant only);
                 // just canonicalize (collapsing `..`/symlinks) and require an
-                // existing regular file.
+                // existing regular file. In strict sandbox mode (registration
+                // roots configured) the canonical path must also stay inside
+                // those roots, or a local ref would bypass the file sandbox.
                 let canonical = std::fs::canonicalize(path)
                     .map_err(|_| ProjectError::LocalPathNotReadable { path: path.clone() })?;
                 if !canonical.is_file() {
                     return Err(ProjectError::LocalPathNotReadable { path: path.clone() });
                 }
+                self.ensure_within_registration_roots(&canonical)?;
                 Ok(canonical.to_string_lossy().into_owned())
             }
         }

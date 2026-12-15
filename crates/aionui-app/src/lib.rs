@@ -7,6 +7,7 @@
 
 mod assistant_rules_listener;
 mod config;
+mod fs_sandbox;
 mod router;
 mod services;
 
