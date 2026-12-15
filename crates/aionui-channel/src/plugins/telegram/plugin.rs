@@ -968,6 +968,7 @@ mod tests {
     #[test]
     fn build_inline_markup_from_buttons() {
         let msg = UnifiedOutgoingMessage {
+            uuid: None,
             message_type: crate::types::OutgoingMessageType::Buttons,
             text: Some("Choose".into()),
             parse_mode: None,
@@ -991,6 +992,7 @@ mod tests {
     #[test]
     fn build_keyboard_markup_from_keyboard() {
         let msg = UnifiedOutgoingMessage {
+            uuid: None,
             message_type: crate::types::OutgoingMessageType::Text,
             text: Some("Choose".into()),
             parse_mode: None,
@@ -1014,6 +1016,7 @@ mod tests {
     #[test]
     fn build_no_markup() {
         let msg = UnifiedOutgoingMessage {
+            uuid: None,
             message_type: crate::types::OutgoingMessageType::Text,
             text: Some("Plain".into()),
             parse_mode: None,

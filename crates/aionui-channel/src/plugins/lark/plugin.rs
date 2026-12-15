@@ -224,7 +224,7 @@ impl ChannelPlugin for LarkPlugin {
         let text = truncate_message(message.text.as_deref().unwrap_or(""), LARK_MESSAGE_LIMIT);
 
         let card_content = build_interactive_card(&text, message.buttons.as_deref());
-        let data = api.send_card(chat_id, &card_content).await?;
+        let data = api.send_card(chat_id, &card_content, message.uuid.as_deref()).await?;
         Ok(data.message_id)
     }
 
@@ -600,7 +600,7 @@ async fn handle_ws_text(
                 // toast-only response (no card update).
                 "card.action.trigger" => {
                     if let Some(event_data) = envelope.get("event").cloned() {
-                        let _ = handle_card_action(event_data, message_tx, confirm_tx).await;
+                        let _ = handle_card_action(event_data, message_tx, confirm_tx, event_id).await;
                     }
                     Some(serde_json::json!({}))
                 }
@@ -618,7 +618,7 @@ async fn handle_ws_text(
                     return None;
                 }
             };
-            handle_card_action(data, message_tx, confirm_tx).await
+            handle_card_action(data, message_tx, confirm_tx, None).await
         }
         _ => {
             debug!(frame_type, "Lark unhandled payload type");
@@ -697,6 +697,7 @@ async fn handle_card_action(
     data: serde_json::Value,
     message_tx: &mpsc::Sender<UnifiedIncomingMessage>,
     confirm_tx: &mpsc::Sender<(String, String)>,
+    event_id: Option<&str>,
 ) -> Option<serde_json::Value> {
     let evt: CardActionEvent = match serde_json::from_value(data) {
         Ok(e) => e,
@@ -770,9 +771,10 @@ async fn handle_card_action(
         }
     });
 
+    let synthetic_id = card_action_message_id(event_id, message_id.as_deref(), &evt.operator.open_id, action_str);
     let msg = UnifiedIncomingMessage {
         owner_user_id: None,
-        id: format!("card_{}", chrono_now()),
+        id: synthetic_id,
         platform: PluginType::Lark,
         chat_id,
         user,
@@ -789,6 +791,42 @@ async fn handle_card_action(
 
     let _ = message_tx.send(msg).await;
     None
+}
+
+/// Stable synthetic message id for a card action callback (BUG-023).
+///
+/// 2.0 `card.action.trigger` events carry an envelope `event_id`, which stays
+/// the same when the platform redelivers the same callback and differs across
+/// distinct callbacks. 1.0 `type=card` DATA frames have no envelope event id,
+/// so fall back to a deterministic key over the card message id, operator and
+/// callback action value: a replay of the same callback yields the same id,
+/// while a different button/card/operator yields a different one.
+fn card_action_message_id(
+    event_id: Option<&str>,
+    open_message_id: Option<&str>,
+    operator_open_id: &str,
+    action_value: &str,
+) -> String {
+    if let Some(event_id) = event_id.map(str::trim).filter(|value| !value.is_empty()) {
+        return format!("card_evt_{event_id}");
+    }
+    fn fnv1a64(mut hash: u64, bytes: &[u8]) -> u64 {
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash
+    }
+    let card = open_message_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("unknown");
+    let mut hash = fnv1a64(0xcbf29ce484222325, card.as_bytes());
+    hash = fnv1a64(hash, &[0x1f]);
+    hash = fnv1a64(hash, operator_open_id.as_bytes());
+    hash = fnv1a64(hash, &[0x1f]);
+    hash = fnv1a64(hash, action_value.as_bytes());
+    format!("card_msg_{card}_{hash:016x}")
 }
 
 /// Handle an `application.bot.menu_v6` event.
@@ -1440,6 +1478,99 @@ mod tests {
         handle_ws_text("{}", "unknown_type", &message_tx, &confirm_tx, &dedup_cache).await;
 
         assert!(message_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn card_action_ids_are_stable_across_restarts_and_distinct_per_event() {
+        let (message_tx, mut message_rx) = mpsc::channel(32);
+        let (confirm_tx, _confirm_rx) = mpsc::channel(16);
+
+        let event_payload = r#"{
+            "header": { "event_id": "ev_card_stable", "event_type": "card.action.trigger" },
+            "event": {
+                "operator": { "open_id": "ou_actor" },
+                "action": { "tag": "button", "value": {"action": "chat:help.show"} },
+                "context": { "open_message_id": "om_card1", "open_chat_id": "oc_chat1" }
+            }
+        }"#;
+        let card_frame_payload = r#"{
+            "operator": { "open_id": "ou_actor" },
+            "action": { "tag": "button", "value": {"action": "chat:help.show"} },
+            "open_message_id": "om_card1",
+            "open_chat_id": "oc_chat1"
+        }"#;
+        let other_event_payload = r#"{
+            "header": { "event_id": "ev_card_other", "event_type": "card.action.trigger" },
+            "event": {
+                "operator": { "open_id": "ou_actor" },
+                "action": { "tag": "button", "value": {"action": "chat:help.show"} },
+                "context": { "open_message_id": "om_card1", "open_chat_id": "oc_chat1" }
+            }
+        }"#;
+        let other_card_payload = r#"{
+            "operator": { "open_id": "ou_actor" },
+            "action": { "tag": "button", "value": {"action": "chat:help.hide"} },
+            "open_message_id": "om_card1",
+            "open_chat_id": "oc_chat1"
+        }"#;
+
+        let cache = Arc::new(Mutex::new(HashMap::new()));
+        handle_ws_text(event_payload, "event", &message_tx, &confirm_tx, &cache).await;
+        let first = message_rx.try_recv().expect("first card event dispatches");
+        handle_ws_text(event_payload, "event", &message_tx, &confirm_tx, &cache).await;
+        assert!(
+            message_rx.try_recv().is_err(),
+            "a duplicate card event callback must not dispatch twice"
+        );
+
+        let frame_cache = Arc::new(Mutex::new(HashMap::new()));
+        handle_ws_text(card_frame_payload, "card", &message_tx, &confirm_tx, &frame_cache).await;
+        let first_frame = message_rx.try_recv().expect("card frame dispatches");
+
+        let distinct_cache = Arc::new(Mutex::new(HashMap::new()));
+        handle_ws_text(other_event_payload, "event", &message_tx, &confirm_tx, &distinct_cache).await;
+        let other_event = message_rx.try_recv().expect("other card event dispatches");
+        assert_ne!(
+            first.id, other_event.id,
+            "different card events must not share a synthetic id"
+        );
+
+        let other_frame_cache = Arc::new(Mutex::new(HashMap::new()));
+        handle_ws_text(other_card_payload, "card", &message_tx, &confirm_tx, &other_frame_cache).await;
+        let other_frame = message_rx.try_recv().expect("other card frame dispatches");
+        assert_ne!(
+            first_frame.id, other_frame.id,
+            "different card actions on the same card must not share a synthetic id"
+        );
+
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+
+        // Fresh dedup caches simulate a process restart: the DB dedup table
+        // still relies on the synthetic id, which must stay identical.
+        let restarted_cache = Arc::new(Mutex::new(HashMap::new()));
+        handle_ws_text(event_payload, "event", &message_tx, &confirm_tx, &restarted_cache).await;
+        let replayed = message_rx
+            .try_recv()
+            .expect("a fresh cache dispatches the replayed event until DB dedup sees it");
+        assert_eq!(
+            first.id, replayed.id,
+            "the same card event must keep the same synthetic id across restarts"
+        );
+
+        let restarted_frame_cache = Arc::new(Mutex::new(HashMap::new()));
+        handle_ws_text(
+            card_frame_payload,
+            "card",
+            &message_tx,
+            &confirm_tx,
+            &restarted_frame_cache,
+        )
+        .await;
+        let replayed_frame = message_rx.try_recv().expect("replayed card frame dispatches");
+        assert_eq!(
+            first_frame.id, replayed_frame.id,
+            "the same card frame must keep the same fallback id across restarts"
+        );
     }
 
     // -- ACK policy (official SDK semantics) ----------------------------------

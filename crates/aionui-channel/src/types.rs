@@ -382,6 +382,11 @@ pub struct UnifiedOutgoingMessage {
     pub reply_to_message_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub silent: Option<bool>,
+    /// BUG-023: request-level idempotency key forwarded to platforms that
+    /// support one (Lark message create `uuid`). Generated per turn/segment so
+    /// a retry of the same segment reuses the same key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
 }
 
 /// Outgoing message type discriminant.
@@ -802,6 +807,7 @@ mod tests {
     #[test]
     fn outgoing_message_text() {
         let msg = UnifiedOutgoingMessage {
+            uuid: None,
             message_type: OutgoingMessageType::Text,
             text: Some("Hello back!".into()),
             parse_mode: None,
@@ -822,6 +828,7 @@ mod tests {
     #[test]
     fn outgoing_message_with_buttons() {
         let msg = UnifiedOutgoingMessage {
+            uuid: None,
             message_type: OutgoingMessageType::Buttons,
             text: Some("Choose:".into()),
             parse_mode: None,
@@ -1015,6 +1022,7 @@ mod tests {
     #[test]
     fn outgoing_message_roundtrip() {
         let msg = UnifiedOutgoingMessage {
+            uuid: None,
             message_type: OutgoingMessageType::Text,
             text: Some("hello".into()),
             parse_mode: Some(ParseMode::Markdown),

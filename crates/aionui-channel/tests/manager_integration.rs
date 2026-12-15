@@ -248,6 +248,7 @@ fn make_plugin_config() -> PluginConfig {
 
 fn make_test_outgoing() -> UnifiedOutgoingMessage {
     UnifiedOutgoingMessage {
+        uuid: None,
         message_type: OutgoingMessageType::Text,
         text: Some("hello".into()),
         parse_mode: None,

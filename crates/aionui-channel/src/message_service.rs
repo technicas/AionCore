@@ -290,6 +290,7 @@ impl ChannelMessageService {
     /// receiving a user message, before the AI starts streaming.
     pub fn build_thinking_message() -> UnifiedOutgoingMessage {
         UnifiedOutgoingMessage {
+            uuid: None,
             message_type: OutgoingMessageType::Text,
             text: Some("\u{23f3} Thinking...".into()),
             parse_mode: None,
@@ -308,6 +309,7 @@ impl ChannelMessageService {
     /// action buttons for the user.
     pub fn build_final_message(text: &str) -> UnifiedOutgoingMessage {
         UnifiedOutgoingMessage {
+            uuid: None,
             message_type: OutgoingMessageType::Buttons,
             text: Some(text.to_owned()),
             parse_mode: None,
@@ -341,6 +343,7 @@ impl ChannelMessageService {
     /// Builds an intermediate streaming message (for editMessage calls).
     pub fn build_streaming_message(text: &str) -> UnifiedOutgoingMessage {
         UnifiedOutgoingMessage {
+            uuid: None,
             message_type: OutgoingMessageType::Text,
             text: Some(text.to_owned()),
             parse_mode: None,

@@ -314,6 +314,9 @@ pub(crate) struct SendCardRequest {
     pub receive_id: String,
     pub msg_type: String,
     pub content: String,
+    /// BUG-023: request-level idempotency key supported by Lark message create.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
 }
 
 /// Response from the send message API.
@@ -804,10 +807,16 @@ mod tests {
             receive_id: "oc_chat1".into(),
             msg_type: "interactive".into(),
             content: "{}".into(),
+            uuid: Some("123e4567-e89b-4d3a-a456-426614174000".into()),
         };
         let json = serde_json::to_value(&req).unwrap();
         assert_eq!(json["receive_id"], "oc_chat1");
         assert_eq!(json["msg_type"], "interactive");
+        assert_eq!(json["uuid"], "123e4567-e89b-4d3a-a456-426614174000");
+
+        let no_uuid = SendCardRequest { uuid: None, ..req };
+        let json = serde_json::to_value(&no_uuid).unwrap();
+        assert!(json.get("uuid").is_none(), "absent uuid must be omitted from the body");
     }
 
     // -- UpdateCardRequest serializes ---------------------------------------

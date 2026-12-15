@@ -184,6 +184,7 @@ impl ChannelStreamRelay {
                     }
                     Some(StreamAction::Error(msg)) => {
                         let error_msg = UnifiedOutgoingMessage {
+                            uuid: None,
                             message_type: OutgoingMessageType::Text,
                             text: Some(format!("\u{274c} {msg}")),
                             parse_mode: None,
@@ -398,6 +399,7 @@ impl ChannelStreamRelay {
                     }
                     Some(StreamAction::Error(msg)) => {
                         let error_msg = UnifiedOutgoingMessage {
+                            uuid: None,
                             message_type: OutgoingMessageType::Text,
                             text: Some(format!("\u{274c} {msg}")),
                             parse_mode: None,

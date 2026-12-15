@@ -1094,6 +1094,7 @@ mod tests {
     async fn edit_message_not_initialized_returns_error() {
         let plugin = DingtalkPlugin::new();
         let msg = UnifiedOutgoingMessage {
+            uuid: None,
             message_type: crate::types::OutgoingMessageType::Text,
             text: Some("hello".into()),
             parse_mode: None,
@@ -1118,6 +1119,7 @@ mod tests {
     async fn send_message_not_initialized_returns_error() {
         let plugin = DingtalkPlugin::new();
         let msg = UnifiedOutgoingMessage {
+            uuid: None,
             message_type: crate::types::OutgoingMessageType::Text,
             text: Some("hello".into()),
             parse_mode: None,

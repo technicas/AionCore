@@ -157,8 +157,42 @@ pub(crate) fn channel_binding(source: Option<&str>, channel_chat_id: Option<&str
     Some((platform, chat_id.to_owned()))
 }
 
-fn segment_message(text: String) -> UnifiedOutgoingMessage {
+/// Deterministic request UUID for one outbound segment. Same
+/// `(owner, plugin, chat, turn, segment)` always yields the same UUID, so the
+/// immediate retry reuses the first request's idempotency key; different turns
+/// or segment indexes differ. Formatted as a 36-char UUID string.
+fn segment_uuid(owner_user_id: &str, plugin_id: &str, chat_id: &str, turn_id: &str, segment_index: u32) -> String {
+    fn fnv1a64(mut hash: u64, bytes: &[u8]) -> u64 {
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash
+    }
+    let mut high = 0xcbf29ce484222325u64;
+    let mut low = 0x84222325cbf29ce4u64;
+    for field in [owner_user_id, plugin_id, chat_id, turn_id] {
+        high = fnv1a64(high, field.as_bytes());
+        high = fnv1a64(high, &[0x1f]);
+        low = fnv1a64(low, field.as_bytes());
+        low = fnv1a64(low, &[0x1f]);
+    }
+    let index = segment_index.to_le_bytes();
+    high = fnv1a64(high, &index);
+    low = fnv1a64(low, &index);
+    format!(
+        "{:08x}-{:04x}-4{:03x}-a{:03x}-{:012x}",
+        (high >> 32) as u32,
+        (high & 0xffff) as u16,
+        (high >> 16) & 0x0fff,
+        (low >> 48) & 0x0fff,
+        low & 0x0000_ffff_ffff_ffff
+    )
+}
+
+fn segment_message(text: String, uuid: Option<String>) -> UnifiedOutgoingMessage {
     UnifiedOutgoingMessage {
+        uuid,
         message_type: OutgoingMessageType::Text,
         text: Some(text),
         parse_mode: None,
@@ -221,8 +255,14 @@ pub async fn deliver_segments(
             );
             continue;
         }
+        let request_uuid = segment_uuid(owner_user_id, plugin_id, chat_id, turn_id, segment.index);
         let send_result = match sender
-            .send_message(owner_user_id, plugin_id, chat_id, segment_message(formatted.clone()))
+            .send_message(
+                owner_user_id,
+                plugin_id,
+                chat_id,
+                segment_message(formatted.clone(), Some(request_uuid.clone())),
+            )
             .await
         {
             Ok(message_id) => Some(message_id),
@@ -236,7 +276,12 @@ pub async fn deliver_segments(
                 );
                 tokio::time::sleep(SEGMENT_RETRY_DELAY).await;
                 match sender
-                    .send_message(owner_user_id, plugin_id, chat_id, segment_message(formatted))
+                    .send_message(
+                        owner_user_id,
+                        plugin_id,
+                        chat_id,
+                        segment_message(formatted, Some(request_uuid)),
+                    )
                     .await
                 {
                     Ok(message_id) => Some(message_id),
@@ -527,6 +572,7 @@ mod tests {
     struct PlannedSender {
         calls: AtomicUsize,
         sends: std::sync::Mutex<Vec<String>>,
+        uuids: std::sync::Mutex<Vec<Option<String>>>,
         failing_calls: Vec<usize>,
     }
 
@@ -535,6 +581,7 @@ mod tests {
             Self {
                 calls: AtomicUsize::new(0),
                 sends: std::sync::Mutex::new(Vec::new()),
+                uuids: std::sync::Mutex::new(Vec::new()),
                 failing_calls,
             }
         }
@@ -545,6 +592,10 @@ mod tests {
 
         fn sent_texts(&self) -> Vec<String> {
             self.sends.lock().unwrap().clone()
+        }
+
+        fn uuids(&self) -> Vec<Option<String>> {
+            self.uuids.lock().unwrap().clone()
         }
     }
 
@@ -558,6 +609,7 @@ mod tests {
             message: UnifiedOutgoingMessage,
         ) -> Result<String, ChannelError> {
             let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            self.uuids.lock().unwrap().push(message.uuid.clone());
             if self.failing_calls.contains(&call) {
                 Err(ChannelError::MessageSendFailed("planned failure".into()))
             } else {
@@ -693,6 +745,44 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sender.attempts(), 2, "the recovered segment must not be re-sent");
+    }
+
+    #[tokio::test]
+    async fn failed_segment_retry_reuses_same_uuid_and_segments_differ() {
+        // Call 1 (alpha first attempt) fails; call 2 (alpha retry) and call 3
+        // (beta) succeed; call 4 is the same segment text on a different turn.
+        let sender = Arc::new(PlannedSender::new(vec![1]));
+        let deduper = SegmentDeduper::default();
+        deliver_segments(
+            sender.as_ref(),
+            &target(&deduper, "turn-1"),
+            &[segment(0, "alpha"), segment(1, "beta")],
+        )
+        .await
+        .expect("retry recovers the failed segment");
+        deliver_segments(sender.as_ref(), &target(&deduper, "turn-2"), &[segment(0, "alpha")])
+            .await
+            .expect("a new turn is delivered");
+
+        let uuids = sender.uuids();
+        assert_eq!(uuids.len(), 4);
+        let first = uuids[0].clone().expect("first attempt must carry a request uuid");
+        assert!(!first.is_empty());
+        assert_eq!(
+            uuids[1].as_deref(),
+            Some(first.as_str()),
+            "the retry of the same turn/segment must reuse the first uuid"
+        );
+        assert_ne!(
+            uuids[2].as_deref(),
+            Some(first.as_str()),
+            "a different segment index must get a different uuid"
+        );
+        assert_ne!(
+            uuids[3].as_deref(),
+            Some(first.as_str()),
+            "a different turn must get a different uuid"
+        );
     }
 
     async fn repo_with_conversation(

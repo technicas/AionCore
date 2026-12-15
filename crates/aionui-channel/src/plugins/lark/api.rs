@@ -224,15 +224,21 @@ impl LarkApi {
     ///
     /// Uses `receive_id_type=chat_id` to address by chat ID.
     /// Returns the message ID of the sent card.
-    pub async fn send_card(&self, chat_id: &str, card_content: &str) -> Result<SendMessageData, ChannelError> {
+    pub async fn send_card(
+        &self,
+        chat_id: &str,
+        card_content: &str,
+        uuid: Option<&str>,
+    ) -> Result<SendMessageData, ChannelError> {
         let token = self.get_token().await?;
         let url = format!("{}/im/v1/messages?receive_id_type=chat_id", self.domain.open_api_base());
 
-        debug!(chat_id, "Sending Lark card message");
+        debug!(chat_id, has_uuid = uuid.is_some(), "Sending Lark card message");
         let body = SendCardRequest {
             receive_id: chat_id.to_string(),
             msg_type: "interactive".into(),
             content: card_content.to_string(),
+            uuid: uuid.map(str::to_owned),
         };
 
         let resp: SendMessageResponse = self

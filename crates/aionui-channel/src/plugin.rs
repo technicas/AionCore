@@ -197,6 +197,7 @@ mod tests {
 
     fn make_test_outgoing() -> UnifiedOutgoingMessage {
         UnifiedOutgoingMessage {
+            uuid: None,
             message_type: OutgoingMessageType::Text,
             text: Some("test".into()),
             parse_mode: None,

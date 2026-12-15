@@ -140,6 +140,7 @@ async fn send_action_response(
 ) {
     if let Some(text) = &response.text {
         let outgoing = UnifiedOutgoingMessage {
+            uuid: None,
             message_type: OutgoingMessageType::Text,
             text: Some(text.clone()),
             parse_mode: response.parse_mode,
@@ -199,6 +200,7 @@ async fn handle_dispatched(
         Err(e) => {
             error!(error = %e, "failed to send to agent");
             let err_msg = UnifiedOutgoingMessage {
+                uuid: None,
                 message_type: OutgoingMessageType::Text,
                 text: Some(format!("\u{274c} Failed to process: {e}")),
                 parse_mode: None,
