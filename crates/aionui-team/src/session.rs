@@ -7249,17 +7249,30 @@ mod tests {
 
     // -- BUG-071: delivery failure escalation, start retry backoff -----------
 
-    #[derive(Clone, Debug)]
+    #[derive(Clone)]
     enum ScriptedResponse {
         Completed,
-        FailedOutcome { saw_tool_or_side_effect: bool },
+        FailedOutcome {
+            saw_tool_or_side_effect: bool,
+        },
         ErrSkipped(String),
         ErrFailed(String),
+        /// Calls `on_started` before returning a Failed error, exercising the
+        /// `started_seen == true` error branch.
+        ErrFailedAfterStart(String),
+        /// Blocks inside `run_agent_turn` until `release` is notified, then
+        /// returns a Failed error.
+        BlockingErrFailed {
+            reason: String,
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        },
     }
 
     struct ScriptedTurnPort {
         responses: Mutex<std::collections::VecDeque<ScriptedResponse>>,
         requests: Mutex<Vec<(crate::ports::AgentTurnRequest, std::time::Instant)>>,
+        steer_flags: Mutex<std::collections::VecDeque<bool>>,
     }
 
     impl ScriptedTurnPort {
@@ -7267,7 +7280,12 @@ mod tests {
             Self {
                 responses: Mutex::new(responses.into()),
                 requests: Mutex::new(Vec::new()),
+                steer_flags: Mutex::new(std::collections::VecDeque::new()),
             }
+        }
+
+        fn script_steers(&self, flags: Vec<bool>) {
+            *self.steer_flags.lock().unwrap() = flags.into();
         }
 
         fn request_count(&self) -> usize {
@@ -7310,6 +7328,29 @@ mod tests {
             match response {
                 ScriptedResponse::ErrSkipped(reason) => Err(crate::ports::AgentTurnExecutionError::Skipped { reason }),
                 ScriptedResponse::ErrFailed(reason) => Err(crate::ports::AgentTurnExecutionError::Failed { reason }),
+                ScriptedResponse::ErrFailedAfterStart(reason) => {
+                    let turn_id = format!("turn-scripted-{turn_index}");
+                    if let Some(on_started) = request.on_started.as_ref() {
+                        on_started(crate::ports::AgentTurnStarted {
+                            team_run_id: request.team_run_id.clone(),
+                            slot_id: request.slot_id.clone(),
+                            role: request.role.clone(),
+                            conversation_id: request.conversation_id.clone(),
+                            turn_id,
+                        })
+                        .await;
+                    }
+                    Err(crate::ports::AgentTurnExecutionError::Failed { reason })
+                }
+                ScriptedResponse::BlockingErrFailed {
+                    reason,
+                    entered,
+                    release,
+                } => {
+                    entered.notify_one();
+                    release.notified().await;
+                    Err(crate::ports::AgentTurnExecutionError::Failed { reason })
+                }
                 ScriptedResponse::Completed | ScriptedResponse::FailedOutcome { .. } => {
                     let turn_id = format!("turn-scripted-{turn_index}");
                     if let Some(on_started) = request.on_started.as_ref() {
@@ -7337,6 +7378,21 @@ mod tests {
                         saw_tool_or_side_effect,
                     })
                 }
+            }
+        }
+
+        async fn try_steer_turn(
+            &self,
+            _request: &crate::ports::AgentTurnRequest,
+        ) -> Result<crate::ports::SteerTurnOutcome, crate::ports::AgentTurnExecutionError> {
+            let steer = self.steer_flags.lock().unwrap().pop_front().unwrap_or(false);
+            if steer {
+                Ok(crate::ports::SteerTurnOutcome::Steered {
+                    active_turn_id: "turn-steered".into(),
+                    ack: crate::ports::SteerAck::Queued,
+                })
+            } else {
+                Ok(crate::ports::SteerTurnOutcome::Unsupported)
             }
         }
     }
@@ -7692,6 +7748,167 @@ mod tests {
         })
         .await;
         assert_eq!(port.request_count(), 4);
+        session.stop();
+    }
+
+    /// P5-714 (BUG-071 I1): a steered batch must reset the per-slot start-retry
+    /// counter so the next message gets its own independent start-retry budget.
+    #[tokio::test]
+    async fn steered_batch_resets_start_retry_attempts_for_next_message() {
+        let (session, port, repo) = start_scripted_session(
+            vec![
+                ScriptedResponse::ErrSkipped("conversation is busy".into()),
+                ScriptedResponse::ErrFailed("next message start failed".into()),
+                ScriptedResponse::Completed,
+            ],
+            scripted_retry_config(10, 20, 2),
+        )
+        .await;
+        port.script_steers(vec![false, true]);
+        let first_id = queue_message_to_worker(&session, "steer me").await;
+        register_test_event_loop(&session, "worker-1");
+        session.event_loops().notify("worker-1");
+
+        wait_for_scripted_state(&session, &port, 1, "steered batch completed", |_, _| {
+            message_read(&repo, &first_id)
+        })
+        .await;
+
+        let second_id = queue_message_to_worker(&session, "next message").await;
+        session.event_loops().notify("worker-1");
+        wait_for_scripted_state(&session, &port, 1, "second message handled", |_, _| {
+            message_read(&repo, &second_id)
+        })
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+        assert_eq!(
+            port.request_count(),
+            3,
+            "a steered batch must reset the start-retry counter for the next message"
+        );
+        assert!(worker_not_paused(&session));
+        let lead_unread: Vec<_> = session
+            .mailbox
+            .peek_unread("t1", "lead-1")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|message| message.msg_type != MailboxMessageType::IdleNotification)
+            .collect();
+        assert!(
+            lead_unread.is_empty(),
+            "a fresh start-retry budget must not notify the lead: {lead_unread:?}"
+        );
+        session.stop();
+    }
+
+    /// P5-714 (BUG-071 I1): a turn that fails after `on_started` must reset the
+    /// start-retry counter for the next delivery attempt of the same message.
+    #[tokio::test]
+    async fn started_seen_failure_resets_start_retry_attempts_for_next_delivery() {
+        let (session, port, repo) = start_scripted_session(
+            vec![
+                ScriptedResponse::ErrSkipped("conversation is busy".into()),
+                ScriptedResponse::ErrFailedAfterStart("failed after start".into()),
+                ScriptedResponse::ErrFailed("pre-start failed".into()),
+                ScriptedResponse::Completed,
+            ],
+            scripted_retry_config(10, 20, 2),
+        )
+        .await;
+        let message_id = queue_message_to_worker(&session, "retry then fail after start").await;
+        register_test_event_loop(&session, "worker-1");
+        session.event_loops().notify("worker-1");
+
+        wait_for_scripted_state(&session, &port, 1, "message read", |_, _| {
+            message_read(&repo, &message_id)
+        })
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        assert_eq!(
+            port.request_count(),
+            4,
+            "a started-then-failed turn must reset the start-retry counter for the next delivery"
+        );
+        assert!(message_read(&repo, &message_id));
+        assert!(worker_not_paused(&session));
+        let lead_unread: Vec<_> = session
+            .mailbox
+            .peek_unread("t1", "lead-1")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|message| message.msg_type != MailboxMessageType::IdleNotification)
+            .collect();
+        assert!(
+            lead_unread.is_empty(),
+            "fresh start retries after a started failure must not notify the lead: {lead_unread:?}"
+        );
+        session.stop();
+    }
+
+    /// P5-714 (BUG-071 I1): a cancelled start failure must reset the start-retry
+    /// counter so the replacement message starts with a fresh budget.
+    #[tokio::test]
+    async fn cancelled_start_failure_resets_start_retry_attempts_for_replacement() {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (session, port, repo) = start_scripted_session(
+            vec![
+                ScriptedResponse::ErrSkipped("conversation is busy".into()),
+                ScriptedResponse::BlockingErrFailed {
+                    reason: "cancelled start".into(),
+                    entered: entered.clone(),
+                    release: release.clone(),
+                },
+                ScriptedResponse::ErrFailed("replacement start failed".into()),
+                ScriptedResponse::Completed,
+            ],
+            scripted_retry_config(10, 20, 2),
+        )
+        .await;
+        let first_id = queue_message_to_worker(&session, "cancelled work").await;
+        register_test_event_loop(&session, "worker-1");
+        session.event_loops().notify("worker-1");
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+            .await
+            .expect("blocking start should be entered");
+        let interrupted = session
+            .interrupt_agent_from_user("worker-1", "replacement", None, None, TeamQueuedPolicy::Retain)
+            .await
+            .unwrap();
+        let replacement_id = interrupted.message_id;
+        release.notify_one();
+
+        wait_for_scripted_state(&session, &port, 1, "replacement handled", |_, _| {
+            message_read(&repo, &replacement_id)
+        })
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        assert_eq!(
+            port.request_count(),
+            4,
+            "a cancelled start failure must reset the start-retry counter for the replacement"
+        );
+        assert!(message_read(&repo, &first_id));
+        assert!(message_read(&repo, &replacement_id));
+        assert!(worker_not_paused(&session));
+        let lead_unread: Vec<_> = session
+            .mailbox
+            .peek_unread("t1", "lead-1")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|message| message.msg_type != MailboxMessageType::IdleNotification)
+            .collect();
+        assert!(
+            lead_unread.is_empty(),
+            "fresh start retries for the replacement must not notify the lead: {lead_unread:?}"
+        );
         session.stop();
     }
 }

@@ -498,6 +498,10 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
             // turn's terminal ends (probe flips), reason `reconcile`.
             ctx.scheduler
                 .spawn_idle_reconcile(ctx.slot_id.clone(), input.conversation_id.clone());
+            // P5-714 (BUG-071 I1): the batch is retired here; clear the per-slot
+            // retry counters so the next message does not inherit this budget.
+            ctx.registry.reset_start_retries(&ctx.slot_id);
+            ctx.registry.reset_turn_failures(&ctx.slot_id);
             info!(
                 team_id = %ctx.team_id,
                 slot_id = %ctx.slot_id,
@@ -551,6 +555,7 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
                         "interrupted team batch never started; interrupt metadata drained without a child-turn event"
                     );
                 }
+                ctx.registry.reset_start_retries(&ctx.slot_id);
                 ctx.registry.reset_turn_failures(&ctx.slot_id);
                 let _ = ctx
                     .scheduler
@@ -572,6 +577,10 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
                 );
                 let failure = ctx.session.work_coordinator().fail_batch(&batch, "turn_start_failed");
                 finalize_failed_delivery(ctx, &batch, &failure).await;
+                // P5-714 (BUG-071 I1): this batch is retired; the next delivery
+                // attempt starts with a fresh start-retry budget.
+                ctx.registry.reset_start_retries(&ctx.slot_id);
+                ctx.registry.reset_turn_failures(&ctx.slot_id);
                 let _ = ctx
                     .scheduler
                     .set_status_with_reason(&ctx.slot_id, TeammateStatus::Error, "turn_start_failed")
@@ -693,6 +702,7 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
                         }
                     }
                     ctx.registry.reset_start_retries(&ctx.slot_id);
+                    ctx.registry.reset_turn_failures(&ctx.slot_id);
                     let _ = ctx
                         .scheduler
                         .set_status_with_reason(&ctx.slot_id, TeammateStatus::Error, "turn_start_failed")
