@@ -2,7 +2,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fs2::FileExt;
 use sqlx::migrate::Migrator;
@@ -218,12 +218,14 @@ pub async fn init_database_memory() -> Result<Database, DbError> {
     Ok(Database { pool })
 }
 
-/// Copy the legacy `aionui.db` to the new target path if the target does not exist.
+/// Snapshot the legacy `aionui.db` to the new target path if it does not exist.
 ///
 /// This enables safe upgrades: the old database remains untouched and the backend
-/// operates exclusively on the copy. The copy is atomic (write to `.tmp`, then rename)
-/// so a crash mid-copy leaves no half-written target file.
+/// operates exclusively on the snapshot. SQLite's backup API includes committed
+/// WAL transactions. The validated snapshot is published without replacing an
+/// existing target, so a crash during copying leaves no half-written target.
 pub fn maybe_copy_legacy_database(target: &Path) -> Result<(), DbError> {
+    ensure_no_interrupted_recovery(target)?;
     if target.exists() {
         return Ok(());
     }
@@ -236,36 +238,89 @@ pub fn maybe_copy_legacy_database(target: &Path) -> Result<(), DbError> {
     let lock_path = migrate_lock_path(target);
     let _guard = MigrateLockGuard::acquire(&lock_path)
         .map_err(|e| DbError::Init(format!("Failed to lock legacy database snapshot: {e}")))?;
+    ensure_no_interrupted_recovery(target)?;
     if target.exists() {
         return Ok(());
     }
 
-    let tmp = target.with_extension("db.tmp");
-    retry_startup_file_op("copy legacy database", &legacy, || std::fs::copy(&legacy, &tmp))
-        .map_err(|e| DbError::Init(format!("Failed to copy legacy database: {e}")))?;
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let snapshot = tempfile::Builder::new()
+        .prefix(".aionui-legacy-")
+        .suffix(".db")
+        .tempfile_in(parent)
+        .map_err(|e| DbError::Init(format!("Failed to create legacy snapshot: {e}")))?;
+    snapshot_legacy_database(&legacy, snapshot.path())?;
+    snapshot
+        .as_file()
+        .sync_all()
+        .map_err(|e| DbError::Init(format!("Failed to sync legacy snapshot: {e}")))?;
     if target.exists() {
-        let _ = std::fs::remove_file(&tmp);
         return Ok(());
     }
-    match retry_startup_file_op("rename temp database", &tmp, || std::fs::rename(&tmp, target)) {
-        Ok(()) => {}
-        Err(e) if target.exists() => {
-            warn!(
-                target = %target.display(),
-                tmp = %tmp.display(),
-                error = %e,
-                "Legacy database target appeared after rename failed; using existing target"
-            );
-            let _ = std::fs::remove_file(&tmp);
+
+    // Orphan sidecars cannot belong to the new snapshot. Preserve them for
+    // inspection instead of silently discarding a previous database's WAL.
+    let archived_sidecars = ["-wal", "-shm", "-journal"]
+        .iter()
+        .any(|suffix| sqlite_sidecar_path(target, suffix).exists());
+    if archived_sidecars {
+        archive_database_files(target, false)
+            .map_err(|e| DbError::Init(format!("Failed to preserve legacy target sidecars: {e}")))?;
+    }
+    match snapshot.persist_noclobber(target) {
+        Ok(_) => {}
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists && !archived_sidecars => return Ok(()),
+        Err(error) => {
+            return Err(DbError::Init(format!(
+                "Failed to publish legacy snapshot: {}",
+                error.error
+            )));
         }
-        Err(e) => return Err(DbError::Init(format!("Failed to rename temp database: {e}"))),
     }
-
-    let _ = std::fs::remove_file(target.with_extension("db-wal"));
-    let _ = std::fs::remove_file(target.with_extension("db-shm"));
+    if archived_sidecars {
+        std::fs::remove_file(sqlite_sidecar_path(target, ".recovery-in-progress"))
+            .map_err(|error| DbError::Init(format!("Failed to finalize legacy snapshot: {error}")))?;
+    }
 
     info!("Copied legacy database {} -> {}", legacy.display(), target.display());
     Ok(())
+}
+
+fn snapshot_legacy_database(source: &Path, target: &Path) -> Result<(), DbError> {
+    let snapshot = || -> Result<(), rusqlite::Error> {
+        let source = rusqlite::Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        source.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
+        let mut destination = rusqlite::Connection::open(target)?;
+        {
+            let backup = rusqlite::backup::Backup::new(&source, &mut destination)?;
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                if backup.step(256)? == rusqlite::backup::StepResult::Done {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                        Some("legacy snapshot timed out".into()),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let check: String = destination.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+        if check != "ok" {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+                Some("legacy snapshot failed integrity validation".into()),
+            ));
+        }
+        destination.close().map_err(|(_, error)| error)?;
+        Ok(())
+    };
+    snapshot().map_err(|error| DbError::Init(format!("Failed to snapshot legacy database: {error}")))
 }
 
 async fn try_init_file_staged(path: &Path) -> Result<Database, DatabaseInitError> {
