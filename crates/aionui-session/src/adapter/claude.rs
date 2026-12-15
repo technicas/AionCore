@@ -13,7 +13,7 @@ use tokio::io::AsyncWriteExt;
 
 use super::{AgentIo, BackendAdapter, ManagedProcessIo, SessionSpec};
 use crate::capability::{Capabilities, CapabilityTier, ModeInfo, SignalSet};
-use crate::event::SessionEvent;
+use crate::event::{SessionEvent, ToolStepKind, ToolStepLabel};
 
 /// The claude backend adapter. Feature 004: ONE instance per persistent
 /// SESSION (not per turn). `buf` (the NDJSON half-line buffer) persists across
@@ -528,12 +528,13 @@ impl ClaudeAdapter {
                             continue;
                         }
 
+                        let (step_label, display_name) = tool_call_display(raw_name, &input);
                         out.push(SessionEvent::ToolCall {
                             tool_use_id,
                             // Presentation only: a bare tool name ("Bash" × 73% of all
                             // calls) says nothing about what the step is doing. The raw
                             // `input` below is untouched.
-                            name: tool_call_display_name(raw_name, &input),
+                            name: display_name,
                             // 002/F1 single-agent path: inline tool. subagent topology
                             // (Task/Workflow → Spawned/Workflow) is the new ClaudeConnection's
                             // job (007 §9.14); this legacy adapter stays Inline.
@@ -543,6 +544,7 @@ impl ClaudeAdapter {
                             input,
                             // 009 H5: attribute to the subagent's turn (frame-level), main = None.
                             parent_tool_use_id: parent_tool_use_id.clone(),
+                            label: Some(step_label),
                         });
                     }
                 }
@@ -1488,7 +1490,33 @@ async fn write_ndjson_line(stdin: &mut BoxedStdin, value: &Value) -> Result<(), 
 ///
 /// Anything else — including every `mcp__*` tool, whose input shape we have not
 /// verified — keeps the name claude gave it. Never guess a shape.
+#[cfg(test)]
 fn tool_call_display_name(name: &str, input: &Value) -> String {
+    tool_call_display(name, input).1
+}
+
+fn empty_step_label(kind: ToolStepKind) -> ToolStepLabel {
+    ToolStepLabel {
+        kind,
+        detail: None,
+        detail_source: None,
+        task_id: None,
+        status: None,
+        action_count: None,
+    }
+}
+
+fn detail_step_label(kind: ToolStepKind, detail: Option<String>) -> ToolStepLabel {
+    ToolStepLabel {
+        detail,
+        ..empty_step_label(kind)
+    }
+}
+
+/// Produce BOTH the structured label and the legacy English name from one
+/// place (REQ-035 Part 2, stage A): the legacy name is rendered from the label
+/// via `ToolStepLabel::legacy_name`, so the two cannot drift.
+fn tool_call_display(name: &str, input: &Value) -> (ToolStepLabel, String) {
     const MAX_DETAIL_CHARS: usize = 96;
 
     fn bounded(value: &str) -> String {
@@ -1523,37 +1551,60 @@ fn tool_call_display_name(name: &str, input: &Value) -> String {
             bounded(tail)
         })
     };
-
-    let labeled = |verb: &str, detail: Option<String>| match detail {
-        Some(detail) => format!("{verb} {detail}"),
-        None => format!("{verb} command"),
+    let run_like = |kind| match (field("description"), field("command")) {
+        (Some(description), _) => ToolStepLabel {
+            detail: Some(description),
+            detail_source: Some("description".into()),
+            ..empty_step_label(kind)
+        },
+        (None, Some(command)) => ToolStepLabel {
+            detail: Some(command),
+            detail_source: Some("command".into()),
+            ..empty_step_label(kind)
+        },
+        (None, None) => empty_step_label(kind),
     };
 
-    match name {
+    let label = match name {
         // claude authors `description` for a human reader — prefer it verbatim.
-        "Bash" | "Monitor" => field("description").unwrap_or_else(|| labeled("Run", field("command"))),
-        "Agent" | "Task" => field("description").unwrap_or_else(|| name.to_string()),
-        "Read" => labeled("Read", file_name()),
-        "Edit" | "NotebookEdit" => labeled("Edit", file_name()),
-        "Write" => labeled("Write", file_name()),
-        "Grep" => labeled("Search", field("pattern")),
-        "Glob" => labeled("Glob", field("pattern")),
-        "WebSearch" | "ToolSearch" => labeled("Search", field("query")),
-        "WebFetch" => labeled("Fetch", field("url")),
-        "Skill" => labeled("Skill", field("skill")),
+        "Bash" => run_like(ToolStepKind::Run),
+        // Monitor shares Bash's legacy "Run …" rendering but has its own kind.
+        "Monitor" => run_like(ToolStepKind::Monitor),
+        "Agent" | "Task" => {
+            let detail = field("description");
+            let detail_source = detail.as_ref().map(|_| "description".to_string());
+            ToolStepLabel {
+                detail,
+                detail_source,
+                ..empty_step_label(ToolStepKind::Agent)
+            }
+        }
+        "Read" => detail_step_label(ToolStepKind::Read, file_name()),
+        "Edit" | "NotebookEdit" => detail_step_label(ToolStepKind::Edit, file_name()),
+        "Write" => detail_step_label(ToolStepKind::Write, file_name()),
+        "Grep" => detail_step_label(ToolStepKind::Search, field("pattern")),
+        "Glob" => detail_step_label(ToolStepKind::Glob, field("pattern")),
+        "WebSearch" | "ToolSearch" => detail_step_label(ToolStepKind::Search, field("query")),
+        "WebFetch" => detail_step_label(ToolStepKind::Fetch, field("url")),
+        "Skill" => detail_step_label(ToolStepKind::Skill, field("skill")),
         // A plan is a run of TaskCreate calls; without the subject they all read
         // identically and the work is only visible after expanding each row.
-        "TaskCreate" => field("subject").unwrap_or_else(|| name.to_string()),
-        "TaskUpdate" => match (field("taskId"), field("status")) {
-            (Some(id), Some(status)) => format!("Task {id} → {status}"),
-            (Some(id), None) => format!("Task {id}"),
-            _ => name.to_string(),
+        "TaskCreate" => detail_step_label(ToolStepKind::TaskCreate, field("subject")),
+        "TaskUpdate" => ToolStepLabel {
+            task_id: field("taskId"),
+            status: field("status"),
+            ..empty_step_label(ToolStepKind::TaskUpdate)
         },
-        "TaskStop" => labeled("Stop task", field("task_id")),
-        "SendMessage" => labeled("Message", field("to")),
+        "TaskStop" => ToolStepLabel {
+            task_id: field("task_id"),
+            ..empty_step_label(ToolStepKind::StopTask)
+        },
+        "SendMessage" => detail_step_label(ToolStepKind::Message, field("to")),
         // Unverified shape (every mcp__* tool lands here): keep claude's name.
-        _ => name.to_string(),
-    }
+        _ => empty_step_label(ToolStepKind::Raw),
+    };
+    let legacy = label.legacy_name(name);
+    (label, legacy)
 }
 
 #[cfg(test)]
@@ -2564,6 +2615,363 @@ mod tests {
             )),
             "raw input must be preserved, got {events:?}"
         );
+    }
+
+    fn step_label(kind: ToolStepKind) -> ToolStepLabel {
+        ToolStepLabel {
+            kind,
+            detail: None,
+            detail_source: None,
+            task_id: None,
+            status: None,
+            action_count: None,
+        }
+    }
+
+    #[test]
+    fn parsed_tool_use_carries_structured_label() {
+        let mut a = ClaudeAdapter::default();
+        let frame = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t9","name":"Bash","input":{"command":"git status","description":"Show working tree status"}}]}}"#;
+        let events = a.parse_chunk(format!("{frame}\n").as_bytes());
+        let label = events.iter().find_map(|e| match e {
+            SessionEvent::ToolCall { label, .. } => label.clone(),
+            _ => None,
+        });
+        assert_eq!(
+            label,
+            Some(ToolStepLabel {
+                kind: ToolStepKind::Run,
+                detail: Some("Show working tree status".into()),
+                detail_source: Some("description".into()),
+                task_id: None,
+                status: None,
+                action_count: None,
+            })
+        );
+    }
+
+    #[test]
+    fn tool_step_label_run_and_monitor_detail_sources() {
+        let (label, legacy) = tool_call_display(
+            "Bash",
+            &serde_json::json!({"command": "cargo test -p aionui-session", "description": "Re-run format tests"}),
+        );
+        assert_eq!(
+            label,
+            ToolStepLabel {
+                kind: ToolStepKind::Run,
+                detail: Some("Re-run format tests".into()),
+                detail_source: Some("description".into()),
+                ..step_label(ToolStepKind::Run)
+            }
+        );
+        assert_eq!(legacy, "Re-run format tests");
+
+        let (label, legacy) = tool_call_display("Bash", &serde_json::json!({"command": "ls -la"}));
+        assert_eq!(
+            label,
+            ToolStepLabel {
+                kind: ToolStepKind::Run,
+                detail: Some("ls -la".into()),
+                detail_source: Some("command".into()),
+                ..step_label(ToolStepKind::Run)
+            }
+        );
+        assert_eq!(legacy, "Run ls -la");
+
+        let (label, legacy) = tool_call_display("Bash", &serde_json::json!({}));
+        assert_eq!(label, step_label(ToolStepKind::Run));
+        assert_eq!(legacy, "Run command");
+
+        // Monitor shares Bash's "Run …" legacy branch but keeps its own kind.
+        let (label, legacy) = tool_call_display("Monitor", &serde_json::json!({"command": "df -h"}));
+        assert_eq!(
+            label,
+            ToolStepLabel {
+                kind: ToolStepKind::Monitor,
+                detail: Some("df -h".into()),
+                detail_source: Some("command".into()),
+                ..step_label(ToolStepKind::Monitor)
+            }
+        );
+        assert_eq!(legacy, "Run df -h");
+    }
+
+    #[test]
+    fn tool_step_label_agent_and_file_tools() {
+        let (label, legacy) = tool_call_display(
+            "Agent",
+            &serde_json::json!({"description": "Audit the login flow", "prompt": "…"}),
+        );
+        assert_eq!(
+            label,
+            ToolStepLabel {
+                kind: ToolStepKind::Agent,
+                detail: Some("Audit the login flow".into()),
+                detail_source: Some("description".into()),
+                ..step_label(ToolStepKind::Agent)
+            }
+        );
+        assert_eq!(legacy, "Audit the login flow");
+
+        let (label, legacy) = tool_call_display("Agent", &serde_json::json!({"prompt": "…"}));
+        assert_eq!(label, step_label(ToolStepKind::Agent));
+        assert_eq!(legacy, "Agent");
+        let (label, legacy) = tool_call_display("Task", &serde_json::json!({}));
+        assert_eq!(label, step_label(ToolStepKind::Agent));
+        assert_eq!(legacy, "Task");
+
+        let (label, legacy) = tool_call_display(
+            "Read",
+            &serde_json::json!({"file_path": "/Users/z/repo/tests/unit/renderer/i18nFormat.test.ts"}),
+        );
+        assert_eq!(
+            label,
+            ToolStepLabel {
+                kind: ToolStepKind::Read,
+                detail: Some("i18nFormat.test.ts".into()),
+                ..step_label(ToolStepKind::Read)
+            }
+        );
+        assert_eq!(legacy, "Read i18nFormat.test.ts");
+
+        let (label, legacy) = tool_call_display("Read", &serde_json::json!({}));
+        assert_eq!(label, step_label(ToolStepKind::Read));
+        assert_eq!(legacy, "Read command");
+
+        let (label, legacy) = tool_call_display("Edit", &serde_json::json!({"file_path": "/a/b/service.rs"}));
+        assert_eq!(
+            label,
+            ToolStepLabel {
+                kind: ToolStepKind::Edit,
+                detail: Some("service.rs".into()),
+                ..step_label(ToolStepKind::Edit)
+            }
+        );
+        assert_eq!(legacy, "Edit service.rs");
+
+        let (label, legacy) = tool_call_display("NotebookEdit", &serde_json::json!({"file_path": "/a/b/note.ipynb"}));
+        assert_eq!(label.kind, ToolStepKind::Edit);
+        assert_eq!(label.detail.as_deref(), Some("note.ipynb"));
+        assert_eq!(legacy, "Edit note.ipynb");
+
+        let (label, legacy) = tool_call_display("Write", &serde_json::json!({"file_path": "/a/b/new_mod.rs"}));
+        assert_eq!(
+            label,
+            ToolStepLabel {
+                kind: ToolStepKind::Write,
+                detail: Some("new_mod.rs".into()),
+                ..step_label(ToolStepKind::Write)
+            }
+        );
+        assert_eq!(legacy, "Write new_mod.rs");
+    }
+
+    #[test]
+    fn tool_step_label_search_glob_fetch_skill() {
+        let (label, legacy) = tool_call_display("Grep", &serde_json::json!({"pattern": "tool_call_display_name"}));
+        assert_eq!(
+            label,
+            ToolStepLabel {
+                kind: ToolStepKind::Search,
+                detail: Some("tool_call_display_name".into()),
+                ..step_label(ToolStepKind::Search)
+            }
+        );
+        assert_eq!(legacy, "Search tool_call_display_name");
+
+        let (label, legacy) = tool_call_display("WebSearch", &serde_json::json!({"query": "rust lang"}));
+        assert_eq!(
+            label,
+            ToolStepLabel {
+                kind: ToolStepKind::Search,
+                detail: Some("rust lang".into()),
+                ..step_label(ToolStepKind::Search)
+            }
+        );
+        assert_eq!(legacy, "Search rust lang");
+
+        let (label, legacy) = tool_call_display("ToolSearch", &serde_json::json!({"query": "pdf"}));
+        assert_eq!(label.kind, ToolStepKind::Search);
+        assert_eq!(label.detail.as_deref(), Some("pdf"));
+        assert_eq!(label.detail_source, None);
+        assert_eq!(legacy, "Search pdf");
+
+        let (label, legacy) = tool_call_display("Grep", &serde_json::json!({}));
+        assert_eq!(label, step_label(ToolStepKind::Search));
+        assert_eq!(legacy, "Search command");
+
+        let (label, legacy) = tool_call_display("Glob", &serde_json::json!({"pattern": "**/*.rs"}));
+        assert_eq!(
+            label,
+            ToolStepLabel {
+                kind: ToolStepKind::Glob,
+                detail: Some("**/*.rs".into()),
+                ..step_label(ToolStepKind::Glob)
+            }
+        );
+        assert_eq!(legacy, "Glob **/*.rs");
+
+        let (label, legacy) = tool_call_display("WebFetch", &serde_json::json!({"url": "https://example.com/a"}));
+        assert_eq!(
+            label,
+            ToolStepLabel {
+                kind: ToolStepKind::Fetch,
+                detail: Some("https://example.com/a".into()),
+                ..step_label(ToolStepKind::Fetch)
+            }
+        );
+        assert_eq!(legacy, "Fetch https://example.com/a");
+
+        let (label, legacy) = tool_call_display("Skill", &serde_json::json!({"skill": "pdf"}));
+        assert_eq!(
+            label,
+            ToolStepLabel {
+                kind: ToolStepKind::Skill,
+                detail: Some("pdf".into()),
+                ..step_label(ToolStepKind::Skill)
+            }
+        );
+        assert_eq!(legacy, "Skill pdf");
+    }
+
+    #[test]
+    fn tool_step_label_task_and_message_fields() {
+        let (label, legacy) = tool_call_display(
+            "TaskCreate",
+            &serde_json::json!({
+                "subject": "P1: dir/lang sync + Arco rtl + LTR code islands",
+                "description": "Add direction.ts helper …",
+            }),
+        );
+        assert_eq!(
+            label,
+            ToolStepLabel {
+                kind: ToolStepKind::TaskCreate,
+                detail: Some("P1: dir/lang sync + Arco rtl + LTR code islands".into()),
+                ..step_label(ToolStepKind::TaskCreate)
+            }
+        );
+        assert_eq!(legacy, "P1: dir/lang sync + Arco rtl + LTR code islands");
+
+        let (label, legacy) = tool_call_display("TaskCreate", &serde_json::json!({}));
+        assert_eq!(label, step_label(ToolStepKind::TaskCreate));
+        assert_eq!(legacy, "TaskCreate");
+
+        let (label, legacy) =
+            tool_call_display("TaskUpdate", &serde_json::json!({"taskId": "3", "status": "completed"}));
+        assert_eq!(
+            label,
+            ToolStepLabel {
+                kind: ToolStepKind::TaskUpdate,
+                detail: None,
+                detail_source: None,
+                task_id: Some("3".into()),
+                status: Some("completed".into()),
+                action_count: None,
+            }
+        );
+        assert_eq!(legacy, "Task 3 → completed");
+
+        let (label, legacy) = tool_call_display("TaskUpdate", &serde_json::json!({"taskId": "3"}));
+        assert_eq!(
+            label,
+            ToolStepLabel {
+                kind: ToolStepKind::TaskUpdate,
+                detail: None,
+                detail_source: None,
+                task_id: Some("3".into()),
+                status: None,
+                action_count: None,
+            }
+        );
+        assert_eq!(legacy, "Task 3");
+
+        let (label, legacy) = tool_call_display("TaskUpdate", &serde_json::json!({"status": "completed"}));
+        assert_eq!(label.kind, ToolStepKind::TaskUpdate);
+        assert_eq!(label.task_id, None);
+        assert_eq!(label.status.as_deref(), Some("completed"));
+        assert_eq!(legacy, "TaskUpdate");
+
+        let (label, legacy) = tool_call_display("TaskStop", &serde_json::json!({"task_id": "b4p422pva"}));
+        assert_eq!(
+            label,
+            ToolStepLabel {
+                kind: ToolStepKind::StopTask,
+                detail: None,
+                detail_source: None,
+                task_id: Some("b4p422pva".into()),
+                status: None,
+                action_count: None,
+            }
+        );
+        assert_eq!(legacy, "Stop task b4p422pva");
+
+        let (label, legacy) = tool_call_display("TaskStop", &serde_json::json!({}));
+        assert_eq!(label, step_label(ToolStepKind::StopTask));
+        assert_eq!(legacy, "Stop task command");
+
+        let (label, legacy) =
+            tool_call_display("SendMessage", &serde_json::json!({"to": "reviewer", "message": "ping"}));
+        assert_eq!(
+            label,
+            ToolStepLabel {
+                kind: ToolStepKind::Message,
+                detail: Some("reviewer".into()),
+                ..step_label(ToolStepKind::Message)
+            }
+        );
+        assert_eq!(legacy, "Message reviewer");
+
+        let (label, legacy) = tool_call_display("SendMessage", &serde_json::json!({}));
+        assert_eq!(label, step_label(ToolStepKind::Message));
+        assert_eq!(legacy, "Message command");
+    }
+
+    #[test]
+    fn tool_step_label_unknown_and_mcp_tools_are_raw() {
+        for name in [
+            "mcp__sentry__search_issues",
+            "mcp__aionui-team__team_send_message",
+            "AskUserQuestion",
+            "TodoWrite",
+        ] {
+            let (label, legacy) = tool_call_display(name, &serde_json::json!({"whatever": 1}));
+            assert_eq!(label, step_label(ToolStepKind::Raw), "{name}");
+            assert_eq!(legacy, name, "{name}");
+        }
+    }
+
+    #[test]
+    fn tool_step_label_bounds_detail_and_extracts_file_name() {
+        let long_path = "/Users/z/Documents/github/AionUi-worktrees/rtl/packages/desktop/src/renderer/components/Markdown/CodeBlock.tsx";
+        assert!(long_path.chars().count() > 96, "fixture must exceed the detail bound");
+        let (label, legacy) = tool_call_display("Read", &serde_json::json!({"file_path": long_path}));
+        assert_eq!(label.detail.as_deref(), Some("CodeBlock.tsx"));
+        assert_eq!(legacy, "Read CodeBlock.tsx");
+
+        let long = "x".repeat(400);
+        let (label, legacy) = tool_call_display("Bash", &serde_json::json!({"command": long}));
+        let detail = label.detail.expect("long command keeps a bounded detail");
+        assert_eq!(detail.chars().count(), 97);
+        assert!(detail.ends_with('…'), "label: {detail}");
+        assert_eq!(legacy, format!("Run {detail}"));
+        assert!(legacy.chars().count() <= 101, "label was not bounded: {legacy}");
+
+        let (label, legacy) = tool_call_display(
+            "Bash",
+            &serde_json::json!({"description": "line one\nline two\r\nline three"}),
+        );
+        assert_eq!(label.detail.as_deref(), Some("line one line two line three"));
+        assert_eq!(label.detail_source.as_deref(), Some("description"));
+        assert_eq!(legacy, "line one line two line three");
+
+        let name = format!("{}.rs", "n".repeat(200));
+        let (label, legacy) = tool_call_display("Write", &serde_json::json!({"file_path": format!("/a/b/{name}")}));
+        let detail = label.detail.expect("long file name keeps a bounded detail");
+        assert_eq!(detail.chars().count(), 97);
+        assert!(detail.ends_with('…'));
+        assert_eq!(legacy, format!("Write {detail}"));
     }
 
     #[test]

@@ -18,7 +18,8 @@ pub use session_updates::{
 pub use tool_call::{
     AcpToolCallContentItem, AcpToolCallEventData, AcpToolCallKind, AcpToolCallLocationItem,
     AcpToolCallSessionUpdateKind, AcpToolCallStatus, AcpToolCallTextBlock, AcpToolCallTextBlockType,
-    AcpToolCallUpdateData, ToolCallEventData, ToolCallStatus, ToolGroupEntry, ToolGroupStatus,
+    AcpToolCallUpdateData, ToolCallEventData, ToolCallStatus, ToolGroupEntry, ToolGroupStatus, ToolStepKind,
+    ToolStepLabel,
 };
 #[cfg(test)]
 pub(crate) use translate::{TodoToolCallIds, session_notification_to_events};
@@ -322,6 +323,7 @@ mod tests {
             output: None,
             description: None,
             parent_call_id: None,
+            label: None,
         });
         let json = serde_json::to_value(&event).unwrap();
         assert_eq!(json["type"], "tool_call");
@@ -341,6 +343,7 @@ mod tests {
             output: Some("src/main.rs\nsrc/lib.rs".into()),
             description: Some("Search for Rust files".into()),
             parent_call_id: Some("toolu_task".into()),
+            label: None,
         });
         let json = serde_json::to_value(&event).unwrap();
         assert_eq!(json["type"], "tool_call");
@@ -362,6 +365,7 @@ mod tests {
             output: None,
             description: None,
             parent_call_id: None,
+            label: None,
         });
         let json = serde_json::to_value(&event).unwrap();
         assert!(json["data"].get("input").is_none());

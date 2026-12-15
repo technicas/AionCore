@@ -4178,6 +4178,7 @@ fn spawn_event_pump(
                     output: Some(acc.clone()),
                     description: None,
                     parent_call_id: None,
+                    label: None,
                 }));
                 continue;
             }
@@ -4388,6 +4389,7 @@ fn spawn_event_pump(
                                     output: None,
                                     description: None,
                                     parent_call_id: None,
+                                    label: None,
                                 }));
                             }
                             tool_output.clear();
@@ -4529,6 +4531,7 @@ fn spawn_event_pump(
                                 output: None,
                                 description: None,
                                 parent_call_id: None,
+                                label: None,
                             }));
                         }
                     }
@@ -5542,6 +5545,7 @@ fn update_workflow_cards(
                                 output: None,
                                 description: None,
                                 parent_call_id: None,
+                                label: None,
                             },
                             agents: Vec::new(),
                             settle_only: true,
@@ -5817,6 +5821,7 @@ fn translate_event(
             name,
             input,
             parent_tool_use_id,
+            label,
             ..
         } => {
             vec![AgentStreamEvent::ToolCall(ToolCallEventData {
@@ -5831,6 +5836,8 @@ fn translate_event(
                 // Subagent attribution (009 H5): persisted onto the row so the
                 // frontend can group a subagent's steps under its Task call.
                 parent_call_id: parent_tool_use_id,
+                // REQ-035 Part 2: structured label rides the first (Running) frame only.
+                label,
             })]
         }
         SessionEvent::ToolResult {
@@ -5867,6 +5874,7 @@ fn translate_event(
                 output,
                 description: None,
                 parent_call_id: parent_tool_use_id,
+                label: None,
             })]
         }
         SessionEvent::TurnResult {
@@ -7174,6 +7182,7 @@ mod translate_tests {
             output: None,
             description: None,
             parent_call_id: None,
+            label: None,
         })
     }
 
@@ -7222,6 +7231,108 @@ mod translate_tests {
             unreachable!()
         };
         assert_eq!(o.name, "", "unknown call_id must not inherit another tool's name");
+    }
+
+    #[test]
+    fn tool_call_label_rides_only_the_first_frame_and_never_serializes_null() {
+        use crate::protocol::events::{ToolStepKind, ToolStepLabel};
+
+        let label = ToolStepLabel {
+            kind: ToolStepKind::Read,
+            detail: Some("service.rs".into()),
+            detail_source: None,
+            task_id: None,
+            status: None,
+            action_count: None,
+        };
+        let running = translate_event(
+            SessionEvent::ToolCall {
+                tool_use_id: "c1".into(),
+                name: "Read service.rs".into(),
+                subagent: aionui_session::SubagentKind::Inline,
+                input: serde_json::json!({"file_path": "/a/service.rs"}),
+                parent_tool_use_id: None,
+                label: Some(label.clone()),
+            },
+            "conv-1",
+            false,
+            None,
+        );
+        let Some(AgentStreamEvent::ToolCall(first)) = running.first() else {
+            panic!("expected a ToolCall frame, got {running:?}");
+        };
+        assert_eq!(first.label, Some(label));
+        let first_json = serde_json::to_value(first).unwrap();
+        assert_eq!(
+            first_json["label"],
+            serde_json::json!({"kind": "read", "detail": "service.rs"})
+        );
+        assert!(first_json["label"].get("detail_source").is_none());
+
+        let terminal = translate_event(
+            SessionEvent::ToolResult {
+                tool_use_id: "c1".into(),
+                is_error: false,
+                content: vec![],
+                parent_tool_use_id: None,
+            },
+            "conv-1",
+            false,
+            None,
+        );
+        let Some(AgentStreamEvent::ToolCall(last)) = terminal.first() else {
+            panic!("expected a ToolCall terminal frame, got {terminal:?}");
+        };
+        assert_eq!(last.label, None);
+        assert_eq!(last.status, ToolCallStatus::Completed);
+        let last_json = serde_json::to_value(last).unwrap();
+        assert!(
+            last_json.get("label").is_none(),
+            "terminal frame must omit label entirely (no label, no null): {last_json}"
+        );
+        let last_text = serde_json::to_string(last).unwrap();
+        assert!(
+            !last_text.contains("\"label\""),
+            "serialized terminal frame must not mention label: {last_text}"
+        );
+    }
+
+    #[test]
+    fn stamp_tool_name_preserves_structured_label() {
+        use crate::protocol::events::{ToolStepKind, ToolStepLabel};
+
+        let label = ToolStepLabel {
+            kind: ToolStepKind::Run,
+            detail: Some("cargo test".into()),
+            detail_source: Some("command".into()),
+            task_id: None,
+            status: None,
+            action_count: None,
+        };
+        let mut names = std::collections::HashMap::new();
+        let mut first = tool_call("call-1", "Run cargo test", ToolCallStatus::Running);
+        if let AgentStreamEvent::ToolCall(data) = &mut first {
+            data.label = Some(label.clone());
+        }
+        stamp_tool_name(&mut names, &mut first);
+        let AgentStreamEvent::ToolCall(first_data) = &first else {
+            unreachable!()
+        };
+        assert_eq!(
+            first_data.label,
+            Some(label),
+            "stamping the first frame must keep its label"
+        );
+
+        // A follow-up frame with an empty name gets the name refilled and keeps
+        // its own (absent) label — stamping must not copy or clear labels.
+        let mut delta = tool_call("call-1", "", ToolCallStatus::Running);
+        stamp_tool_name(&mut names, &mut delta);
+        let AgentStreamEvent::ToolCall(delta_data) = &delta else {
+            unreachable!()
+        };
+        assert_eq!(delta_data.name, "Run cargo test");
+        assert_eq!(delta_data.label, None);
     }
 
     #[test]
@@ -10414,6 +10525,7 @@ mod pump_tests {
                 "source": "unifiedExecStartup"
             }),
             parent_tool_use_id: None,
+            label: None,
         };
         let foreground = SessionEvent::ToolCall {
             tool_use_id: "call-plain".into(),
@@ -10421,6 +10533,7 @@ mod pump_tests {
             subagent: aionui_session::SubagentKind::Inline,
             input: serde_json::json!({ "type": "fileChange" }),
             parent_tool_use_id: None,
+            label: None,
         };
         let clean_end = SessionEvent::TurnResult {
             is_error: false,
@@ -10487,6 +10600,7 @@ mod pump_tests {
             subagent: aionui_session::SubagentKind::Inline,
             input: serde_json::json!({ "type": "commandExecution", "source": "unifiedExecStartup" }),
             parent_tool_use_id: None,
+            label: None,
         };
         let clean_end = SessionEvent::TurnResult {
             is_error: false,
@@ -10786,6 +10900,7 @@ mod pump_tests {
                 subagent: SubagentKind::Inline,
                 input: serde_json::Value::Null,
                 parent_tool_use_id: None,
+                label: None,
             }),
             env(SessionEvent::TurnResult {
                 is_error: true,
@@ -10824,6 +10939,7 @@ mod pump_tests {
                 subagent: SubagentKind::Inline,
                 input: serde_json::Value::Null,
                 parent_tool_use_id: None,
+                label: None,
             }),
             env(SessionEvent::ToolResult {
                 tool_use_id: "call-1".into(),
@@ -11414,6 +11530,7 @@ mod pump_tests {
                 subagent: aionui_session::SubagentKind::Workflow,
                 input: serde_json::Value::Null,
                 parent_tool_use_id: None,
+                label: None,
             }),
             // Workflow starts running (in-flight; task_started declares the
             // container kind → admitted to the suppression roster).
@@ -11556,6 +11673,7 @@ mod pump_tests {
                 subagent: aionui_session::SubagentKind::Workflow,
                 input: serde_json::json!({"script": "phase('Run')"}),
                 parent_tool_use_id: None,
+                label: None,
             }),
             env(wf_container(
                 SubagentStatus::Running,
@@ -11680,6 +11798,7 @@ mod pump_tests {
                     "run_in_background": true
                 }),
                 parent_tool_use_id: None,
+                label: None,
             }),
             // task_started declares the container (kind rides only this frame).
             bg_update(SubagentStatus::Running, Some(SubagentTaskKind::Other)),
@@ -11801,6 +11920,7 @@ mod pump_tests {
                     "run_in_background": false
                 }),
                 parent_tool_use_id: None,
+                label: None,
             }),
             env(SessionEvent::SubagentUpdate {
                 r#ref: "ae859b22dc5afbdca".into(),
@@ -11815,6 +11935,7 @@ mod pump_tests {
                 subagent: aionui_session::SubagentKind::Inline,
                 input: serde_json::json!({"file_path": "/tmp/httpBridge.ts"}),
                 parent_tool_use_id: Some("toolu_task".into()),
+                label: None,
             }),
             env(SessionEvent::SubagentUpdate {
                 r#ref: "ae859b22dc5afbdca".into(),
@@ -11870,6 +11991,7 @@ mod pump_tests {
                 subagent: aionui_session::SubagentKind::Inline,
                 input: serde_json::json!({"command": "sleep 60", "run_in_background": true}),
                 parent_tool_use_id: None,
+                label: None,
             }),
             env(SessionEvent::SubagentUpdate {
                 r#ref: "task-bg".into(),
@@ -11998,6 +12120,7 @@ mod pump_tests {
                 subagent: aionui_session::SubagentKind::Inline,
                 input: serde_json::json!({"command": "until ...; do sleep 30; done"}),
                 parent_tool_use_id: None,
+                label: None,
             }),
             env(SessionEvent::SubagentUpdate {
                 r#ref: "task-bg".into(),
@@ -12110,6 +12233,7 @@ mod pump_tests {
                 subagent: aionui_session::SubagentKind::Workflow,
                 input: serde_json::Value::Null,
                 parent_tool_use_id: None,
+                label: None,
             }),
             env(wf_container(
                 SubagentStatus::Running,
@@ -12170,6 +12294,7 @@ mod pump_tests {
                 subagent: aionui_session::SubagentKind::Inline,
                 input: serde_json::json!({"command": "sleep 900", "run_in_background": true}),
                 parent_tool_use_id: None,
+                label: None,
             }),
             env(SessionEvent::SubagentUpdate {
                 r#ref: "task-bash".into(),
@@ -12239,6 +12364,7 @@ mod pump_tests {
                 subagent: aionui_session::SubagentKind::Inline,
                 input: serde_json::json!({"command": "sleep 1", "run_in_background": true}),
                 parent_tool_use_id: None,
+                label: None,
             }),
             bash_env(SubagentStatus::Running, Some(SubagentTaskKind::Other)),
             env(SessionEvent::TurnResult {
@@ -12372,6 +12498,7 @@ mod pump_tests {
                 subagent: aionui_session::SubagentKind::Workflow,
                 input: serde_json::Value::Null,
                 parent_tool_use_id: None,
+                label: None,
             }),
             wf_update(SubagentStatus::Running, Some(SubagentTaskKind::WorkflowContainer)),
             env(SessionEvent::MessageDelta {
@@ -12452,6 +12579,7 @@ mod pump_tests {
                 subagent: aionui_session::SubagentKind::Inline,
                 input: serde_json::Value::Null,
                 parent_tool_use_id: None,
+                label: None,
             }),
             env(SessionEvent::ToolResult {
                 tool_use_id: "toolu_bash".into(),

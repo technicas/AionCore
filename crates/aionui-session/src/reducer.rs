@@ -596,6 +596,7 @@ mod tests {
                 subagent: crate::event::SubagentKind::Inline,
                 input: serde_json::Value::Null,
                 parent_tool_use_id: None,
+                label: None,
             },
             SessionEvent::ToolResult {
                 tool_use_id: "t1".into(),
@@ -1184,6 +1185,7 @@ mod tests {
                 subagent: SubagentKind::Inline,
                 input: serde_json::Value::Null,
                 parent_tool_use_id: None,
+                label: None,
             },
             SessionEvent::ToolResult {
                 tool_use_id: "t".into(),
@@ -2170,6 +2172,7 @@ mod proptest_totality {
                 subagent: Default::default(),
                 input: serde_json::Value::Null,
                 parent_tool_use_id: None,
+                label: None,
             }),
             prop_oneof![
                 Just(SessionEvent::ToolResult {

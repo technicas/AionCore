@@ -78,6 +78,7 @@ impl OutputSink for BackendOutputSink {
             output: None,
             description: None,
             parent_call_id: None,
+            label: None,
         }));
     }
 
@@ -119,6 +120,7 @@ impl OutputSink for BackendOutputSink {
             },
             description: None,
             parent_call_id: None,
+            label: None,
         }));
     }
 

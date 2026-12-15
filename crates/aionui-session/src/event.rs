@@ -44,6 +44,114 @@ impl UsageBreakdown {
     }
 }
 
+/// Language-neutral kind of a direct tool step (REQ-035 Part 2, stage A).
+///
+/// Mirrors the fixed-English branches of the claude/codex display-name helpers
+/// one-to-one; the frontend localizes `kind` and the legacy English step `name`
+/// is rendered from the same label (see [`ToolStepLabel::legacy_name`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolStepKind {
+    Run,
+    Read,
+    Edit,
+    Write,
+    Search,
+    Glob,
+    Fetch,
+    Skill,
+    ListFiles,
+    Agent,
+    TaskCreate,
+    TaskUpdate,
+    StopTask,
+    Message,
+    Monitor,
+    Raw,
+}
+
+/// Structured tool step label carried additively beside the legacy English
+/// `name`. Every optional field is skipped when absent: downstream storage
+/// merges frames with RFC 7396 merge-patch, so an explicit `null` would DELETE
+/// the stored label when a later frame omits it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ToolStepLabel {
+    pub kind: ToolStepKind,
+    /// Model/parameter text, already bounded to one line and at most 96 chars
+    /// (+ `…`) by the producer when needed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Where `detail` came from (`description`, `command`, `file_path`, …).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_count: Option<u32>,
+}
+
+impl ToolStepLabel {
+    /// Render the legacy English step name from the structured label.
+    ///
+    /// This is the single rendering site for both backends so the legacy byte
+    /// output cannot drift from the structured label. `raw_name` is the tool's
+    /// original name, used only by the branches that fall back to it
+    /// (`raw`, and description/id-less agent/task labels).
+    pub fn legacy_name(&self, raw_name: &str) -> String {
+        let mut name = match self.kind {
+            ToolStepKind::Run | ToolStepKind::Monitor => {
+                if self.detail_source.as_deref() == Some("description")
+                    && let Some(detail) = &self.detail
+                {
+                    detail.clone()
+                } else {
+                    match &self.detail {
+                        Some(detail) => format!("Run {detail}"),
+                        None => "Run command".to_string(),
+                    }
+                }
+            }
+            ToolStepKind::Read => verb_detail("Read", &self.detail),
+            ToolStepKind::Edit => verb_detail("Edit", &self.detail),
+            ToolStepKind::Write => verb_detail("Write", &self.detail),
+            ToolStepKind::Search => verb_detail("Search", &self.detail),
+            ToolStepKind::Glob => verb_detail("Glob", &self.detail),
+            ToolStepKind::Fetch => verb_detail("Fetch", &self.detail),
+            ToolStepKind::Skill => verb_detail("Skill", &self.detail),
+            ToolStepKind::ListFiles => verb_detail("List files", &self.detail),
+            ToolStepKind::Agent | ToolStepKind::TaskCreate => {
+                self.detail.clone().unwrap_or_else(|| raw_name.to_string())
+            }
+            ToolStepKind::TaskUpdate => match (&self.task_id, &self.status) {
+                (Some(id), Some(status)) => format!("Task {id} → {status}"),
+                (Some(id), None) => format!("Task {id}"),
+                _ => raw_name.to_string(),
+            },
+            ToolStepKind::StopTask => match &self.task_id {
+                Some(id) => format!("Stop task {id}"),
+                None => "Stop task command".to_string(),
+            },
+            ToolStepKind::Message => verb_detail("Message", &self.detail),
+            ToolStepKind::Raw => raw_name.to_string(),
+        };
+        if let Some(count) = self.action_count
+            && count > 1
+        {
+            name.push_str(&format!(" · {count} actions"));
+        }
+        name
+    }
+}
+
+fn verb_detail(verb: &str, detail: &Option<String>) -> String {
+    match detail {
+        Some(detail) => format!("{verb} {detail}"),
+        None => format!("{verb} command"),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)] // +Serialize/Deserialize (Addendum 2a, 007 §C2). only PartialEq — see FIX 4a above
 pub enum SessionEvent {
     // ---- command lower (FIX 2): orchestration lowers Command::Send here ----
@@ -107,6 +215,11 @@ pub enum SessionEvent {
         /// deserialize to `None` — same additive discipline as `subagent` / `input`.
         #[serde(default)]
         parent_tool_use_id: Option<String>,
+        /// REQ-035 Part 2 (stage A): structured, language-neutral step label.
+        /// `#[serde(default)]` keeps older persisted frames deserializable and
+        /// `skip_serializing_if` keeps the field off frames that have none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<ToolStepLabel>,
     },
     /// user content block type="tool_result", referring back by tool_use_id.
     /// A completed tool_use = substantive output (C5).
@@ -1357,6 +1470,7 @@ mod additive_tests {
                     subagent: SubagentKind::Inline,
                     input: serde_json::Value::Null,
                     parent_tool_use_id: None,
+                    label: None,
                 },
                 BackendProduced,
                 Display,
@@ -1611,6 +1725,7 @@ mod additive_tests {
                 input: serde_json::json!({"command": "ls -la"}),
                 // 009 H5: a non-None parent exercises the new field's serde round-trip.
                 parent_tool_use_id: Some("toolu_parent_1".into()),
+                label: None,
             },
             SessionEvent::ToolResult {
                 tool_use_id: "t1".into(),
@@ -1824,10 +1939,14 @@ mod additive_tests {
         let ev: SessionEvent = serde_json::from_str(old_tc).expect("old ToolCall deserializes");
         match ev {
             SessionEvent::ToolCall {
-                subagent, ref input, ..
+                subagent,
+                ref input,
+                label,
+                ..
             } => {
                 assert_eq!(subagent, SubagentKind::Inline, "missing subagent → Inline");
                 assert!(input.is_null(), "missing input → Value::Null (Gap #4 default)");
+                assert_eq!(label, None, "missing label → None (REQ-035 additive default)");
             }
             other => panic!("expected ToolCall, got {other:?}"),
         }
@@ -1905,5 +2024,45 @@ mod additive_tests {
             }
             other => panic!("expected Detached, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn tool_call_label_round_trips_and_is_omitted_when_absent() {
+        let with = SessionEvent::ToolCall {
+            tool_use_id: "t".into(),
+            name: "Read service.rs".into(),
+            subagent: SubagentKind::Inline,
+            input: serde_json::Value::Null,
+            parent_tool_use_id: None,
+            label: Some(ToolStepLabel {
+                kind: ToolStepKind::Read,
+                detail: Some("service.rs".into()),
+                detail_source: None,
+                task_id: None,
+                status: None,
+                action_count: None,
+            }),
+        };
+        let json = serde_json::to_value(&with).unwrap();
+        assert_eq!(
+            json["ToolCall"]["label"],
+            serde_json::json!({"kind": "read", "detail": "service.rs"})
+        );
+        let back: SessionEvent = serde_json::from_value(json).unwrap();
+        assert_eq!(back, with);
+
+        let without = SessionEvent::ToolCall {
+            tool_use_id: "t".into(),
+            name: "Read".into(),
+            subagent: SubagentKind::Inline,
+            input: serde_json::Value::Null,
+            parent_tool_use_id: None,
+            label: None,
+        };
+        let json = serde_json::to_value(&without).unwrap();
+        assert!(
+            json["ToolCall"].get("label").is_none(),
+            "absent label must be skipped: {json}"
+        );
     }
 }

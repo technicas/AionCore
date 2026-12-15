@@ -278,6 +278,7 @@ impl Translator {
                         subagent: Default::default(),
                         input: info.and_then(|i| i.parameters).unwrap_or(serde_json::Value::Null),
                         parent_tool_use_id: None,
+                        label: None,
                     }),
                     AgyState::Done => {
                         let text = info.and_then(|i| i.output).unwrap_or_default();
@@ -325,6 +326,7 @@ impl Translator {
                         subagent: Default::default(),
                         input: subagent_input(&agents),
                         parent_tool_use_id: None,
+                        label: None,
                     }),
                     AgyState::Done | AgyState::Error => out.push(SessionEvent::ToolResult {
                         tool_use_id: id,

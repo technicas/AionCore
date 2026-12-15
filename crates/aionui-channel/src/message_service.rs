@@ -616,6 +616,7 @@ mod tests {
             parent_call_id: None,
             input: None,
             output: None,
+            label: None,
         });
         let action = ChannelMessageService::process_stream_event(&event);
         match action {

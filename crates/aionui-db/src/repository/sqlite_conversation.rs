@@ -2657,6 +2657,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upsert_message_merge_patch_retains_tool_step_label_after_terminal_frame() {
+        let (repo, _db) = setup().await;
+        let conv = sample_conversation(SYSTEM_USER_ID);
+        repo.create(&conv).await.unwrap();
+
+        // First (Running) frame serialized from ToolCallEventData: carries the
+        // structured label beside the legacy name.
+        let mut first = sample_message(&conv.id);
+        first.id = "call_label_1".into();
+        first.msg_id = Some("call_label_1".into());
+        first.r#type = "tool_call".into();
+        first.position = Some("left".into());
+        first.status = Some("work".into());
+        first.content = r#"{"call_id":"call_label_1","name":"Read service.rs","args":{"file_path":"/a/service.rs"},"status":"running","input":{"file_path":"/a/service.rs"},"label":{"kind":"read","detail":"service.rs"}}"#.into();
+        repo.upsert_message(&conv.user_id, &first).await.unwrap();
+
+        // Terminal frame omits name/args/label (serde skip) and flips status.
+        let mut terminal = first.clone();
+        terminal.status = Some("finish".into());
+        terminal.content = r#"{"call_id":"call_label_1","status":"completed","output":"ok"}"#.into();
+        repo.upsert_message(&conv.user_id, &terminal).await.unwrap();
+
+        let stored = repo
+            .get_message(&conv.user_id, &conv.id, "call_label_1")
+            .await
+            .unwrap()
+            .expect("tool_call row exists");
+        assert_eq!(stored.status.as_deref(), Some("finish"));
+        let content: serde_json::Value = serde_json::from_str(&stored.content).unwrap();
+        assert_eq!(
+            content["label"],
+            serde_json::json!({"kind": "read", "detail": "service.rs"}),
+            "terminal frame without a label must not delete the stored label"
+        );
+        assert!(content.get("label").is_some_and(|v| !v.is_null()));
+        assert_eq!(content["name"], "Read service.rs", "legacy name survives the merge");
+        assert_eq!(content["status"], "completed");
+        assert_eq!(content["output"], "ok");
+    }
+
+    #[tokio::test]
     async fn update_message_not_found() {
         let (repo, _db) = setup().await;
         let err = repo

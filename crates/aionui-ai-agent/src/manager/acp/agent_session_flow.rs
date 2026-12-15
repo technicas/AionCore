@@ -1383,6 +1383,7 @@ mod tests {
             output: None,
             description: None,
             parent_call_id: None,
+            label: None,
         }))
         .unwrap();
 

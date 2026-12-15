@@ -99,6 +99,7 @@ impl ProtocolEmitter for BackendProtocolSink {
                     output: None,
                     description: None,
                     parent_call_id: None,
+                    label: None,
                 }));
             }
 

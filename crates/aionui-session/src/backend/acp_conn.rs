@@ -1817,6 +1817,7 @@ async fn map_update(
                 input: update.get("rawInput").cloned().unwrap_or(Value::Null),
                 // 009 H5: ACP has no per-frame subagent attribution wire — main agent.
                 parent_tool_use_id: None,
+                label: None,
             }]
         }
         "tool_call_update" => {

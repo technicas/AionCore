@@ -41,7 +41,9 @@ use super::types::{
 use super::{BackendConnection, SessionBackend, SessionConfig};
 use crate::adapter::AgentIo;
 use crate::capability::{BlockSet, Capabilities, CapabilityTier, CommandSet, PromptAcceptedSource, SignalSet};
-use crate::event::{CancelReason, ProvisioningPhase, SessionEvent, StopReason, SubagentStatus, TurnOutcome};
+use crate::event::{
+    CancelReason, ProvisioningPhase, SessionEvent, StopReason, SubagentStatus, ToolStepKind, ToolStepLabel, TurnOutcome,
+};
 use futures_util::stream::{BoxStream, StreamExt};
 
 const CODEX_CONFIG_FLAG: &str = "-c";
@@ -3199,7 +3201,26 @@ fn map_collab_status(s: &str) -> SubagentStatus {
 /// example `read`, `search`, or `listFiles`). Prefer it over reparsing the shell
 /// command; fall back to the command text for actions codex classifies as
 /// `unknown`.
+#[cfg(test)]
 fn command_execution_display_name(item: &Value) -> String {
+    command_execution_display(item).1
+}
+
+fn empty_step_label(kind: ToolStepKind) -> ToolStepLabel {
+    ToolStepLabel {
+        kind,
+        detail: None,
+        detail_source: None,
+        task_id: None,
+        status: None,
+        action_count: None,
+    }
+}
+
+/// Produce BOTH the structured label and the legacy English name from one
+/// place (REQ-035 Part 2, stage A): the legacy name is rendered from the label
+/// via `ToolStepLabel::legacy_name`, so the two cannot drift.
+fn command_execution_display(item: &Value) -> (ToolStepLabel, String) {
     const MAX_DETAIL_CHARS: usize = 96;
 
     fn bounded(value: &str) -> String {
@@ -3217,32 +3238,46 @@ fn command_execution_display_name(item: &Value) -> String {
     let action = actions.and_then(|items| items.first());
     let action_count = actions.map_or(0, Vec::len);
 
-    let (verb, detail) = match action.and_then(|a| a.get("type")).and_then(Value::as_str) {
-        Some("read") => (
-            "Read",
-            action
-                .and_then(|a| a.get("name").or_else(|| a.get("path")))
-                .and_then(Value::as_str),
-        ),
-        Some("search") => ("Search", action.and_then(|a| a.get("query")).and_then(Value::as_str)),
-        Some("listFiles") => ("List files", action.and_then(|a| a.get("path")).and_then(Value::as_str)),
-        Some("unknown") | Some(_) | None => (
-            "Run",
-            action
-                .and_then(|a| a.get("command"))
-                .and_then(Value::as_str)
-                .or_else(|| item.get("command").and_then(Value::as_str)),
-        ),
+    let detail = |value: Option<&str>| value.map(bounded).filter(|s| !s.is_empty());
+    let mut label = match action.and_then(|a| a.get("type")).and_then(Value::as_str) {
+        Some("read") => ToolStepLabel {
+            detail: detail(
+                action
+                    .and_then(|a| a.get("name").or_else(|| a.get("path")))
+                    .and_then(Value::as_str),
+            ),
+            ..empty_step_label(ToolStepKind::Read)
+        },
+        Some("search") => ToolStepLabel {
+            detail: detail(action.and_then(|a| a.get("query")).and_then(Value::as_str)),
+            ..empty_step_label(ToolStepKind::Search)
+        },
+        Some("listFiles") => ToolStepLabel {
+            detail: detail(action.and_then(|a| a.get("path")).and_then(Value::as_str)),
+            ..empty_step_label(ToolStepKind::ListFiles)
+        },
+        Some("unknown") | Some(_) | None => {
+            let detail = detail(
+                action
+                    .and_then(|a| a.get("command"))
+                    .and_then(Value::as_str)
+                    .or_else(|| item.get("command").and_then(Value::as_str)),
+            );
+            let detail_source = detail.as_ref().map(|_| "command".to_string());
+            ToolStepLabel {
+                detail,
+                detail_source,
+                ..empty_step_label(ToolStepKind::Run)
+            }
+        }
     };
-
-    let mut label = match detail.map(bounded).filter(|s| !s.is_empty()) {
-        Some(detail) => format!("{verb} {detail}"),
-        None => format!("{verb} command"),
-    };
-    if action_count > 1 {
-        label.push_str(&format!(" · {action_count} actions"));
+    if action_count > 1
+        && let Ok(count) = u32::try_from(action_count)
+    {
+        label.action_count = Some(count);
     }
-    label
+    let legacy = label.legacy_name("");
+    (label, legacy)
 }
 
 /// A1 CORE: match the item's `type` STRING with a fallthrough. The closed codex
@@ -3385,13 +3420,15 @@ fn map_item(params: &Value, completed: bool) -> Vec<SessionEvent> {
                     parent_tool_use_id: None,
                 });
             } else {
+                let (step_label, display_name) = if item_type == "commandExecution" {
+                    let (label, name) = command_execution_display(item);
+                    (Some(label), name)
+                } else {
+                    (None, item_type.to_string())
+                };
                 out.push(SessionEvent::ToolCall {
                     tool_use_id: id.clone(),
-                    name: if item_type == "commandExecution" {
-                        command_execution_display_name(item)
-                    } else {
-                        item_type.to_string()
-                    },
+                    name: display_name,
                     subagent: crate::event::SubagentKind::Inline,
                     // Gap #4 / H2: carry the codex tool ARGUMENTS. On the started
                     // (non-completed) item the invocation fields (command/cwd/
@@ -3402,6 +3439,7 @@ fn map_item(params: &Value, completed: bool) -> Vec<SessionEvent> {
                     input: item.clone(),
                     // 009 H5: codex inline tool — main agent.
                     parent_tool_use_id: None,
+                    label: step_label,
                 });
             }
         }
@@ -6148,6 +6186,212 @@ mod tests {
         assert!(label.starts_with("Run "));
         assert!(label.ends_with('…'));
         assert!(label.chars().count() <= 101, "label was not bounded: {label}");
+    }
+
+    fn step_label(kind: ToolStepKind) -> ToolStepLabel {
+        ToolStepLabel {
+            kind,
+            detail: None,
+            detail_source: None,
+            task_id: None,
+            status: None,
+            action_count: None,
+        }
+    }
+
+    #[test]
+    fn command_execution_produces_structured_labels_per_action_kind() {
+        let read = serde_json::json!({
+            "type": "commandExecution",
+            "command": "/bin/zsh -lc 'sed -n 1,20p src/lib.rs'",
+            "commandActions": [{
+                "type": "read",
+                "command": "sed -n 1,20p src/lib.rs",
+                "name": "lib.rs",
+                "path": "/workspace/src/lib.rs"
+            }]
+        });
+        let (label, legacy) = command_execution_display(&read);
+        assert_eq!(
+            label,
+            ToolStepLabel {
+                kind: ToolStepKind::Read,
+                detail: Some("lib.rs".into()),
+                detail_source: None,
+                task_id: None,
+                status: None,
+                action_count: None,
+            }
+        );
+        assert_eq!(legacy, "Read lib.rs");
+
+        // No `name` in the action → falls back to `path`, and the source says so.
+        let read_path = serde_json::json!({
+            "type": "commandExecution",
+            "commandActions": [{ "type": "read", "path": "/workspace/src/lib.rs" }]
+        });
+        let (label, legacy) = command_execution_display(&read_path);
+        assert_eq!(
+            label,
+            ToolStepLabel {
+                kind: ToolStepKind::Read,
+                detail: Some("/workspace/src/lib.rs".into()),
+                ..step_label(ToolStepKind::Read)
+            }
+        );
+        assert_eq!(legacy, "Read /workspace/src/lib.rs");
+
+        let search = serde_json::json!({
+            "type": "commandExecution",
+            "commandActions": [
+                { "type": "search", "query": "SessionTitle", "path": "crates" },
+                { "type": "search", "query": "apply_agent_title", "path": "crates" }
+            ]
+        });
+        let (label, legacy) = command_execution_display(&search);
+        assert_eq!(
+            label,
+            ToolStepLabel {
+                kind: ToolStepKind::Search,
+                detail: Some("SessionTitle".into()),
+                detail_source: None,
+                task_id: None,
+                status: None,
+                action_count: Some(2),
+            }
+        );
+        assert_eq!(legacy, "Search SessionTitle · 2 actions");
+
+        let single_search = serde_json::json!({
+            "type": "commandExecution",
+            "commandActions": [{ "type": "search", "query": "SessionTitle" }]
+        });
+        let (label, legacy) = command_execution_display(&single_search);
+        assert_eq!(label.action_count, None);
+        assert_eq!(legacy, "Search SessionTitle");
+
+        let list = serde_json::json!({
+            "type": "commandExecution",
+            "commandActions": [{ "type": "listFiles", "path": "crates/aionui-session" }]
+        });
+        let (label, legacy) = command_execution_display(&list);
+        assert_eq!(
+            label,
+            ToolStepLabel {
+                kind: ToolStepKind::ListFiles,
+                detail: Some("crates/aionui-session".into()),
+                ..step_label(ToolStepKind::ListFiles)
+            }
+        );
+        assert_eq!(legacy, "List files crates/aionui-session");
+
+        let unknown = serde_json::json!({
+            "type": "commandExecution",
+            "commandActions": [{ "type": "unknown", "command": "echo hi" }]
+        });
+        let (label, legacy) = command_execution_display(&unknown);
+        assert_eq!(
+            label,
+            ToolStepLabel {
+                kind: ToolStepKind::Run,
+                detail: Some("echo hi".into()),
+                detail_source: Some("command".into()),
+                ..step_label(ToolStepKind::Run)
+            }
+        );
+        assert_eq!(legacy, "Run echo hi");
+
+        // Unrecognized action type → Run as well; falls back to the item command
+        // when the action itself carries no command.
+        let unrecognized = serde_json::json!({
+            "type": "commandExecution",
+            "command": "cargo check",
+            "commandActions": [{ "type": "futureActionKind" }]
+        });
+        let (label, legacy) = command_execution_display(&unrecognized);
+        assert_eq!(label.kind, ToolStepKind::Run);
+        assert_eq!(label.detail.as_deref(), Some("cargo check"));
+        assert_eq!(label.detail_source.as_deref(), Some("command"));
+        assert_eq!(legacy, "Run cargo check");
+
+        // No detail anywhere → detail absent, legacy still says "Run command".
+        let bare = serde_json::json!({
+            "type": "commandExecution",
+            "commandActions": [{ "type": "unknown" }]
+        });
+        let (label, legacy) = command_execution_display(&bare);
+        assert_eq!(label, step_label(ToolStepKind::Run));
+        assert_eq!(legacy, "Run command");
+
+        let multi_run = serde_json::json!({
+            "type": "commandExecution",
+            "commandActions": [
+                { "type": "unknown", "command": "echo hi" },
+                { "type": "unknown", "command": "echo bye" }
+            ]
+        });
+        let (label, legacy) = command_execution_display(&multi_run);
+        assert_eq!(label.kind, ToolStepKind::Run);
+        assert_eq!(label.detail.as_deref(), Some("echo hi"));
+        assert_eq!(label.action_count, Some(2));
+        assert_eq!(legacy, "Run echo hi · 2 actions");
+    }
+
+    #[test]
+    fn command_execution_label_bounds_detail() {
+        let command = "x".repeat(120);
+        let item = serde_json::json!({
+            "type": "commandExecution",
+            "command": command,
+            "commandActions": [{ "type": "unknown", "command": command }]
+        });
+        let (label, legacy) = command_execution_display(&item);
+        let detail = label.detail.expect("long command keeps a bounded detail");
+        assert_eq!(label.kind, ToolStepKind::Run);
+        assert_eq!(label.detail_source.as_deref(), Some("command"));
+        assert_eq!(detail.chars().count(), 97);
+        assert!(detail.ends_with('…'));
+        assert_eq!(legacy, format!("Run {detail}"));
+    }
+
+    #[tokio::test]
+    async fn started_command_execution_carries_structured_label_on_tool_call() {
+        let events = drive_codex(&[
+            r#"{"jsonrpc":"2.0","method":"item/started","params":{"item":{"type":"commandExecution","id":"c1","command":"echo hi","commandActions":[{"type":"unknown","command":"echo hi"}]},"threadId":"th1","turnId":"t1"}}"#,
+        ])
+        .await;
+        let (name, label) = events
+            .iter()
+            .find_map(|e| match e {
+                SessionEvent::ToolCall {
+                    tool_use_id,
+                    name,
+                    label,
+                    ..
+                } if tool_use_id == "c1" => Some((name.clone(), label.clone())),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("a ToolCall for c1, got {events:?}"));
+        assert_eq!(name, "Run echo hi");
+        assert_eq!(
+            label,
+            Some(ToolStepLabel {
+                kind: ToolStepKind::Run,
+                detail: Some("echo hi".into()),
+                detail_source: Some("command".into()),
+                ..step_label(ToolStepKind::Run)
+            })
+        );
+
+        // Completed frames are ToolResult (no ToolCall / no label re-emission).
+        let completed = drive_codex(&[
+            r#"{"jsonrpc":"2.0","method":"item/completed","params":{"item":{"type":"commandExecution","id":"c1"},"threadId":"th1","turnId":"t1"}}"#,
+        ])
+        .await;
+        assert!(
+            !completed.iter().any(|e| matches!(e, SessionEvent::ToolCall { .. })),
+            "completed item must not emit another ToolCall, got {completed:?}"
+        );
     }
 
     #[tokio::test]
