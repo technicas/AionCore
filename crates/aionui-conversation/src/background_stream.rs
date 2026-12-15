@@ -850,19 +850,26 @@ mod tests {
             .expect("the report text must be persisted");
         assert!(row.content.contains("BG_DONE"), "stored: {}", row.content);
 
-        // Live view saw the content, and the turn was properly closed out.
-        let mut saw_content = false;
-        let mut saw_completed = false;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while std::time::Instant::now() < deadline && !(saw_content && saw_completed) {
-            match tokio::time::timeout(std::time::Duration::from_millis(200), ws.recv()).await {
-                Ok(Ok(evt)) => {
-                    saw_content |= evt.name == "message.stream" && evt.data["type"] == "content";
-                    saw_completed |= evt.name == "turn.completed";
+        // Live view saw the content, and the turn was properly closed out. Wait
+        // for both events under a generous ceiling instead of a 2 s deadline
+        // with 200 ms recv timeouts (which flaked under load).
+        let (saw_content, saw_completed) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut saw_content = false;
+            let mut saw_completed = false;
+            while !(saw_content && saw_completed) {
+                match ws.recv().await {
+                    Ok(evt) => {
+                        saw_content |= evt.name == "message.stream" && evt.data["type"] == "content";
+                        saw_completed |= evt.name == "turn.completed";
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
                 }
-                _ => break,
             }
-        }
+            (saw_content, saw_completed)
+        })
+        .await
+        .expect("live-view events must arrive within the bounded wait");
         assert!(saw_content, "the report streams to the live view");
         assert!(saw_completed, "the orphan turn is book-kept like a real turn");
     }
@@ -1201,21 +1208,24 @@ mod tests {
         .expect("Started echo must flip the pending user row to finish");
         assert_eq!(row.status.as_deref(), Some("finish"));
 
-        let mut saw_status_changed = false;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while std::time::Instant::now() < deadline && !saw_status_changed {
-            match tokio::time::timeout(std::time::Duration::from_millis(200), ws.recv()).await {
-                Ok(Ok(evt)) => {
-                    if evt.name == "message.statusChanged" {
-                        assert_eq!(evt.data["conversation_id"], "conv-1");
-                        assert_eq!(evt.data["msg_id"], "um-1");
-                        assert_eq!(evt.data["status"], "finish");
-                        saw_status_changed = true;
+        let saw_status_changed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match ws.recv().await {
+                    Ok(evt) => {
+                        if evt.name == "message.statusChanged" {
+                            assert_eq!(evt.data["conversation_id"], "conv-1");
+                            assert_eq!(evt.data["msg_id"], "um-1");
+                            assert_eq!(evt.data["status"], "finish");
+                            return true;
+                        }
                     }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => return false,
                 }
-                _ => break,
             }
-        }
+        })
+        .await
+        .expect("message.statusChanged must arrive within the bounded wait");
         assert!(saw_status_changed, "message.statusChanged must be broadcast");
 
         // An echo for an already-finish row is a no-op (guarded flip).

@@ -9575,14 +9575,25 @@ mod pump_tests {
         task.runtime.consult_epoch.store(2, Ordering::SeqCst);
         gate.notify_one();
 
-        let mut texts = Vec::new();
-        let mut names = Vec::new();
-        while let Ok(Ok(ev)) = tokio::time::timeout(std::time::Duration::from_millis(300), rx.recv()).await {
-            match ev {
-                AgentStreamEvent::Text(data) => texts.push(data.content),
-                other => names.push(frame_name(&other)),
+        let (texts, names) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut texts = Vec::new();
+            let mut names = Vec::new();
+            loop {
+                match rx.recv().await {
+                    Ok(AgentStreamEvent::Text(data)) => texts.push(data.content),
+                    Ok(AgentStreamEvent::Finish(_)) => {
+                        names.push("finish");
+                        break;
+                    }
+                    Ok(other) => names.push(frame_name(&other)),
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => break,
+                }
             }
-        }
+            (texts, names)
+        })
+        .await
+        .expect("the other turn's terminal must arrive within the bounded wait");
         assert!(
             texts.iter().any(|text| text.contains("user turn answer")),
             "a frame from another turn must not be suppressed, got {texts:?}"
@@ -9639,11 +9650,40 @@ mod pump_tests {
 
         let mut leaked_text = false;
         let mut leaked_finish = false;
-        while let Ok(Ok(ev)) = tokio::time::timeout(std::time::Duration::from_millis(300), rx.recv()).await {
-            match ev {
-                AgentStreamEvent::Text(data) => leaked_text |= data.content.contains("consult answer"),
-                AgentStreamEvent::Finish(_) => leaked_finish = true,
-                _ => {}
+        // The preempted terminal is suppressed (no Finish is forwarded), so
+        // wait for the settle flags under a generous ceiling, then give any
+        // already-forwarded frames a short quiet window.
+        let settled = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                while let Ok(ev) = rx.try_recv() {
+                    match ev {
+                        AgentStreamEvent::Text(data) => leaked_text |= data.content.contains("consult answer"),
+                        AgentStreamEvent::Finish(_) => leaked_finish = true,
+                        _ => {}
+                    }
+                }
+                if !task.runtime.consult_in_flight.load(Ordering::SeqCst)
+                    && !task.runtime.consult_preempted.load(Ordering::SeqCst)
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            settled.is_ok(),
+            "the preempted terminal must settle the consult latch within the bounded wait"
+        );
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_millis(300), rx.recv()).await {
+                Ok(Ok(ev)) => match ev {
+                    AgentStreamEvent::Text(data) => leaked_text |= data.content.contains("consult answer"),
+                    AgentStreamEvent::Finish(_) => leaked_finish = true,
+                    _ => {}
+                },
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
+                _ => break,
             }
         }
         assert!(!leaked_text, "a preempted consult's text must not reach the user");
@@ -9742,7 +9782,18 @@ mod pump_tests {
 
         task.runtime.maybe_consult_on_terminal("c");
         wait_for_consult_dispatch(&backend, 1).await;
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        // The consult timeout (1 s) releases the latch asynchronously — wait
+        // for the flag instead of assuming a fixed 1500 ms sleep sufficed.
+        let released = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while task.runtime.consult_in_flight.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            released.is_ok(),
+            "the consult timeout must release the latch within the bounded wait"
+        );
 
         assert!(
             !task.runtime.consult_in_flight.load(Ordering::SeqCst),
@@ -10182,17 +10233,27 @@ mod pump_tests {
         let mut rx = crate::agent_task::IAgentTask::subscribe(task.as_ref());
         let _ = task;
 
-        let mut canceled: Vec<String> = Vec::new();
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1500);
-        while tokio::time::Instant::now() < deadline {
-            match tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await {
-                Ok(Ok(AgentStreamEvent::ToolCall(data))) if data.status == ToolCallStatus::Canceled => {
-                    canceled.push(data.call_id);
+        // A fixed polling budget (1500 ms / 200 ms recv) flaked under
+        // full-suite load. Wait for the turn terminal with a generous ceiling:
+        // the pump emits every Canceled frame before Finish, so reaching the
+        // terminal means the cancellation set is complete.
+        let canceled = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut canceled: Vec<String> = Vec::new();
+            loop {
+                match rx.recv().await {
+                    Ok(AgentStreamEvent::ToolCall(data)) if data.status == ToolCallStatus::Canceled => {
+                        canceled.push(data.call_id);
+                    }
+                    Ok(AgentStreamEvent::Finish(_)) => break,
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => break,
                 }
-                Ok(Ok(_)) => {}
-                _ => break,
             }
-        }
+            canceled
+        })
+        .await
+        .expect("the turn terminal must arrive within the bounded wait");
         assert!(
             !canceled.iter().any(|id| id == "call-detached"),
             "detached exec card must survive a clean turn end, got cancels: {canceled:?}"
@@ -10394,9 +10455,18 @@ mod pump_tests {
         gate.notify_one();
         let mut out = Vec::new();
         // The scripted stream is finite; once the pump drains it, no more frames
-        // arrive, so a short bounded poll settles the collection (no live agent).
-        while let Ok(Ok(ev)) = tokio::time::timeout(std::time::Duration::from_millis(300), rx.recv()).await {
+        // arrive. Wait for the first frame under a generous ceiling (a slow
+        // machine under full-suite load can exceed the old 300 ms idle poll),
+        // then collect the rest until the stream goes quiet.
+        if let Ok(Ok(ev)) = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv()).await {
             out.push(ev);
+            loop {
+                match tokio::time::timeout(std::time::Duration::from_millis(300), rx.recv()).await {
+                    Ok(Ok(ev)) => out.push(ev),
+                    Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
+                    _ => break,
+                }
+            }
         }
         // Keep the task (hence the backend + pump) alive through the whole drain.
         drop(task);
@@ -10949,8 +11019,17 @@ mod pump_tests {
             backend,
             None,
         );
-        // Let the pump process the BackendBound so session_id is known.
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        // Wait for the pump to process the BackendBound so session_id is known.
+        let learned = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while task.runtime.session_id().as_deref() != Some("sid-abc") {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            learned.is_ok(),
+            "the pump must learn the BackendBound session id within the bounded wait"
+        );
         let mut rx = crate::agent_task::IAgentTask::subscribe(task.as_ref());
         crate::agent_task::IAgentTask::send_message(
             task.as_ref(),
@@ -10965,7 +11044,7 @@ mod pump_tests {
         .await
         .unwrap();
         // The very next frame must be exactly one Start, carrying the session id.
-        let first = tokio::time::timeout(std::time::Duration::from_millis(300), rx.recv())
+        let first = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
             .await
             .expect("a frame")
             .expect("ok");
@@ -11774,15 +11853,29 @@ mod pump_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn unknown_terminal_without_parent_stays_silent() {
         use aionui_session::SubagentStatus;
-        let script = vec![env(SessionEvent::SubagentUpdate {
-            r#ref: "task-old".into(),
-            label: None,
-            status: SubagentStatus::Completed,
-            parent_ref: None,
-            kind: None,
-        })];
+        let script = vec![
+            env(SessionEvent::SubagentUpdate {
+                r#ref: "task-old".into(),
+                label: None,
+                status: SubagentStatus::Completed,
+                parent_ref: None,
+                kind: None,
+            }),
+            // Sentinel: proves the pump consumed the update above before we
+            // assert that nothing workflow-shaped was emitted for it.
+            env(SessionEvent::MessageDelta {
+                item_id: "sentinel".into(),
+                text: "sentinel".into(),
+            }),
+        ];
         let frames = drain_script(script).await;
         assert!(wf_frames(&frames).is_empty());
+        assert!(
+            frames
+                .iter()
+                .any(|ev| matches!(ev, AgentStreamEvent::Text(data) if data.content.contains("sentinel"))),
+            "the sentinel frame must arrive, got: {frames:?}"
+        );
     }
 
     /// A killed workflow emits NO result frame — only task frames. Its container
@@ -11961,12 +12054,30 @@ mod pump_tests {
         // Drain to exhaustion: after the terminal the card is gone, the ticker
         // disarms, and the stream quiesces. Require the card to have existed so
         // the final 0 is a transition, not a vacuous default.
+        // Wait for the card to open and then settle (live count back to 0)
+        // under a generous ceiling instead of a 300 ms idle poll.
         let mut saw_card = false;
-        while let Ok(Ok(ev)) = tokio::time::timeout(std::time::Duration::from_millis(300), rx.recv()).await {
-            if matches!(ev, AgentStreamEvent::WorkflowProgress(_)) {
-                saw_card = true;
+        let settled = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match rx.recv().await {
+                    Ok(ev) => {
+                        if matches!(ev, AgentStreamEvent::WorkflowProgress(_)) {
+                            saw_card = true;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => break,
+                }
+                if saw_card && crate::agent_task::IAgentTask::live_background_tasks(task.as_ref()) == 0 {
+                    break;
+                }
             }
-        }
+        })
+        .await;
+        assert!(
+            settled.is_ok(),
+            "the background card must open and settle within the bounded wait"
+        );
         assert!(saw_card, "the background card must have opened during the script");
         assert_eq!(
             crate::agent_task::IAgentTask::live_background_tasks(task.as_ref()),
