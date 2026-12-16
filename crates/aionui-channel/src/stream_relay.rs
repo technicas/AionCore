@@ -2,10 +2,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aionui_ai_agent::AgentStreamEvent;
+use aionui_common::channel_send::{ChannelSendBlock, ChannelSendFilter, ChannelSendIssue};
 use async_trait::async_trait;
 use tokio::sync::broadcast;
 use tracing::{debug, error, info, warn};
 
+use crate::attachment::{AttachmentDeliveryTarget, AttachmentResolver, deliver_attachments};
 use crate::error::ChannelError;
 use crate::formatter::format_text_for_platform;
 use crate::message_service::{ChannelMessageService, StreamAction};
@@ -18,6 +20,9 @@ pub struct RelayConfig {
     pub platform: PluginType,
     pub plugin_id: String,
     pub chat_id: String,
+    /// Conversation backing this chat session (BUG-152: attachment path policy
+    /// resolves the workspace/project from the conversation row).
+    pub conversation_id: String,
     pub throttle_ms: u64,
 }
 
@@ -88,14 +93,24 @@ pub struct ChannelStreamRelay {
     /// by default (`AIONUI_CHANNEL_SEGMENTED_DELIVERY`); when off the relay
     /// ignores the action and edits one message for the whole turn.
     segmented_delivery: bool,
+    /// BUG-152: path-policy resolver injected by composition. Absent in tests
+    /// and when no channel module is wired (attachments then fail gracefully).
+    attachment_resolver: Option<Arc<dyn AttachmentResolver>>,
+    /// Per-relay turn token used for deterministic attachment UUIDs (the
+    /// inbound relay has no turn id on the event wire; a relay instance is one
+    /// turn, and retries inside it reuse the same key).
+    turn_token: String,
 }
 
 impl ChannelStreamRelay {
     pub fn new(config: RelayConfig, sender: Arc<dyn ChannelSender>) -> Self {
+        let turn_token = format!("relay-{}-{}", config.conversation_id, aionui_common::now_ms());
         Self {
             config,
             sender,
             segmented_delivery: aionui_common::feature_flags::channel_segmented_delivery_enabled(),
+            attachment_resolver: None,
+            turn_token,
         }
     }
 
@@ -104,6 +119,154 @@ impl ChannelStreamRelay {
     pub fn with_segmented_delivery(mut self, enabled: bool) -> Self {
         self.segmented_delivery = enabled;
         self
+    }
+
+    /// Inject the app-layer attachment resolver (BUG-152).
+    pub fn with_attachment_resolver(mut self, resolver: Option<Arc<dyn AttachmentResolver>>) -> Self {
+        self.attachment_resolver = resolver;
+        self
+    }
+
+    fn attachment_target(&self) -> AttachmentDeliveryTarget<'_> {
+        AttachmentDeliveryTarget {
+            owner_user_id: &self.config.owner_user_id,
+            platform: self.config.platform,
+            plugin_id: &self.config.plugin_id,
+            chat_id: &self.config.chat_id,
+            turn_id: &self.turn_token,
+            conversation_id: &self.config.conversation_id,
+        }
+    }
+
+    /// Finish an editable turn (BUG-152): final text card (if any) → files →
+    /// captions → notices. A pure-attachment turn edits the placeholder card
+    /// instead of leaving "Thinking…" behind.
+    async fn complete_editable_turn(
+        &self,
+        text_buffer: &str,
+        has_content: bool,
+        placeholder_msg_id: Option<&str>,
+        blocks: &[ChannelSendBlock],
+        issues: &[ChannelSendIssue],
+    ) -> (usize, usize) {
+        if has_content {
+            self.send_final_edit(text_buffer, has_content, placeholder_msg_id).await;
+        }
+        let target = self.attachment_target();
+        let outcome = deliver_attachments(
+            self.sender.as_ref(),
+            self.attachment_resolver.as_deref(),
+            &target,
+            blocks,
+            issues,
+        )
+        .await;
+        let mut followups: Vec<String> = outcome.captions.clone();
+        followups.extend(outcome.notices.iter().cloned());
+        if !has_content && outcome.captions.is_empty() && outcome.sent > 0 {
+            followups.insert(0, format!("已发送文件：{}", outcome.sent_names.join("、")));
+        }
+        let mut followups = followups.into_iter();
+        if !has_content && let Some(first) = followups.next() {
+            let formatted = format_text_for_platform(&first, self.config.platform);
+            let msg = ChannelMessageService::build_final_message(&formatted);
+            let result = match placeholder_msg_id {
+                Some(msg_id) => {
+                    self.sender
+                        .edit_message(
+                            &self.config.owner_user_id,
+                            &self.config.plugin_id,
+                            &self.config.chat_id,
+                            msg_id,
+                            msg,
+                        )
+                        .await
+                }
+                None => self
+                    .sender
+                    .send_message(
+                        &self.config.owner_user_id,
+                        &self.config.plugin_id,
+                        &self.config.chat_id,
+                        msg,
+                    )
+                    .await
+                    .map(|_| ()),
+            };
+            if let Err(error) = result {
+                warn!(error = %error, "failed to deliver the attachment follow-up text");
+            }
+        }
+        for text in followups {
+            let formatted = format_text_for_platform(&text, self.config.platform);
+            let msg = ChannelMessageService::build_final_message(&formatted);
+            if let Err(error) = self
+                .sender
+                .send_message(
+                    &self.config.owner_user_id,
+                    &self.config.plugin_id,
+                    &self.config.chat_id,
+                    msg,
+                )
+                .await
+            {
+                warn!(error = %error, "failed to deliver an attachment caption/notice");
+            }
+        }
+        (outcome.sent, outcome.failed)
+    }
+
+    /// Finish a WeChat (send-only) turn: final text if any, then files, then
+    /// captions/notices as separate messages.
+    async fn complete_weixin_turn(
+        &self,
+        text_buffer: &str,
+        has_content: bool,
+        blocks: &[ChannelSendBlock],
+        issues: &[ChannelSendIssue],
+    ) -> (usize, usize) {
+        let has_text = has_content && !text_buffer.trim().is_empty();
+        if has_text {
+            let formatted = format_text_for_platform(text_buffer, self.config.platform);
+            let final_msg = ChannelMessageService::build_final_message(&formatted);
+            let _ = self
+                .sender
+                .send_message(
+                    &self.config.owner_user_id,
+                    &self.config.plugin_id,
+                    &self.config.chat_id,
+                    final_msg,
+                )
+                .await;
+        }
+        let target = self.attachment_target();
+        let outcome = deliver_attachments(
+            self.sender.as_ref(),
+            self.attachment_resolver.as_deref(),
+            &target,
+            blocks,
+            issues,
+        )
+        .await;
+        let mut followups: Vec<String> = outcome.captions.clone();
+        followups.extend(outcome.notices.iter().cloned());
+        if !has_text && outcome.captions.is_empty() && outcome.sent > 0 {
+            followups.insert(0, format!("已发送文件：{}", outcome.sent_names.join("、")));
+        }
+        for text in followups {
+            let formatted = format_text_for_platform(&text, self.config.platform);
+            let msg = ChannelMessageService::build_final_message(&formatted);
+            let _ = self
+                .sender
+                .send_message(
+                    &self.config.owner_user_id,
+                    &self.config.plugin_id,
+                    &self.config.chat_id,
+                    msg,
+                )
+                .await;
+        }
+        (outcome.sent, outcome.failed)
     }
 
     /// Run the relay loop until the agent stream ends.
@@ -120,47 +283,32 @@ impl ChannelStreamRelay {
         let mut text_buffer = String::new();
         let mut has_content = false;
         let mut segments_used = 1usize;
+        let mut channel_send_filter = ChannelSendFilter::new();
 
         loop {
             match rx.recv().await {
-                Ok(event) => match ChannelMessageService::process_stream_event(&event) {
-                    Some(StreamAction::AppendText(chunk)) => {
-                        text_buffer.push_str(&chunk);
-                        has_content = true;
-                    }
-                    Some(StreamAction::Thinking(_)) => {}
-                    Some(StreamAction::ToolCall { .. }) if has_content && !text_buffer.trim().is_empty() => {
-                        let formatted = format_text_for_platform(&text_buffer, self.config.platform);
-                        let flush_msg = ChannelMessageService::build_streaming_message(&formatted);
-                        let _ = self
-                            .sender
-                            .send_message(
-                                &self.config.owner_user_id,
-                                &self.config.plugin_id,
-                                &self.config.chat_id,
-                                flush_msg,
-                            )
-                            .await;
-                        text_buffer.clear();
-                        has_content = false;
-                    }
-                    Some(StreamAction::ToolCall { .. }) => {}
-                    Some(StreamAction::SegmentBreak) => {
-                        if !self.segmented_delivery {
-                            continue;
+                Ok(event) => {
+                    let action = match &event {
+                        AgentStreamEvent::Text(data) => {
+                            let cleaned = channel_send_filter.filter(&data.content);
+                            if cleaned.is_empty() {
+                                None
+                            } else {
+                                Some(StreamAction::AppendText(cleaned))
+                            }
                         }
-                        if segments_used >= aionui_common::feature_flags::CHANNEL_MAX_DELIVERY_SEGMENTS {
-                            debug!(
-                                plugin_id = %self.config.plugin_id,
-                                chat_id = %self.config.chat_id,
-                                "segment break ignored: segment cap reached (weixin)"
-                            );
-                            continue;
+                        _ => ChannelMessageService::process_stream_event(&event),
+                    };
+                    match action {
+                        Some(StreamAction::AppendText(chunk)) => {
+                            text_buffer.push_str(&chunk);
+                            has_content = true;
                         }
-                        if has_content && !text_buffer.trim().is_empty() {
+                        Some(StreamAction::Thinking(_)) => {}
+                        Some(StreamAction::ToolCall { .. }) if has_content && !text_buffer.trim().is_empty() => {
                             let formatted = format_text_for_platform(&text_buffer, self.config.platform);
                             let flush_msg = ChannelMessageService::build_streaming_message(&formatted);
-                            if let Err(error) = self
+                            let _ = self
                                 .sender
                                 .send_message(
                                     &self.config.owner_user_id,
@@ -168,79 +316,105 @@ impl ChannelStreamRelay {
                                     &self.config.chat_id,
                                     flush_msg,
                                 )
-                                .await
-                            {
-                                warn!(error = %error, "failed to send a segment; continuing with the next one");
-                            }
+                                .await;
+                            text_buffer.clear();
+                            has_content = false;
                         }
-                        segments_used += 1;
-                        text_buffer.clear();
-                        has_content = false;
-                    }
-                    Some(StreamAction::Finish) => {
-                        if has_content && !text_buffer.trim().is_empty() {
-                            let formatted = format_text_for_platform(&text_buffer, self.config.platform);
-                            let final_msg = ChannelMessageService::build_final_message(&formatted);
+                        Some(StreamAction::ToolCall { .. }) => {}
+                        Some(StreamAction::SegmentBreak) => {
+                            if !self.segmented_delivery {
+                                continue;
+                            }
+                            if segments_used >= aionui_common::feature_flags::CHANNEL_MAX_DELIVERY_SEGMENTS {
+                                debug!(
+                                    plugin_id = %self.config.plugin_id,
+                                    chat_id = %self.config.chat_id,
+                                    "segment break ignored: segment cap reached (weixin)"
+                                );
+                                continue;
+                            }
+                            if has_content && !text_buffer.trim().is_empty() {
+                                let formatted = format_text_for_platform(&text_buffer, self.config.platform);
+                                let flush_msg = ChannelMessageService::build_streaming_message(&formatted);
+                                if let Err(error) = self
+                                    .sender
+                                    .send_message(
+                                        &self.config.owner_user_id,
+                                        &self.config.plugin_id,
+                                        &self.config.chat_id,
+                                        flush_msg,
+                                    )
+                                    .await
+                                {
+                                    warn!(error = %error, "failed to send a segment; continuing with the next one");
+                                }
+                            }
+                            segments_used += 1;
+                            text_buffer.clear();
+                            has_content = false;
+                        }
+                        Some(StreamAction::Finish) => {
+                            let tail = channel_send_filter.finish();
+                            if !tail.is_empty() {
+                                text_buffer.push_str(&tail);
+                                has_content = true;
+                            }
+                            let blocks = channel_send_filter.take_blocks();
+                            let issues = channel_send_filter.take_issues();
+                            let (sent, failed) = self
+                                .complete_weixin_turn(&text_buffer, has_content, &blocks, &issues)
+                                .await;
+                            info!(
+                                plugin_id = %self.config.plugin_id,
+                                chat_id = %self.config.chat_id,
+                                text_len = text_buffer.len(),
+                                attachments = blocks.len(),
+                                sent,
+                                failed,
+                                issues = issues.len(),
+                                "channel stream relay finished (weixin)"
+                            );
+                            break;
+                        }
+                        Some(StreamAction::Error(msg)) => {
+                            let error_msg = UnifiedOutgoingMessage {
+                                uuid: None,
+                                message_type: OutgoingMessageType::Text,
+                                text: Some(format!("\u{274c} {msg}")),
+                                parse_mode: None,
+                                buttons: None,
+                                keyboard: None,
+                                image_url: None,
+                                file_url: None,
+                                file_name: None,
+                                media_actions: None,
+                                reply_to_message_id: None,
+                                silent: None,
+                            };
                             let _ = self
                                 .sender
                                 .send_message(
                                     &self.config.owner_user_id,
                                     &self.config.plugin_id,
                                     &self.config.chat_id,
-                                    final_msg,
+                                    error_msg,
                                 )
                                 .await;
+                            break;
                         }
-                        info!(
-                            plugin_id = %self.config.plugin_id,
-                            chat_id = %self.config.chat_id,
-                            text_len = text_buffer.len(),
-                            "channel stream relay finished (weixin)"
-                        );
-                        break;
+                        None => {}
                     }
-                    Some(StreamAction::Error(msg)) => {
-                        let error_msg = UnifiedOutgoingMessage {
-                            uuid: None,
-                            message_type: OutgoingMessageType::Text,
-                            text: Some(format!("\u{274c} {msg}")),
-                            parse_mode: None,
-                            buttons: None,
-                            keyboard: None,
-                            image_url: None,
-                            file_url: None,
-                            file_name: None,
-                            media_actions: None,
-                            reply_to_message_id: None,
-                            silent: None,
-                        };
-                        let _ = self
-                            .sender
-                            .send_message(
-                                &self.config.owner_user_id,
-                                &self.config.plugin_id,
-                                &self.config.chat_id,
-                                error_msg,
-                            )
-                            .await;
-                        break;
-                    }
-                    None => {}
-                },
+                }
                 Err(broadcast::error::RecvError::Closed) => {
-                    if has_content && !text_buffer.trim().is_empty() {
-                        let formatted = format_text_for_platform(&text_buffer, self.config.platform);
-                        let final_msg = ChannelMessageService::build_final_message(&formatted);
-                        let _ = self
-                            .sender
-                            .send_message(
-                                &self.config.owner_user_id,
-                                &self.config.plugin_id,
-                                &self.config.chat_id,
-                                final_msg,
-                            )
-                            .await;
+                    let tail = channel_send_filter.finish();
+                    if !tail.is_empty() {
+                        text_buffer.push_str(&tail);
+                        has_content = true;
                     }
+                    let blocks = channel_send_filter.take_blocks();
+                    let issues = channel_send_filter.take_issues();
+                    self.complete_weixin_turn(&text_buffer, has_content, &blocks, &issues)
+                        .await;
                     break;
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
@@ -282,107 +456,46 @@ impl ChannelStreamRelay {
         let mut last_edit = Instant::now() - throttle;
         let mut has_content = false;
         let mut segments_used = 1usize;
+        let mut channel_send_filter = ChannelSendFilter::new();
 
         loop {
             match rx.recv().await {
-                Ok(event) => match ChannelMessageService::process_stream_event(&event) {
-                    Some(StreamAction::AppendText(chunk)) => {
-                        text_buffer.push_str(&chunk);
-                        has_content = true;
-                        if last_edit.elapsed() >= throttle {
-                            let formatted = format_text_for_platform(&text_buffer, self.config.platform);
-                            let msg = ChannelMessageService::build_streaming_message(&formatted);
-                            match thinking_msg_id.as_deref() {
-                                Some(msg_id) => {
-                                    let _ = self
-                                        .sender
-                                        .edit_message(
-                                            &self.config.owner_user_id,
-                                            &self.config.plugin_id,
-                                            &self.config.chat_id,
-                                            msg_id,
-                                            msg,
-                                        )
-                                        .await;
-                                }
-                                // REQ-028: a new segment opens on its first
-                                // text chunk — no "thinking" placeholder card
-                                // for the segment, just the body.
-                                None => match self
-                                    .sender
-                                    .send_message(
-                                        &self.config.owner_user_id,
-                                        &self.config.plugin_id,
-                                        &self.config.chat_id,
-                                        msg,
-                                    )
-                                    .await
-                                {
-                                    Ok(msg_id) => thinking_msg_id = Some(msg_id),
-                                    Err(error) => warn!(
-                                        error = %error,
-                                        "failed to open a segment message; retrying on the next text chunk"
-                                    ),
-                                },
+                Ok(event) => {
+                    let action = match &event {
+                        AgentStreamEvent::Text(data) => {
+                            let cleaned = channel_send_filter.filter(&data.content);
+                            if cleaned.is_empty() {
+                                None
+                            } else {
+                                Some(StreamAction::AppendText(cleaned))
                             }
-                            last_edit = Instant::now();
                         }
-                    }
-                    Some(StreamAction::Thinking(_)) => {}
-                    Some(StreamAction::ToolCall { name, .. }) => {
-                        // New segments deliberately have no placeholder card, so
-                        // a tool status before the segment's first text is
-                        // dropped rather than opening a card for it.
-                        if let Some(msg_id) = thinking_msg_id.as_deref() {
-                            let msg = ChannelMessageService::build_streaming_message(&format!("\u{23f3} {name}..."));
-                            let _ = self
-                                .sender
-                                .edit_message(
-                                    &self.config.owner_user_id,
-                                    &self.config.plugin_id,
-                                    &self.config.chat_id,
-                                    msg_id,
-                                    msg,
-                                )
-                                .await;
-                        }
-                    }
-                    Some(StreamAction::SegmentBreak) => {
-                        if !self.segmented_delivery {
-                            continue;
-                        }
-                        if segments_used >= aionui_common::feature_flags::CHANNEL_MAX_DELIVERY_SEGMENTS {
-                            debug!(
-                                plugin_id = %self.config.plugin_id,
-                                chat_id = %self.config.chat_id,
-                                "segment break ignored: segment cap reached"
-                            );
-                            continue;
-                        }
-                        // Close the current card with its content (no action
-                        // buttons mid-turn; the buttons belong to the turn's
-                        // final segment). A card without text is left as-is.
-                        if has_content {
-                            let formatted = format_text_for_platform(&text_buffer, self.config.platform);
-                            let msg = ChannelMessageService::build_streaming_message(&formatted);
-                            match thinking_msg_id.as_deref() {
-                                Some(msg_id) => {
-                                    if let Err(error) = self
-                                        .sender
-                                        .edit_message(
-                                            &self.config.owner_user_id,
-                                            &self.config.plugin_id,
-                                            &self.config.chat_id,
-                                            msg_id,
-                                            msg,
-                                        )
-                                        .await
-                                    {
-                                        warn!(error = %error, "failed to close a segment; continuing with the next one");
+                        _ => ChannelMessageService::process_stream_event(&event),
+                    };
+                    match action {
+                        Some(StreamAction::AppendText(chunk)) => {
+                            text_buffer.push_str(&chunk);
+                            has_content = true;
+                            if last_edit.elapsed() >= throttle {
+                                let formatted = format_text_for_platform(&text_buffer, self.config.platform);
+                                let msg = ChannelMessageService::build_streaming_message(&formatted);
+                                match thinking_msg_id.as_deref() {
+                                    Some(msg_id) => {
+                                        let _ = self
+                                            .sender
+                                            .edit_message(
+                                                &self.config.owner_user_id,
+                                                &self.config.plugin_id,
+                                                &self.config.chat_id,
+                                                msg_id,
+                                                msg,
+                                            )
+                                            .await;
                                     }
-                                }
-                                None => {
-                                    if let Err(error) = self
+                                    // REQ-028: a new segment opens on its first
+                                    // text chunk — no "thinking" placeholder card
+                                    // for the segment, just the body.
+                                    None => match self
                                         .sender
                                         .send_message(
                                             &self.config.owner_user_id,
@@ -392,77 +505,184 @@ impl ChannelStreamRelay {
                                         )
                                         .await
                                     {
-                                        warn!(error = %error, "failed to close a segment; continuing with the next one");
-                                    }
+                                        Ok(msg_id) => thinking_msg_id = Some(msg_id),
+                                        Err(error) => warn!(
+                                            error = %error,
+                                            "failed to open a segment message; retrying on the next text chunk"
+                                        ),
+                                    },
                                 }
+                                last_edit = Instant::now();
                             }
                         }
-                        segments_used += 1;
-                        text_buffer.clear();
-                        has_content = false;
-                        thinking_msg_id = None;
-                        last_edit = Instant::now() - throttle;
-                    }
-                    Some(StreamAction::Finish) => {
-                        self.send_final_edit(&text_buffer, has_content, thinking_msg_id.as_deref())
-                            .await;
-                        info!(
-                            plugin_id = %self.config.plugin_id,
-                            chat_id = %self.config.chat_id,
-                            text_len = text_buffer.len(),
-                            "channel stream relay finished"
-                        );
-                        break;
-                    }
-                    Some(StreamAction::Error(msg)) => {
-                        let error_msg = UnifiedOutgoingMessage {
-                            uuid: None,
-                            message_type: OutgoingMessageType::Text,
-                            text: Some(format!("\u{274c} {msg}")),
-                            parse_mode: None,
-                            buttons: None,
-                            keyboard: None,
-                            image_url: None,
-                            file_url: None,
-                            file_name: None,
-                            media_actions: None,
-                            reply_to_message_id: None,
-                            silent: None,
-                        };
-                        let result = match thinking_msg_id.as_deref() {
-                            Some(msg_id) => {
-                                self.sender
+                        Some(StreamAction::Thinking(_)) => {}
+                        Some(StreamAction::ToolCall { name, .. }) => {
+                            // New segments deliberately have no placeholder card, so
+                            // a tool status before the segment's first text is
+                            // dropped rather than opening a card for it.
+                            if let Some(msg_id) = thinking_msg_id.as_deref() {
+                                let msg =
+                                    ChannelMessageService::build_streaming_message(&format!("\u{23f3} {name}..."));
+                                let _ = self
+                                    .sender
                                     .edit_message(
                                         &self.config.owner_user_id,
                                         &self.config.plugin_id,
                                         &self.config.chat_id,
                                         msg_id,
+                                        msg,
+                                    )
+                                    .await;
+                            }
+                        }
+                        Some(StreamAction::SegmentBreak) => {
+                            if !self.segmented_delivery {
+                                continue;
+                            }
+                            if segments_used >= aionui_common::feature_flags::CHANNEL_MAX_DELIVERY_SEGMENTS {
+                                debug!(
+                                    plugin_id = %self.config.plugin_id,
+                                    chat_id = %self.config.chat_id,
+                                    "segment break ignored: segment cap reached"
+                                );
+                                continue;
+                            }
+                            // Close the current card with its content (no action
+                            // buttons mid-turn; the buttons belong to the turn's
+                            // final segment). A card without text is left as-is.
+                            if has_content {
+                                let formatted = format_text_for_platform(&text_buffer, self.config.platform);
+                                let msg = ChannelMessageService::build_streaming_message(&formatted);
+                                match thinking_msg_id.as_deref() {
+                                    Some(msg_id) => {
+                                        if let Err(error) = self
+                                            .sender
+                                            .edit_message(
+                                                &self.config.owner_user_id,
+                                                &self.config.plugin_id,
+                                                &self.config.chat_id,
+                                                msg_id,
+                                                msg,
+                                            )
+                                            .await
+                                        {
+                                            warn!(error = %error, "failed to close a segment; continuing with the next one");
+                                        }
+                                    }
+                                    None => {
+                                        if let Err(error) = self
+                                            .sender
+                                            .send_message(
+                                                &self.config.owner_user_id,
+                                                &self.config.plugin_id,
+                                                &self.config.chat_id,
+                                                msg,
+                                            )
+                                            .await
+                                        {
+                                            warn!(error = %error, "failed to close a segment; continuing with the next one");
+                                        }
+                                    }
+                                }
+                            }
+                            segments_used += 1;
+                            text_buffer.clear();
+                            has_content = false;
+                            thinking_msg_id = None;
+                            last_edit = Instant::now() - throttle;
+                        }
+                        Some(StreamAction::Finish) => {
+                            let tail = channel_send_filter.finish();
+                            if !tail.is_empty() {
+                                text_buffer.push_str(&tail);
+                                has_content = true;
+                            }
+                            let blocks = channel_send_filter.take_blocks();
+                            let issues = channel_send_filter.take_issues();
+                            let (sent, failed) = self
+                                .complete_editable_turn(
+                                    &text_buffer,
+                                    has_content,
+                                    thinking_msg_id.as_deref(),
+                                    &blocks,
+                                    &issues,
+                                )
+                                .await;
+                            info!(
+                                plugin_id = %self.config.plugin_id,
+                                chat_id = %self.config.chat_id,
+                                text_len = text_buffer.len(),
+                                attachments = blocks.len(),
+                                sent,
+                                failed,
+                                issues = issues.len(),
+                                "channel stream relay finished"
+                            );
+                            break;
+                        }
+                        Some(StreamAction::Error(msg)) => {
+                            let error_msg = UnifiedOutgoingMessage {
+                                uuid: None,
+                                message_type: OutgoingMessageType::Text,
+                                text: Some(format!("\u{274c} {msg}")),
+                                parse_mode: None,
+                                buttons: None,
+                                keyboard: None,
+                                image_url: None,
+                                file_url: None,
+                                file_name: None,
+                                media_actions: None,
+                                reply_to_message_id: None,
+                                silent: None,
+                            };
+                            let result = match thinking_msg_id.as_deref() {
+                                Some(msg_id) => {
+                                    self.sender
+                                        .edit_message(
+                                            &self.config.owner_user_id,
+                                            &self.config.plugin_id,
+                                            &self.config.chat_id,
+                                            msg_id,
+                                            error_msg,
+                                        )
+                                        .await
+                                }
+                                None => self
+                                    .sender
+                                    .send_message(
+                                        &self.config.owner_user_id,
+                                        &self.config.plugin_id,
+                                        &self.config.chat_id,
                                         error_msg,
                                     )
                                     .await
+                                    .map(|_| ()),
+                            };
+                            if let Err(error) = result {
+                                warn!(error = %error, "failed to deliver the stream error to the channel");
                             }
-                            None => self
-                                .sender
-                                .send_message(
-                                    &self.config.owner_user_id,
-                                    &self.config.plugin_id,
-                                    &self.config.chat_id,
-                                    error_msg,
-                                )
-                                .await
-                                .map(|_| ()),
-                        };
-                        if let Err(error) = result {
-                            warn!(error = %error, "failed to deliver the stream error to the channel");
+                            break;
                         }
-                        break;
+                        None => {}
                     }
-                    None => {}
-                },
+                }
                 Err(broadcast::error::RecvError::Closed) => {
                     warn!("channel stream relay: broadcast closed without terminal event");
-                    self.send_final_edit(&text_buffer, has_content, thinking_msg_id.as_deref())
-                        .await;
+                    let tail = channel_send_filter.finish();
+                    if !tail.is_empty() {
+                        text_buffer.push_str(&tail);
+                        has_content = true;
+                    }
+                    let blocks = channel_send_filter.take_blocks();
+                    let issues = channel_send_filter.take_issues();
+                    self.complete_editable_turn(
+                        &text_buffer,
+                        has_content,
+                        thinking_msg_id.as_deref(),
+                        &blocks,
+                        &issues,
+                    )
+                    .await;
                     break;
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => {

@@ -4,6 +4,7 @@ use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
 use crate::action::{ActionExecutor, MessageResult};
+use crate::attachment::AttachmentResolver;
 use crate::message_service::ChannelMessageService;
 use crate::outbound::OutboundRegistry;
 use crate::session::SessionManager;
@@ -24,6 +25,7 @@ pub struct ChannelOrchestrator {
     message_service: Arc<ChannelMessageService>,
     session_manager: Arc<SessionManager>,
     sender: Arc<dyn ChannelSender>,
+    attachment_resolver: Option<Arc<dyn AttachmentResolver>>,
     /// One delivery per chat, shared with the external-turn outlet (BUG-040).
     /// A chat maps to one channel conversation, so a second dispatch while a
     /// relay is alive must reuse it — two relays would both consume the same
@@ -45,8 +47,15 @@ impl ChannelOrchestrator {
             message_service,
             session_manager,
             sender,
+            attachment_resolver: None,
             outbound,
         }
+    }
+
+    /// Inject the app-layer attachment resolver (BUG-152).
+    pub fn with_attachment_resolver(mut self, resolver: Option<Arc<dyn AttachmentResolver>>) -> Self {
+        self.attachment_resolver = resolver;
+        self
     }
 
     /// Start the message loop. Runs until both channels close.
@@ -86,6 +95,7 @@ impl ChannelOrchestrator {
         let msg_svc = Arc::clone(&self.message_service);
         let session_mgr = Arc::clone(&self.session_manager);
         let sender = Arc::clone(&self.sender);
+        let attachment_resolver = self.attachment_resolver.clone();
         let outbound = Arc::clone(&self.outbound);
 
         tokio::spawn(async move {
@@ -106,6 +116,7 @@ impl ChannelOrchestrator {
                         &msg_svc,
                         &session_mgr,
                         &sender,
+                        attachment_resolver,
                         &outbound,
                         &owner_user_id,
                         &session_id,
@@ -174,6 +185,7 @@ async fn handle_dispatched(
     msg_svc: &Arc<ChannelMessageService>,
     session_mgr: &Arc<SessionManager>,
     sender: &Arc<dyn ChannelSender>,
+    attachment_resolver: Option<Arc<dyn AttachmentResolver>>,
     outbound: &Arc<OutboundRegistry>,
     owner_user_id: &str,
     session_id: &str,
@@ -258,9 +270,11 @@ async fn handle_dispatched(
             platform,
             plugin_id: plugin_id.to_owned(),
             chat_id: chat_id.to_owned(),
+            conversation_id: send_result.conversation_id.clone(),
             throttle_ms: throttle_ms_for_platform(platform),
         };
-        let relay = ChannelStreamRelay::new(relay_config, Arc::clone(sender));
+        let relay =
+            ChannelStreamRelay::new(relay_config, Arc::clone(sender)).with_attachment_resolver(attachment_resolver);
         tokio::spawn(async move {
             relay.run(rx).await;
             // Released on task completion (including a panic in the relay).

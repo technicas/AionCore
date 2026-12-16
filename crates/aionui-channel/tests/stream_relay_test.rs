@@ -28,6 +28,7 @@ fn relay_config_fields() {
         owner_user_id: "system_default_user".to_owned(),
         platform: PluginType::Telegram,
         plugin_id: "telegram".into(),
+        conversation_id: "conv-1".into(),
         chat_id: "123".into(),
         throttle_ms: 500,
     };
@@ -46,6 +47,7 @@ async fn relay_sends_thinking_then_final_message() {
         owner_user_id: "system_default_user".to_owned(),
         platform: PluginType::Telegram,
         plugin_id: "telegram".into(),
+        conversation_id: "conv-1".into(),
         chat_id: "chat_1".into(),
         throttle_ms: 10,
     };
@@ -88,6 +90,7 @@ async fn relay_handles_error_event() {
         owner_user_id: "system_default_user".to_owned(),
         platform: PluginType::Telegram,
         plugin_id: "telegram".into(),
+        conversation_id: "conv-1".into(),
         chat_id: "chat_1".into(),
         throttle_ms: 10,
     };
@@ -120,6 +123,7 @@ async fn weixin_flushes_pending_text_before_tool_call() {
         owner_user_id: "system_default_user".to_owned(),
         platform: PluginType::Weixin,
         plugin_id: "weixin".into(),
+        conversation_id: "conv-1".into(),
         chat_id: "chat_1".into(),
         throttle_ms: 10_000, // large throttle so the mid-stream edit doesn't fire
     };
@@ -177,6 +181,7 @@ async fn telegram_does_not_flush_text_before_tool_call() {
         owner_user_id: "system_default_user".to_owned(),
         platform: PluginType::Telegram,
         plugin_id: "telegram".into(),
+        conversation_id: "conv-1".into(),
         chat_id: "chat_1".into(),
         throttle_ms: 10_000,
     };
@@ -224,6 +229,7 @@ async fn weixin_skips_flush_when_buffer_is_empty() {
         owner_user_id: "system_default_user".to_owned(),
         platform: PluginType::Weixin,
         plugin_id: "weixin".into(),
+        conversation_id: "conv-1".into(),
         chat_id: "chat_1".into(),
         throttle_ms: 10_000,
     };
@@ -266,6 +272,7 @@ async fn relay_handles_channel_closed() {
         owner_user_id: "system_default_user".to_owned(),
         platform: PluginType::Telegram,
         plugin_id: "telegram".into(),
+        conversation_id: "conv-1".into(),
         chat_id: "chat_1".into(),
         throttle_ms: 10,
     };
@@ -358,6 +365,7 @@ fn config(platform: PluginType) -> RelayConfig {
         owner_user_id: "system_default_user".to_owned(),
         platform,
         plugin_id: platform.to_string(),
+        conversation_id: "conv-1".into(),
         chat_id: "chat_1".into(),
         throttle_ms: 10,
     }
@@ -463,4 +471,256 @@ async fn weixin_relay_ignores_segment_break_when_the_switch_is_off() {
     let sends = recorder.sends();
     assert_eq!(sends.len(), 1, "switch off: one final send: {sends:?}");
     assert_eq!(sends[0].1, "alphabeta");
+}
+
+// ── BUG-152: AIONUI_CHANNEL_SEND stripping + attachments ──────────
+
+use aionui_channel::attachment::{AttachmentError, AttachmentResolver};
+use aionui_channel::types::{ChannelCapabilities, MediaKind, OutboundAttachment};
+use aionui_common::channel_send::ChannelSendBlock;
+use async_trait::async_trait;
+
+#[derive(Default)]
+struct OrderRecorder {
+    calls: Mutex<Vec<(String, String)>>,
+}
+
+impl OrderRecorder {
+    fn calls(&self) -> Vec<(String, String)> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl ChannelSender for OrderRecorder {
+    async fn send_message(
+        &self,
+        _owner: &str,
+        _plugin: &str,
+        _chat: &str,
+        message: aionui_channel::types::UnifiedOutgoingMessage,
+    ) -> Result<String, aionui_channel::error::ChannelError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(("send".into(), message.text.unwrap_or_default()));
+        Ok("msg-send".into())
+    }
+
+    async fn edit_message(
+        &self,
+        _owner: &str,
+        _plugin: &str,
+        _chat: &str,
+        message_id: &str,
+        message: aionui_channel::types::UnifiedOutgoingMessage,
+    ) -> Result<(), aionui_channel::error::ChannelError> {
+        self.calls.lock().unwrap().push((
+            "edit".into(),
+            format!("{message_id}:{}", message.text.unwrap_or_default()),
+        ));
+        Ok(())
+    }
+
+    fn capabilities(&self, _owner: &str, _plugin: &str) -> ChannelCapabilities {
+        ChannelCapabilities {
+            file_send: true,
+            image_send: true,
+        }
+    }
+
+    async fn send_file(
+        &self,
+        _owner: &str,
+        _plugin: &str,
+        _chat: &str,
+        file: &OutboundAttachment,
+        uuid: Option<&str>,
+    ) -> Result<String, aionui_channel::error::ChannelError> {
+        self.calls.lock().unwrap().push((
+            "file".into(),
+            format!("{}|{}|{}", file.file_name, file.bytes.len(), uuid.unwrap_or("")),
+        ));
+        Ok("msg-file".into())
+    }
+}
+
+struct MockAttachmentResolver {
+    result: Result<OutboundAttachment, AttachmentError>,
+}
+
+#[async_trait]
+impl AttachmentResolver for MockAttachmentResolver {
+    async fn resolve(
+        &self,
+        _user_id: &str,
+        _conversation_id: &str,
+        block: &ChannelSendBlock,
+    ) -> Result<OutboundAttachment, AttachmentError> {
+        self.result.clone().map(|mut attachment| {
+            if let Some(name) = &block.file_name {
+                attachment.file_name = name.clone();
+            }
+            attachment
+        })
+    }
+}
+
+fn send_protocol_block(caption: Option<&str>) -> String {
+    let caption = caption
+        .map(|caption| format!(",\"caption\":\"{caption}\""))
+        .unwrap_or_default();
+    format!(
+        "[AIONUI_CHANNEL_SEND]\n{{\"type\":\"file\",\"path\":\"out/a.pdf\",\"fileName\":\"report.pdf\"{caption}}}\n[/AIONUI_CHANNEL_SEND]"
+    )
+}
+
+fn ok_resolver() -> Arc<dyn AttachmentResolver> {
+    Arc::new(MockAttachmentResolver {
+        result: Ok(OutboundAttachment {
+            file_name: "report.pdf".into(),
+            media_kind: MediaKind::File,
+            bytes: vec![1, 2, 3],
+        }),
+    })
+}
+
+#[tokio::test]
+async fn lark_relay_strips_markers_and_sends_files_before_captions() {
+    let (event_tx, _) = broadcast::channel::<AgentStreamEvent>(64);
+    let recorder = Arc::new(OrderRecorder::default());
+    let relay = ChannelStreamRelay::new(config(PluginType::Lark), recorder.clone())
+        .with_attachment_resolver(Some(ok_resolver()));
+    let rx = event_tx.subscribe();
+
+    let block = send_protocol_block(Some("周报"));
+    event_tx.send(text(&format!("hello {block} tail"))).unwrap();
+    event_tx.send(finish()).unwrap();
+    relay.run(rx).await;
+
+    let calls = recorder.calls();
+    assert!(
+        calls.iter().all(|(_, detail)| !detail.contains("AIONUI_CHANNEL_SEND")),
+        "no marker may leak into any message: {calls:?}"
+    );
+    let final_edit = calls
+        .iter()
+        .rposition(|(kind, detail)| kind == "edit" && detail.contains("hello") && detail.contains("tail"))
+        .expect("final text card edited with clean text");
+    let file_at = calls
+        .iter()
+        .position(|(kind, _)| kind == "file")
+        .expect("send_file called once");
+    let caption_at = calls
+        .iter()
+        .position(|(kind, detail)| kind == "send" && detail.contains("周报"))
+        .expect("caption sent");
+    assert!(final_edit < file_at, "final text card before file: {calls:?}");
+    assert!(file_at < caption_at, "file message before caption: {calls:?}");
+    let file_detail = &calls[file_at].1;
+    let parts: Vec<&str> = file_detail.split('|').collect();
+    assert_eq!(parts[0], "report.pdf");
+    assert_eq!(parts[1], "3");
+    assert_eq!(parts[2].len(), 36, "deterministic uuid length: {file_detail}");
+}
+
+#[tokio::test]
+async fn unsupported_channel_strips_markers_and_emits_notice() {
+    let (event_tx, _) = broadcast::channel::<AgentStreamEvent>(64);
+    let recorder = Arc::new(MessageRecorder::new());
+    let relay = ChannelStreamRelay::new(config(PluginType::Telegram), recorder.clone());
+    let rx = event_tx.subscribe();
+    let block = send_protocol_block(Some("cap"));
+    event_tx.send(text(&format!("see file {block}"))).unwrap();
+    event_tx.send(finish()).unwrap();
+    relay.run(rx).await;
+
+    let sends = recorder.take_sends();
+    let edits = recorder.take_edits();
+    for message in sends.iter().chain(edits.iter()) {
+        let text = message.text.clone().unwrap_or_default();
+        assert!(!text.contains("AIONUI_CHANNEL_SEND"), "marker leaked: {text}");
+    }
+    assert!(
+        sends.iter().any(|m| m
+            .text
+            .as_deref()
+            .is_some_and(|t| t.contains("当前渠道暂不支持发送文件：report.pdf"))),
+        "expected unsupported notice: {sends:?}"
+    );
+}
+
+#[tokio::test]
+async fn pure_attachment_turn_replaces_thinking_placeholder() {
+    for (caption, expected) in [(Some("仅附件"), "仅附件"), (None, "已发送文件：report.pdf")] {
+        let (event_tx, _) = broadcast::channel::<AgentStreamEvent>(64);
+        let recorder = Arc::new(OrderRecorder::default());
+        let relay = ChannelStreamRelay::new(config(PluginType::Lark), recorder.clone())
+            .with_attachment_resolver(Some(ok_resolver()));
+        let rx = event_tx.subscribe();
+        event_tx.send(text(&send_protocol_block(caption))).unwrap();
+        event_tx.send(finish()).unwrap();
+        relay.run(rx).await;
+        let calls = recorder.calls();
+        // Initial placeholder send, then the file, and a placeholder edit with
+        // the caption/summary — never a leftover "Thinking…" card.
+        assert!(calls.iter().any(|(kind, _)| kind == "file"), "{calls:?}");
+        let last_edit = calls
+            .iter()
+            .rev()
+            .find(|(kind, _)| kind == "edit")
+            .expect("placeholder must be edited");
+        assert!(last_edit.1.contains(expected), "{calls:?}");
+        assert!(!last_edit.1.contains("Thinking"), "{calls:?}");
+    }
+}
+
+#[tokio::test]
+async fn attachment_rejection_emits_contract_notice() {
+    let (event_tx, _) = broadcast::channel::<AgentStreamEvent>(64);
+    let recorder = Arc::new(OrderRecorder::default());
+    let resolver: Arc<dyn AttachmentResolver> = Arc::new(MockAttachmentResolver {
+        result: Err(AttachmentError::OutsideAllowedRoots),
+    });
+    let relay =
+        ChannelStreamRelay::new(config(PluginType::Lark), recorder.clone()).with_attachment_resolver(Some(resolver));
+    let rx = event_tx.subscribe();
+    event_tx.send(text(&send_protocol_block(None))).unwrap();
+    event_tx.send(finish()).unwrap();
+    relay.run(rx).await;
+    let calls = recorder.calls();
+    assert!(
+        calls
+            .iter()
+            .any(|(_, detail)| detail.contains("文件不在允许发送的目录内，未发送：report.pdf")),
+        "{calls:?}"
+    );
+    assert!(
+        calls.iter().all(|(kind, _)| kind != "file"),
+        "nothing uploaded: {calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn weixin_relay_strips_markers_and_notifies_unsupported_files() {
+    let (event_tx, _) = broadcast::channel::<AgentStreamEvent>(64);
+    let recorder = Arc::new(IdRecorder::new());
+    let relay = ChannelStreamRelay::new(config(PluginType::Weixin), recorder.clone());
+    let rx = event_tx.subscribe();
+    event_tx
+        .send(text(&format!("hi {}", send_protocol_block(Some("cap")))))
+        .unwrap();
+    event_tx.send(finish()).unwrap();
+    relay.run(rx).await;
+    let sends = recorder.sends();
+    assert!(
+        sends.iter().all(|(_, t)| !t.contains("AIONUI_CHANNEL_SEND")),
+        "{sends:?}"
+    );
+    assert!(
+        sends
+            .iter()
+            .any(|(_, t)| t.contains("当前渠道暂不支持发送文件：report.pdf")),
+        "weixin must notify unsupported: {sends:?}"
+    );
 }

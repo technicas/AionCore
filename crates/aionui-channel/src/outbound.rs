@@ -25,6 +25,7 @@ use async_trait::async_trait;
 use dashmap::DashMap;
 use tracing::{debug, info, warn};
 
+use crate::attachment::{AttachmentDeliveryTarget, AttachmentResolver, deliver_attachments};
 use crate::error::ChannelError;
 use crate::formatter::format_text_for_platform;
 use crate::stream_relay::ChannelSender;
@@ -326,6 +327,9 @@ pub struct ChannelTurnDelivery {
     /// retry of the same turn is suppressed; the per-turn key keeps new turns
     /// unaffected.
     deduper: SegmentDeduper,
+    /// BUG-152: app-layer path-policy resolver for attachment blocks. `None`
+    /// fails attachments closed with a failure notice.
+    attachment_resolver: Option<Arc<dyn AttachmentResolver>>,
 }
 
 impl ChannelTurnDelivery {
@@ -339,7 +343,14 @@ impl ChannelTurnDelivery {
             sender,
             registry,
             deduper: SegmentDeduper::default(),
+            attachment_resolver: None,
         }
+    }
+
+    /// Inject the app-layer attachment resolver (BUG-152).
+    pub fn with_attachment_resolver(mut self, resolver: Option<Arc<dyn AttachmentResolver>>) -> Self {
+        self.attachment_resolver = resolver;
+        self
     }
 }
 
@@ -359,7 +370,7 @@ impl ExternalTurnDeliveryPort for ChannelTurnDelivery {
             );
             return;
         }
-        if delivery.segments.is_empty() {
+        if delivery.segments.is_empty() && delivery.attachments.is_empty() {
             return;
         }
         let row = match self.repo.get(&delivery.user_id, &delivery.conversation_id).await {
@@ -415,14 +426,7 @@ impl ExternalTurnDeliveryPort for ChannelTurnDelivery {
             turn_id: &delivery.turn_id,
         };
         match deliver_segments(self.sender.as_ref(), &target, &delivery.segments).await {
-            Ok(()) => info!(
-                conversation_id = %delivery.conversation_id,
-                turn_id = %delivery.turn_id,
-                plugin_id,
-                chat_id,
-                segments = delivery.segments.len(),
-                "external turn delivered to channel"
-            ),
+            Ok(()) => {}
             Err(error) => warn!(
                 conversation_id = %delivery.conversation_id,
                 turn_id = %delivery.turn_id,
@@ -431,6 +435,75 @@ impl ExternalTurnDeliveryPort for ChannelTurnDelivery {
                 error = %error,
                 "external turn delivery failed"
             ),
+        }
+
+        // BUG-152: order is final text card(s) → file messages → caption cards
+        // → notices. Files are sent by `deliver_attachments`; captions/notices
+        // follow as extra segments (and a short summary for a silent
+        // attachment-only turn).
+        if !delivery.attachments.is_empty() {
+            let attachment_target = AttachmentDeliveryTarget {
+                owner_user_id: &delivery.user_id,
+                platform,
+                plugin_id: &plugin_id,
+                chat_id: &chat_id,
+                turn_id: &delivery.turn_id,
+                conversation_id: &delivery.conversation_id,
+            };
+            let outcome = deliver_attachments(
+                self.sender.as_ref(),
+                self.attachment_resolver.as_deref(),
+                &attachment_target,
+                &delivery.attachments,
+                &[],
+            )
+            .await;
+            let mut followups: Vec<String> = outcome.captions.clone();
+            followups.extend(outcome.notices.iter().cloned());
+            if delivery.segments.is_empty() && outcome.captions.is_empty() && outcome.sent > 0 {
+                followups.insert(0, format!("已发送文件：{}", outcome.sent_names.join("、")));
+            }
+            if !followups.is_empty() {
+                let start_index = delivery.segments.len() as u32;
+                let extra_segments: Vec<TurnOutputSegment> = followups
+                    .into_iter()
+                    .enumerate()
+                    .map(|(offset, text)| TurnOutputSegment {
+                        index: start_index + offset as u32,
+                        text,
+                    })
+                    .collect();
+                if let Err(error) = deliver_segments(self.sender.as_ref(), &target, &extra_segments).await {
+                    warn!(
+                        conversation_id = %delivery.conversation_id,
+                        turn_id = %delivery.turn_id,
+                        plugin_id,
+                        chat_id,
+                        error = %error,
+                        "attachment caption/notice delivery failed"
+                    );
+                }
+            }
+            info!(
+                conversation_id = %delivery.conversation_id,
+                turn_id = %delivery.turn_id,
+                plugin_id,
+                chat_id,
+                segments = delivery.segments.len(),
+                attachments = delivery.attachments.len(),
+                sent = outcome.sent,
+                failed = outcome.failed,
+                "external turn delivered to channel"
+            );
+        } else {
+            info!(
+                conversation_id = %delivery.conversation_id,
+                turn_id = %delivery.turn_id,
+                plugin_id,
+                chat_id,
+                segments = delivery.segments.len(),
+                "external turn delivered to channel"
+            );
         }
     }
 }
@@ -826,6 +899,7 @@ mod tests {
             msg_id: "msg-1".into(),
             origin: SendOrigin::External,
             segments: vec![segment(0, "report body")],
+            attachments: Vec::new(),
         }
     }
 
@@ -995,5 +1069,219 @@ mod tests {
             1,
             "after the relay releases, the outlet delivers once"
         );
+    }
+
+    // ── BUG-152: attachment delivery through the external-turn outlet ──
+
+    #[derive(Default)]
+    struct AttachmentOrderRecorder {
+        calls: std::sync::Mutex<Vec<(String, String)>>,
+    }
+
+    impl AttachmentOrderRecorder {
+        fn calls(&self) -> Vec<(String, String)> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ChannelSender for AttachmentOrderRecorder {
+        async fn send_message(
+            &self,
+            _owner: &str,
+            _plugin: &str,
+            _chat: &str,
+            message: UnifiedOutgoingMessage,
+        ) -> Result<String, ChannelError> {
+            self.calls.lock().unwrap().push((
+                "send".into(),
+                format!(
+                    "{}|{}",
+                    message.text.unwrap_or_default(),
+                    message.uuid.unwrap_or_default()
+                ),
+            ));
+            Ok("msg-send".into())
+        }
+
+        async fn edit_message(
+            &self,
+            _owner: &str,
+            _plugin: &str,
+            _chat: &str,
+            _message_id: &str,
+            _message: UnifiedOutgoingMessage,
+        ) -> Result<(), ChannelError> {
+            Ok(())
+        }
+
+        fn capabilities(&self, _owner: &str, _plugin: &str) -> crate::types::ChannelCapabilities {
+            crate::types::ChannelCapabilities {
+                file_send: true,
+                image_send: true,
+            }
+        }
+
+        async fn send_file(
+            &self,
+            _owner: &str,
+            _plugin: &str,
+            _chat: &str,
+            file: &crate::types::OutboundAttachment,
+            uuid: Option<&str>,
+        ) -> Result<String, ChannelError> {
+            self.calls.lock().unwrap().push((
+                "file".into(),
+                format!("{}|{}|{}", file.file_name, file.bytes.len(), uuid.unwrap_or("")),
+            ));
+            Ok("msg-file".into())
+        }
+    }
+
+    struct FixedResolver {
+        result: Result<crate::types::OutboundAttachment, crate::attachment::AttachmentError>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::attachment::AttachmentResolver for FixedResolver {
+        async fn resolve(
+            &self,
+            _user_id: &str,
+            _conversation_id: &str,
+            block: &aionui_common::channel_send::ChannelSendBlock,
+        ) -> Result<crate::types::OutboundAttachment, crate::attachment::AttachmentError> {
+            self.result.clone().map(|mut attachment| {
+                if let Some(name) = &block.file_name {
+                    attachment.file_name = name.clone();
+                }
+                attachment
+            })
+        }
+    }
+
+    fn attachment_block(caption: Option<&str>) -> aionui_common::channel_send::ChannelSendBlock {
+        aionui_common::channel_send::ChannelSendBlock {
+            kind: aionui_common::channel_send::ChannelSendKind::File,
+            path: "out/a.pdf".into(),
+            file_name: Some("report.pdf".into()),
+            caption: caption.map(str::to_owned),
+        }
+    }
+
+    fn ok_resolver() -> Arc<dyn crate::attachment::AttachmentResolver> {
+        Arc::new(FixedResolver {
+            result: Ok(crate::types::OutboundAttachment {
+                file_name: "report.pdf".into(),
+                media_kind: crate::types::MediaKind::File,
+                bytes: vec![1, 2, 3],
+            }),
+        })
+    }
+
+    #[tokio::test]
+    async fn external_turn_sends_text_then_file_then_caption() {
+        let (repo, user_id) = repo_with_conversation("conv-lark", Some("lark"), Some("oc_1"), "{}").await;
+        let sender = Arc::new(AttachmentOrderRecorder::default());
+        let port = ChannelTurnDelivery::new(
+            repo,
+            sender.clone() as Arc<dyn ChannelSender>,
+            OutboundRegistry::default(),
+        )
+        .with_attachment_resolver(Some(ok_resolver()));
+        let mut d = delivery(&user_id, "conv-lark");
+        d.attachments = vec![attachment_block(Some("周报"))];
+        port.deliver_turn_output(d).await;
+
+        let calls = sender.calls();
+        assert!(calls.iter().all(|(_, detail)| !detail.contains("AIONUI_CHANNEL_SEND")));
+        let text_at = calls
+            .iter()
+            .position(|(kind, detail)| kind == "send" && detail.starts_with("report body|"))
+            .expect("text segment sent");
+        let file_at = calls.iter().position(|(kind, _)| kind == "file").expect("file sent");
+        let caption_at = calls
+            .iter()
+            .position(|(kind, detail)| kind == "send" && detail.starts_with("周报|"))
+            .expect("caption sent");
+        assert!(text_at < file_at, "final text before file: {calls:?}");
+        assert!(file_at < caption_at, "file before caption: {calls:?}");
+        let file_detail = &calls[file_at].1;
+        let uuid = file_detail.split('|').nth(2).unwrap();
+        assert_eq!(uuid.len(), 36, "uuid: {uuid}");
+    }
+
+    #[tokio::test]
+    async fn attachment_only_external_turn_still_delivers_with_summary() {
+        let (repo, user_id) = repo_with_conversation("conv-lark-only", Some("lark"), Some("oc_1"), "{}").await;
+        let sender = Arc::new(AttachmentOrderRecorder::default());
+        let port = ChannelTurnDelivery::new(
+            repo,
+            sender.clone() as Arc<dyn ChannelSender>,
+            OutboundRegistry::default(),
+        )
+        .with_attachment_resolver(Some(ok_resolver()));
+        let mut d = delivery(&user_id, "conv-lark-only");
+        d.segments = Vec::new();
+        d.attachments = vec![attachment_block(None)];
+        port.deliver_turn_output(d).await;
+
+        let calls = sender.calls();
+        assert_eq!(
+            calls.iter().filter(|(kind, _)| kind == "file").count(),
+            1,
+            "attachment-only turn must still send the file: {calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|(kind, detail)| kind == "send" && detail.starts_with("已发送文件：report.pdf|")),
+            "silent attachment-only turn gets a short summary: {calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unsupported_channel_with_attachment_only_turn_emits_notice() {
+        let (repo, user_id) = repo_with_conversation("conv-tg", Some("telegram"), Some("chat_9"), "{}").await;
+        let sender = Arc::new(MessageRecorder::new());
+        let port = ChannelTurnDelivery::new(
+            repo,
+            sender.clone() as Arc<dyn ChannelSender>,
+            OutboundRegistry::default(),
+        )
+        .with_attachment_resolver(Some(ok_resolver()));
+        let mut d = delivery(&user_id, "conv-tg");
+        d.segments = Vec::new();
+        d.attachments = vec![attachment_block(None)];
+        port.deliver_turn_output(d).await;
+
+        let sends = sender.take_sends();
+        assert!(
+            sends.iter().any(|m| m
+                .text
+                .as_deref()
+                .is_some_and(|t| t.contains("当前渠道暂不支持发送文件：report.pdf"))),
+            "expected unsupported notice even with empty segments: {sends:?}"
+        );
+        for message in sends {
+            let text = message.text.unwrap_or_default();
+            assert!(!text.contains("AIONUI_CHANNEL_SEND"), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn inbound_origin_attachments_never_reach_the_chat() {
+        let (repo, user_id) = repo_with_conversation("conv-lark-inbound", Some("lark"), Some("oc_1"), "{}").await;
+        let sender = Arc::new(AttachmentOrderRecorder::default());
+        let port = ChannelTurnDelivery::new(
+            repo,
+            sender.clone() as Arc<dyn ChannelSender>,
+            OutboundRegistry::default(),
+        )
+        .with_attachment_resolver(Some(ok_resolver()));
+        let mut d = delivery(&user_id, "conv-lark-inbound");
+        d.origin = SendOrigin::ChannelInbound;
+        d.attachments = vec![attachment_block(None)];
+        port.deliver_turn_output(d).await;
+        assert!(sender.calls().is_empty(), "inbound origin must not deliver attachments");
     }
 }
