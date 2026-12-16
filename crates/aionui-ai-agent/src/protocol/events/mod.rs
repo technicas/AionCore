@@ -120,6 +120,14 @@ pub enum AgentStreamEvent {
     /// the per-turn relay consumes it silently. Never forwarded to the
     /// WebSocket; never counts as user-visible turn output.
     MessageLifecycle(MessageLifecycleData),
+    /// Internal-only: explicit allow/deny decision for a pending permission
+    /// (`SessionEvent::PermissionResolved`). Consumed by StreamRelay to resolve
+    /// the TurnActivity permission block; never forwarded to the WebSocket,
+    /// never persisted, never counts as user-visible output.
+    PermissionResolved(PermissionResolvedEventData),
+    /// Internal-only: explicit answer/decline for a pending structured question
+    /// (`SessionEvent::AskResolved`). Same internal-only contract as above.
+    AskResolved(AskResolvedEventData),
     /// Internal-only signal: the tolerant transport layer absorbed a CodeBuddy
     /// dialect notification (`session_end` / `compact-maxtoken`) that the stock
     /// ACP schema hard-rejects as `-32602`. Consumed by the empty-turn judgment
@@ -236,7 +244,23 @@ pub struct MessageLifecycleData {
     pub phase: MessageLifecyclePhase,
 }
 
-pub use aionui_session::MessageLifecyclePhase;
+pub use aionui_session::{MessageLifecyclePhase, ResolutionDecision};
+
+/// Data for the internal-only [`AgentStreamEvent::PermissionResolved`] event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionResolvedEventData {
+    pub request_id: String,
+    #[serde(default)]
+    pub decision: ResolutionDecision,
+}
+
+/// Data for the internal-only [`AgentStreamEvent::AskResolved`] event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskResolvedEventData {
+    pub request_id: String,
+    #[serde(default)]
+    pub decision: ResolutionDecision,
+}
 
 /// Data for the internal-only [`AgentStreamEvent::AcpDialectSignal`] event.
 #[derive(Debug, Clone, Serialize, Deserialize)]

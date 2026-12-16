@@ -781,6 +781,8 @@ mod tests {
             SessionEvent::PermissionResolved {
                 request_id: "r1".into(),
                 kind: crate::event::PermissionKind::Tool,
+
+                decision: Default::default(),
             },
         );
         assert!(!crate::state::is_requires_action(&s2), "back to plain Running");
@@ -808,6 +810,8 @@ mod tests {
             SessionEvent::PermissionResolved {
                 request_id: "r1".into(),
                 kind: crate::event::PermissionKind::Tool,
+
+                decision: Default::default(),
             },
         );
         assert!(
@@ -833,6 +837,8 @@ mod tests {
             SessionEvent::PermissionResolved {
                 request_id: "orphan".into(),
                 kind: crate::event::PermissionKind::Tool,
+
+                decision: Default::default(),
             },
         );
         assert!(
@@ -868,6 +874,8 @@ mod tests {
             SessionEvent::PermissionResolved {
                 request_id: "r1".into(),
                 kind: crate::event::PermissionKind::Tool,
+
+                decision: Default::default(),
             },
         );
         assert!(
@@ -879,6 +887,8 @@ mod tests {
             SessionEvent::PermissionResolved {
                 request_id: "r1".into(), // duplicate answer for the same request
                 kind: crate::event::PermissionKind::Tool,
+
+                decision: Default::default(),
             },
         );
         assert!(
@@ -905,6 +915,8 @@ mod tests {
             SessionEvent::PermissionResolved {
                 request_id: "orphan-auth".into(),
                 kind: crate::event::PermissionKind::Auth,
+
+                decision: Default::default(),
             },
         );
         if let SessionState::Running { requires_action, .. } = &s4 {
@@ -1220,6 +1232,8 @@ mod tests {
             SessionEvent::PermissionResolved {
                 request_id: "r".into(),
                 kind: PermissionKind::Tool,
+
+                decision: Default::default(),
             },
             SessionEvent::PromptAccepted {
                 client_msg_id: "m".into(),
@@ -2004,6 +2018,8 @@ mod tests {
             SessionEvent::PermissionResolved {
                 request_id: "auth-1".into(),
                 kind: PermissionKind::Auth,
+
+                decision: Default::default(),
             },
         );
         assert!(!is_requires_action(&s2), "auth resolved → plain Running");
@@ -2039,6 +2055,8 @@ mod tests {
             SessionEvent::PermissionResolved {
                 request_id: "auth-1".into(),
                 kind: PermissionKind::Auth,
+
+                decision: Default::default(),
             },
         );
         match &s2 {
@@ -2230,6 +2248,8 @@ mod proptest_totality {
                 SessionEvent::PermissionResolved {
                     request_id: "r".into(),
                     kind,
+
+                    decision: Default::default(),
                 }
             }),
             Just(SessionEvent::PromptAccepted {

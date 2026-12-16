@@ -1746,8 +1746,18 @@ impl AcpAgentManager {
         let option_id = confirm_option_id(&data)
             .ok_or_else(|| AgentError::bad_request("ACP confirmation requires an option_id string"))?;
 
-        self.permission_router
-            .confirm(call_id, option_id, &self.params.conversation_id)
+        let decision = self
+            .permission_router
+            .confirm(call_id, option_id, &self.params.conversation_id)?;
+        // Internal-only explicit decision frame: the relay folds it into the
+        // TurnActivity permission block (allow→done, deny→denied).
+        let _ = self.runtime.event_sender().send(AgentStreamEvent::PermissionResolved(
+            crate::protocol::events::PermissionResolvedEventData {
+                request_id: call_id.to_owned(),
+                decision,
+            },
+        ));
+        Ok(())
     }
 }
 

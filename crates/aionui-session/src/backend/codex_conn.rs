@@ -1886,6 +1886,7 @@ async fn reader_task(
                                 SessionEvent::PermissionResolved {
                                     request_id: resolved_id,
                                     kind,
+                                    decision: crate::event::ResolutionDecision::Unknown,
                                 },
                             );
                             continue;

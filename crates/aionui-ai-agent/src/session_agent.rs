@@ -6020,10 +6020,17 @@ fn translate_event(
                 "questions": questions,
             }))]
         }
-        // The FSM counter side is handled by the reducer; the frontend closes the
-        // card on its own answer. A cross-client "someone else answered" push is a
-        // follow-up (the recovery REST path re-lists open asks on reload).
-        SessionEvent::AskResolved { .. } => Vec::new(),
+        // Explicit permission / ask decisions (P5-811): internal-only frames
+        // consumed by the relay to resolve the turn-activity permission block.
+        // Never forwarded to the WebSocket, never persisted, not user-visible.
+        SessionEvent::PermissionResolved {
+            request_id, decision, ..
+        } => vec![AgentStreamEvent::PermissionResolved(
+            crate::protocol::events::PermissionResolvedEventData { request_id, decision },
+        )],
+        SessionEvent::AskResolved { request_id, decision } => vec![AgentStreamEvent::AskResolved(
+            crate::protocol::events::AskResolvedEventData { request_id, decision },
+        )],
         // Per-turn usage/cost → the AcpContextUsage passthrough frame the frontend
         // usage indicator reads (shape: cumulative token counters).
         SessionEvent::UsageDelta {
@@ -7340,6 +7347,86 @@ mod translate_tests {
         };
         assert_eq!(delta_data.name, "Run cargo test");
         assert_eq!(delta_data.label, None);
+    }
+
+    #[test]
+    fn permission_and_ask_resolved_translate_explicit_decisions() {
+        use aionui_session::ResolutionDecision;
+        let cases = [
+            (
+                SessionEvent::PermissionResolved {
+                    request_id: "req-1".into(),
+                    kind: PermissionKind::Tool,
+                    decision: ResolutionDecision::Allow,
+                },
+                "req-1",
+                ResolutionDecision::Allow,
+                true,
+            ),
+            (
+                SessionEvent::PermissionResolved {
+                    request_id: "req-2".into(),
+                    kind: PermissionKind::Tool,
+                    decision: ResolutionDecision::Deny,
+                },
+                "req-2",
+                ResolutionDecision::Deny,
+                true,
+            ),
+            (
+                SessionEvent::AskResolved {
+                    request_id: "ask-1".into(),
+                    decision: ResolutionDecision::Allow,
+                },
+                "ask-1",
+                ResolutionDecision::Allow,
+                false,
+            ),
+            (
+                SessionEvent::AskResolved {
+                    request_id: "ask-2".into(),
+                    decision: ResolutionDecision::Deny,
+                },
+                "ask-2",
+                ResolutionDecision::Deny,
+                false,
+            ),
+        ];
+        for (event, request_id, decision, is_permission) in cases {
+            let translated = translate_event(event, "conv-1", false, None);
+            assert_eq!(translated.len(), 1);
+            let expected_id = request_id.to_owned();
+            match &translated[0] {
+                AgentStreamEvent::PermissionResolved(data) if is_permission => {
+                    assert_eq!(data.request_id, expected_id);
+                    assert_eq!(data.decision, decision);
+                }
+                AgentStreamEvent::AskResolved(data) if !is_permission => {
+                    assert_eq!(data.request_id, expected_id);
+                    assert_eq!(data.decision, decision);
+                }
+                other => panic!("unexpected translation: {other:?}"),
+            }
+            assert!(
+                !event_is_user_visible_output(&translated[0]),
+                "resolution frames are not user-visible output"
+            );
+        }
+        // Unknown decision still translates (relay keeps the block blocked).
+        let unknown = translate_event(
+            SessionEvent::PermissionResolved {
+                request_id: "req-3".into(),
+                kind: PermissionKind::Tool,
+                decision: ResolutionDecision::Unknown,
+            },
+            "conv-1",
+            false,
+            None,
+        );
+        assert!(matches!(
+            &unknown[0],
+            AgentStreamEvent::PermissionResolved(data) if data.decision == ResolutionDecision::Unknown
+        ));
     }
 
     #[test]

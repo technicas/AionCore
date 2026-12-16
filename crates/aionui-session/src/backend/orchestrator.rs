@@ -1421,6 +1421,8 @@ mod tests {
                     SessionEvent::PermissionResolved {
                         request_id: "req-1".into(),
                         kind: PermissionKind::Tool,
+
+                        decision: Default::default(),
                     },
                 ),
                 env(

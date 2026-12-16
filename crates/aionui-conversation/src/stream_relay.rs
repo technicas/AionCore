@@ -20,6 +20,7 @@ use crate::stream_persistence::{
     PersistedTextSegment, StreamPersistenceAdapter, TextSegmentState, ThinkingSegmentState,
 };
 use crate::turn_activity::{ActivityClock, TurnActivitySeed, TurnActivityTracker};
+use aionui_ai_agent::protocol::events::ResolutionDecision;
 use aionui_db::IConversationRepository;
 use aionui_realtime::EventBroadcaster;
 use serde_json::json;
@@ -563,6 +564,8 @@ impl StreamRelay {
                             | AgentStreamEvent::BackendTurnBound(_)
                             | AgentStreamEvent::Text(_)
                             | AgentStreamEvent::Thinking(_)
+                            | AgentStreamEvent::PermissionResolved(_)
+                            | AgentStreamEvent::AskResolved(_)
                     ) {
                         if let Some(tracker) = tracker.as_mut() {
                             tracker.observe(&event);
@@ -962,6 +965,12 @@ impl StreamRelay {
                             attempt.saw_tool_or_side_effect = true;
                             self.forward_to_websocket(&event);
                         }
+                        AgentStreamEvent::PermissionResolved(data) => {
+                            self.apply_activity_resolution(&mut tracker, &data.request_id, data.decision);
+                        }
+                        AgentStreamEvent::AskResolved(data) => {
+                            self.apply_activity_resolution(&mut tracker, &data.request_id, data.decision);
+                        }
                         AgentStreamEvent::MessageLifecycle(_) => {
                             // Internal-only correlation frame (mid-turn interjection
                             // Task 3): consumed by the BackgroundStreamWatcher between
@@ -1152,6 +1161,8 @@ impl StreamRelay {
             AgentStreamEvent::Permission(_) => "Permission",
             AgentStreamEvent::AcpPermission(_) => "AcpPermission",
             AgentStreamEvent::Ask(_) => "Ask",
+            AgentStreamEvent::PermissionResolved(_) => "PermissionResolved",
+            AgentStreamEvent::AskResolved(_) => "AskResolved",
             AgentStreamEvent::SkillSuggest(_) => "SkillSuggest",
             AgentStreamEvent::CronTrigger(_) => "CronTrigger",
             AgentStreamEvent::AcpModelInfo(_) => "AcpModelInfo",
@@ -1207,6 +1218,25 @@ impl StreamRelay {
             }
             None => std::future::pending::<()>().await,
         }
+    }
+
+    /// Apply an explicit allow/deny decision to the tracker. `Unknown` (no
+    /// decision available from the producer) leaves the permission blocked.
+    fn apply_activity_resolution(
+        &self,
+        tracker: &mut Option<TurnActivityTracker>,
+        request_id: &str,
+        decision: ResolutionDecision,
+    ) {
+        let Some(tracker_ref) = tracker.as_mut() else {
+            return;
+        };
+        match decision {
+            ResolutionDecision::Allow => tracker_ref.resolve_permission(request_id, true),
+            ResolutionDecision::Deny => tracker_ref.resolve_permission(request_id, false),
+            ResolutionDecision::Unknown => {}
+        }
+        self.flush_turn_activity(tracker);
     }
 
     fn flush_turn_activity(&self, tracker: &mut Option<TurnActivityTracker>) {
@@ -4035,6 +4065,160 @@ mod tests {
             description.contains("hello [AIONUI"),
             "finish tail must enter text_note description: {description:?}"
         );
+    }
+
+    fn permission_request_event(request_id: &str) -> AgentStreamEvent {
+        AgentStreamEvent::Permission(serde_json::json!({
+            "request_id": request_id,
+            "title": "Write file"
+        }))
+    }
+
+    fn permission_resolved_event(
+        request_id: &str,
+        decision: aionui_ai_agent::protocol::events::ResolutionDecision,
+    ) -> AgentStreamEvent {
+        AgentStreamEvent::PermissionResolved(aionui_ai_agent::protocol::events::PermissionResolvedEventData {
+            request_id: request_id.into(),
+            decision,
+        })
+    }
+
+    fn ask_resolved_event(
+        request_id: &str,
+        decision: aionui_ai_agent::protocol::events::ResolutionDecision,
+    ) -> AgentStreamEvent {
+        AgentStreamEvent::AskResolved(aionui_ai_agent::protocol::events::AskResolvedEventData {
+            request_id: request_id.into(),
+            decision,
+        })
+    }
+
+    #[tokio::test]
+    async fn permission_resolved_allow_restores_running_and_done_in_turn_activity() {
+        use aionui_ai_agent::protocol::events::ResolutionDecision;
+        let snapshots = run_activity_events(vec![
+            permission_request_event("req-1"),
+            permission_resolved_event("req-1", ResolutionDecision::Allow),
+            AgentStreamEvent::Finish(FinishEventData::default()),
+        ])
+        .await;
+        assert!(snapshots.len() >= 3, "expected blocked → running → done: {snapshots:?}");
+        let blocked = snapshots
+            .iter()
+            .find(|s| s["status"] == "blocked")
+            .expect("blocked snapshot");
+        assert_eq!(blocked["header"]["title_kind"], "WaitingApproval");
+        let perm = blocked["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["id"] == "perm:req-1")
+            .unwrap();
+        assert_eq!(perm["status"], "blocked");
+
+        let running = snapshots
+            .iter()
+            .find(|s| s["status"] == "running" && s["blocks"][0]["status"] == "done")
+            .expect("allowed snapshot restoring running");
+        assert_eq!(running["blocks"][0]["status"], "done");
+        assert_ne!(running["header"]["title_kind"], "WaitingApproval");
+
+        let last = snapshots.last().unwrap();
+        assert_eq!(last["status"], "done");
+        assert_eq!(last["blocks"][0]["status"], "done");
+        let revisions: Vec<u64> = snapshots.iter().map(|s| s["revision"].as_u64().unwrap()).collect();
+        assert!(revisions.windows(2).all(|w| w[0] < w[1]));
+        let serialized = serde_json::to_string(&snapshots).unwrap();
+        assert!(!serialized.contains(":null"));
+    }
+
+    #[tokio::test]
+    async fn permission_resolved_deny_marks_denied_and_counts() {
+        use aionui_ai_agent::protocol::events::ResolutionDecision;
+        let snapshots = run_activity_events(vec![
+            permission_request_event("req-2"),
+            permission_resolved_event("req-2", ResolutionDecision::Deny),
+            AgentStreamEvent::Finish(FinishEventData::default()),
+        ])
+        .await;
+        let denied = snapshots
+            .iter()
+            .find(|s| s["blocks"][0]["status"] == "denied")
+            .expect("denied snapshot");
+        assert_eq!(denied["blocks"][0]["id"], "perm:req-2");
+        assert_eq!(denied["header"]["counts"]["denied"], 1);
+        assert_eq!(denied["status"], "running");
+        let last = snapshots.last().unwrap();
+        assert_eq!(last["status"], "done");
+        assert_eq!(last["blocks"][0]["status"], "denied");
+        assert_eq!(last["header"]["counts"]["denied"], 1);
+    }
+
+    #[tokio::test]
+    async fn permission_resolved_unknown_keeps_blocked_and_finish_keeps_blocked() {
+        use aionui_ai_agent::protocol::events::ResolutionDecision;
+        let snapshots = run_activity_events(vec![
+            permission_request_event("req-3"),
+            permission_resolved_event("req-3", ResolutionDecision::Unknown),
+            AgentStreamEvent::Finish(FinishEventData::default()),
+        ])
+        .await;
+        assert!(
+            snapshots.iter().all(|s| s["blocks"][0]["status"] == "blocked"),
+            "unknown decision must not fabricate done/denied: {snapshots:?}"
+        );
+        let last = snapshots.last().unwrap();
+        assert_eq!(last["status"], "done");
+        assert_eq!(last["header"]["counts"]["blocked"], 1);
+    }
+
+    #[tokio::test]
+    async fn ask_resolved_allow_resolves_ask_permission_block() {
+        use aionui_ai_agent::protocol::events::ResolutionDecision;
+        let snapshots = run_activity_events(vec![
+            AgentStreamEvent::Ask(serde_json::json!({
+                "request_id": "ask-1",
+                "questions": [{"question": "Continue?", "options": []}]
+            })),
+            ask_resolved_event("ask-1", ResolutionDecision::Allow),
+            AgentStreamEvent::Finish(FinishEventData::default()),
+        ])
+        .await;
+        let resolved = snapshots
+            .iter()
+            .find(|s| s["status"] == "running" && s["blocks"][0]["status"] == "done")
+            .expect("ask resolved snapshot");
+        assert_eq!(resolved["blocks"][0]["id"], "perm:ask-1");
+        assert_eq!(snapshots.last().unwrap()["status"], "done");
+    }
+
+    #[tokio::test]
+    async fn resolution_frames_are_not_forwarded_to_message_stream() {
+        use aionui_ai_agent::protocol::events::ResolutionDecision;
+        let repo = Arc::new(RecordingRepo::new());
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(128));
+        let mut ws_rx = bus.subscribe();
+        let (tx, _) = broadcast::channel(64);
+        let relay = base_relay(repo, bus).with_turn_activity_enabled(true);
+        let rx = tx.subscribe();
+        tx.send(permission_request_event("req-4")).unwrap();
+        tx.send(permission_resolved_event("req-4", ResolutionDecision::Allow))
+            .unwrap();
+        tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+        let _ = relay.consume(rx).await;
+        let mut saw_activity = false;
+        while let Ok(msg) = ws_rx.try_recv() {
+            if msg.name == "message.turnActivity" {
+                saw_activity = true;
+            }
+            if msg.name == "message.stream" {
+                let ty = msg.data["type"].as_str().unwrap_or_default();
+                assert_ne!(ty, "permission_resolved");
+                assert_ne!(ty, "ask_resolved");
+            }
+        }
+        assert!(saw_activity);
     }
 
     // ── Helpers ──────────────────────────────────────────────────

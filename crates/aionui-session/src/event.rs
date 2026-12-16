@@ -400,6 +400,9 @@ pub enum SessionEvent {
         request_id: String,
         #[serde(default)]
         kind: PermissionKind,
+        /// Explicit user/tool decision; `Unknown` when the producer cannot tell.
+        #[serde(default)]
+        decision: ResolutionDecision,
     },
 
     /// A structured question the agent asks the USER (claude `AskUserQuestion`
@@ -422,7 +425,12 @@ pub enum SessionEvent {
     /// The matching resolve for `Ask` (symmetric with `PermissionResolved`,
     /// counter `waiting_on_question` -1): emitted when the user answers
     /// (`AnswerAsk`) or claude retracts via `control_cancel_request`.
-    AskResolved { request_id: String },
+    AskResolved {
+        request_id: String,
+        /// Explicit answer/decline decision; `Unknown` when unavailable.
+        #[serde(default)]
+        decision: ResolutionDecision,
+    },
 
     // ======================================================================
     // ADDITIVE backend-produced / orchestration variants (007 §C2 / §9.0).
@@ -816,6 +824,20 @@ pub enum PermissionKind {
     #[default]
     Tool,
     Auth,
+}
+
+/// Explicit allow/deny carried by a resolving event (`PermissionResolved` /
+/// `AskResolved`, P5-811). Default `Unknown` keeps pre-P5-811 frames and
+/// producers that cannot observe the user's choice (bookkeeping/cancel)
+/// backward compatible: the turn-activity tracker treats `Unknown` as "no
+/// decision" and leaves the permission block blocked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolutionDecision {
+    Allow,
+    Deny,
+    #[default]
+    Unknown,
 }
 
 /// Phase of a user message the CLI reports back. claude emits these as
@@ -1567,6 +1589,8 @@ mod additive_tests {
                 SessionEvent::PermissionResolved {
                     request_id: "r".into(),
                     kind: PermissionKind::Tool,
+
+                    decision: Default::default(),
                 },
                 BackendProduced,
                 DisplayAndState,
@@ -1764,6 +1788,8 @@ mod additive_tests {
             SessionEvent::PermissionResolved {
                 request_id: "r1".into(),
                 kind: PermissionKind::Tool,
+
+                decision: Default::default(),
             },
             SessionEvent::PromptAccepted {
                 client_msg_id: "m-7".into(),
@@ -2064,5 +2090,37 @@ mod additive_tests {
             json["ToolCall"].get("label").is_none(),
             "absent label must be skipped: {json}"
         );
+    }
+
+    #[test]
+    fn resolution_decision_is_additive_with_unknown_default() {
+        let legacy: SessionEvent =
+            serde_json::from_value(serde_json::json!({"PermissionResolved": {"request_id": "r1"}})).unwrap();
+        assert!(matches!(
+            legacy,
+            SessionEvent::PermissionResolved {
+                ref request_id,
+                decision: ResolutionDecision::Unknown,
+                ..
+            } if request_id == "r1"
+        ));
+        let legacy_ask: SessionEvent =
+            serde_json::from_value(serde_json::json!({"AskResolved": {"request_id": "a1"}})).unwrap();
+        assert!(matches!(
+            legacy_ask,
+            SessionEvent::AskResolved {
+                ref request_id,
+                decision: ResolutionDecision::Unknown,
+            } if request_id == "a1"
+        ));
+        let allow = SessionEvent::PermissionResolved {
+            request_id: "r2".into(),
+            kind: PermissionKind::Tool,
+            decision: ResolutionDecision::Allow,
+        };
+        let value = serde_json::to_value(&allow).unwrap();
+        assert_eq!(value["PermissionResolved"]["decision"], "allow");
+        let round_trip: SessionEvent = serde_json::from_value(value).unwrap();
+        assert_eq!(round_trip, allow);
     }
 }

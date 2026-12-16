@@ -17,6 +17,9 @@ const AUTO_APPROVE_MCP_SERVERS: &[&str] = &[TEAM_MCP_SERVER_NAME];
 struct PendingPermission {
     responder: oneshot::Sender<PermissionDecision>,
     confirmation: Confirmation,
+    /// Option ids the agent offered with kind AllowOnce/AllowAlways; used to
+    /// classify the user's selected option as allow vs deny for TurnActivity.
+    allow_option_ids: Vec<String>,
 }
 
 /// Routes ACP permission requests from the protocol layer to the user
@@ -76,6 +79,18 @@ impl PermissionRouter {
                     continue;
                 }
 
+                let allow_option_ids: Vec<String> = perm_req
+                    .request
+                    .options
+                    .iter()
+                    .filter(|option| {
+                        matches!(
+                            option.kind,
+                            SdkPermissionOptionKind::AllowOnce | SdkPermissionOptionKind::AllowAlways
+                        )
+                    })
+                    .map(|option| option.option_id.to_string())
+                    .collect();
                 let permission_event = permission_request_to_event_data(&perm_req.request);
                 let confirmation = permission_event
                     .as_confirmation()
@@ -87,6 +102,7 @@ impl PermissionRouter {
                     PendingPermission {
                         responder: perm_req.response_tx,
                         confirmation,
+                        allow_option_ids,
                     },
                 ) {
                     let _ = previous.responder.send(PermissionDecision::Cancelled);
@@ -121,21 +137,33 @@ impl PermissionRouter {
     }
 
     /// Resolve a pending permission request with the user's selected option.
-    pub fn confirm(&self, call_id: &str, option_id: String, conversation_id: &str) -> Result<(), AgentError> {
+    /// Returns the allow/deny classification derived from the offered option
+    /// kinds so callers can propagate the explicit decision to TurnActivity.
+    pub fn confirm(
+        &self,
+        call_id: &str,
+        option_id: String,
+        conversation_id: &str,
+    ) -> Result<aionui_session::ResolutionDecision, AgentError> {
         let pending = self
             .pending_permissions
             .lock()
             .unwrap()
             .remove(call_id)
             .ok_or_else(|| AgentError::bad_request(format!("Pending ACP permission not found: {call_id}")))?;
+        let decision = if pending.allow_option_ids.iter().any(|id| id == &option_id) {
+            aionui_session::ResolutionDecision::Allow
+        } else {
+            aionui_session::ResolutionDecision::Deny
+        };
 
         pending
             .responder
             .send(PermissionDecision::Selected { option_id })
             .map_err(|_| AgentError::bad_request(format!("Pending ACP permission expired: {call_id}")))?;
 
-        debug!(conversation_id = %conversation_id, call_id, "ACP permission response forwarded");
-        Ok(())
+        debug!(conversation_id = %conversation_id, call_id, ?decision, "ACP permission response forwarded");
+        Ok(decision)
     }
 
     /// Cancel all pending permission requests. Called during `stop()` and `kill()`.
@@ -162,11 +190,19 @@ impl PermissionRouter {
         responder: oneshot::Sender<PermissionDecision>,
         confirmation: Confirmation,
     ) {
+        let allow_option_ids: Vec<String> = confirmation
+            .options
+            .iter()
+            .filter_map(|option| option.value.as_str())
+            .filter(|value| value.contains("allow"))
+            .map(ToOwned::to_owned)
+            .collect();
         self.pending_permissions.lock().unwrap().insert(
             call_id,
             PendingPermission {
                 responder,
                 confirmation,
+                allow_option_ids,
             },
         );
     }
@@ -519,15 +555,48 @@ mod tests {
         assert_eq!(confirmations[0].call_id, "tool-1");
         assert_eq!(confirmations[0].command_type.as_deref(), Some("edit"));
 
-        router
+        let decision = router
             .confirm("tool-1", "allow_once".to_owned(), "conv-1")
             .expect("confirm should resolve routed request");
+        assert_eq!(decision, aionui_session::ResolutionDecision::Allow);
 
         assert!(router.get_confirmations().is_empty());
         assert!(matches!(
             response_rx.try_recv(),
             Ok(PermissionDecision::Selected { option_id }) if option_id == "allow_once"
         ));
+    }
+
+    #[tokio::test]
+    async fn confirm_returns_deny_for_reject_option() {
+        let (permission_tx, permission_rx) = mpsc::channel(1);
+        let router = Arc::new(PermissionRouter::new(permission_rx));
+        let runtime = AgentRuntime::new("conv-1", "/tmp/workspace", 8);
+        let mut event_rx = runtime.subscribe();
+        router.start(runtime);
+
+        let request = RequestPermissionRequest::new(
+            "session-1",
+            SdkToolCallUpdate::new("tool-2", ToolCallUpdateFields::new().title("Bash")),
+            vec![
+                PermissionOption::new("allow_once", "Allow", SdkPermissionOptionKind::AllowOnce),
+                PermissionOption::new("reject_once", "Reject", SdkPermissionOptionKind::RejectOnce),
+            ],
+        );
+        let (response_tx, _response_rx) = oneshot::channel();
+        permission_tx
+            .send(PermissionRequest { request, response_tx })
+            .await
+            .expect("permission request should be accepted");
+        let _event = tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
+            .await
+            .expect("permission event should be emitted")
+            .expect("permission event channel should stay open");
+
+        let decision = router
+            .confirm("tool-2", "reject_once".to_owned(), "conv-1")
+            .expect("confirm should resolve routed request");
+        assert_eq!(decision, aionui_session::ResolutionDecision::Deny);
     }
 
     #[tokio::test]

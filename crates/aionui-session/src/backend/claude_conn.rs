@@ -1102,6 +1102,12 @@ impl ClaudeSessionBackend {
                 "no pending permission for request_id {request_id}"
             )));
         };
+        let resolution = match &decision {
+            super::types::PermissionDecision::Approved | super::types::PermissionDecision::AllowAlways => {
+                crate::event::ResolutionDecision::Allow
+            }
+            super::types::PermissionDecision::Denied => crate::event::ResolutionDecision::Deny,
+        };
         let response = build_control_response(request_id, &pending, decision, selected, answers);
         {
             let mut guard = self.stdin.lock().await;
@@ -1131,11 +1137,13 @@ impl ClaudeSessionBackend {
         let resolve_event = if pending.tool_name == "AskUserQuestion" {
             SessionEvent::AskResolved {
                 request_id: request_id.to_string(),
+                decision: resolution,
             }
         } else {
             SessionEvent::PermissionResolved {
                 request_id: request_id.to_string(),
                 kind: crate::event::PermissionKind::Tool,
+                decision: resolution,
             }
         };
         let _ = self.event_tx.send(SessionEnvelope {
@@ -1199,11 +1207,17 @@ impl ClaudeSessionBackend {
             "claude control_response (ask answer) written to stdin"
         );
         let cur_gen = self.turn_gen.load(Ordering::SeqCst);
+        let resolution = if answers.is_some() {
+            crate::event::ResolutionDecision::Allow
+        } else {
+            crate::event::ResolutionDecision::Deny
+        };
         let _ = self.event_tx.send(SessionEnvelope {
             session_id: self.session_id.clone(),
             turn_gen: cur_gen,
             event: SessionEvent::AskResolved {
                 request_id: request_id.to_string(),
+                decision: resolution,
             },
         });
         Ok(CommandReceipt {
@@ -5080,11 +5094,43 @@ mod tests {
             "plain-tool allow frame MUST carry updatedInput == original input (ZodError guard), got: {written}"
         );
 
-        // (b) PermissionResolved broadcast (FSM leaves requires-action).
-        let saw_resolved = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        // (b) PermissionResolved broadcast (FSM leaves requires-action) and
+        // the explicit allow decision rides the event (P5-811).
+        let resolved_decisions = tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while let Some(env) = events.next().await {
-                if matches!(env.event, SessionEvent::PermissionResolved { ref request_id, .. } if request_id == "req-7")
+                if let SessionEvent::PermissionResolved {
+                    request_id, decision, ..
+                } = env.event
+                    && request_id == "req-7"
                 {
+                    return Some(decision);
+                }
+            }
+            None
+        })
+        .await
+        .unwrap_or(None);
+        assert_eq!(
+            resolved_decisions,
+            Some(crate::event::ResolutionDecision::Allow),
+            "AnswerPermission(Approved) broadcasts PermissionResolved{{req-7, Allow}}"
+        );
+    }
+
+    #[tokio::test]
+    async fn answer_permission_denied_carries_deny_decision() {
+        let fixture = concat!(
+            r#"{"type":"control_request","request_id":"req-8","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"toolu-8","input":{"command":"ls"}}}"#,
+            "\n",
+        )
+        .as_bytes()
+        .to_vec();
+        let fake = FakeAgentIo::never_exits(fixture);
+        let backend = ClaudeSessionBackend::build_with_io("s", Box::new(fake)).await;
+        let mut events = backend.events();
+        let saw_perm = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(env) = events.next().await {
+                if matches!(env.event, SessionEvent::Permission { ref request_id, .. } if request_id == "req-8") {
                     return true;
                 }
             }
@@ -5092,7 +5138,33 @@ mod tests {
         })
         .await
         .unwrap_or(false);
-        assert!(saw_resolved, "AnswerPermission broadcasts PermissionResolved{{req-7}}");
+        assert!(saw_perm);
+
+        backend
+            .dispatch(Command::AnswerPermission {
+                request_id: "req-8".into(),
+                decision: super::super::types::PermissionDecision::Denied,
+                selected: None,
+                answers: Vec::new(),
+            })
+            .await
+            .expect("deny accepted");
+
+        let decision = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(env) = events.next().await {
+                if let SessionEvent::PermissionResolved {
+                    request_id, decision, ..
+                } = env.event
+                    && request_id == "req-8"
+                {
+                    return Some(decision);
+                }
+            }
+            None
+        })
+        .await
+        .unwrap_or(None);
+        assert_eq!(decision, Some(crate::event::ResolutionDecision::Deny));
     }
 
     /// REST-recovery source: `pending_permission_requests()` lists the OUTSTANDING

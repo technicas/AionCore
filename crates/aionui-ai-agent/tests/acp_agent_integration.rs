@@ -181,6 +181,8 @@ fn event_type_name(event: &AgentStreamEvent) -> &'static str {
         AgentStreamEvent::Permission(_) => "Permission",
         AgentStreamEvent::AcpPermission(_) => "AcpPermission",
         AgentStreamEvent::Ask(_) => "Ask",
+        AgentStreamEvent::PermissionResolved(_) => "PermissionResolved",
+        AgentStreamEvent::AskResolved(_) => "AskResolved",
         AgentStreamEvent::AcpToolCall(_) => "AcpToolCall",
         AgentStreamEvent::AvailableCommands(_) => "AvailableCommands",
         AgentStreamEvent::SkillSuggest(_) => "SkillSuggest",

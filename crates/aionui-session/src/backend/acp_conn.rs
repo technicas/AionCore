@@ -2456,6 +2456,25 @@ impl SessionBackend for AcpSessionBackend {
                 // clean reject). The offered options were stashed at request time.
                 let id: Value = serde_json::from_str(&request_id).unwrap_or(Value::String(request_id.clone()));
                 let offered = self.pending_perm_options.lock().await.remove(&request_id);
+                let resolution = if let Some(sel_id) = selected.as_deref() {
+                    let kind = offered.as_deref().and_then(|list| {
+                        list.iter()
+                            .find(|(oid, _)| oid == sel_id)
+                            .map(|(_, kind)| kind.as_str())
+                    });
+                    if kind.is_some_and(|k| k.starts_with("reject")) {
+                        crate::event::ResolutionDecision::Deny
+                    } else {
+                        crate::event::ResolutionDecision::Allow
+                    }
+                } else {
+                    match decision {
+                        PermissionDecision::Approved | PermissionDecision::AllowAlways => {
+                            crate::event::ResolutionDecision::Allow
+                        }
+                        PermissionDecision::Denied => crate::event::ResolutionDecision::Deny,
+                    }
+                };
                 // Want-kind by decision: AllowAlways→allow_always (fallback allow_once),
                 // Approved→allow_once, Denied→reject_once (fallback reject_always).
                 let pick_by_kind = |offered: &[(String, String)], wants: &[&str]| -> Option<String> {
@@ -2463,12 +2482,12 @@ impl SessionBackend for AcpSessionBackend {
                         .iter()
                         .find_map(|w| offered.iter().find(|(_, kind)| kind == w).map(|(oid, _)| oid.clone()))
                 };
-                let outcome = if let Some(sel) = selected {
+                let outcome = if let Some(sel) = selected.as_deref() {
                     // An explicit user pick (pick-one card) — the conversation already
                     // resolved it to a real offered optionId.
                     json!({ "outcome": "selected", "optionId": sel })
                 } else if let Some(offered) = offered.as_deref() {
-                    let chosen = match decision {
+                    let chosen = match &decision {
                         PermissionDecision::AllowAlways => pick_by_kind(offered, &["allow_always", "allow_once"]),
                         PermissionDecision::Approved => pick_by_kind(offered, &["allow_once", "allow_always"]),
                         PermissionDecision::Denied => pick_by_kind(offered, &["reject_once", "reject_always"]),
@@ -2505,6 +2524,7 @@ impl SessionBackend for AcpSessionBackend {
                     SessionEvent::PermissionResolved {
                         request_id: request_id.clone(),
                         kind: PermissionKind::Tool,
+                        decision: resolution,
                     },
                 );
                 Ok(CommandReceipt {
@@ -3645,6 +3665,25 @@ mod tests {
         assert!(
             !written.contains(r#""optionId":"allow_once""#),
             "must NOT send the fabricated allow_once id (bridges reject it). got: {written}"
+        );
+        let resolved = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(env) = events.next().await {
+                if let SessionEvent::PermissionResolved {
+                    request_id, decision, ..
+                } = env.event
+                    && request_id == req_id
+                {
+                    return Some(decision);
+                }
+            }
+            None
+        })
+        .await
+        .unwrap_or(None);
+        assert_eq!(
+            resolved,
+            Some(crate::event::ResolutionDecision::Allow),
+            "ACP AnswerPermission(AllowAlways) carries Allow decision"
         );
     }
 

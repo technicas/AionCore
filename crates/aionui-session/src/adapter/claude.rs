@@ -1054,12 +1054,15 @@ impl ClaudeAdapter {
             Some(id) if !id.is_empty() && self.ask_requests.remove(id) => {
                 vec![SessionEvent::AskResolved {
                     request_id: id.to_string(),
+                    decision: crate::event::ResolutionDecision::Unknown,
                 }]
             }
             Some(id) if !id.is_empty() => vec![SessionEvent::PermissionResolved {
                 request_id: id.to_string(),
                 // claude control_cancel_request retracts a TOOL approval (§9.17).
                 kind: crate::event::PermissionKind::Tool,
+                // Retraction carries no user allow/deny choice.
+                decision: crate::event::ResolutionDecision::Unknown,
             }],
             _ => vec![SessionEvent::AdapterSpecific {
                 tag: "control_cancel_request".to_string(),
@@ -3563,7 +3566,7 @@ mod tests {
         // The retract path must resolve the question counter, not the approval one.
         let cancel = serde_json::json!({ "type": "control_cancel_request", "request_id": "req-q1" });
         match adapter.parse_control_cancel_request(&cancel).as_slice() {
-            [SessionEvent::AskResolved { request_id }] => assert_eq!(request_id, "req-q1"),
+            [SessionEvent::AskResolved { request_id, .. }] => assert_eq!(request_id, "req-q1"),
             other => panic!("expected AskResolved for a retracted ask, got {other:?}"),
         }
     }
@@ -3716,7 +3719,7 @@ mod tests {
         // Valid retraction → PermissionResolved.
         let frame = serde_json::json!({ "type": "control_cancel_request", "request_id": "req-9" });
         match ClaudeAdapter::new().parse_control_cancel_request(&frame).as_slice() {
-            [SessionEvent::PermissionResolved { request_id, kind }] => {
+            [SessionEvent::PermissionResolved { request_id, kind, .. }] => {
                 assert_eq!(request_id, "req-9");
                 assert_eq!(
                     *kind,

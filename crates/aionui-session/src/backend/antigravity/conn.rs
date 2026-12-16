@@ -526,6 +526,7 @@ impl AntigravitySessionBackend {
                 SessionEvent::PermissionResolved {
                     request_id,
                     kind: PermissionKind::Tool,
+                    decision: crate::event::ResolutionDecision::Deny,
                 },
             );
         }
@@ -916,12 +917,19 @@ impl SessionBackend for AntigravitySessionBackend {
                 let entry = self.pending.lock().await.remove(&request_id);
                 match entry {
                     Some(p) => {
+                        let resolution = match &decision {
+                            PermissionDecision::Approved | PermissionDecision::AllowAlways => {
+                                crate::event::ResolutionDecision::Allow
+                            }
+                            PermissionDecision::Denied => crate::event::ResolutionDecision::Deny,
+                        };
                         let _ = p.answer.send(decision);
                         self.emit(
                             self.turn_gen.load(Ordering::SeqCst),
                             SessionEvent::PermissionResolved {
                                 request_id,
                                 kind: PermissionKind::Tool,
+                                decision: resolution,
                             },
                         );
                     }
@@ -1167,6 +1175,7 @@ impl SessionBackend for AntigravitySessionBackend {
                     SessionEvent::PermissionResolved {
                         request_id: request_id.clone(),
                         kind: PermissionKind::Tool,
+                        decision: crate::event::ResolutionDecision::Deny,
                     },
                 );
                 tracing::warn!(
