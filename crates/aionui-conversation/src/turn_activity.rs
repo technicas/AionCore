@@ -142,6 +142,12 @@ impl TurnActivityTracker {
         self
     }
 
+    /// Continue revision numbering from a previous attempt of the same turn.
+    pub fn with_revision_base(mut self, base: u64) -> Self {
+        self.revision = base;
+        self
+    }
+
     pub fn set_hidden(&mut self, hidden: bool) {
         self.hidden = hidden;
     }
@@ -243,18 +249,17 @@ impl TurnActivityTracker {
         self.close_thinking(block_status, now);
         self.close_text_note(block_status, now);
         self.close_open_tool_calls(block_status, now);
+        // No permission-decision event exists on the stream in stage 1: leave
+        // unresolved permission blocks Blocked (never fabricate Done). Only an
+        // explicit Denied terminal or `resolve_permission` updates them.
         let pending: Vec<String> = self.pending_permissions.drain(..).collect();
-        for entry in pending {
-            let target = format!("perm:{entry}");
-            if let Some(state) = self.blocks.iter_mut().find(|b| b.block.id == target) {
-                state.block.status = if status == TurnActivityStatus::Denied {
-                    TurnActivityBlockStatus::Denied
-                } else if status == TurnActivityStatus::Blocked {
-                    TurnActivityBlockStatus::Blocked
-                } else {
-                    TurnActivityBlockStatus::Done
-                };
-                state.block.ended_at_ms = Some(now);
+        if status == TurnActivityStatus::Denied {
+            for entry in pending {
+                let target = format!("perm:{entry}");
+                if let Some(state) = self.blocks.iter_mut().find(|b| b.block.id == target) {
+                    state.block.status = TurnActivityBlockStatus::Denied;
+                    state.block.ended_at_ms = Some(now);
+                }
             }
         }
         self.dirty = true;
@@ -277,7 +282,9 @@ impl TurnActivityTracker {
             return Some(self.emit(candidate, now));
         };
         let mut previous_zero = previous;
-        previous_zero.revision = 0;
+        // Compare content ignoring the revision counter: `synthesize()` stamps
+        // the last emitted revision, so align the previous snapshot to it.
+        previous_zero.revision = candidate.revision;
         if candidate == previous_zero {
             self.dirty = false;
             self.pending_until_ms = None;
@@ -329,7 +336,6 @@ impl TurnActivityTracker {
         if data.content.is_empty() && data.subject.is_none() {
             return;
         }
-        self.clear_blocked_on_output(now);
         self.close_text_note(TurnActivityBlockStatus::Done, now);
 
         let existing = self.blocks.iter().position(|b| {
@@ -397,11 +403,10 @@ impl TurnActivityTracker {
     }
 
     fn on_text(&mut self, data: &aionui_ai_agent::protocol::events::TextEventData, now: i64) {
-        self.clear_blocked_on_output(now);
-        self.close_thinking(TurnActivityBlockStatus::Done, now);
         if data.content.is_empty() {
             return;
         }
+        self.close_thinking(TurnActivityBlockStatus::Done, now);
         let existing = self.blocks.iter().position(|b| {
             b.block.kind == TurnActivityBlockKind::TextNote && b.block.status == TurnActivityBlockStatus::Running
         });
@@ -446,7 +451,6 @@ impl TurnActivityTracker {
     }
 
     fn on_tool_call(&mut self, data: &ToolCallEventData, now: i64) {
-        self.clear_blocked_on_output(now);
         self.close_thinking(TurnActivityBlockStatus::Done, now);
         self.close_text_note(TurnActivityBlockStatus::Done, now);
 
@@ -515,7 +519,6 @@ impl TurnActivityTracker {
     }
 
     fn on_acp_tool_call(&mut self, data: &AcpToolCallEventData, now: i64) {
-        self.clear_blocked_on_output(now);
         self.close_thinking(TurnActivityBlockStatus::Done, now);
         self.close_text_note(TurnActivityBlockStatus::Done, now);
         let call_id = data.update.tool_call_id.clone();
@@ -582,7 +585,6 @@ impl TurnActivityTracker {
         if entries.is_empty() {
             return;
         }
-        self.clear_blocked_on_output(now);
         self.close_thinking(TurnActivityBlockStatus::Done, now);
         self.close_text_note(TurnActivityBlockStatus::Done, now);
 
@@ -958,28 +960,6 @@ impl TurnActivityTracker {
             },
             now,
         );
-    }
-
-    /// Once agent output resumes while a permission was pending, treat the
-    /// permission card as answered (the confirm-response path is not a stream
-    /// event in stage 1).
-    fn clear_blocked_on_output(&mut self, now: i64) {
-        if self.pending_permissions.is_empty() {
-            return;
-        }
-        let pending: Vec<String> = self.pending_permissions.drain(..).collect();
-        for request_id in pending {
-            let id = format!("perm:{request_id}");
-            if let Some(state) = self.blocks.iter_mut().find(|b| b.block.id == id)
-                && state.block.status == TurnActivityBlockStatus::Blocked
-            {
-                state.block.status = TurnActivityBlockStatus::Done;
-                state.block.ended_at_ms = Some(now);
-            }
-        }
-        if self.status == TurnActivityStatus::Blocked {
-            self.status = TurnActivityStatus::Running;
-        }
     }
 
     fn upsert_background_task(&mut self, data: &ToolCallEventData, status: TurnActivityBlockStatus, now: i64) {
@@ -1458,10 +1438,7 @@ impl TurnActivityTracker {
         };
         if serde_json::to_string(&snapshot).map(|s| s.len()).unwrap_or(0) > MAX_ACTIVITY_JSON_BYTES {
             self.truncated = true;
-            for block in &mut snapshot.blocks {
-                clear_block_details(block);
-            }
-            snapshot.truncated = true;
+            enforce_activity_limit(&mut snapshot);
         }
         snapshot
     }
@@ -1498,20 +1475,23 @@ impl TurnActivityTracker {
                         && b.block.status == TurnActivityBlockStatus::Running
                 });
                 if let Some(thinking) = running_thinking {
-                    if running_tool {
-                        return (
-                            HeaderTitleKind::ThinkingParallel,
-                            TitleSource::ThinkingParallel,
-                            None,
-                            None,
-                            None,
-                        );
-                    }
+                    // Doc §4 priority: (1) latest thinking first line,
+                    // (2) parallel tools (running thinking + running tool)
+                    // only when no first-line text is available yet.
                     if let Some(text) = thinking.block.title_text.clone().filter(|t| !t.is_empty()) {
                         return (
                             HeaderTitleKind::ThinkingText,
                             TitleSource::ThinkingFirstLine,
                             Some(text),
+                            None,
+                            None,
+                        );
+                    }
+                    if running_tool {
+                        return (
+                            HeaderTitleKind::ThinkingParallel,
+                            TitleSource::ThinkingParallel,
+                            None,
                             None,
                             None,
                         );
@@ -1595,11 +1575,83 @@ impl TurnActivityTracker {
     }
 }
 
-fn clear_block_details(block: &mut TurnActivityBlock) {
-    block.description = None;
-    block.title_text = None;
+fn activity_json_len(snapshot: &TurnActivity) -> usize {
+    serde_json::to_string(snapshot).map(|s| s.len()).unwrap_or(usize::MAX)
+}
+
+fn clear_block_text(block: &mut TurnActivityBlock) -> bool {
+    let mut changed = false;
+    if block.description.take().is_some() {
+        changed = true;
+    }
+    if block.title_text.take().is_some() {
+        changed = true;
+    }
     for child in &mut block.children {
-        clear_block_details(child);
+        changed |= clear_block_text(child);
+    }
+    changed
+}
+
+fn clear_block_labels(block: &mut TurnActivityBlock) -> bool {
+    let mut changed = false;
+    if block.label.take().is_some() {
+        changed = true;
+    }
+    if block.raw_name.take().is_some() {
+        changed = true;
+    }
+    for child in &mut block.children {
+        changed |= clear_block_labels(child);
+    }
+    changed
+}
+
+fn clear_block_progress(block: &mut TurnActivityBlock) -> bool {
+    let mut changed = false;
+    if block.progress.take().is_some() {
+        changed = true;
+    }
+    for child in &mut block.children {
+        changed |= clear_block_progress(child);
+    }
+    changed
+}
+
+/// Enforce the 256 KiB snapshot cap. Details are cleared oldest-first in
+/// decreasing order of importance (text → labels → progress → oldest blocks),
+/// re-checking the serialized size after each step. Always sets `truncated`.
+fn enforce_activity_limit(snapshot: &mut TurnActivity) {
+    snapshot.truncated = true;
+    if activity_json_len(snapshot) <= MAX_ACTIVITY_JSON_BYTES {
+        return;
+    }
+    'text: for i in 0..snapshot.blocks.len() {
+        let changed = clear_block_text(&mut snapshot.blocks[i]);
+        if changed && activity_json_len(snapshot) <= MAX_ACTIVITY_JSON_BYTES {
+            break 'text;
+        }
+    }
+    if activity_json_len(snapshot) <= MAX_ACTIVITY_JSON_BYTES {
+        return;
+    }
+    for i in 0..snapshot.blocks.len() {
+        let changed = clear_block_labels(&mut snapshot.blocks[i]);
+        if changed && activity_json_len(snapshot) <= MAX_ACTIVITY_JSON_BYTES {
+            return;
+        }
+    }
+    if activity_json_len(snapshot) <= MAX_ACTIVITY_JSON_BYTES {
+        return;
+    }
+    for i in 0..snapshot.blocks.len() {
+        let changed = clear_block_progress(&mut snapshot.blocks[i]);
+        if changed && activity_json_len(snapshot) <= MAX_ACTIVITY_JSON_BYTES {
+            return;
+        }
+    }
+    while activity_json_len(snapshot) > MAX_ACTIVITY_JSON_BYTES && snapshot.blocks.len() > 1 {
+        snapshot.blocks.remove(0);
     }
 }
 
@@ -2015,16 +2067,25 @@ mod tests {
     }
 
     #[test]
-    fn running_thinking_with_running_tool_becomes_thinking_parallel() {
+    fn header_priority_doc_order_thinking_first_line_before_parallel() {
         let mut tracker = new_tracker();
         observe_and_poll(&mut tracker, thinking("Analyzing"));
         let snap = observe_and_poll(&mut tracker, tool_running("c1", "Bash", None)).unwrap();
         // A tool call closes the active thinking block; header shows the tool.
         assert_eq!(snap.header.title_kind, HeaderTitleKind::ToolStep);
         assert_eq!(snap.blocks[0].status, TurnActivityBlockStatus::Done);
-        // A thinking delta arriving while the tool is still running opens a new
-        // thinking block; running thinking + running tool => ThinkingParallel.
+        // Doc §4 priority 1: latest thinking first line wins even while a tool
+        // is running in the same window.
         let snap = observe_and_poll(&mut tracker, thinking("Thinking while tool runs")).unwrap();
+        assert_eq!(snap.header.title_kind, HeaderTitleKind::ThinkingText);
+        assert_eq!(snap.header.title_source, TitleSource::ThinkingFirstLine);
+        assert_eq!(snap.header.title_text.as_deref(), Some("Thinking while tool runs"));
+
+        // Doc §4 priority 2: with no first-line text yet, running thinking +
+        // running tool falls through to ThinkingParallel.
+        let mut parallel = new_tracker();
+        observe_and_poll(&mut parallel, tool_running("c1", "Bash", None));
+        let snap = observe_and_poll(&mut parallel, thinking("   ")).unwrap();
         assert_eq!(snap.header.title_kind, HeaderTitleKind::ThinkingParallel);
         assert_eq!(snap.header.title_source, TitleSource::ThinkingParallel);
     }
@@ -2138,10 +2199,26 @@ mod tests {
         assert_eq!(snap.blocks[0].id, "perm:perm-1");
         assert_eq!(snap.blocks[0].status, TurnActivityBlockStatus::Blocked);
 
-        // Agent output resuming marks the pending permission answered.
+        // M3: subsequent agent output must NOT fabricate an allow/done state.
         let snap = observe_and_poll(&mut tracker, text("continuing")).unwrap();
+        assert_eq!(snap.status, TurnActivityStatus::Blocked);
+        assert_eq!(snap.header.title_kind, HeaderTitleKind::WaitingApproval);
+        assert_eq!(snap.blocks[0].status, TurnActivityBlockStatus::Blocked);
+        // An explicit denial resolves it to Denied.
+        tracker.resolve_permission("perm-1", false);
+        let snap = tracker.poll().unwrap();
+        assert_eq!(snap.blocks[0].status, TurnActivityBlockStatus::Denied);
         assert_eq!(snap.status, TurnActivityStatus::Running);
-        assert_eq!(snap.blocks[0].status, TurnActivityBlockStatus::Done);
+        // Terminal Finish while still pending leaves the permission Blocked (not Done).
+        let mut unresolved = new_tracker();
+        observe_and_poll(
+            &mut unresolved,
+            AgentStreamEvent::Permission(serde_json::json!({"request_id": "p2"})),
+        );
+        let snap = observe_and_poll(&mut unresolved, AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+        assert_eq!(snap.blocks[0].status, TurnActivityBlockStatus::Blocked);
+        assert_eq!(snap.status, TurnActivityStatus::Done);
+        assert_eq!(snap.header.counts.blocked, 1);
 
         // Background task progress.
         let mut bg = new_tracker();
@@ -2250,6 +2327,16 @@ mod tests {
         assert_eq!(snap.blocks[0].status, TurnActivityBlockStatus::Denied);
         assert_eq!(snap.header.counts.denied, 1);
 
+        let mut allowed = new_tracker();
+        observe_and_poll(
+            &mut allowed,
+            AgentStreamEvent::Permission(serde_json::json!({"request_id": "allow-1"})),
+        );
+        allowed.resolve_permission("allow-1", true);
+        let snap = allowed.poll().unwrap();
+        assert_eq!(snap.blocks[0].status, TurnActivityBlockStatus::Done);
+        assert_eq!(snap.status, TurnActivityStatus::Running);
+
         let mut failing = new_tracker();
         observe_and_poll(&mut failing, thinking("hmm"));
         let snap = observe_and_poll(
@@ -2286,6 +2373,21 @@ mod tests {
     }
 
     #[test]
+    fn finish_closes_open_thinking_block_into_snapshot() {
+        let mut tracker = new_tracker();
+        observe_and_poll(&mut tracker, thinking("still thinking"));
+        let snap = observe_and_poll(&mut tracker, AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+        assert_eq!(snap.status, TurnActivityStatus::Done);
+        let thinking_block = snap
+            .blocks
+            .iter()
+            .find(|b| b.kind == TurnActivityBlockKind::Thinking)
+            .expect("thinking block");
+        assert_eq!(thinking_block.status, TurnActivityBlockStatus::Done);
+        assert_eq!(thinking_block.title_text.as_deref(), Some("still thinking"));
+    }
+
+    #[test]
     fn stopped_finish_and_channel_closed() {
         let clock = FakeClock::new(1_000);
         let mut tracker = tracker_with(clock.clone());
@@ -2302,10 +2404,15 @@ mod tests {
     #[test]
     fn revision_is_monotonic_and_idempotent_for_duplicate_events() {
         let clock = FakeClock::new(1_000);
-        let mut tracker = tracker_with(clock);
+        let mut tracker = tracker_with(clock.clone());
         let first = observe_and_poll(&mut tracker, tool_running("c1", "Read", None)).unwrap();
         assert_eq!(first.revision, 1);
         assert_eq!(observe_and_poll(&mut tracker, tool_running("c1", "Read", None)), None);
+        // Duplicate across throttle windows must stay idempotent (M2).
+        clock.advance(1_000);
+        assert_eq!(observe_and_poll(&mut tracker, tool_running("c1", "Read", None)), None);
+        assert_eq!(tracker.revision(), 1);
+        assert!(tracker.next_deadline_ms().is_none());
 
         let clock2 = FakeClock::new(1_000);
         let mut t2 = tracker_with(clock2.clone());
@@ -2315,6 +2422,63 @@ mod tests {
         let b = observe_and_poll(&mut t2, thinking("abc more")).unwrap();
         assert_eq!(b.revision, 2);
         assert!(b.revision > a.revision);
+    }
+
+    #[test]
+    fn streaming_text_note_is_idempotent_across_throttle_windows() {
+        let clock = FakeClock::new(1_000);
+        let mut tracker = tracker_with(clock.clone());
+        let first = observe_and_poll(&mut tracker, text("a")).unwrap();
+        assert_eq!(first.revision, 1);
+        assert_eq!(first.blocks[0].kind, TurnActivityBlockKind::TextNote);
+        for chunk in ["b", "c", "d"] {
+            clock.advance(300);
+            assert!(observe_and_poll(&mut tracker, text(chunk)).is_none());
+            assert_eq!(tracker.revision(), 1);
+            assert!(tracker.next_deadline_ms().is_none());
+        }
+        // Content becomes visible only when the segment closes.
+        let snap = observe_and_poll(&mut tracker, AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+        assert_eq!(snap.revision, 2);
+        assert_eq!(snap.blocks[0].status, TurnActivityBlockStatus::Done);
+        assert_eq!(snap.blocks[0].description.as_deref(), Some("abcd"));
+    }
+
+    #[test]
+    fn empty_text_does_not_close_thinking_or_permission() {
+        let clock = FakeClock::new(1_000);
+        let mut tracker = tracker_with(clock);
+        observe_and_poll(
+            &mut tracker,
+            AgentStreamEvent::Permission(serde_json::json!({"request_id": "p1"})),
+        );
+        let snap = observe_and_poll(&mut tracker, thinking("waiting")).unwrap();
+        assert_eq!(snap.status, TurnActivityStatus::Blocked);
+        tracker.observe(&text(""));
+        assert!(tracker.poll().is_none());
+        let snap = tracker.snapshot();
+        assert_eq!(snap.status, TurnActivityStatus::Blocked);
+        assert_eq!(snap.blocks[0].status, TurnActivityBlockStatus::Blocked);
+        let thinking_block = snap
+            .blocks
+            .iter()
+            .find(|b| b.kind == TurnActivityBlockKind::Thinking)
+            .expect("thinking block");
+        assert_eq!(thinking_block.status, TurnActivityBlockStatus::Running);
+    }
+
+    #[test]
+    fn revision_base_continues_across_tracker_instances() {
+        let clock = FakeClock::new(1_000);
+        let mut first = tracker_with(clock.clone());
+        let a = observe_and_poll(&mut first, thinking("attempt one")).unwrap();
+        assert_eq!(a.revision, 1);
+        let last_first = first.revision();
+        assert_eq!(last_first, 1);
+
+        let mut second = tracker_with(clock).with_revision_base(last_first);
+        let b = observe_and_poll(&mut second, text("attempt two")).unwrap();
+        assert_eq!(b.revision, last_first + 1);
     }
 
     #[test]
@@ -2416,6 +2580,72 @@ mod tests {
         }
         let snap = tracker.snapshot();
         assert!(snap.truncated);
+        assert!(serde_json::to_string(&snap).unwrap().len() <= MAX_ACTIVITY_JSON_BYTES);
+    }
+
+    #[test]
+    fn oversized_workflow_progress_is_cleared_and_rechecked_under_limit() {
+        let clock = FakeClock::new(1_000);
+        let mut tracker = tracker_with(clock);
+        let long = "p".repeat(200);
+        let phases: Vec<SrcPhase> = (0..2_500)
+            .map(|index| SrcPhase {
+                index,
+                title: long.clone(),
+                done: 0,
+                known: 1,
+            })
+            .collect();
+        let event = AgentStreamEvent::WorkflowProgress(WorkflowProgressData {
+            card: ToolCallEventData {
+                call_id: "wf-big".into(),
+                name: "Workflow".into(),
+                args: serde_json::Value::Null,
+                status: ToolCallStatus::Running,
+                input: None,
+                output: None,
+                description: None,
+                parent_call_id: None,
+                image: None,
+                label: None,
+                progress: Some(ToolProgress::Workflow {
+                    phase: None,
+                    agent_label: Some("big".into()),
+                    agents_count: 0,
+                    tokens: None,
+                    elapsed_ms: 1,
+                    phases,
+                    agents: vec![],
+                }),
+            },
+            agents: vec![],
+            settle_only: false,
+        });
+        tracker.observe(&event);
+        let snap = tracker.snapshot();
+        assert!(snap.truncated);
+        let len = serde_json::to_string(&snap).unwrap().len();
+        assert!(len <= MAX_ACTIVITY_JSON_BYTES, "len={len} exceeds limit");
+        assert!(snap.blocks[0].progress.is_none(), "oversized progress cleared");
+    }
+
+    #[test]
+    fn snapshot_under_limit_keeps_details_and_is_not_truncated() {
+        let clock = FakeClock::new(1_000);
+        let mut tracker = tracker_with(clock);
+        for i in 0..50 {
+            let mut event = tool_running(&format!("c{i}"), "Read", None);
+            if let AgentStreamEvent::ToolCall(data) = &mut event {
+                data.description = Some("d".repeat(200));
+            }
+            tracker.observe(&event);
+        }
+        let snap = tracker.snapshot();
+        assert!(!snap.truncated);
+        // Concurrent running tools auto-group into one parallel container.
+        assert_eq!(snap.blocks.len(), 1);
+        assert_eq!(snap.blocks[0].children.len(), 50);
+        assert!(snap.blocks[0].children.iter().all(|b| b.description.is_some()));
         assert!(serde_json::to_string(&snap).unwrap().len() <= MAX_ACTIVITY_JSON_BYTES);
     }
 

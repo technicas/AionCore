@@ -7007,6 +7007,74 @@ async fn send_message_auto_replays_clean_retryable_acp_error_once() {
 }
 
 #[tokio::test]
+async fn auto_replay_turn_activity_revisions_stay_monotonic_and_reach_done() {
+    let (svc, broadcaster, _repo, _default_task_mgr) = make_service();
+    let conv = svc.create("user_1", make_create_req()).await.unwrap();
+
+    let first = Arc::new(ScriptedAgent::new(
+        &conv.id,
+        vec![vec![
+            AgentStreamEvent::Start(Default::default()),
+            AgentStreamEvent::Error(ErrorEventData {
+                message: "temporary provider failure".into(),
+                code: Some(AgentErrorCode::UnknownUpstreamError),
+                ownership: None,
+                detail: None,
+                workspace_path: None,
+                retryable: Some(true),
+                feedback_recommended: None,
+                resolution: None,
+            }),
+        ]],
+    ));
+    let second = Arc::new(ScriptedAgent::new(
+        &conv.id,
+        vec![vec![
+            AgentStreamEvent::Thinking(aionui_ai_agent::protocol::events::ThinkingEventData {
+                content: "retrying".into(),
+                subject: None,
+                duration: None,
+                status: None,
+            }),
+            AgentStreamEvent::Text(TextEventData { content: "done".into() }),
+            AgentStreamEvent::Finish(FinishEventData::default()),
+        ]],
+    ));
+    let task_mgr = Arc::new(RebuildingScriptedTaskManager::new(vec![
+        AgentInstance::Mock(first.clone()),
+        AgentInstance::Mock(second.clone()),
+    ]));
+    let task_mgr_dyn: Arc<dyn IWorkerTaskManager> = task_mgr.clone();
+    svc.send_message("user_1", &conv.id, make_send_req(), &task_mgr_dyn)
+        .await
+        .unwrap();
+    wait_for_turn_released(&svc, &conv.id).await;
+
+    assert_eq!(task_mgr.build_count(), 2, "first attempt must replay once");
+    let events = broadcaster.take_events();
+    let activity: Vec<_> = events
+        .iter()
+        .filter(|event| event.name == "message.turnActivity")
+        .collect();
+    assert!(
+        activity.len() >= 2,
+        "expected activity snapshots across both attempts: {}",
+        activity.len()
+    );
+    let revisions: Vec<u64> = activity
+        .iter()
+        .map(|event| event.data["activity"]["revision"].as_u64().unwrap())
+        .collect();
+    assert!(
+        revisions.windows(2).all(|w| w[0] < w[1]),
+        "revision must stay monotonic across auto-replay: {revisions:?}"
+    );
+    let last = activity.last().unwrap();
+    assert_eq!(last.data["activity"]["status"], "done");
+    assert_eq!(last.data["activity"]["header"]["title_kind"], "WorkedFor");
+}
+
+#[tokio::test]
 async fn auto_replay_rebuild_keeps_existing_acp_session_id_in_build_options() {
     let acp_session_repo = Arc::new(StubAcpSessionRepo::with_session_id("sess-existing"));
     let (svc, _broadcaster, _repo, _default_task_mgr) = make_service_with_resolver_and_acp_session_repo(

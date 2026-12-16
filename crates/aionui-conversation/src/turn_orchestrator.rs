@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use aionui_ai_agent::types::{BuildTaskOptions, SendMessageData};
@@ -90,6 +91,8 @@ struct TurnAttemptInput {
     defer_clean_terminal_errors: bool,
     /// Shared by every attempt of this turn — see the field's use in run_attempt.
     superseding_tips: SupersedingTipTotals,
+    /// REQ-037: revision sequence shared across replay and continuation attempts.
+    activity_revisions: Arc<AtomicU64>,
     /// BUG-040: origin carried from the turn start.
     origin: crate::turn_delivery::SendOrigin,
 }
@@ -316,6 +319,7 @@ impl ConversationTurnOrchestrator {
             .with_send_origin(input.origin)
             .with_hidden(input.hidden)
             .with_activity_started_at_ms(input.user_message_created_at_ms)
+            .with_activity_revision_counter(Arc::clone(&input.activity_revisions))
             .with_turn_delivery(self.service.turn_delivery_port())
             .with_turn_completion(false)
             .with_defer_clean_terminal_errors(defer_clean_terminal_errors)
@@ -500,6 +504,9 @@ impl ConversationTurnOrchestrator {
         };
         let mut replayed = false;
         let superseding_tips = SupersedingTipTotals::default();
+        // REQ-037: one revision sequence per turn, shared across auto-replay and
+        // continuation attempts (each attempt builds its own StreamRelay).
+        let activity_revisions = Arc::new(AtomicU64::new(0));
         let mut replay_started_at = None;
         let mut final_error_message;
         let mut auth_failure = false;
@@ -524,6 +531,7 @@ impl ConversationTurnOrchestrator {
                     continuation_count: 0,
                     defer_clean_terminal_errors: !replayed,
                     superseding_tips: superseding_tips.clone(),
+                    activity_revisions: Arc::clone(&activity_revisions),
                     origin: input.origin,
                     hidden: input.hidden,
                     user_message_created_at_ms: input.user_message_created_at_ms,

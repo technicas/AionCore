@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use aionui_ai_agent::protocol::events::{ErrorEventData, TextEventData, TipType, TipsEventData};
 use aionui_ai_agent::{AgentSendError, AgentStreamEvent, protocol::events::ThinkingEventData};
@@ -267,6 +268,9 @@ pub struct StreamRelay {
     activity_started_at_ms: Option<i64>,
     /// Test seam for deterministic throttle deadlines.
     activity_clock: Option<Arc<dyn ActivityClock>>,
+    /// Shared across every attempt/continuation of the same turn so the
+    /// tracker's revision continues monotonically instead of restarting at 1.
+    activity_revision_counter: Option<Arc<AtomicU64>>,
 }
 
 impl StreamRelay {
@@ -307,6 +311,7 @@ impl StreamRelay {
             hidden: false,
             activity_started_at_ms: None,
             activity_clock: None,
+            activity_revision_counter: None,
         }
     }
 
@@ -394,6 +399,12 @@ impl StreamRelay {
         self
     }
 
+    /// Share the last emitted revision across attempts of one turn.
+    pub fn with_activity_revision_counter(mut self, counter: Arc<AtomicU64>) -> Self {
+        self.activity_revision_counter = Some(counter);
+        self
+    }
+
     /// Run the relay loop. Consumes `self` and runs until the agent stream ends.
     #[tracing::instrument(
         skip_all,
@@ -441,6 +452,9 @@ impl StreamRelay {
             });
             if let Some(clock) = self.activity_clock.clone() {
                 tracker = tracker.with_clock(clock);
+            }
+            if let Some(counter) = self.activity_revision_counter.clone() {
+                tracker = tracker.with_revision_base(counter.load(Ordering::SeqCst));
             }
             tracker
         });
@@ -664,12 +678,8 @@ impl StreamRelay {
                             self.complete_active_thinking(&mut active_thinking).await;
                             let cleaned = channel_send_filter.filter(&data.content);
                             if cleaned.is_empty() {
-                                if let Some(tracker) = tracker.as_mut() {
-                                    tracker.observe(&AgentStreamEvent::Text(TextEventData {
-                                        content: String::new(),
-                                    }));
-                                }
-                                self.flush_turn_activity(&mut tracker);
+                                // Invisible chunk (protocol marker / empty): do not close
+                                // the active thinking block or touch activity state.
                                 continue;
                             }
                             if !first_visible_output_logged {
@@ -755,11 +765,6 @@ impl StreamRelay {
                                 };
                             }
 
-                            if let Some(tracker) = tracker.as_mut() {
-                                tracker.observe(&event);
-                            }
-                            self.flush_turn_activity(&mut tracker);
-
                             if deleting {
                                 debug!("Skipping terminal DB finalization because conversation is deleting");
                             } else {
@@ -790,6 +795,12 @@ impl StreamRelay {
                                 )
                                 .await;
                             }
+                            // Observe the terminal event AFTER the filter tail was
+                            // folded into text_note, so the final snapshot includes it.
+                            if let Some(tracker) = tracker.as_mut() {
+                                tracker.observe(&event);
+                            }
+                            self.flush_turn_activity(&mut tracker);
                             self.forward_to_websocket(&event);
                             if let AgentStreamEvent::Error(data) = &event {
                                 attempt.terminal_error = Some(data.clone());
@@ -1204,6 +1215,9 @@ impl StreamRelay {
         };
         if let Some(snapshot) = tracker.poll() {
             self.broadcast_turn_activity(snapshot);
+        }
+        if let Some(counter) = &self.activity_revision_counter {
+            counter.store(tracker.revision(), Ordering::SeqCst);
         }
     }
 
@@ -3870,6 +3884,157 @@ mod tests {
             }
         }
         assert!(found);
+    }
+
+    #[tokio::test]
+    async fn turn_activity_revision_continues_across_attempts_of_same_turn() {
+        let counter = Arc::new(AtomicU64::new(0));
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(128));
+        let mut ws_rx = bus.subscribe();
+
+        let repo1 = Arc::new(RecordingRepo::new());
+        let (tx1, _) = broadcast::channel(64);
+        let relay1 = base_relay(repo1, bus.clone())
+            .with_turn_activity_enabled(true)
+            .with_activity_revision_counter(Arc::clone(&counter));
+        let rx1 = tx1.subscribe();
+        tx1.send(AgentStreamEvent::Text(TextEventData {
+            content: "first attempt".into(),
+        }))
+        .unwrap();
+        tx1.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+        relay1.consume(rx1).await;
+
+        let repo2 = Arc::new(RecordingRepo::new());
+        let (tx2, _) = broadcast::channel(64);
+        let relay2 = base_relay(repo2, bus.clone())
+            .with_turn_activity_enabled(true)
+            .with_activity_revision_counter(Arc::clone(&counter));
+        let rx2 = tx2.subscribe();
+        tx2.send(AgentStreamEvent::Thinking(ThinkingEventData {
+            content: "second attempt".into(),
+            subject: None,
+            duration: None,
+            status: None,
+        }))
+        .unwrap();
+        tx2.send(AgentStreamEvent::Text(TextEventData {
+            content: "final".into(),
+        }))
+        .unwrap();
+        tx2.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+        relay2.consume(rx2).await;
+
+        let mut revisions = Vec::new();
+        let mut statuses = Vec::new();
+        while let Ok(msg) = ws_rx.try_recv() {
+            if msg.name == "message.turnActivity" {
+                revisions.push(msg.data["activity"]["revision"].as_u64().unwrap());
+                statuses.push(msg.data["activity"]["status"].as_str().unwrap().to_owned());
+            }
+        }
+        assert!(
+            revisions.len() >= 2,
+            "expected snapshots from both attempts: {revisions:?}"
+        );
+        assert!(
+            revisions.windows(2).all(|w| w[0] < w[1]),
+            "revision must stay monotonic across attempts: {revisions:?}"
+        );
+        let final_status = statuses.last().unwrap();
+        assert_eq!(final_status, "done", "final terminal snapshot must be delivered");
+        assert_eq!(revisions.last().copied(), Some(counter.load(Ordering::SeqCst)));
+    }
+
+    async fn run_activity_events(events: Vec<AgentStreamEvent>) -> Vec<serde_json::Value> {
+        let repo = Arc::new(RecordingRepo::new());
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(128));
+        let mut ws_rx = bus.subscribe();
+        let (tx, _) = broadcast::channel(64);
+        let relay = base_relay(repo, bus).with_turn_activity_enabled(true);
+        let rx = tx.subscribe();
+        for event in events {
+            tx.send(event).unwrap();
+        }
+        let _ = relay.consume(rx).await;
+        let mut snapshots = Vec::new();
+        while let Ok(msg) = ws_rx.try_recv() {
+            if msg.name == "message.turnActivity" {
+                snapshots.push(msg.data["activity"].clone());
+            }
+        }
+        snapshots
+    }
+
+    #[tokio::test]
+    async fn empty_cleaned_text_does_not_close_thinking_in_relay() {
+        let snapshots = run_activity_events(vec![
+            AgentStreamEvent::Thinking(ThinkingEventData {
+                content: "looking".into(),
+                subject: None,
+                duration: None,
+                status: None,
+            }),
+            // A complete channel-send protocol block filters to empty visible text.
+            AgentStreamEvent::Text(TextEventData {
+                content: "[AIONUI_CHANNEL_SEND]\n{\"type\":\"file\",\"path\":\"a.txt\"}\n[/AIONUI_CHANNEL_SEND]".into(),
+            }),
+            AgentStreamEvent::Finish(FinishEventData::default()),
+        ])
+        .await;
+        assert_eq!(
+            snapshots.len(),
+            2,
+            "empty cleaned text must not emit a snapshot: {snapshots:?}"
+        );
+        assert_eq!(snapshots[0]["status"], "running");
+        let thinking = snapshots[0]["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["kind"] == "thinking")
+            .unwrap();
+        assert_eq!(thinking["status"], "running");
+        assert_eq!(snapshots[1]["status"], "done");
+        let thinking_done = snapshots[1]["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["kind"] == "thinking")
+            .unwrap();
+        assert_eq!(thinking_done["status"], "done");
+    }
+
+    #[tokio::test]
+    async fn finish_tail_is_folded_into_text_note() {
+        let snapshots = run_activity_events(vec![
+            AgentStreamEvent::Thinking(ThinkingEventData {
+                content: "looking".into(),
+                subject: None,
+                duration: None,
+                status: None,
+            }),
+            // Partial marker prefix is held by the filter and released as tail on Finish.
+            AgentStreamEvent::Text(TextEventData {
+                content: "hello [AIONUI".into(),
+            }),
+            AgentStreamEvent::Finish(FinishEventData::default()),
+        ])
+        .await;
+        let last = snapshots.last().expect("terminal snapshot");
+        assert_eq!(last["status"], "done");
+        let text_block = last["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["kind"] == "text_note")
+            .expect("text_note block");
+        assert_eq!(text_block["status"], "done");
+        let description = text_block["description"].as_str().unwrap_or_default();
+        assert!(
+            description.contains("hello [AIONUI"),
+            "finish tail must enter text_note description: {description:?}"
+        );
     }
 
     // ── Helpers ──────────────────────────────────────────────────
