@@ -160,13 +160,27 @@ impl TurnActivityTracker {
         self.pending_until_ms
     }
 
+    /// Fold one stream event bound to a relay-minted segment message id
+    /// (thinking segments use the persisted row id for `detail_ref`/block id).
+    pub fn observe_with_segment(&mut self, event: &AgentStreamEvent, segment_id: Option<&str>) {
+        if let AgentStreamEvent::Thinking(data) = event {
+            let now = self.clock.now_ms();
+            if !self.is_terminal() {
+                self.on_thinking(data, now, segment_id);
+            }
+            self.dirty = true;
+        } else {
+            self.observe(event);
+        }
+    }
+
     /// Fold one stream event into the activity state.
     pub fn observe(&mut self, event: &AgentStreamEvent) {
         let now = self.clock.now_ms();
         if !self.is_terminal() {
             match event {
                 AgentStreamEvent::Start(_) => {}
-                AgentStreamEvent::Thinking(data) => self.on_thinking(data, now),
+                AgentStreamEvent::Thinking(data) => self.on_thinking(data, now, None),
                 AgentStreamEvent::Text(data) => self.on_text(data, now),
                 AgentStreamEvent::ToolCall(data) => self.on_tool_call(data, now),
                 AgentStreamEvent::AcpToolCall(data) => self.on_acp_tool_call(data, now),
@@ -307,7 +321,7 @@ impl TurnActivityTracker {
 
     // ── Event handlers ───────────────────────────────────────────────
 
-    fn on_thinking(&mut self, data: &ThinkingEventData, now: i64) {
+    fn on_thinking(&mut self, data: &ThinkingEventData, now: i64, segment_id: Option<&str>) {
         if data.status.as_deref() == Some("done") {
             self.close_thinking(TurnActivityBlockStatus::Done, now);
             return;
@@ -322,10 +336,27 @@ impl TurnActivityTracker {
             b.block.kind == TurnActivityBlockKind::Thinking && b.block.status == TurnActivityBlockStatus::Running
         });
         let index = if let Some(index) = existing {
+            if let Some(seg) = segment_id
+                && self.blocks[index]
+                    .block
+                    .detail_ref
+                    .as_ref()
+                    .and_then(|r| r.message_id.as_ref())
+                    .is_none()
+            {
+                self.blocks[index].block.detail_ref = Some(ActivityDetailRef {
+                    message_id: Some(seg.to_owned()),
+                    call_id: None,
+                    source: Some("thinking".into()),
+                });
+            }
             index
         } else {
-            let id = format!("think:{}", self.think_segments + 1);
             self.think_segments += 1;
+            let id = match segment_id {
+                Some(seg) => format!("think:{seg}"),
+                None => format!("think:{}", self.think_segments),
+            };
             let Some(index) = self.push_block(
                 TurnActivityBlock {
                     id,
@@ -341,7 +372,7 @@ impl TurnActivityTracker {
                     raw_name: None,
                     description: None,
                     detail_ref: Some(ActivityDetailRef {
-                        message_id: None,
+                        message_id: segment_id.map(ToOwned::to_owned),
                         call_id: None,
                         source: Some("thinking".into()),
                     }),
@@ -2499,8 +2530,8 @@ mod tests {
         let value = serde_json::to_value(&snap).unwrap();
         assert_eq!(value["schema_version"], 1);
         assert_eq!(value["status"], "running");
-        assert_eq!(value["header"]["title_kind"], "thinking_text");
-        assert_eq!(value["header"]["title_source"], "thinking_first_line");
+        assert_eq!(value["header"]["title_kind"], "ThinkingText");
+        assert_eq!(value["header"]["title_source"], "ThinkingFirstLine");
         assert_eq!(value["blocks"][0]["id"], "think:1");
         assert_eq!(value["blocks"][0]["kind"], "thinking");
         let text = serde_json::to_string(&snap).unwrap();

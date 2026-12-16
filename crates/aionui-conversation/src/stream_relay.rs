@@ -548,6 +548,7 @@ impl StreamRelay {
                             | AgentStreamEvent::Error(_)
                             | AgentStreamEvent::BackendTurnBound(_)
                             | AgentStreamEvent::Text(_)
+                            | AgentStreamEvent::Thinking(_)
                     ) {
                         if let Some(tracker) = tracker.as_mut() {
                             tracker.observe(&event);
@@ -601,6 +602,10 @@ impl StreamRelay {
                         AgentStreamEvent::Thinking(data) => {
                             if data.status.as_deref() == Some("done") {
                                 self.complete_active_thinking(&mut active_thinking).await;
+                                if let Some(tracker) = tracker.as_mut() {
+                                    tracker.observe(&event);
+                                }
+                                self.flush_turn_activity(&mut tracker);
                                 continue;
                             }
 
@@ -648,6 +653,11 @@ impl StreamRelay {
                                 started_at: now_ms(),
                             });
                             segment.buffer.push_str(&data.content);
+                            let segment_id = segment.id.clone();
+                            if let Some(tracker) = tracker.as_mut() {
+                                tracker.observe_with_segment(&event, Some(&segment_id));
+                            }
+                            self.flush_turn_activity(&mut tracker);
                             self.forward_to_websocket_with_msg_id(&segment.id, &event);
                         }
                         AgentStreamEvent::Text(data) => {
@@ -3766,10 +3776,17 @@ mod tests {
         assert_eq!(data["activity"]["schema_version"], 1);
         assert_eq!(data["activity"]["assistant_msg_id"], "asst-1");
         assert_eq!(data["activity"]["started_at_ms"], 12_345);
+        let blocks = data["activity"]["blocks"].as_array().unwrap();
+        let thinking = blocks
+            .iter()
+            .find(|b| b["kind"] == "thinking")
+            .expect("thinking block must be present");
+        assert_eq!(thinking["id"], "think:asst-1");
+        assert_eq!(thinking["detail_ref"]["message_id"], "asst-1");
 
         let last = activity_messages.last().unwrap();
         assert_eq!(last.data["activity"]["status"], "done");
-        assert_eq!(last.data["activity"]["header"]["title_kind"], "worked_for");
+        assert_eq!(last.data["activity"]["header"]["title_kind"], "WorkedFor");
         assert!(last.data["activity"]["ended_at_ms"].is_i64());
 
         let mut revisions: Vec<u64> = activity_messages

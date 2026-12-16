@@ -73,7 +73,6 @@ pub struct TurnActivityCounts {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum HeaderTitleKind {
     Thinking,
     Working,
@@ -93,7 +92,6 @@ pub enum HeaderTitleKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum TitleSource {
     ThinkingSummary,
     ThinkingFirstLine,
@@ -192,8 +190,11 @@ pub struct ActivityDetailRef {
     pub source: Option<String>,
 }
 
+/// Untagged so `Tool` serializes as the REQ-035 `ToolProgress` object itself
+/// (`{ "kind": "workflow" | "background_task", ... }`) and `Parallel` as direct
+/// `{ total, running, done, failed }` counters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(untagged)]
 pub enum ActivityProgress {
     /// REQ-035 structured tool progress (workflow / background task).
     Tool(ActivityToolProgress),
@@ -379,15 +380,15 @@ mod tests {
         assert_eq!(serde_json::to_value(TurnActivityStatus::Done).unwrap(), json!("done"));
         assert_eq!(
             serde_json::to_value(HeaderTitleKind::WaitingApproval).unwrap(),
-            json!("waiting_approval")
+            json!("WaitingApproval")
         );
         assert_eq!(
             serde_json::to_value(HeaderTitleKind::CompletedSteps).unwrap(),
-            json!("completed_steps")
+            json!("CompletedSteps")
         );
         assert_eq!(
             serde_json::to_value(TitleSource::ThinkingFirstLine).unwrap(),
-            json!("thinking_first_line")
+            json!("ThinkingFirstLine")
         );
         assert_eq!(
             serde_json::to_value(TurnActivityBlockKind::ToolCall).unwrap(),
@@ -456,7 +457,7 @@ mod tests {
         let value = serde_json::to_value(&activity).unwrap();
         assert_eq!(value["schema_version"], 1);
         assert_eq!(value["status"], "running");
-        assert_eq!(value["header"]["title_kind"], "working");
+        assert_eq!(value["header"]["title_kind"], "Working");
         assert_eq!(value["blocks"][0]["id"], "think:1");
         assert_eq!(value["blocks"][0]["children"], json!([]));
         let text = serde_json::to_string(&activity).unwrap();
