@@ -2563,6 +2563,62 @@ impl ConversationService {
         Ok(response)
     }
 
+    /// Ensure `skill_name` is present in the frozen `extra.skills` snapshot
+    /// while preserving every existing skill. If a legacy row has no `skills`
+    /// key at all, first compute the normal auto-inject baseline (via
+    /// [`backfill_skills_if_missing`]) so backfilling one capability skill can
+    /// never drop the auto-inject snapshot (BUG-152 review L4). Returns `true`
+    /// when the row was updated.
+    pub async fn ensure_frozen_skill(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        skill_name: &str,
+    ) -> Result<bool, ConversationError> {
+        let row = self
+            .conversation_repo
+            .get(user_id, conversation_id)
+            .await?
+            .ok_or_else(|| ConversationError::NotFound {
+                id: conversation_id.to_owned(),
+            })?;
+        let mut extra: serde_json::Value = serde_json::from_str(&row.extra).unwrap_or_else(|_| serde_json::json!({}));
+        let auto_inject = self.skill_resolver.auto_inject_names().await;
+        let mut mutated = backfill_skills_if_missing(&mut extra, &auto_inject);
+        let mut skills: Vec<String> = extra
+            .get("skills")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !skills.iter().any(|existing| existing == skill_name) {
+            skills.push(skill_name.to_owned());
+            if let Some(obj) = extra.as_object_mut() {
+                obj.insert(
+                    "skills".to_owned(),
+                    serde_json::Value::Array(skills.into_iter().map(serde_json::Value::String).collect()),
+                );
+            }
+            mutated = true;
+        }
+        if !mutated {
+            return Ok(false);
+        }
+        let serialized = serde_json::to_string(&extra)
+            .map_err(|e| ConversationError::internal(format!("Failed to serialize extra: {e}")))?;
+        let update = ConversationRowUpdate {
+            extra: Some(serialized),
+            ..Default::default()
+        };
+        self.conversation_repo.update(user_id, conversation_id, &update).await?;
+        Ok(true)
+    }
+
     /// Merge a JSON patch into `conversation.extra` without touching model,
     /// name, pinned flag, or task lifecycle. Intended for internal callers
     /// (e.g. `TeamSessionService::ensure_session` writing

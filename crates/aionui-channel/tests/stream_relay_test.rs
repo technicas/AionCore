@@ -724,3 +724,29 @@ async fn weixin_relay_strips_markers_and_notifies_unsupported_files() {
         "weixin must notify unsupported: {sends:?}"
     );
 }
+
+#[tokio::test]
+async fn stray_close_marker_only_output_does_not_leave_thinking_placeholder() {
+    let (event_tx, _) = broadcast::channel::<AgentStreamEvent>(64);
+    let recorder = Arc::new(MessageRecorder::new());
+    let relay = ChannelStreamRelay::new(config(PluginType::Lark), recorder.clone());
+    let rx = event_tx.subscribe();
+    event_tx
+        .send(text("[/AIONUI_CHANNEL_SEND][/AIONUI_CHANNEL_SEND]"))
+        .unwrap();
+    event_tx.send(finish()).unwrap();
+    relay.run(rx).await;
+
+    let sends = recorder.take_sends();
+    let edits = recorder.take_edits();
+    for message in sends.iter().chain(edits.iter()) {
+        let text = message.text.clone().unwrap_or_default();
+        assert!(!text.contains("AIONUI_CHANNEL_SEND"), "marker leaked: {text}");
+    }
+    let last_edit = edits.last().expect("placeholder must be cleared/edited");
+    assert!(
+        !last_edit.text.as_deref().unwrap_or_default().contains("Thinking"),
+        "stray close must not leave a Thinking placeholder: {last_edit:?}"
+    );
+    assert_eq!(sends.len(), 1, "only the initial placeholder send, no extra messages");
+}

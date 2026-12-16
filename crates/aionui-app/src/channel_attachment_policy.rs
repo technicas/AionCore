@@ -250,7 +250,7 @@ impl AttachmentResolver for ChannelAttachmentPolicy {
             .unwrap_or("file")
             .to_owned();
         let actual_ext = extension_of(&actual_name).ok_or(AttachmentError::UnsupportedType)?;
-        if !extension_allowed(&actual_ext, media_kind) {
+        if !extension_allowed(&actual_ext, media_kind) || has_denied_extension_token(&actual_name) {
             return Err(AttachmentError::UnsupportedType);
         }
         let file_name = resolve_display_name(block.file_name.as_deref(), &actual_name, &actual_ext, media_kind)?;
@@ -322,8 +322,13 @@ fn validate_path_syntax(raw: &str) -> Result<PathBuf, AttachmentError> {
     if contains_env_syntax(trimmed) {
         return Err(AttachmentError::OutsideAllowedRoots);
     }
-    // Windows UNC (`\\server\share`) and device paths (`\\?\`).
-    if trimmed.starts_with("\\\\") {
+    // Reject any two-separator prefix with arbitrary slash direction:
+    // `\\server\share`, `//server/share`, `/\server\share`, `\/server/share`,
+    // `//./pipe/...`, `\\?\C:\...`. Checked BEFORE any filesystem IO so a
+    // UNC/DeviceNS path can never reach `fs::canonicalize` (would trigger SMB or
+    // named-pipe access on Windows).
+    let leading = trimmed.as_bytes();
+    if leading.len() >= 2 && matches!(leading[0], b'/' | b'\\') && matches!(leading[1], b'/' | b'\\') {
         return Err(AttachmentError::OutsideAllowedRoots);
     }
     let path = PathBuf::from(trimmed);
@@ -332,6 +337,16 @@ fn validate_path_syntax(raw: &str) -> Result<PathBuf, AttachmentError> {
         .any(|component| matches!(component, Component::ParentDir))
     {
         return Err(AttachmentError::OutsideAllowedRoots);
+    }
+    // Windows: only drive-letter absolute paths (`Prefix::Disk`) are allowed.
+    // UNC / DeviceNS / Verbatim / VerbatimUNC prefixes are refused outright.
+    #[cfg(windows)]
+    for component in path.components() {
+        if let Component::Prefix(prefix) = component
+            && !matches!(prefix.kind(), std::path::Prefix::Disk(_))
+        {
+            return Err(AttachmentError::OutsideAllowedRoots);
+        }
     }
     if !path.is_absolute()
         && path
@@ -409,6 +424,15 @@ fn extension_allowed(ext: &str, kind: MediaKind) -> bool {
     }
 }
 
+/// Reject double-extension smuggling such as `payload.exe.pdf` or
+/// `tool.ps1.txt`: ANY dot-separated segment matching a denied executable/script
+/// extension refuses the name (BUG-152 review L2).
+fn has_denied_extension_token(name: &str) -> bool {
+    name.to_ascii_lowercase()
+        .split('.')
+        .any(|segment| DENIED_EXTENSIONS.contains(&segment))
+}
+
 fn resolve_display_name(
     requested: Option<&str>,
     actual_name: &str,
@@ -418,9 +442,15 @@ fn resolve_display_name(
     let Some(requested) = requested.map(sanitize_file_name).filter(|name| !name.is_empty()) else {
         return Ok(sanitize_file_name(actual_name));
     };
+    if has_denied_extension_token(&requested) {
+        return Err(AttachmentError::UnsupportedType);
+    }
     match extension_of(&requested) {
         Some(ext) => {
-            if !extension_allowed(&ext, kind) {
+            // The display-name extension must match the real file's extension:
+            // renaming `report.txt` to `report.pdf` would mislead the user and
+            // make Lark's `file_type` disagree with the content (review L3).
+            if !extension_allowed(&ext, kind) || ext != actual_ext {
                 return Err(AttachmentError::UnsupportedType);
             }
             Ok(requested)
@@ -835,5 +865,119 @@ mod tests {
         assert!(parse_optional_strict_roots(Some(std::ffi::OsStr::new(""))).is_none());
         assert!(parse_optional_strict_roots(None).is_none());
         assert!(parse_optional_strict_roots(Some(std::ffi::OsStr::new("/a"))).is_some());
+    }
+
+    #[test]
+    fn unc_and_device_paths_are_rejected_before_any_io() {
+        for raw in [
+            "\\\\server\\share\\x.txt",
+            "//server/share/x.txt",
+            "/\\server\\share\\x.txt",
+            "\\/server/share/x.txt",
+            "//./pipe/x",
+            "\\\\.\\pipe\\x",
+            "\\\\?\\C:\\Windows\\x.txt",
+            "//?/C:/Windows/x.txt",
+        ] {
+            assert_eq!(
+                validate_path_syntax(raw),
+                Err(AttachmentError::OutsideAllowedRoots),
+                "must be rejected by syntax validation: {raw}"
+            );
+        }
+        // Legitimate disk-letter absolute paths and relative paths still pass
+        // syntax validation (containment is checked later).
+        #[cfg(windows)]
+        {
+            assert!(validate_path_syntax(r"C:\temp\report.pdf").is_ok());
+            assert!(validate_path_syntax(r"D:\doc-center\02-security\a.docx").is_ok());
+        }
+        assert!(validate_path_syntax("sub/report.pdf").is_ok());
+    }
+
+    #[tokio::test]
+    async fn unc_paths_are_rejected_before_conversation_or_fs_lookup() {
+        let (policy, _repo, _prefs, user_id, _root) = setup().await;
+        // The conversation does not exist; if syntax validation did not run
+        // first (before DB / allowed-root lookup / canonicalize), this would be
+        // NotFound instead of OutsideAllowedRoots. No filesystem access occurs.
+        for raw in [
+            "//server/share/x.txt",
+            "/\\server\\share\\x.txt",
+            "\\/server/share/x.txt",
+            "//./pipe/x",
+        ] {
+            let started = std::time::Instant::now();
+            let err = policy
+                .resolve(&user_id, "conv-does-not-exist", &block(ChannelSendKind::File, raw))
+                .await
+                .unwrap_err();
+            assert_eq!(err, AttachmentError::OutsideAllowedRoots, "{raw}");
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(1),
+                "must return immediately without touching a UNC path: {raw}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn double_extension_executables_are_rejected() {
+        let (policy, repo, _prefs, user_id, root) = setup().await;
+        let workspace = root.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        for name in ["payload.exe.pdf", "tool.ps1.txt", "script.js.csv", "ok.pdf"] {
+            std::fs::write(workspace.join(name), b"data").unwrap();
+        }
+        conversation_with_workspace(&repo, &user_id, "conv-1", &workspace, None).await;
+        for name in ["payload.exe.pdf", "tool.ps1.txt", "script.js.csv"] {
+            assert_eq!(
+                policy
+                    .resolve(&user_id, "conv-1", &block(ChannelSendKind::File, name))
+                    .await
+                    .unwrap_err(),
+                AttachmentError::UnsupportedType,
+                "{name}"
+            );
+        }
+        assert!(
+            policy
+                .resolve(&user_id, "conv-1", &block(ChannelSendKind::File, "ok.pdf"))
+                .await
+                .is_ok()
+        );
+        // Requested fileName carrying an executable inner extension is refused too.
+        let mut b = block(ChannelSendKind::File, "ok.pdf");
+        b.file_name = Some("report.exe.pdf".into());
+        assert_eq!(
+            policy.resolve(&user_id, "conv-1", &b).await.unwrap_err(),
+            AttachmentError::UnsupportedType
+        );
+    }
+
+    #[tokio::test]
+    async fn requested_file_name_extension_must_match_the_real_file() {
+        let (policy, repo, _prefs, user_id, root) = setup().await;
+        let workspace = root.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("report.txt"), b"text").unwrap();
+        conversation_with_workspace(&repo, &user_id, "conv-1", &workspace, None).await;
+
+        // Mismatched allowed extension (txt disguised as pdf) is rejected.
+        let mut b = block(ChannelSendKind::File, "report.txt");
+        b.file_name = Some("report.pdf".into());
+        assert_eq!(
+            policy.resolve(&user_id, "conv-1", &b).await.unwrap_err(),
+            AttachmentError::UnsupportedType
+        );
+        // Same extension (case-insensitive) is accepted.
+        let mut b = block(ChannelSendKind::File, "report.txt");
+        b.file_name = Some("summary.TXT".into());
+        let resolved = policy.resolve(&user_id, "conv-1", &b).await.unwrap();
+        assert_eq!(resolved.file_name, "summary.TXT");
+        // No extension in fileName gets the real extension appended.
+        let mut b = block(ChannelSendKind::File, "report.txt");
+        b.file_name = Some("summary".into());
+        let resolved = policy.resolve(&user_id, "conv-1", &b).await.unwrap();
+        assert_eq!(resolved.file_name, "summary.txt");
     }
 }

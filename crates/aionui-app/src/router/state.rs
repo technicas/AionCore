@@ -1855,10 +1855,13 @@ mod tests {
             "Lark channel conversation must inject channel-file-send: {extra}"
         );
 
-        // Existing conversation missing the skill gets backfilled on the next
-        // send_to_agent (effective after the next session rebuild).
+        // Existing conversation missing only the skill gets it backfilled while
+        // preserving every other skill (L4).
         let mut stripped = extra.clone();
-        stripped["skills"] = serde_json::json!([]);
+        let mut existing_skills: Vec<serde_json::Value> = extra["skills"].as_array().unwrap().clone();
+        existing_skills.retain(|s| s.as_str() != Some("channel-file-send"));
+        existing_skills.push(serde_json::json!("keep-existing-skill"));
+        stripped["skills"] = serde_json::Value::Array(existing_skills);
         conversation_repo
             .update(
                 &user_id,
@@ -1884,13 +1887,89 @@ mod tests {
             .unwrap()
             .unwrap();
         let extra: serde_json::Value = serde_json::from_str(&conversation.extra).unwrap();
+        let skills: Vec<&str> = extra["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s.as_str())
+            .collect();
         assert!(
-            extra["skills"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|s| s.as_str() == Some("channel-file-send")),
+            skills.contains(&"channel-file-send"),
             "missing skill must be backfilled: {extra}"
+        );
+        assert!(
+            skills.contains(&"keep-existing-skill"),
+            "existing skills must survive: {extra}"
+        );
+
+        // Legacy row without an `skills` key: backfill computes the auto-inject
+        // baseline first instead of overwriting it with one skill.
+        let legacy_row = |id: &str, extra: &str| aionui_db::models::ConversationRow {
+            id: id.to_owned(),
+            user_id: user_id.clone(),
+            name: "legacy".into(),
+            r#type: "acp".into(),
+            extra: extra.to_owned(),
+            model: None,
+            status: Some("running".into()),
+            source: Some("lark".into()),
+            channel_chat_id: Some("oc_legacy".into()),
+            pinned: false,
+            pinned_at: None,
+            created_at: 1,
+            updated_at: 1,
+            project_id: None,
+            folder_id: None,
+            name_source: None,
+        };
+        conversation_repo
+            .create(&legacy_row("conv-legacy-a", "{}"))
+            .await
+            .unwrap();
+        conversation_repo
+            .create(&legacy_row("conv-legacy-b", "{}"))
+            .await
+            .unwrap();
+        assert!(
+            services
+                .conversation_service
+                .ensure_frozen_skill(&user_id, "conv-legacy-a", "channel-file-send")
+                .await
+                .unwrap()
+        );
+        let baseline = services
+            .conversation_service
+            .get(&user_id, "conv-legacy-b")
+            .await
+            .unwrap();
+        let baseline_skills: Vec<&str> = baseline.extra["skills"]
+            .as_array()
+            .expect("auto-inject baseline")
+            .iter()
+            .filter_map(|s| s.as_str())
+            .collect();
+        let legacy_a = conversation_repo.get(&user_id, "conv-legacy-a").await.unwrap().unwrap();
+        let legacy_a_extra: serde_json::Value = serde_json::from_str(&legacy_a.extra).unwrap();
+        let legacy_a_skills: Vec<&str> = legacy_a_extra["skills"]
+            .as_array()
+            .expect("skills snapshot")
+            .iter()
+            .filter_map(|s| s.as_str())
+            .collect();
+        assert!(
+            legacy_a_skills.contains(&"channel-file-send"),
+            "legacy row must receive the skill: {legacy_a_extra}"
+        );
+        for skill in &baseline_skills {
+            assert!(
+                legacy_a_skills.contains(skill),
+                "auto-inject baseline skill {skill} must be preserved: {legacy_a_extra}"
+            );
+        }
+        assert_eq!(
+            legacy_a_skills.len(),
+            baseline_skills.len() + 1,
+            "backfill adds exactly the missing skill: {legacy_a_extra}"
         );
 
         services.database.close().await;

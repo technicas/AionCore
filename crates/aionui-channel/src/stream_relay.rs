@@ -213,6 +213,29 @@ impl ChannelStreamRelay {
                 warn!(error = %error, "failed to deliver an attachment caption/notice");
             }
         }
+        // Output that contained only stripped markers (e.g. a stray close
+        // marker) has nothing to say: clear the placeholder card instead of
+        // leaving "Thinking…" behind (BUG-152 review L5).
+        if !has_content
+            && blocks.is_empty()
+            && issues.is_empty()
+            && let Some(msg_id) = placeholder_msg_id
+        {
+            let msg = ChannelMessageService::build_final_message("");
+            if let Err(error) = self
+                .sender
+                .edit_message(
+                    &self.config.owner_user_id,
+                    &self.config.plugin_id,
+                    &self.config.chat_id,
+                    msg_id,
+                    msg,
+                )
+                .await
+            {
+                warn!(error = %error, "failed to clear placeholder after stripped-only output");
+            }
+        }
         (outcome.sent, outcome.failed)
     }
 

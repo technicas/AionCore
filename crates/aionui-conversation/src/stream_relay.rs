@@ -215,6 +215,13 @@ fn build_channel_segments(
         .collect()
 }
 
+/// Channel-send outputs collected for one finished turn (BUG-152): parsed
+/// attachment blocks plus parser issues, forwarded to the channel outlet.
+struct FinalizeChannelOutput<'a> {
+    attachments: &'a [ChannelSendBlock],
+    issues: &'a [ChannelSendIssue],
+}
+
 /// Relays agent stream events to WebSocket and persists messages.
 ///
 /// This struct is created for each `send_message` call and runs as a
@@ -693,7 +700,10 @@ impl StreamRelay {
                                     &full_text_buffer,
                                     &text_segments,
                                     &segment_texts,
-                                    &channel_send_blocks,
+                                    FinalizeChannelOutput {
+                                        attachments: &channel_send_blocks,
+                                        issues: &channel_send_issues,
+                                    },
                                     &event,
                                     terminal,
                                 )
@@ -954,7 +964,10 @@ impl StreamRelay {
                             &full_text_buffer,
                             &text_segments,
                             &segment_texts,
-                            &channel_send_blocks,
+                            FinalizeChannelOutput {
+                                attachments: &channel_send_blocks,
+                                issues: &channel_send_issues,
+                            },
                             &AgentStreamEvent::Finish(aionui_ai_agent::protocol::events::FinishEventData::default()),
                             RelayTerminal::ChannelClosed,
                         )
@@ -1133,7 +1146,7 @@ impl StreamRelay {
         text: &str,
         text_segments: &[PersistedTextSegment],
         segment_texts: &[String],
-        attachments: &[ChannelSendBlock],
+        channel_output: FinalizeChannelOutput<'_>,
         event: &AgentStreamEvent,
         terminal: RelayTerminal,
     ) -> (RelayOutcome, bool) {
@@ -1186,7 +1199,7 @@ impl StreamRelay {
             self.send_origin,
             crate::turn_delivery::SendOrigin::Rest | crate::turn_delivery::SendOrigin::External
         ) && matches!(outcome.terminal, RelayTerminal::Finish)
-            && (!final_text.is_empty() || !attachments.is_empty())
+            && (!final_text.is_empty() || !channel_output.attachments.is_empty() || !channel_output.issues.is_empty())
             && let Some(port) = self.turn_delivery.as_ref()
         {
             let segments = if final_text.is_empty() {
@@ -1207,7 +1220,8 @@ impl StreamRelay {
                 msg_id: self.msg_id.clone(),
                 origin: self.send_origin,
                 segments,
-                attachments: attachments.to_vec(),
+                attachments: channel_output.attachments.to_vec(),
+                issues: channel_output.issues.to_vec(),
             };
             let port = Arc::clone(port);
             // Fire-and-forget: a slow IM API must never hold the turn's
@@ -3409,7 +3423,10 @@ mod tests {
                 "partial answer",
                 &[],
                 &[],
-                &[],
+                FinalizeChannelOutput {
+                    attachments: &[],
+                    issues: &[],
+                },
                 &AgentStreamEvent::Finish(FinishEventData::default()),
                 RelayTerminal::Finish,
             )
@@ -4240,5 +4257,49 @@ b9"
         // Idempotent on clean text.
         let again = relay.process_final_text(&result.message).await;
         assert_eq!(again.message, result.message);
+    }
+
+    #[tokio::test]
+    async fn malformed_channel_send_blocks_forward_issues_to_outlet() {
+        let repo = Arc::new(RecordingRepo::new());
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
+        let port = Arc::new(RecordingDeliveryPort::default());
+        let (tx, rx) = broadcast::channel(8);
+        let relay = StreamRelay::new(
+            "conv-1".into(),
+            "msg-1".into(),
+            "turn-1".into(),
+            "user-1".into(),
+            repo.clone(),
+            bus,
+        )
+        .with_send_origin(crate::turn_delivery::SendOrigin::Rest)
+        .with_turn_delivery(Some(port.clone()));
+        tx.send(text_event(
+            "bad [AIONUI_CHANNEL_SEND]{not json[/AIONUI_CHANNEL_SEND] tail",
+        ))
+        .unwrap();
+        tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+        drop(tx);
+        relay.consume(rx).await;
+        for _ in 0..40 {
+            if !port.deliveries.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let deliveries = port.deliveries.lock().unwrap();
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(
+            deliveries[0].issues,
+            vec![aionui_common::channel_send::ChannelSendIssue::InvalidJson],
+            "issue must reach the channel outlet (L1)"
+        );
+        let text = deliveries[0].segments[0].text.clone();
+        assert!(text.contains("bad") && text.contains("tail"), "{text}");
+        assert!(!text.contains("AIONUI_CHANNEL_SEND"), "{text}");
+        for row in repo.take_inserts() {
+            assert!(!row.content.contains("AIONUI_CHANNEL_SEND"), "{}", row.content);
+        }
     }
 }

@@ -370,7 +370,7 @@ impl ExternalTurnDeliveryPort for ChannelTurnDelivery {
             );
             return;
         }
-        if delivery.segments.is_empty() && delivery.attachments.is_empty() {
+        if delivery.segments.is_empty() && delivery.attachments.is_empty() && delivery.issues.is_empty() {
             return;
         }
         let row = match self.repo.get(&delivery.user_id, &delivery.conversation_id).await {
@@ -441,7 +441,7 @@ impl ExternalTurnDeliveryPort for ChannelTurnDelivery {
         // → notices. Files are sent by `deliver_attachments`; captions/notices
         // follow as extra segments (and a short summary for a silent
         // attachment-only turn).
-        if !delivery.attachments.is_empty() {
+        if !delivery.attachments.is_empty() || !delivery.issues.is_empty() {
             let attachment_target = AttachmentDeliveryTarget {
                 owner_user_id: &delivery.user_id,
                 platform,
@@ -455,7 +455,7 @@ impl ExternalTurnDeliveryPort for ChannelTurnDelivery {
                 self.attachment_resolver.as_deref(),
                 &attachment_target,
                 &delivery.attachments,
-                &[],
+                &delivery.issues,
             )
             .await;
             let mut followups: Vec<String> = outcome.captions.clone();
@@ -900,6 +900,7 @@ mod tests {
             origin: SendOrigin::External,
             segments: vec![segment(0, "report body")],
             attachments: Vec::new(),
+            issues: Vec::new(),
         }
     }
 
@@ -1283,5 +1284,44 @@ mod tests {
         d.attachments = vec![attachment_block(None)];
         port.deliver_turn_output(d).await;
         assert!(sender.calls().is_empty(), "inbound origin must not deliver attachments");
+    }
+
+    #[tokio::test]
+    async fn external_turn_issues_emit_format_notice() {
+        let (repo, user_id) = repo_with_conversation("conv-lark-issues", Some("lark"), Some("oc_1"), "{}").await;
+        let sender = Arc::new(MessageRecorder::new());
+        let port = ChannelTurnDelivery::new(
+            repo,
+            sender.clone() as Arc<dyn ChannelSender>,
+            OutboundRegistry::default(),
+        );
+        let mut d = delivery(&user_id, "conv-lark-issues");
+        d.segments = Vec::new();
+        d.attachments = Vec::new();
+        d.issues = vec![aionui_common::channel_send::ChannelSendIssue::InvalidJson];
+        port.deliver_turn_output(d).await;
+        let sends = sender.take_sends();
+        assert!(
+            sends
+                .iter()
+                .any(|m| m.text.as_deref() == Some("⚠️ 附件发送指令格式有误，未发送")),
+            "issue-only Rest/External turn must emit the format notice: {sends:?}"
+        );
+
+        // With a text segment, the notice follows the final text.
+        let (repo, user_id) = repo_with_conversation("conv-lark-issues2", Some("lark"), Some("oc_1"), "{}").await;
+        let sender = Arc::new(MessageRecorder::new());
+        let port = ChannelTurnDelivery::new(
+            repo,
+            sender.clone() as Arc<dyn ChannelSender>,
+            OutboundRegistry::default(),
+        );
+        let mut d = delivery(&user_id, "conv-lark-issues2");
+        d.issues = vec![aionui_common::channel_send::ChannelSendIssue::Unclosed];
+        port.deliver_turn_output(d).await;
+        let sends = sender.take_sends();
+        assert_eq!(sends.len(), 2, "text then notice: {sends:?}");
+        assert_eq!(sends[0].text.as_deref(), Some("report body"));
+        assert_eq!(sends[1].text.as_deref(), Some("⚠️ 附件发送指令格式有误，未发送"));
     }
 }

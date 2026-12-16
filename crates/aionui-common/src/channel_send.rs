@@ -106,10 +106,6 @@ impl ChannelSendFilter {
             if self.in_block {
                 self.block_raw.push_str(&buf);
                 buf.clear();
-                if self.block_raw.len() > MAX_BLOCK_BYTES {
-                    self.block_raw.clear();
-                    self.block_overlong = true;
-                }
                 loop {
                     let open_pos = self.block_raw.find(SEND_OPEN_MARKER);
                     let close_pos = self.block_raw.find(SEND_CLOSE_MARKER);
@@ -129,7 +125,9 @@ impl ChannelSendFilter {
                         let rest = std::mem::take(&mut self.block_raw);
                         let overlong = std::mem::replace(&mut self.block_overlong, false);
                         self.in_block = false;
-                        if overlong {
+                        if overlong || body.len() > MAX_BLOCK_BYTES {
+                            // Too large to be a real protocol block: strip it but
+                            // keep processing the text after the close marker.
                             self.issues.push(ChannelSendIssue::InvalidField);
                         } else {
                             self.parse_block(&body);
@@ -137,7 +135,16 @@ impl ChannelSendFilter {
                         buf = rest;
                         break;
                     }
-                    // No complete marker yet: wait for the next chunk.
+                    // No complete marker yet. Cap the retained buffer while
+                    // preserving a tail that could be the start of a marker
+                    // split across chunks; the close marker is still found once
+                    // it arrives, and text after it stays visible.
+                    if self.block_raw.len() > MAX_BLOCK_BYTES {
+                        self.block_overlong = true;
+                        let keep_from = pending_prefix_start(&self.block_raw);
+                        let tail = self.block_raw[keep_from..].to_owned();
+                        self.block_raw = tail;
+                    }
                     return out;
                 }
                 continue;
@@ -662,5 +669,40 @@ mod tests {
         );
         assert!(blocks.is_empty(), "ambiguous json string is not trusted as a block");
         assert!(!issues.is_empty());
+    }
+
+    #[test]
+    fn overlong_block_in_one_chunk_does_not_swallow_text_after_close() {
+        let big = "x".repeat(MAX_BLOCK_BYTES + 10);
+        let input =
+            format!("pre{SEND_OPEN_MARKER}{{\"type\":\"file\",\"path\":\"{big}\"}}{SEND_CLOSE_MARKER}after text");
+        let (visible, blocks, issues) = run(&input);
+        assert_eq!(
+            visible, "preafter text",
+            "text after an overlong block must stay visible"
+        );
+        assert!(blocks.is_empty());
+        assert_eq!(issues, vec![ChannelSendIssue::InvalidField]);
+
+        // Split so the close marker arrives in a later chunk after overflow.
+        let split = MAX_BLOCK_BYTES + 4;
+        let mut filter = ChannelSendFilter::new();
+        let part1 = &input[..split.min(input.len())];
+        let part2 = &input[split.min(input.len())..];
+        let mut visible = filter.filter(part1);
+        visible.push_str(&filter.filter(part2));
+        visible.push_str(&filter.finish());
+        assert_eq!(visible, "preafter text");
+        assert!(filter.take_blocks().is_empty());
+        assert_eq!(filter.take_issues(), vec![ChannelSendIssue::InvalidField]);
+    }
+
+    #[test]
+    fn stray_close_only_output_is_fully_stripped() {
+        let input = format!("{SEND_CLOSE_MARKER}{SEND_CLOSE_MARKER}");
+        let (visible, blocks, issues) = run(&input);
+        assert_eq!(visible, "");
+        assert!(blocks.is_empty());
+        assert!(issues.is_empty());
     }
 }
