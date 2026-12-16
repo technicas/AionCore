@@ -1775,10 +1775,17 @@ mod tests {
         assert_eq!(snapshot.agent_id, "632f31d2");
         assert_eq!(conversation.r#type, AgentType::Aionrs.serde_name());
         assert_eq!(conversation.name, "Weixin Aionrs");
+        let weixin_extra: serde_json::Value = serde_json::from_str(&conversation.extra).unwrap();
+        assert!(
+            !weixin_extra["skills"]
+                .as_array()
+                .is_some_and(|skills| skills.iter().any(|s| s.as_str() == Some("channel-file-send"))),
+            "non-Lark channel must not receive channel-file-send: {weixin_extra}"
+        );
 
         let second_session = AssistantSessionRow {
             conversation_id: Some(first.conversation_id.clone()),
-            ..session
+            ..session.clone()
         };
         let second = message_service
             .send_to_agent("system_default_user", &second_session, "again", PluginType::Weixin)
@@ -1791,8 +1798,22 @@ mod tests {
 
     #[tokio::test]
     async fn lark_channel_conversation_gets_channel_file_send_skill_and_backfills() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = AppConfig {
+            data_dir: tmp.path().join("data"),
+            work_dir: tmp.path().join("work"),
+            ..Default::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        aionui_extension::materialize_if_needed(
+            &config.data_dir,
+            aionui_extension::builtin_skills_corpus(),
+            "test-bug152-l4",
+        )
+        .await
+        .unwrap();
         let db = aionui_db::init_database_memory().await.unwrap();
-        let services = AppServices::from_config(db, &AppConfig::default())
+        let services = AppServices::from_config(db, &config)
             .await
             .unwrap()
             .with_worker_task_manager(mock_worker_task_manager());
@@ -1844,6 +1865,7 @@ mod tests {
             .unwrap()
             .expect("conversation persisted");
         let extra: serde_json::Value = serde_json::from_str(&conversation.extra).unwrap();
+        let initial_extra = extra.clone();
         let skills: Vec<&str> = extra["skills"]
             .as_array()
             .expect("skills snapshot")
@@ -1875,7 +1897,7 @@ mod tests {
             .unwrap();
         let second_session = AssistantSessionRow {
             conversation_id: Some(first.conversation_id.clone()),
-            ..session
+            ..session.clone()
         };
         let _second = message_service
             .send_to_agent("system_default_user", &second_session, "again", PluginType::Lark)
@@ -1902,74 +1924,69 @@ mod tests {
             "existing skills must survive: {extra}"
         );
 
-        // Legacy row without an `skills` key: backfill computes the auto-inject
-        // baseline first instead of overwriting it with one skill.
-        let legacy_row = |id: &str, extra: &str| aionui_db::models::ConversationRow {
-            id: id.to_owned(),
-            user_id: user_id.clone(),
-            name: "legacy".into(),
-            r#type: "acp".into(),
-            extra: extra.to_owned(),
-            model: None,
-            status: Some("running".into()),
-            source: Some("lark".into()),
-            channel_chat_id: Some("oc_legacy".into()),
-            pinned: false,
-            pinned_at: None,
-            created_at: 1,
-            updated_at: 1,
-            project_id: None,
-            folder_id: None,
-            name_source: None,
-        };
-        conversation_repo
-            .create(&legacy_row("conv-legacy-a", "{}"))
-            .await
-            .unwrap();
-        conversation_repo
-            .create(&legacy_row("conv-legacy-b", "{}"))
-            .await
-            .unwrap();
-        assert!(
-            services
-                .conversation_service
-                .ensure_frozen_skill(&user_id, "conv-legacy-a", "channel-file-send")
-                .await
-                .unwrap()
-        );
-        let baseline = services
-            .conversation_service
-            .get(&user_id, "conv-legacy-b")
-            .await
-            .unwrap();
-        let baseline_skills: Vec<&str> = baseline.extra["skills"]
+        // Legacy row without an `skills` key: the production send_to_agent path
+        // (ChannelMessageService::ensure_channel_file_send_skill, not a direct
+        // helper call) must preserve the auto-inject baseline and append
+        // channel-file-send (BUG-152 L4 wiring).
+        let baseline_skills: Vec<String> = initial_extra["skills"]
             .as_array()
-            .expect("auto-inject baseline")
+            .expect("skills array")
             .iter()
             .filter_map(|s| s.as_str())
+            .filter(|s| *s != "channel-file-send")
+            .map(ToOwned::to_owned)
             .collect();
-        let legacy_a = conversation_repo.get(&user_id, "conv-legacy-a").await.unwrap().unwrap();
-        let legacy_a_extra: serde_json::Value = serde_json::from_str(&legacy_a.extra).unwrap();
-        let legacy_a_skills: Vec<&str> = legacy_a_extra["skills"]
+        assert!(
+            !baseline_skills.is_empty(),
+            "test setup must materialize a non-empty auto-inject baseline: {initial_extra}"
+        );
+        let mut legacy_extra = initial_extra.clone();
+        legacy_extra.as_object_mut().expect("extra object").remove("skills");
+        conversation_repo
+            .update(
+                &user_id,
+                &first.conversation_id,
+                &aionui_db::ConversationRowUpdate {
+                    extra: Some(legacy_extra.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let legacy_session = AssistantSessionRow {
+            conversation_id: Some(first.conversation_id.clone()),
+            ..session.clone()
+        };
+        message_service
+            .send_to_agent("system_default_user", &legacy_session, "legacy hello", PluginType::Lark)
+            .await
+            .unwrap();
+        let legacy_row = conversation_repo
+            .get(&user_id, &first.conversation_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let legacy_extra: serde_json::Value = serde_json::from_str(&legacy_row.extra).unwrap();
+        let legacy_skills: Vec<&str> = legacy_extra["skills"]
             .as_array()
             .expect("skills snapshot")
             .iter()
             .filter_map(|s| s.as_str())
             .collect();
         assert!(
-            legacy_a_skills.contains(&"channel-file-send"),
-            "legacy row must receive the skill: {legacy_a_extra}"
+            legacy_skills.contains(&"channel-file-send"),
+            "legacy row must receive the skill via send_to_agent: {legacy_extra}"
         );
         for skill in &baseline_skills {
             assert!(
-                legacy_a_skills.contains(skill),
-                "auto-inject baseline skill {skill} must be preserved: {legacy_a_extra}"
+                legacy_skills.contains(&skill.as_str()),
+                "auto-inject baseline skill {skill} must be preserved: {legacy_extra}"
             );
         }
         assert_eq!(
-            legacy_a_skills.len(),
+            legacy_skills.len(),
             baseline_skills.len() + 1,
-            "backfill adds exactly the missing skill: {legacy_a_extra}"
+            "backfill adds exactly the missing skill: {legacy_extra}"
         );
 
         services.database.close().await;

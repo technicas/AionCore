@@ -251,48 +251,28 @@ impl ChannelMessageService {
         if !capabilities_for_platform(platform).file_send {
             return;
         }
-        let conversation = match self.conversation_svc.get(owner_user_id, conversation_id).await {
-            Ok(conversation) => conversation,
+        // Single source of truth (BUG-152 L4): the conversation layer computes
+        // the auto-inject baseline for legacy rows and merges the skill while
+        // preserving every existing entry.
+        match self
+            .conversation_svc
+            .ensure_frozen_skill(owner_user_id, conversation_id, CHANNEL_FILE_SEND_SKILL)
+            .await
+        {
+            Ok(true) => {
+                info!(
+                    conversation_id,
+                    "backfilled channel-file-send skill into channel conversation"
+                );
+            }
+            Ok(false) => {}
             Err(error) => {
                 warn!(
                     conversation_id,
                     error = %error,
-                    "failed to read conversation for channel file-send skill backfill"
+                    "failed to backfill channel-file-send skill into conversation extra"
                 );
-                return;
             }
-        };
-        let mut skills: Vec<String> = conversation
-            .extra
-            .get("skills")
-            .and_then(serde_json::Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .map(ToOwned::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if skills.iter().any(|name| name == CHANNEL_FILE_SEND_SKILL) {
-            return;
-        }
-        skills.push(CHANNEL_FILE_SEND_SKILL.to_owned());
-        if let Err(error) = self
-            .conversation_svc
-            .update_extra(owner_user_id, conversation_id, serde_json::json!({ "skills": skills }))
-            .await
-        {
-            warn!(
-                conversation_id,
-                error = %error,
-                "failed to backfill channel-file-send skill into conversation extra"
-            );
-        } else {
-            info!(
-                conversation_id,
-                "backfilled channel-file-send skill into channel conversation"
-            );
         }
     }
 
