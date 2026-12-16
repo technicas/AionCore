@@ -79,6 +79,8 @@ pub(crate) struct BackgroundStreamWatcher {
     /// an IM chat receives these turns through no other path, so the orphan
     /// relay must hand its final answer to the same outlet as a per-turn relay.
     pub turn_delivery: Option<Arc<dyn crate::turn_delivery::ExternalTurnDeliveryPort>>,
+    /// REQ-037 stage 2: persisted turn activity sink for CLI-initiated turns.
+    pub turn_activity_repo: Option<Arc<dyn aionui_db::ITurnActivityRepository>>,
 }
 
 impl BackgroundStreamWatcher {
@@ -541,7 +543,8 @@ impl BackgroundStreamWatcher {
         )
         .with_runtime_state(Arc::clone(&self.runtime_state))
         .with_persistence(self.persistence.clone())
-        .with_turn_delivery(self.turn_delivery.clone());
+        .with_turn_delivery(self.turn_delivery.clone())
+        .with_turn_activity_repo(self.turn_activity_repo.clone());
 
         let (feed_tx, feed_rx) = broadcast::channel::<AgentStreamEvent>(256);
         let mut relay_task = tokio::spawn(relay.consume(feed_rx));
@@ -710,6 +713,7 @@ mod tests {
             title_only,
             pending_started_ttl,
             turn_delivery,
+            turn_activity_repo: None,
         };
         let handle = tokio::spawn(watcher.run(tx.subscribe()));
         Rig {

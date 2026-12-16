@@ -893,6 +893,10 @@ pub struct CodexSessionBackend {
     /// mirrors claude's `pending_perms`. Behind an Arc so the reader (cloned into
     /// every post-wake reader via `reader_state`) shares the one registry.
     pending_tool_approvals: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    /// REQ-037 stage 2: request_id → explicit Allow/Deny recorded by
+    /// `dispatch(AnswerPermission)`, consumed when codex's asynchronous
+    /// `serverRequest/resolved` emits `PermissionResolved` (absent → Unknown).
+    pending_permission_decisions: Arc<std::sync::Mutex<HashMap<String, crate::event::ResolutionDecision>>>,
     /// GAP-A: rpc-id → [`PendingSend`] correlation for in-flight `turn/start`
     /// (and review/compact/logout) requests. codex IS a bidirectional JSON-RPC
     /// client: `turn/start` gets a synchronous response
@@ -1024,6 +1028,7 @@ struct CodexReaderState {
     active_turn_id: Arc<Mutex<Option<String>>>,
     pending_auth_id: Arc<Mutex<Option<Value>>>,
     pending_tool_approvals: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    pending_permission_decisions: Arc<std::sync::Mutex<HashMap<String, crate::event::ResolutionDecision>>>,
     pending_sends: Arc<Mutex<HashMap<u64, PendingSend>>>,
     pending_discovery: Arc<Mutex<HashMap<u64, DiscoveryKind>>>,
     pending_set: Arc<Mutex<HashMap<u64, String>>>,
@@ -1062,6 +1067,7 @@ fn start_codex_reader(
             state.active_turn_id,
             state.pending_auth_id,
             state.pending_tool_approvals,
+            state.pending_permission_decisions,
             state.pending_sends,
             state.pending_discovery,
             state.pending_set,
@@ -1272,6 +1278,7 @@ impl CodexSessionBackend {
         let active_turn_id = Arc::new(Mutex::new(None));
         let pending_auth_id = Arc::new(Mutex::new(None));
         let pending_tool_approvals = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let pending_permission_decisions = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let current_model = Arc::new(Mutex::new(None));
         let pending_sends = Arc::new(Mutex::new(HashMap::new()));
         let pending_discovery = Arc::new(Mutex::new(HashMap::new()));
@@ -1298,6 +1305,7 @@ impl CodexSessionBackend {
             active_turn_id: active_turn_id.clone(),
             pending_auth_id: pending_auth_id.clone(),
             pending_tool_approvals: pending_tool_approvals.clone(),
+            pending_permission_decisions: pending_permission_decisions.clone(),
             pending_sends: pending_sends.clone(),
             pending_discovery: pending_discovery.clone(),
             pending_set: pending_set.clone(),
@@ -1356,6 +1364,7 @@ impl CodexSessionBackend {
             active_turn_id,
             pending_auth_id,
             pending_tool_approvals,
+            pending_permission_decisions,
             current_model,
             pending_sends,
             pending_discovery,
@@ -1612,6 +1621,7 @@ async fn reader_task(
     active_turn_id: Arc<Mutex<Option<String>>>,
     pending_auth_id: Arc<Mutex<Option<Value>>>,
     pending_tool_approvals: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    pending_permission_decisions: Arc<std::sync::Mutex<HashMap<String, crate::event::ResolutionDecision>>>,
     pending_sends: Arc<Mutex<HashMap<u64, PendingSend>>>,
     pending_discovery: Arc<Mutex<HashMap<u64, DiscoveryKind>>>,
     pending_set: Arc<Mutex<HashMap<u64, String>>>,
@@ -1879,6 +1889,11 @@ async fn reader_task(
                             // ELICIT_PREFIX-tagged for elicitation), matching the id shape
                             // stored on the requestApproval emit below.
                             remove_pending_tool_approval(&pending_tool_approvals, &resolved_id);
+                            let decision = pending_permission_decisions
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&resolved_id)
+                                .unwrap_or(crate::event::ResolutionDecision::Unknown);
                             emit(
                                 &event_tx,
                                 &session_id,
@@ -1886,7 +1901,7 @@ async fn reader_task(
                                 SessionEvent::PermissionResolved {
                                     request_id: resolved_id,
                                     kind,
-                                    decision: crate::event::ResolutionDecision::Unknown,
+                                    decision,
                                 },
                             );
                             continue;
@@ -4618,6 +4633,17 @@ impl SessionBackend for CodexSessionBackend {
                 // already resolved. `request_id` is the exact stored key (raw for
                 // tool/file, ELICIT_PREFIX-tagged for elicitation).
                 remove_pending_tool_approval(&self.pending_tool_approvals, &request_id);
+                // REQ-037 stage 2: remember the explicit decision so the later
+                // asynchronous `serverRequest/resolved` can carry Allow/Deny.
+                let recorded = if approved {
+                    crate::event::ResolutionDecision::Allow
+                } else {
+                    crate::event::ResolutionDecision::Deny
+                };
+                self.pending_permission_decisions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(request_id.clone(), recorded);
                 Ok(CommandReceipt {
                     accepted: true,
                     admission: Admission::NoTurn,
@@ -8109,6 +8135,80 @@ mod tests {
             .await
             .expect_err("no pending auth → reject");
         assert!(matches!(err, BackendError::Transport(m) if m.contains("no pending auth")));
+    }
+
+    #[tokio::test]
+    async fn permission_resolved_carries_answer_permission_decision() {
+        for (decision, expected) in [
+            (
+                super::super::types::PermissionDecision::Approved,
+                crate::event::ResolutionDecision::Allow,
+            ),
+            (
+                super::super::types::PermissionDecision::Denied,
+                crate::event::ResolutionDecision::Deny,
+            ),
+        ] {
+            let fake = FakeAgentIo::never_exits(Vec::new()).with_gated_segments(vec![
+                concat!(
+                    r#"{"jsonrpc":"2.0","id":11,"method":"item/commandExecution/requestApproval","params":{"command":"echo hi","cwd":"/tmp"}}"#,
+                    "\n",
+                )
+                .as_bytes()
+                .to_vec(),
+                concat!(
+                    r#"{"jsonrpc":"2.0","method":"serverRequest/resolved","params":{"threadId":"th1","request_id":11}}"#,
+                    "\n",
+                )
+                .as_bytes()
+                .to_vec(),
+            ]);
+            let release = fake.segment_releaser();
+            let backend = CodexSessionBackend::build_with_io("codex-1", Box::new(fake)).await;
+            let mut events = backend.events();
+            release(); // segment 0: requestApproval
+
+            let request_id = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while let Some(env) = events.next().await {
+                    if let SessionEvent::Permission { request_id, .. } = env.event {
+                        return Some(request_id);
+                    }
+                }
+                None
+            })
+            .await
+            .expect("timed out waiting for Permission")
+            .expect("Permission surfaced");
+            assert_eq!(request_id, "11");
+
+            backend
+                .dispatch(Command::AnswerPermission {
+                    request_id: request_id.clone(),
+                    decision,
+                    selected: None,
+                    answers: vec![],
+                })
+                .await
+                .expect("AnswerPermission accepted");
+            release(); // segment 1: serverRequest/resolved
+
+            let resolved = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while let Some(env) = events.next().await {
+                    if let SessionEvent::PermissionResolved {
+                        request_id, decision, ..
+                    } = env.event
+                    {
+                        return Some((request_id, decision));
+                    }
+                }
+                None
+            })
+            .await
+            .expect("timed out waiting for PermissionResolved")
+            .expect("PermissionResolved emitted");
+            assert_eq!(resolved.0, "11");
+            assert_eq!(resolved.1, expected, "decision must ride PermissionResolved");
+        }
     }
 
     #[tokio::test]

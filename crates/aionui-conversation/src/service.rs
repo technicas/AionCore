@@ -41,8 +41,9 @@ use aionui_db::{
     AgentBindingResolution, ConversationFilters, ConversationRowUpdate, CreateAcpSessionParams, IAcpSessionRepository,
     IAgentMetadataRepository, IAssistantDefinitionRepository, IAssistantOverlayRepository,
     IAssistantPreferenceRepository, IConversationRepository, IMcpServerRepository, IProviderRepository,
-    MessagePageCursor, MessagePageDirection, MessagePageParams, SaveRuntimeStateParams, SearchMessagesParams,
-    UpsertConversationAssistantSnapshotParams, resolve_agent_binding_from_rows,
+    ITurnActivityRepository, MessagePageCursor, MessagePageDirection, MessagePageParams, SaveRuntimeStateParams,
+    SearchMessagesParams, TurnActivityPageParams, UpsertConversationAssistantSnapshotParams,
+    resolve_agent_binding_from_rows,
 };
 use aionui_extension::AssistantRuleDispatcher;
 use aionui_mcp::{AcpMcpCapabilities, parse_acp_mcp_capabilities};
@@ -333,6 +334,9 @@ pub struct ConversationService {
     /// Only the agent-facing `conversation create` path reads this, to match an
     /// aionrs assistant's default model to one of the user's providers.
     provider_repo: Arc<RwLock<Option<Arc<dyn IProviderRepository>>>>,
+    /// REQ-037 stage 2: persisted turn activity snapshots for history API and
+    /// relay persistence (optional; unset in lightweight unit tests).
+    turn_activity_repo: Arc<RwLock<Option<Arc<dyn ITurnActivityRepository>>>>,
     assistant_dispatcher: Arc<RwLock<Option<Arc<dyn AssistantRuleDispatcher>>>>,
     agent_availability_feedback: Arc<RwLock<Option<Arc<dyn AgentAvailabilityFeedbackPort>>>>,
     /// Project-bind side branch (optional). `None` → binding is a no-op, so
@@ -458,6 +462,7 @@ impl ConversationService {
             assistant_state_repo: Arc::new(RwLock::new(None)),
             assistant_preference_repo: Arc::new(RwLock::new(None)),
             provider_repo: Arc::new(RwLock::new(None)),
+            turn_activity_repo: Arc::new(RwLock::new(None)),
             assistant_dispatcher: Arc::new(RwLock::new(None)),
             agent_availability_feedback: Arc::new(RwLock::new(None)),
             project_service: Arc::new(RwLock::new(None)),
@@ -529,6 +534,16 @@ impl ConversationService {
         if let Ok(mut guard) = self.project_service.write() {
             *guard = Some(project_service);
         }
+    }
+
+    pub fn with_turn_activity_repo(&self, repo: Arc<dyn ITurnActivityRepository>) {
+        if let Ok(mut guard) = self.turn_activity_repo.write() {
+            *guard = Some(repo);
+        }
+    }
+
+    pub fn turn_activity_repo(&self) -> Option<Arc<dyn ITurnActivityRepository>> {
+        self.turn_activity_repo.read().ok().and_then(|guard| guard.clone())
     }
 
     /// Project-bind side branch: resolve the owner's workspace into a
@@ -778,6 +793,7 @@ impl ConversationService {
             title_only,
             pending_started_ttl: crate::background_stream::PENDING_STARTED_TTL,
             turn_delivery: self.turn_delivery_port(),
+            turn_activity_repo: self.turn_activity_repo(),
         };
         let rx = agent.subscribe();
         let join = tokio::spawn(watcher.run(rx));
@@ -789,6 +805,87 @@ impl ConversationService {
 
     pub fn mint_turn_id() -> String {
         format!("turn_{}", generate_short_id())
+    }
+
+    /// List persisted turn activities for one conversation, newest first.
+    /// Owner-scoped: a missing or foreign conversation is `NotFound` (404).
+    pub async fn list_turn_activities(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        query: aionui_api_types::TurnActivityListQuery,
+    ) -> Result<aionui_api_types::TurnActivityListResponse, ConversationError> {
+        if !aionui_common::feature_flags::turn_activity_enabled() {
+            return Err(ConversationError::not_found_reason("Turn activity is disabled"));
+        }
+        self.conversation_repo
+            .get(user_id, conversation_id)
+            .await?
+            .ok_or_else(|| ConversationError::NotFound {
+                id: conversation_id.to_owned(),
+            })?;
+        let Some(repo) = self.turn_activity_repo() else {
+            return Ok(aionui_api_types::TurnActivityListResponse {
+                items: Vec::new(),
+                has_more: false,
+            });
+        };
+        let limit = i64::from(query.limit.unwrap_or(20).clamp(1, 100));
+        let page = repo
+            .list_page(
+                user_id,
+                conversation_id,
+                &TurnActivityPageParams {
+                    limit,
+                    before_started_at_ms: query.before_started_at_ms,
+                    before_turn_id: query.before_turn_id,
+                },
+            )
+            .await?;
+        let mut items = Vec::with_capacity(page.items.len());
+        for row in &page.items {
+            match crate::turn_activity_persistence::activity_from_row(row) {
+                Some(activity) => items.push(activity),
+                None => warn!(
+                    conversation_id = %conversation_id,
+                    turn_id = %row.turn_id,
+                    "skipping malformed persisted turn activity row"
+                ),
+            }
+        }
+        Ok(aionui_api_types::TurnActivityListResponse {
+            items,
+            has_more: page.has_more,
+        })
+    }
+
+    /// Single persisted turn activity snapshot (resync endpoint).
+    pub async fn get_turn_activity(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        turn_id: &str,
+    ) -> Result<aionui_api_types::TurnActivity, ConversationError> {
+        if !aionui_common::feature_flags::turn_activity_enabled() {
+            return Err(ConversationError::not_found_reason("Turn activity is disabled"));
+        }
+        self.conversation_repo
+            .get(user_id, conversation_id)
+            .await?
+            .ok_or_else(|| ConversationError::NotFound {
+                id: conversation_id.to_owned(),
+            })?;
+        let Some(repo) = self.turn_activity_repo() else {
+            return Err(ConversationError::not_found_reason(format!(
+                "Turn activity {turn_id} not found"
+            )));
+        };
+        let row = repo
+            .get(user_id, conversation_id, turn_id)
+            .await?
+            .ok_or_else(|| ConversationError::not_found_reason(format!("Turn activity {turn_id} not found")))?;
+        crate::turn_activity_persistence::activity_from_row(&row)
+            .ok_or_else(|| ConversationError::internal("stored turn activity is malformed"))
     }
 
     pub fn conversation_repo(&self) -> &Arc<dyn IConversationRepository> {

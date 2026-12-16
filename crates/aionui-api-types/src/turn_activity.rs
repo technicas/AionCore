@@ -336,6 +336,24 @@ pub enum TurnActivityStreamKind {
     Patch,
 }
 
+/// Query for `GET /api/conversations/:id/turn-activities`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnActivityListQuery {
+    #[serde(default)]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    pub before_started_at_ms: Option<i64>,
+    #[serde(default)]
+    pub before_turn_id: Option<String>,
+}
+
+/// Response for `GET /api/conversations/:id/turn-activities`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TurnActivityListResponse {
+    pub items: Vec<TurnActivity>,
+    pub has_more: bool,
+}
+
 // ── Native signal DTO placeholders (schema only, not emitted in stage 1) ──
 // P5-798 captured 0 occurrences of all three frames from Claude CLI 2.1.347;
 // no SessionEvent/AgentStreamEvent variants are wired in stage 1.

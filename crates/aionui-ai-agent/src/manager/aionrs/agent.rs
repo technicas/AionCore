@@ -602,13 +602,14 @@ impl AionrsAgentManager {
             "Aionrs confirm"
         );
 
-        if is_cancel {
+        let decision = if is_cancel {
             self.approval_manager.resolve(
                 call_id,
                 ToolApprovalResult::Denied {
                     reason: "User denied the tool request".into(),
                 },
             );
+            aionui_session::ResolutionDecision::Deny
         } else {
             let scope = if always_allow {
                 ApprovalScope::Always
@@ -616,7 +617,19 @@ impl AionrsAgentManager {
                 ApprovalScope::Once
             };
             self.approval_manager.approve(call_id, scope);
-        }
+            aionui_session::ResolutionDecision::Allow
+        };
+        // REQ-037 stage 2: aionrs has no SessionEvent resolution producer; emit
+        // the explicit decision directly on the runtime event stream (internal
+        // frame consumed by StreamRelay → tracker.resolve_permission). The
+        // tracker permission block id is `perm:{call_id}` (aligned in
+        // turn_activity.rs with the Confirmation call_id used here).
+        let _ = self.runtime.event_sender().send(AgentStreamEvent::PermissionResolved(
+            crate::protocol::events::PermissionResolvedEventData {
+                request_id: call_id.to_owned(),
+                decision,
+            },
+        ));
         Ok(())
     }
 

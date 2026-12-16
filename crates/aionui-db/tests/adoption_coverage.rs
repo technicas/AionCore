@@ -26,6 +26,9 @@ const PARENT_SCOPED: &[(&str, &str, &str)] = &[
     ("cron_job_runs", "job_id", "cron_jobs"),
     ("mailbox", "team_id", "teams"),
     ("messages", "conversation_id", "conversations"),
+    // REQ-037 turn activity snapshots (migration 046): owned via their
+    // conversation row, cascade with it.
+    ("turn_activities", "conversation_id", "conversations"),
     ("team_tasks", "team_id", "teams"),
 ];
 

@@ -15,6 +15,7 @@ mod remote_agent;
 mod skill;
 mod system_settings;
 mod team;
+mod turn_activity;
 mod user;
 mod user_order;
 
@@ -41,5 +42,6 @@ pub use remote_agent::RemoteAgentRow;
 pub use skill::{SkillImportRecordRow, SkillRow};
 pub use system_settings::SystemSettings;
 pub use team::{MailboxMessageRow, TeamRow, TeamTaskRow};
+pub use turn_activity::TurnActivityRow;
 pub use user::{ExternalUserProjection, User, UserStatus, UserType};
 pub use user_order::{OrderItemType, OrderScene, UserOrderRow};

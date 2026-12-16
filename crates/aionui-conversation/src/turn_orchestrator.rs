@@ -320,6 +320,7 @@ impl ConversationTurnOrchestrator {
             .with_hidden(input.hidden)
             .with_activity_started_at_ms(input.user_message_created_at_ms)
             .with_activity_revision_counter(Arc::clone(&input.activity_revisions))
+            .with_turn_activity_repo(self.service.turn_activity_repo())
             .with_turn_delivery(self.service.turn_delivery_port())
             .with_turn_completion(false)
             .with_defer_clean_terminal_errors(defer_clean_terminal_errors)

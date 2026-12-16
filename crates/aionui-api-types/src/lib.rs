@@ -234,9 +234,9 @@ pub use turn_activity::{
     ActivityDetailRef, ActivityProgress, ActivityToolProgress, BackgroundTaskKind, HeaderTitleKind,
     TURN_ACTIVITY_SCHEMA_VERSION, TURN_ACTIVITY_WS_EVENT, ThinkingSummaryEventData, TitleSource, ToolGroupKind,
     ToolProgressEventData, ToolStepKind, ToolUseSummaryEventData, TurnActivity, TurnActivityBlock,
-    TurnActivityBlockKind, TurnActivityBlockStatus, TurnActivityCounts, TurnActivityHeader, TurnActivityStatus,
-    TurnActivityStreamKind, TurnActivityStreamPayload, TurnActivityToolLabel, WorkflowAgentProgress,
-    WorkflowPhaseProgress, WorkflowToolSummary,
+    TurnActivityBlockKind, TurnActivityBlockStatus, TurnActivityCounts, TurnActivityHeader, TurnActivityListQuery,
+    TurnActivityListResponse, TurnActivityStatus, TurnActivityStreamKind, TurnActivityStreamPayload,
+    TurnActivityToolLabel, WorkflowAgentProgress, WorkflowPhaseProgress, WorkflowToolSummary,
 };
 pub use websocket::WebSocketMessage;
 

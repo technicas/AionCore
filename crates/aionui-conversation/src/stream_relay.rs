@@ -20,8 +20,9 @@ use crate::stream_persistence::{
     PersistedTextSegment, StreamPersistenceAdapter, TextSegmentState, ThinkingSegmentState,
 };
 use crate::turn_activity::{ActivityClock, TurnActivitySeed, TurnActivityTracker};
+use crate::turn_activity_persistence::TurnActivityDbWriter;
 use aionui_ai_agent::protocol::events::ResolutionDecision;
-use aionui_db::IConversationRepository;
+use aionui_db::{IConversationRepository, ITurnActivityRepository};
 use aionui_realtime::EventBroadcaster;
 use serde_json::json;
 use tokio::sync::broadcast::error::TryRecvError;
@@ -272,6 +273,9 @@ pub struct StreamRelay {
     /// Shared across every attempt/continuation of the same turn so the
     /// tracker's revision continues monotonically instead of restarting at 1.
     activity_revision_counter: Option<Arc<AtomicU64>>,
+    /// Persistence sink for TurnActivity snapshots (absent when not wired,
+    /// e.g. lightweight unit tests).
+    turn_activity_repo: Option<Arc<dyn ITurnActivityRepository>>,
 }
 
 impl StreamRelay {
@@ -313,6 +317,7 @@ impl StreamRelay {
             activity_started_at_ms: None,
             activity_clock: None,
             activity_revision_counter: None,
+            turn_activity_repo: None,
         }
     }
 
@@ -406,6 +411,12 @@ impl StreamRelay {
         self
     }
 
+    /// Wire the TurnActivity persistence repository (REQ-037 stage 2).
+    pub fn with_turn_activity_repo(mut self, repo: Option<Arc<dyn ITurnActivityRepository>>) -> Self {
+        self.turn_activity_repo = repo;
+        self
+    }
+
     /// Run the relay loop. Consumes `self` and runs until the agent stream ends.
     #[tracing::instrument(
         skip_all,
@@ -459,6 +470,13 @@ impl StreamRelay {
             }
             tracker
         });
+        let mut activity_db = TurnActivityDbWriter::new(
+            self.conversation_id.clone(),
+            self.turn_id.clone(),
+            self.user_id.clone(),
+            self.turn_activity_repo.clone(),
+            self.hidden,
+        );
         info!(
             target: "aionui_feedback_diagnostics",
             diagnostic_event = "feedback.runtime.turn_start",
@@ -519,7 +537,7 @@ impl StreamRelay {
                 } else {
                     tokio::select! {
                         recv = rx.recv() => Some(recv),
-                        _ = Self::activity_deadline(tracker.as_ref()) => None,
+                        _ = Self::activity_deadline(tracker.as_ref(), &activity_db) => None,
                     }
                 }
             } else {
@@ -535,13 +553,13 @@ impl StreamRelay {
                             Err(_) => continue,
                         }
                     }
-                    _ = Self::activity_deadline(tracker.as_ref()) => None,
+                    _ = Self::activity_deadline(tracker.as_ref(), &activity_db) => None,
                 }
             };
             let recv_result = match recv_result {
                 Some(result) => result,
                 None => {
-                    self.flush_turn_activity(&mut tracker);
+                    self.flush_turn_activity(&mut tracker, &mut activity_db).await;
                     continue;
                 }
             };
@@ -570,7 +588,7 @@ impl StreamRelay {
                         if let Some(tracker) = tracker.as_mut() {
                             tracker.observe(&event);
                         }
-                        self.flush_turn_activity(&mut tracker);
+                        self.flush_turn_activity(&mut tracker, &mut activity_db).await;
                     }
 
                     if !first_agent_event_logged {
@@ -614,7 +632,7 @@ impl StreamRelay {
                             if let Some(tracker) = tracker.as_mut() {
                                 tracker.observe(&event);
                             }
-                            self.flush_turn_activity(&mut tracker);
+                            self.flush_turn_activity(&mut tracker, &mut activity_db).await;
                         }
                         AgentStreamEvent::Thinking(data) => {
                             if data.status.as_deref() == Some("done") {
@@ -622,7 +640,7 @@ impl StreamRelay {
                                 if let Some(tracker) = tracker.as_mut() {
                                     tracker.observe(&event);
                                 }
-                                self.flush_turn_activity(&mut tracker);
+                                self.flush_turn_activity(&mut tracker, &mut activity_db).await;
                                 continue;
                             }
 
@@ -674,7 +692,7 @@ impl StreamRelay {
                             if let Some(tracker) = tracker.as_mut() {
                                 tracker.observe_with_segment(&event, Some(&segment_id));
                             }
-                            self.flush_turn_activity(&mut tracker);
+                            self.flush_turn_activity(&mut tracker, &mut activity_db).await;
                             self.forward_to_websocket_with_msg_id(&segment.id, &event);
                         }
                         AgentStreamEvent::Text(data) => {
@@ -705,6 +723,7 @@ impl StreamRelay {
                                 &mut full_text_buffer,
                                 &mut used_primary_segment_msg_id,
                                 &mut tracker,
+                                &mut activity_db,
                             )
                             .await;
                         }
@@ -781,6 +800,7 @@ impl StreamRelay {
                                         &mut full_text_buffer,
                                         &mut used_primary_segment_msg_id,
                                         &mut tracker,
+                                        &mut activity_db,
                                     )
                                     .await;
                                 }
@@ -803,7 +823,7 @@ impl StreamRelay {
                             if let Some(tracker) = tracker.as_mut() {
                                 tracker.observe(&event);
                             }
-                            self.flush_turn_activity(&mut tracker);
+                            self.flush_turn_activity(&mut tracker, &mut activity_db).await;
                             self.forward_to_websocket(&event);
                             if let AgentStreamEvent::Error(data) = &event {
                                 attempt.terminal_error = Some(data.clone());
@@ -966,10 +986,10 @@ impl StreamRelay {
                             self.forward_to_websocket(&event);
                         }
                         AgentStreamEvent::PermissionResolved(data) => {
-                            self.apply_activity_resolution(&mut tracker, &data.request_id, data.decision);
+                            self.apply_activity_resolution(&mut tracker, &mut activity_db, &data.request_id, data.decision).await;
                         }
                         AgentStreamEvent::AskResolved(data) => {
-                            self.apply_activity_resolution(&mut tracker, &data.request_id, data.decision);
+                            self.apply_activity_resolution(&mut tracker, &mut activity_db, &data.request_id, data.decision).await;
                         }
                         AgentStreamEvent::MessageLifecycle(_) => {
                             // Internal-only correlation frame (mid-turn interjection
@@ -1065,6 +1085,7 @@ impl StreamRelay {
                                 &mut full_text_buffer,
                                 &mut used_primary_segment_msg_id,
                                 &mut tracker,
+                                &mut activity_db,
                             )
                             .await;
                         }
@@ -1124,7 +1145,7 @@ impl StreamRelay {
                     if let Some(tracker) = tracker.as_mut() {
                         tracker.finish(TurnActivityStatus::Stopped);
                     }
-                    self.flush_turn_activity(&mut tracker);
+                    self.flush_turn_activity(&mut tracker, &mut activity_db).await;
                     if self.complete_turn && !deleting {
                         self.adapter
                             .complete_conversation(&self.broadcaster, &self.turn_id, None, self.send_origin)
@@ -1208,9 +1229,19 @@ impl StreamRelay {
         }
     }
 
-    /// Sleep until the tracker's throttle deadline (or never when idle).
-    async fn activity_deadline(tracker: Option<&TurnActivityTracker>) {
-        match tracker.and_then(TurnActivityTracker::next_deadline_ms) {
+    /// Sleep until the earliest of the WS throttle deadline and the DB
+    /// debounce deadline (or never when idle).
+    async fn activity_deadline(tracker: Option<&TurnActivityTracker>, db: &TurnActivityDbWriter) {
+        let deadline_ms = match (
+            tracker.and_then(TurnActivityTracker::next_deadline_ms),
+            db.next_deadline_ms(),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        match deadline_ms {
             Some(deadline_ms) => {
                 let now = tracker.map(TurnActivityTracker::now_ms).unwrap_or_else(now_ms);
                 let wait = (deadline_ms - now).max(0) as u64;
@@ -1222,9 +1253,10 @@ impl StreamRelay {
 
     /// Apply an explicit allow/deny decision to the tracker. `Unknown` (no
     /// decision available from the producer) leaves the permission blocked.
-    fn apply_activity_resolution(
+    async fn apply_activity_resolution(
         &self,
         tracker: &mut Option<TurnActivityTracker>,
+        activity_db: &mut TurnActivityDbWriter,
         request_id: &str,
         decision: ResolutionDecision,
     ) {
@@ -1236,18 +1268,29 @@ impl StreamRelay {
             ResolutionDecision::Deny => tracker_ref.resolve_permission(request_id, false),
             ResolutionDecision::Unknown => {}
         }
-        self.flush_turn_activity(tracker);
+        self.flush_turn_activity(tracker, activity_db).await;
     }
 
-    fn flush_turn_activity(&self, tracker: &mut Option<TurnActivityTracker>) {
-        let Some(tracker) = tracker.as_mut() else {
-            return;
-        };
-        if let Some(snapshot) = tracker.poll() {
-            self.broadcast_turn_activity(snapshot);
+    async fn flush_turn_activity(
+        &self,
+        tracker: &mut Option<TurnActivityTracker>,
+        activity_db: &mut TurnActivityDbWriter,
+    ) {
+        if let Some(tracker_ref) = tracker.as_mut() {
+            if let Some(snapshot) = tracker_ref.poll() {
+                self.broadcast_turn_activity(snapshot.clone());
+                let now = now_ms();
+                if let Some(immediate) = activity_db.offer(snapshot, now) {
+                    activity_db.persist(immediate, now).await;
+                }
+            }
+            if let Some(counter) = &self.activity_revision_counter {
+                counter.store(tracker_ref.revision(), Ordering::SeqCst);
+            }
         }
-        if let Some(counter) = &self.activity_revision_counter {
-            counter.store(tracker.revision(), Ordering::SeqCst);
+        let now = now_ms();
+        if let Some(due) = activity_db.take_due(now) {
+            activity_db.persist(due, now).await;
         }
     }
 
@@ -1312,6 +1355,7 @@ impl StreamRelay {
         full_text_buffer: &mut String,
         used_primary_segment_msg_id: &mut bool,
         tracker: &mut Option<TurnActivityTracker>,
+        activity_db: &mut TurnActivityDbWriter,
     ) {
         let event = AgentStreamEvent::Text(TextEventData {
             content: content.clone(),
@@ -1326,7 +1370,7 @@ impl StreamRelay {
         if let Some(tracker) = tracker.as_mut() {
             tracker.observe(&event);
         }
-        self.flush_turn_activity(tracker);
+        self.flush_turn_activity(tracker, activity_db).await;
         self.forward_to_websocket_with_msg_id(&segment.id, &event);
         segment.buffer.push_str(&content);
         full_text_buffer.push_str(&content);
@@ -4219,6 +4263,136 @@ mod tests {
             }
         }
         assert!(saw_activity);
+    }
+
+    #[derive(Default)]
+    struct RecordingActivityRepo {
+        rows: Mutex<Vec<aionui_db::TurnActivityRow>>,
+        fail: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl aionui_db::ITurnActivityRepository for RecordingActivityRepo {
+        async fn upsert(&self, _user_id: &str, row: &aionui_db::TurnActivityRow) -> Result<bool, aionui_db::DbError> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(aionui_db::DbError::Init("simulated failure".into()));
+            }
+            self.rows.lock().unwrap().push(row.clone());
+            Ok(true)
+        }
+        async fn get(
+            &self,
+            _user_id: &str,
+            _conversation_id: &str,
+            _turn_id: &str,
+        ) -> Result<Option<aionui_db::TurnActivityRow>, aionui_db::DbError> {
+            Ok(None)
+        }
+        async fn list_page(
+            &self,
+            _user_id: &str,
+            _conversation_id: &str,
+            _params: &aionui_db::TurnActivityPageParams,
+        ) -> Result<aionui_db::TurnActivityPageResult, aionui_db::DbError> {
+            Ok(Default::default())
+        }
+        async fn mark_unfinished_interrupted(&self, _now_ms: i64) -> Result<u64, aionui_db::DbError> {
+            Ok(0)
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_activity_persists_snapshots_with_terminal_immediate() {
+        let repo = Arc::new(RecordingActivityRepo::default());
+        let activity_repo: Arc<dyn aionui_db::ITurnActivityRepository> = repo.clone();
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(128));
+        let mut ws_rx = bus.subscribe();
+        let (tx, _) = broadcast::channel(64);
+        let relay = base_relay(Arc::new(RecordingRepo::new()), bus)
+            .with_turn_activity_enabled(true)
+            .with_turn_activity_repo(Some(activity_repo));
+        let rx = tx.subscribe();
+        tx.send(AgentStreamEvent::Thinking(ThinkingEventData {
+            content: "persisting".into(),
+            subject: None,
+            duration: None,
+            status: None,
+        }))
+        .unwrap();
+        tx.send(AgentStreamEvent::Text(TextEventData {
+            content: "final answer".into(),
+        }))
+        .unwrap();
+        tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+        let _ = relay.consume(rx).await;
+
+        let mut last_ws_revision = 0u64;
+        while let Ok(msg) = ws_rx.try_recv() {
+            if msg.name == "message.turnActivity" {
+                last_ws_revision = msg.data["activity"]["revision"].as_u64().unwrap();
+            }
+        }
+        let rows = repo.rows.lock().unwrap().clone();
+        assert!(!rows.is_empty(), "snapshots must be persisted");
+        let last = rows.last().unwrap();
+        assert_eq!(last.status, "done");
+        assert_eq!(last.revision, last_ws_revision as i64, "DB matches last WS snapshot");
+        assert!(last.ended_at_ms.is_some());
+        let header: serde_json::Value = serde_json::from_str(&last.header_json).unwrap();
+        assert_eq!(header["title_kind"], "WorkedFor");
+        let blocks: serde_json::Value = serde_json::from_str(&last.blocks_json).unwrap();
+        assert!(blocks.as_array().unwrap().iter().any(|b| b["kind"] == "text_note"));
+    }
+
+    #[tokio::test]
+    async fn hidden_turn_activity_is_not_persisted() {
+        let repo = Arc::new(RecordingActivityRepo::default());
+        let activity_repo: Arc<dyn aionui_db::ITurnActivityRepository> = repo.clone();
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
+        let (tx, _) = broadcast::channel(64);
+        let relay = base_relay(Arc::new(RecordingRepo::new()), bus)
+            .with_turn_activity_enabled(true)
+            .with_hidden(true)
+            .with_turn_activity_repo(Some(activity_repo));
+        let rx = tx.subscribe();
+        tx.send(AgentStreamEvent::Text(TextEventData {
+            content: "secret".into(),
+        }))
+        .unwrap();
+        tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+        let _ = relay.consume(rx).await;
+        assert!(
+            repo.rows.lock().unwrap().is_empty(),
+            "hidden turns must not persist activity"
+        );
+    }
+
+    #[tokio::test]
+    async fn turn_activity_persist_failure_does_not_block_stream() {
+        let repo = Arc::new(RecordingActivityRepo::default());
+        repo.fail.store(true, Ordering::SeqCst);
+        let activity_repo: Arc<dyn aionui_db::ITurnActivityRepository> = repo.clone();
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(128));
+        let mut ws_rx = bus.subscribe();
+        let (tx, _) = broadcast::channel(64);
+        let relay = base_relay(Arc::new(RecordingRepo::new()), bus)
+            .with_turn_activity_enabled(true)
+            .with_turn_activity_repo(Some(activity_repo));
+        let rx = tx.subscribe();
+        tx.send(AgentStreamEvent::Text(TextEventData {
+            content: "still streams".into(),
+        }))
+        .unwrap();
+        tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+        let outcome = relay.consume(rx).await;
+        assert_eq!(outcome.terminal, RelayTerminal::Finish);
+        let mut saw_done_activity = false;
+        while let Ok(msg) = ws_rx.try_recv() {
+            if msg.name == "message.turnActivity" && msg.data["activity"]["status"] == "done" {
+                saw_done_activity = true;
+            }
+        }
+        assert!(saw_done_activity, "WS activity still delivered when DB write fails");
     }
 
     // ── Helpers ──────────────────────────────────────────────────

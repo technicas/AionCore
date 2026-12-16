@@ -133,6 +133,12 @@ pub fn conversation_routes(state: ConversationRouterState) -> Router {
         // "latest" would be captured as a message id and 404.
         .route("/api/conversations/{id}/messages/latest", get(latest_msg))
         .route("/api/conversations/{id}/messages/{messageId}", get(get_msg))
+        // REQ-037 history API (stage 2): persisted TurnActivity snapshots.
+        .route("/api/conversations/{id}/turn-activities", get(list_turn_activities))
+        .route(
+            "/api/conversations/{id}/turn-activities/{turnId}",
+            get(get_turn_activity),
+        )
         .route("/api/conversations/{id}/artifacts", get(list_artifacts))
         .route("/api/conversations/{id}/artifacts/{artifactId}", patch(update_artifact))
         .route("/api/conversations/{id}/cancel", post(cancel))
@@ -277,6 +283,40 @@ async fn list_msg(
     let result = state
         .service
         .list_messages(&user.id, &id, query)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(ApiResponse::ok(result)))
+}
+
+async fn list_turn_activities(
+    State(state): State<ConversationRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+    Query(query): Query<aionui_api_types::TurnActivityListQuery>,
+) -> Result<Json<ApiResponse<aionui_api_types::TurnActivityListResponse>>, ApiError> {
+    let result = state
+        .service
+        .list_turn_activities(&user.id, &id, query)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(ApiResponse::ok(result)))
+}
+
+#[derive(serde::Deserialize)]
+struct TurnActivityPathParams {
+    id: String,
+    #[serde(rename = "turnId")]
+    turn_id: String,
+}
+
+async fn get_turn_activity(
+    State(state): State<ConversationRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(params): Path<TurnActivityPathParams>,
+) -> Result<Json<ApiResponse<aionui_api_types::TurnActivity>>, ApiError> {
+    let result = state
+        .service
+        .get_turn_activity(&user.id, &params.id, &params.turn_id)
         .await
         .map_err(ApiError::from)?;
     Ok(Json(ApiResponse::ok(result)))

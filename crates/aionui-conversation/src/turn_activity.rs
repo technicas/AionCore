@@ -214,18 +214,38 @@ impl TurnActivityTracker {
         self.dirty = true;
     }
 
-    /// Explicit permission resolution (future confirm-path hook).
+    /// Explicit permission resolution (confirm-path hook).
+    ///
+    /// Terminal/duplicate guard (REQ-037 P5-813 low item): a late decision after
+    /// the turn reached a terminal state is ignored (never flips the final
+    /// block/counts or bumps revision); a duplicate decision for an already
+    /// resolved block is a no-op (allow then deny cannot flip the outcome).
     pub fn resolve_permission(&mut self, request_id: &str, allowed: bool) {
+        if self.is_terminal() {
+            return;
+        }
         let now = self.clock.now_ms();
         let id = format!("perm:{request_id}");
-        if let Some(state) = self.blocks.iter_mut().find(|b| b.block.id == id) {
-            state.block.status = if allowed {
-                TurnActivityBlockStatus::Done
-            } else {
-                TurnActivityBlockStatus::Denied
-            };
-            state.block.ended_at_ms = Some(now);
+        let Some(state) = self.blocks.iter_mut().find(|b| b.block.id == id) else {
+            self.pending_permissions.retain(|p| p != request_id);
+            if self.pending_permissions.is_empty() && self.status == TurnActivityStatus::Blocked {
+                self.status = TurnActivityStatus::Running;
+                self.dirty = true;
+            }
+            return;
+        };
+        if !matches!(
+            state.block.status,
+            TurnActivityBlockStatus::Blocked | TurnActivityBlockStatus::Pending
+        ) {
+            return;
         }
+        state.block.status = if allowed {
+            TurnActivityBlockStatus::Done
+        } else {
+            TurnActivityBlockStatus::Denied
+        };
+        state.block.ended_at_ms = Some(now);
         self.pending_permissions.retain(|p| p != request_id);
         if self.pending_permissions.is_empty() && self.status == TurnActivityStatus::Blocked {
             self.status = TurnActivityStatus::Running;
@@ -776,10 +796,14 @@ impl TurnActivityTracker {
                     .map(|t| truncate_chars(t.trim(), MAX_HEADER_TITLE_TEXT)),
             ),
             AcpPermissionEventData::Confirmation(conf) => (
-                if conf.id.trim().is_empty() {
-                    conf.call_id.clone()
-                } else {
+                // Align the block id with the confirm() lookup key: Confirmation
+                // carries both a random `id` and the tool `call_id`; the confirm
+                // path keys on `call_id` (aionrs P5-813 low item), falling back
+                // to `id` only when `call_id` is empty.
+                if conf.call_id.trim().is_empty() {
                     conf.id.clone()
+                } else {
+                    conf.call_id.clone()
                 },
                 conf.title
                     .as_deref()
@@ -1282,7 +1306,9 @@ impl TurnActivityTracker {
             {
                 state.block.status = status;
                 state.block.ended_at_ms = Some(now);
-                if status == TurnActivityBlockStatus::Done && !state.buffer.is_empty() {
+                if matches!(status, TurnActivityBlockStatus::Done | TurnActivityBlockStatus::Stopped)
+                    && !state.buffer.is_empty()
+                {
                     state.block.description = Some(truncate_chars(&state.buffer, MAX_TEXT_NOTE));
                 }
             }
@@ -1650,8 +1676,37 @@ fn enforce_activity_limit(snapshot: &mut TurnActivity) {
             return;
         }
     }
+    if activity_json_len(snapshot) > MAX_ACTIVITY_JSON_BYTES {
+        for block in &mut snapshot.blocks {
+            clip_block_identifiers(block);
+        }
+    }
     while activity_json_len(snapshot) > MAX_ACTIVITY_JSON_BYTES && snapshot.blocks.len() > 1 {
         snapshot.blocks.remove(0);
+    }
+}
+
+fn clip_block_identifiers(block: &mut TurnActivityBlock) {
+    const MAX_ID_CHARS: usize = 256;
+    if block.id.chars().count() > MAX_ID_CHARS {
+        block.id = truncate_chars(&block.id, MAX_ID_CHARS);
+    }
+    if let Some(parent) = &mut block.parent_id
+        && parent.chars().count() > MAX_ID_CHARS
+    {
+        *parent = truncate_chars(parent, MAX_ID_CHARS);
+    }
+    if let Some(detail) = &mut block.detail_ref {
+        for field in [&mut detail.message_id, &mut detail.call_id, &mut detail.source] {
+            if let Some(value) = field
+                && value.chars().count() > MAX_ID_CHARS
+            {
+                *value = truncate_chars(value, MAX_ID_CHARS);
+            }
+        }
+    }
+    for child in &mut block.children {
+        clip_block_identifiers(child);
     }
 }
 
@@ -1708,7 +1763,7 @@ fn aggregate_group_status(children: &[&BlockState]) -> TurnActivityBlockStatus {
     TurnActivityBlockStatus::Done
 }
 
-fn is_structural_change(previous: &TurnActivity, next: &TurnActivity) -> bool {
+pub(crate) fn is_structural_change(previous: &TurnActivity, next: &TurnActivity) -> bool {
     if previous.status != next.status
         || previous.ended_at_ms != next.ended_at_ms
         || previous.started_at_ms != next.started_at_ms
@@ -2309,6 +2364,69 @@ mod tests {
     }
 
     #[test]
+    fn confirmation_block_id_aligns_with_call_id() {
+        use aionui_ai_agent::protocol::events::AcpPermissionEventData;
+        let mut tracker = new_tracker();
+        let confirmation = aionui_common::Confirmation {
+            id: "conf-random".into(),
+            call_id: "call-9".into(),
+            title: Some("Bash wants to use: Bash".into()),
+            action: Some("Bash".into()),
+            description: "run".into(),
+            command_type: Some("Bash".into()),
+            questions: None,
+            options: Vec::new(),
+        };
+        let snap = observe_and_poll(
+            &mut tracker,
+            AgentStreamEvent::AcpPermission(AcpPermissionEventData::Confirmation(confirmation)),
+        )
+        .unwrap();
+        assert_eq!(snap.blocks[0].id, "perm:call-9");
+        // confirm(call_id) resolution resolves the block.
+        tracker.resolve_permission("call-9", true);
+        let snap = tracker.poll().unwrap();
+        assert_eq!(snap.blocks[0].status, TurnActivityBlockStatus::Done);
+        assert_eq!(snap.status, TurnActivityStatus::Running);
+    }
+
+    #[test]
+    fn resolve_permission_after_terminal_or_duplicate_is_noop() {
+        let mut tracker = new_tracker();
+        observe_and_poll(
+            &mut tracker,
+            AgentStreamEvent::Permission(serde_json::json!({"request_id": "p-late"})),
+        );
+        let done = observe_and_poll(&mut tracker, AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+        assert_eq!(done.blocks[0].status, TurnActivityBlockStatus::Blocked);
+        let revision_before = done.revision;
+        let snapshot_before = done.clone();
+        // Late decision after terminal: must not flip block/counts or bump revision.
+        tracker.resolve_permission("p-late", false);
+        assert!(tracker.poll().is_none());
+        let after = tracker.snapshot();
+        assert_eq!(after.revision, snapshot_before.revision);
+        assert_eq!(after.revision, revision_before);
+        assert_eq!(after.blocks[0].status, TurnActivityBlockStatus::Blocked);
+        assert_eq!(after.header.counts.blocked, 1);
+
+        // Duplicate resolution before terminal: allow then deny stays Done.
+        let mut dup = new_tracker();
+        observe_and_poll(
+            &mut dup,
+            AgentStreamEvent::Permission(serde_json::json!({"request_id": "p-dup"})),
+        );
+        dup.resolve_permission("p-dup", true);
+        let snap = dup.poll().unwrap();
+        assert_eq!(snap.blocks[0].status, TurnActivityBlockStatus::Done);
+        let rev = snap.revision;
+        dup.resolve_permission("p-dup", false);
+        assert!(dup.poll().is_none(), "duplicate resolution must not emit");
+        assert_eq!(dup.snapshot().blocks[0].status, TurnActivityBlockStatus::Done);
+        assert_eq!(dup.revision(), rev);
+    }
+
+    #[test]
     fn permission_resolution_and_ask_and_error() {
         let mut tracker = new_tracker();
         let snap = observe_and_poll(
@@ -2750,6 +2868,65 @@ mod tests {
         )
         .unwrap();
         assert_eq!(snap.blocks[0].status, TurnActivityBlockStatus::Done);
+    }
+
+    #[test]
+    fn stopped_text_note_keeps_description_excerpt() {
+        let clock = FakeClock::new(1_000);
+        let mut tracker = tracker_with(clock);
+        observe_and_poll(&mut tracker, text("partial answer"));
+        let snap = observe_and_poll(
+            &mut tracker,
+            AgentStreamEvent::Error(AgentStreamErrorData::legacy("boom", None)),
+        )
+        .unwrap();
+        let text_block = snap
+            .blocks
+            .iter()
+            .find(|b| b.kind == TurnActivityBlockKind::TextNote)
+            .expect("text_note block");
+        assert_eq!(text_block.status, TurnActivityBlockStatus::Stopped);
+        assert_eq!(text_block.description.as_deref(), Some("partial answer"));
+    }
+
+    #[test]
+    fn oversized_single_block_identifiers_are_clipped_to_fit_limit() {
+        let clock = FakeClock::new(1_000);
+        let mut tracker = tracker_with(clock);
+        let huge_id = format!("call-{}", "x".repeat(400_000));
+        tracker.observe(&tool_running(&huge_id, "Read", None));
+        let snap = tracker.snapshot();
+        assert!(snap.truncated);
+        let len = serde_json::to_string(&snap).unwrap().len();
+        assert!(len <= MAX_ACTIVITY_JSON_BYTES, "len={len} exceeds limit");
+        assert_eq!(snap.blocks.len(), 1, "single block is preserved");
+        assert!(snap.blocks[0].id.chars().count() <= 256);
+    }
+
+    #[test]
+    fn antigravity_fixture_derives_tool_call_without_thinking() {
+        let clock = FakeClock::new(1_000);
+        let mut tracker = tracker_with(clock);
+        observe_and_poll(
+            &mut tracker,
+            AgentStreamEvent::AgentStatus(AgentStatusEventData {
+                backend: "antigravity".into(),
+                status: "running".into(),
+                agent_name: None,
+                session_id: None,
+            }),
+        );
+        let snap = observe_and_poll(&mut tracker, tool_running("agy-1", "edit_file", None)).unwrap();
+        let tool = snap
+            .blocks
+            .iter()
+            .find(|b| b.kind == TurnActivityBlockKind::ToolCall)
+            .expect("tool_call block");
+        assert_eq!(tool.id, "agy-1");
+        assert_eq!(snap.header.title_kind, HeaderTitleKind::ToolStep);
+        assert_eq!(snap.header.title_source, TitleSource::ToolName);
+        assert_eq!(snap.header.raw_tool_name.as_deref(), Some("edit_file"));
+        assert!(snap.blocks.iter().all(|b| b.kind != TurnActivityBlockKind::Thinking));
     }
 
     #[test]

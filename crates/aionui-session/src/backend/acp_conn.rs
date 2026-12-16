@@ -2456,25 +2456,8 @@ impl SessionBackend for AcpSessionBackend {
                 // clean reject). The offered options were stashed at request time.
                 let id: Value = serde_json::from_str(&request_id).unwrap_or(Value::String(request_id.clone()));
                 let offered = self.pending_perm_options.lock().await.remove(&request_id);
-                let resolution = if let Some(sel_id) = selected.as_deref() {
-                    let kind = offered.as_deref().and_then(|list| {
-                        list.iter()
-                            .find(|(oid, _)| oid == sel_id)
-                            .map(|(_, kind)| kind.as_str())
-                    });
-                    if kind.is_some_and(|k| k.starts_with("reject")) {
-                        crate::event::ResolutionDecision::Deny
-                    } else {
-                        crate::event::ResolutionDecision::Allow
-                    }
-                } else {
-                    match decision {
-                        PermissionDecision::Approved | PermissionDecision::AllowAlways => {
-                            crate::event::ResolutionDecision::Allow
-                        }
-                        PermissionDecision::Denied => crate::event::ResolutionDecision::Deny,
-                    }
-                };
+                let resolution =
+                    classify_answer_permission_resolution(selected.as_deref(), offered.as_deref(), &decision);
                 // Want-kind by decision: AllowAlways→allow_always (fallback allow_once),
                 // Approved→allow_once, Denied→reject_once (fallback reject_always).
                 let pick_by_kind = |offered: &[(String, String)], wants: &[&str]| -> Option<String> {
@@ -2693,6 +2676,36 @@ impl Drop for AcpSessionBackend {
         if let Some(timer) = &self.idle_timer {
             timer.abort();
         }
+    }
+}
+
+/// Classify an `AnswerPermission` into an explicit TurnActivity resolution.
+/// `selected` is only trusted when it is one of the optionIds the agent
+/// actually offered; an unknown selected id falls back to `Unknown` (never
+/// defaults to Allow — P5-813 low item).
+fn classify_answer_permission_resolution(
+    selected: Option<&str>,
+    offered: Option<&[(String, String)]>,
+    decision: &PermissionDecision,
+) -> crate::event::ResolutionDecision {
+    use crate::event::ResolutionDecision;
+    if let Some(sel_id) = selected {
+        return match offered {
+            Some(list) => match list
+                .iter()
+                .find(|(oid, _)| oid == sel_id)
+                .map(|(_, kind)| kind.as_str())
+            {
+                Some(kind) if kind.starts_with("reject") => ResolutionDecision::Deny,
+                Some(_) => ResolutionDecision::Allow,
+                None => ResolutionDecision::Unknown,
+            },
+            None => ResolutionDecision::Unknown,
+        };
+    }
+    match decision {
+        PermissionDecision::Approved | PermissionDecision::AllowAlways => ResolutionDecision::Allow,
+        PermissionDecision::Denied => ResolutionDecision::Deny,
     }
 }
 
@@ -4410,6 +4423,39 @@ mod tests {
                 .iter()
                 .any(|t| t.contains("(attempt") || t == "Retry finished, resuming."),
             "retry status text must never be emitted as MessageDelta, got {deltas:?}"
+        );
+    }
+
+    #[test]
+    fn classify_answer_permission_unknown_selected_option_is_unknown() {
+        use crate::event::ResolutionDecision;
+        let offered = vec![
+            ("ok".to_owned(), "allow_once".to_owned()),
+            ("no".to_owned(), "reject_once".to_owned()),
+        ];
+        assert_eq!(
+            classify_answer_permission_resolution(Some("ok"), Some(&offered), &PermissionDecision::Approved),
+            ResolutionDecision::Allow
+        );
+        assert_eq!(
+            classify_answer_permission_resolution(Some("no"), Some(&offered), &PermissionDecision::Approved),
+            ResolutionDecision::Deny
+        );
+        assert_eq!(
+            classify_answer_permission_resolution(Some("fabricated"), Some(&offered), &PermissionDecision::Approved),
+            ResolutionDecision::Unknown
+        );
+        assert_eq!(
+            classify_answer_permission_resolution(Some("ok"), None, &PermissionDecision::Approved),
+            ResolutionDecision::Unknown
+        );
+        assert_eq!(
+            classify_answer_permission_resolution(None, Some(&offered), &PermissionDecision::Denied),
+            ResolutionDecision::Deny
+        );
+        assert_eq!(
+            classify_answer_permission_resolution(None, Some(&offered), &PermissionDecision::Approved),
+            ResolutionDecision::Allow
         );
     }
 }

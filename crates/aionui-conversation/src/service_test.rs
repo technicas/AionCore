@@ -7006,6 +7006,53 @@ async fn send_message_auto_replays_clean_retryable_acp_error_once() {
     );
 }
 
+#[derive(Default)]
+struct RecordingTurnActivityRepo {
+    interrupted_at: Mutex<Option<i64>>,
+}
+
+#[async_trait::async_trait]
+impl aionui_db::ITurnActivityRepository for RecordingTurnActivityRepo {
+    async fn upsert(&self, _user_id: &str, _row: &aionui_db::TurnActivityRow) -> Result<bool, aionui_db::DbError> {
+        Ok(true)
+    }
+    async fn get(
+        &self,
+        _user_id: &str,
+        _conversation_id: &str,
+        _turn_id: &str,
+    ) -> Result<Option<aionui_db::TurnActivityRow>, aionui_db::DbError> {
+        Ok(None)
+    }
+    async fn list_page(
+        &self,
+        _user_id: &str,
+        _conversation_id: &str,
+        _params: &aionui_db::TurnActivityPageParams,
+    ) -> Result<aionui_db::TurnActivityPageResult, aionui_db::DbError> {
+        Ok(Default::default())
+    }
+    async fn mark_unfinished_interrupted(&self, now_ms: i64) -> Result<u64, aionui_db::DbError> {
+        *self.interrupted_at.lock().unwrap() = Some(now_ms);
+        Ok(2)
+    }
+}
+
+#[tokio::test]
+async fn startup_recovery_marks_unfinished_turn_activities() {
+    let (svc, _broadcaster, _repo, _task_mgr) = make_service();
+    let activity_repo = Arc::new(RecordingTurnActivityRepo::default());
+    svc.with_turn_activity_repo(activity_repo.clone());
+    let before = aionui_common::now_ms();
+    svc.recover_stale_runtime_state_on_startup().await;
+    let called_at = activity_repo
+        .interrupted_at
+        .lock()
+        .unwrap()
+        .expect("recovery must call repo");
+    assert!(called_at >= before, "recovery timestamp should be current time");
+}
+
 #[tokio::test]
 async fn auto_replay_turn_activity_revisions_stay_monotonic_and_reach_done() {
     let (svc, broadcaster, _repo, _default_task_mgr) = make_service();

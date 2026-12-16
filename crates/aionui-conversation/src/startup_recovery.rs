@@ -83,6 +83,26 @@ impl ConversationService {
         if recovered > 0 {
             info!(recovered, "startup recovery completed for stale runtime messages");
         }
+
+        // REQ-037 stage 2: turn activities left running/blocked by the previous
+        // process can never receive a terminal — close them as stopped.
+        if let Some(repo) = self.turn_activity_repo() {
+            match repo.mark_unfinished_interrupted(aionui_common::now_ms()).await {
+                Ok(count) if count > 0 => {
+                    info!(
+                        recovered = count,
+                        "startup recovery marked unfinished turn activities stopped"
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    warn!(
+                        error = %ErrorChain(&error),
+                        "startup recovery failed to settle unfinished turn activities"
+                    );
+                }
+            }
+        }
     }
 }
 

@@ -334,7 +334,11 @@ impl ChannelMessageService {
             | AgentStreamEvent::MessageLifecycle(_)
             // REQ-009 next-prompt hint: a composer affordance in the desktop UI;
             // IM platforms have no input box to hint at.
-            | AgentStreamEvent::ReplySuggestion(_) => None,
+            | AgentStreamEvent::ReplySuggestion(_)
+            // REQ-037 internal-only permission/ask resolution frames; never
+            // user-facing (consumed by the conversation relay).
+            | AgentStreamEvent::PermissionResolved(_)
+            | AgentStreamEvent::AskResolved(_) => None,
         }
     }
 
