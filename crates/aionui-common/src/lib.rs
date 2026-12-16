@@ -1,6 +1,7 @@
 #![warn(clippy::disallowed_types)]
 
 //! Shared primitives: error types, enums, ID generation, crypto, timestamps, and pagination.
+pub mod channel_send;
 pub mod constants;
 pub mod feature_flags;
 pub mod user_paths;
