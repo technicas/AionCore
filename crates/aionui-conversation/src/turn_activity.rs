@@ -282,6 +282,25 @@ impl TurnActivityTracker {
                 }
             }
         }
+        // P5-818 B1: a Stopped turn must not keep any running/pending/blocked
+        // block (incl. unresolved permission or workflow containers) — this
+        // matches crash-recovery normalization so live and recovered snapshots
+        // are identical.
+        if status == TurnActivityStatus::Stopped {
+            for state in &mut self.blocks {
+                if matches!(
+                    state.block.status,
+                    TurnActivityBlockStatus::Pending
+                        | TurnActivityBlockStatus::Running
+                        | TurnActivityBlockStatus::Blocked
+                ) {
+                    state.block.status = TurnActivityBlockStatus::Stopped;
+                    if state.block.ended_at_ms.is_none() {
+                        state.block.ended_at_ms = Some(now);
+                    }
+                }
+            }
+        }
         self.dirty = true;
     }
 
@@ -2503,6 +2522,24 @@ mod tests {
             .expect("thinking block");
         assert_eq!(thinking_block.status, TurnActivityBlockStatus::Done);
         assert_eq!(thinking_block.title_text.as_deref(), Some("still thinking"));
+    }
+
+    #[test]
+    fn stopped_finish_closes_blocked_permission_and_running_group() {
+        let mut tracker = new_tracker();
+        observe_and_poll(
+            &mut tracker,
+            AgentStreamEvent::Permission(serde_json::json!({"request_id": "p1"})),
+        );
+        observe_and_poll(&mut tracker, tool_running("c1", "Bash", None));
+        tracker.finish(TurnActivityStatus::Stopped);
+        let snap = tracker.poll().unwrap();
+        assert_eq!(snap.status, TurnActivityStatus::Stopped);
+        assert_eq!(snap.header.title_kind, HeaderTitleKind::Stopped);
+        assert_eq!(snap.header.counts.blocked, 0);
+        assert_eq!(snap.header.counts.running, 0);
+        assert!(snap.blocks.iter().all(|b| b.status == TurnActivityBlockStatus::Stopped));
+        assert_eq!(snap.header.counts.stopped, 2);
     }
 
     #[test]

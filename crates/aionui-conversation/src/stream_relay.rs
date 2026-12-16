@@ -4296,8 +4296,8 @@ mod tests {
         ) -> Result<aionui_db::TurnActivityPageResult, aionui_db::DbError> {
             Ok(Default::default())
         }
-        async fn mark_unfinished_interrupted(&self, _now_ms: i64) -> Result<u64, aionui_db::DbError> {
-            Ok(0)
+        async fn list_unfinished(&self) -> Result<Vec<aionui_db::UnfinishedTurnActivityRow>, aionui_db::DbError> {
+            Ok(Vec::new())
         }
     }
 

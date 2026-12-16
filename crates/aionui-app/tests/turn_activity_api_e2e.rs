@@ -224,3 +224,186 @@ async fn turn_activities_history_api_paging_single_and_empty() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn startup_recovery_rewrites_stopped_header_blocks_and_is_idempotent() {
+    use aionui_api_types::{
+        ActivityDetailRef, HeaderTitleKind, TitleSource, ToolGroupKind, TurnActivityBlock, TurnActivityBlockKind,
+        TurnActivityBlockStatus, TurnActivityCounts, TurnActivityHeader,
+    };
+    let (mut app, services) = build_app().await;
+    let (token, csrf) = setup_and_login(&mut app, &services, "admin", "StrongP@ss1").await;
+    let req = json_with_token(
+        "POST",
+        "/api/conversations",
+        json!({"type": "acp", "name": "Recovery", "extra": {}}),
+        &token,
+        &csrf,
+    );
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let conv_id = body_json(resp).await["data"]["id"].as_str().unwrap().to_owned();
+    let user_id = services
+        .conversation_repo
+        .owner_user_id(&conv_id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Seed a legacy interrupted row: running/blocked with WaitingApproval header,
+    // an open tool_call inside a running parallel group, and a blocked permission.
+    let header = TurnActivityHeader {
+        title_kind: HeaderTitleKind::WaitingApproval,
+        title_text: Some("Write file".into()),
+        title_label: None,
+        raw_tool_name: None,
+        title_source: TitleSource::Status,
+        elapsed_ms: None,
+        step_count: 1,
+        counts: TurnActivityCounts {
+            running: 1,
+            blocked: 1,
+            ..Default::default()
+        },
+        title_rev: 2,
+    };
+    let blocks = vec![
+        TurnActivityBlock {
+            id: "perm:req-1".into(),
+            seq: 1,
+            kind: TurnActivityBlockKind::Permission,
+            status: TurnActivityBlockStatus::Blocked,
+            started_at_ms: 1_000,
+            ended_at_ms: None,
+            parent_id: None,
+            title_kind: Some(HeaderTitleKind::WaitingApproval),
+            title_text: Some("Write file".into()),
+            label: None,
+            raw_name: None,
+            description: None,
+            detail_ref: Some(ActivityDetailRef {
+                message_id: None,
+                call_id: Some("req-1".into()),
+                source: Some("permission".into()),
+            }),
+            progress: None,
+            group_kind: None,
+            children: Vec::new(),
+        },
+        TurnActivityBlock {
+            id: "parallel:1".into(),
+            seq: 2,
+            kind: TurnActivityBlockKind::ToolGroup,
+            status: TurnActivityBlockStatus::Running,
+            started_at_ms: 1_000,
+            ended_at_ms: None,
+            parent_id: None,
+            title_kind: Some(HeaderTitleKind::ParallelTasks),
+            title_text: None,
+            label: None,
+            raw_name: None,
+            description: None,
+            detail_ref: None,
+            progress: None,
+            group_kind: Some(ToolGroupKind::ParallelTasks),
+            children: vec![TurnActivityBlock {
+                id: "call-1".into(),
+                seq: 3,
+                kind: TurnActivityBlockKind::ToolCall,
+                status: TurnActivityBlockStatus::Running,
+                started_at_ms: 1_000,
+                ended_at_ms: None,
+                parent_id: Some("parallel:1".into()),
+                title_kind: Some(HeaderTitleKind::ToolStep),
+                title_text: None,
+                label: None,
+                raw_name: Some("Bash".into()),
+                description: None,
+                detail_ref: None,
+                progress: None,
+                group_kind: None,
+                children: Vec::new(),
+            }],
+        },
+    ];
+    let repo = SqliteTurnActivityRepository::new(services.database.pool().clone());
+    let row = TurnActivityRow {
+        conversation_id: conv_id.clone(),
+        turn_id: "turn-crash".into(),
+        assistant_msg_id: Some("msg-crash".into()),
+        schema_version: 1,
+        status: "blocked".into(),
+        started_at_ms: 1_000,
+        ended_at_ms: None,
+        revision: 5,
+        header_json: serde_json::to_string(&header).unwrap(),
+        blocks_json: serde_json::to_string(&blocks).unwrap(),
+        truncated: false,
+        created_at_ms: 1_000,
+        updated_at_ms: 1_000,
+    };
+    assert!(repo.upsert(&user_id, &row).await.unwrap());
+
+    let before = aionui_common::now_ms();
+    services
+        .conversation_service
+        .recover_stale_runtime_state_on_startup()
+        .await;
+
+    // Read through the history API.
+    let resp = app
+        .clone()
+        .oneshot(get_with_token(
+            &format!("/api/conversations/{conv_id}/turn-activities/turn-crash"),
+            &token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let raw = body_json(resp).await;
+    let data = &raw["data"];
+    assert_eq!(data["status"], "stopped");
+    let ended = data["ended_at_ms"].as_i64().expect("ended_at_ms closed");
+    assert!(ended >= before);
+    assert_eq!(data["revision"], 6, "revision incremented");
+    assert_eq!(data["header"]["title_kind"], "Stopped");
+    assert_eq!(data["header"]["title_source"], "Status");
+    assert!(data["header"].get("title_text").is_none(), "stale title_text cleared");
+    assert_eq!(data["header"]["elapsed_ms"], ended - 1_000);
+    assert_eq!(data["header"]["counts"]["running"], 0);
+    assert_eq!(data["header"]["counts"]["blocked"], 0);
+    assert_eq!(data["header"]["counts"]["stopped"], 2);
+    assert_eq!(data["header"]["step_count"], 1);
+    assert_eq!(data["header"]["title_rev"], 3);
+    let api_blocks = data["blocks"].as_array().unwrap();
+    assert_eq!(api_blocks.len(), 2);
+    assert_eq!(api_blocks[0]["status"], "stopped");
+    assert_eq!(api_blocks[1]["status"], "stopped");
+    assert_eq!(api_blocks[1]["children"][0]["status"], "stopped");
+    assert!(api_blocks[1]["children"][0]["ended_at_ms"].is_i64());
+    let text = serde_json::to_string(data).unwrap();
+    assert!(!text.contains(":null"), "recovered response must not emit null: {text}");
+
+    // DB row itself was rewritten (not just read-path normalized).
+    let stored = repo.get(&user_id, &conv_id, "turn-crash").await.unwrap().unwrap();
+    assert_eq!(stored.status, "stopped");
+    assert_eq!(stored.revision, 6);
+    let stored_header: serde_json::Value = serde_json::from_str(&stored.header_json).unwrap();
+    assert_eq!(stored_header["title_kind"], "Stopped");
+    let stored_blocks: serde_json::Value = serde_json::from_str(&stored.blocks_json).unwrap();
+    assert!(
+        stored_blocks
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|b| b["status"] == "stopped")
+    );
+
+    // Idempotent second startup sweep: no unfinished rows left, revision stays.
+    services
+        .conversation_service
+        .recover_stale_runtime_state_on_startup()
+        .await;
+    let stored = repo.get(&user_id, &conv_id, "turn-crash").await.unwrap().unwrap();
+    assert_eq!(stored.revision, 6, "second recovery must not bump revision again");
+    assert_eq!(stored.status, "stopped");
+}

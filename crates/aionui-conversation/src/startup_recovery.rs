@@ -84,21 +84,74 @@ impl ConversationService {
             info!(recovered, "startup recovery completed for stale runtime messages");
         }
 
-        // REQ-037 stage 2: turn activities left running/blocked by the previous
-        // process can never receive a terminal — close them as stopped.
+        // REQ-037 stage 2 (P5-818 B1): turn activities left running/blocked by
+        // the previous process can never receive a terminal. Rewrite the stored
+        // snapshot itself (status/ended/header/blocks/counts) into stopped
+        // semantics so the history API never returns a stopped turn whose
+        // header still says WaitingApproval/Working or whose blocks still pulse.
         if let Some(repo) = self.turn_activity_repo() {
-            match repo.mark_unfinished_interrupted(aionui_common::now_ms()).await {
-                Ok(count) if count > 0 => {
-                    info!(
-                        recovered = count,
-                        "startup recovery marked unfinished turn activities stopped"
-                    );
+            let now_ms = aionui_common::now_ms();
+            match repo.list_unfinished().await {
+                Ok(rows) => {
+                    let mut recovered = 0usize;
+                    for unfinished in rows {
+                        let Some(mut snapshot) = crate::turn_activity_persistence::activity_from_row(&unfinished.row)
+                        else {
+                            warn!(
+                                conversation_id = %unfinished.row.conversation_id,
+                                turn_id = %unfinished.row.turn_id,
+                                "startup recovery skipped malformed unfinished turn activity"
+                            );
+                            continue;
+                        };
+                        crate::turn_activity_persistence::normalize_stopped_snapshot(&mut snapshot, now_ms);
+                        snapshot.revision = u64::try_from(unfinished.row.revision).unwrap_or(0).saturating_add(1);
+                        let mut row = match crate::turn_activity_persistence::row_from_activity(
+                            &unfinished.row.conversation_id,
+                            &unfinished.row.turn_id,
+                            &snapshot,
+                            now_ms,
+                        ) {
+                            Ok(row) => row,
+                            Err(error) => {
+                                warn!(
+                                    conversation_id = %unfinished.row.conversation_id,
+                                    turn_id = %unfinished.row.turn_id,
+                                    error = %ErrorChain(&error),
+                                    "startup recovery failed to serialize normalized turn activity"
+                                );
+                                continue;
+                            }
+                        };
+                        row.created_at_ms = unfinished.row.created_at_ms;
+                        match repo.upsert(&unfinished.user_id, &row).await {
+                            Ok(true) => recovered += 1,
+                            Ok(false) => warn!(
+                                conversation_id = %unfinished.row.conversation_id,
+                                turn_id = %unfinished.row.turn_id,
+                                revision = snapshot.revision,
+                                "startup recovery turn activity upsert was skipped"
+                            ),
+                            Err(error) => warn!(
+                                conversation_id = %unfinished.row.conversation_id,
+                                turn_id = %unfinished.row.turn_id,
+                                revision = snapshot.revision,
+                                error = %ErrorChain(&error),
+                                "startup recovery failed to write normalized turn activity"
+                            ),
+                        }
+                    }
+                    if recovered > 0 {
+                        info!(
+                            recovered,
+                            "startup recovery normalized unfinished turn activities to stopped"
+                        );
+                    }
                 }
-                Ok(_) => {}
                 Err(error) => {
                     warn!(
                         error = %ErrorChain(&error),
-                        "startup recovery failed to settle unfinished turn activities"
+                        "startup recovery failed to list unfinished turn activities"
                     );
                 }
             }

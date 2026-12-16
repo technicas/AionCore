@@ -3,7 +3,9 @@ use sqlx::SqlitePool;
 
 use crate::error::DbError;
 use crate::models::TurnActivityRow;
-use crate::repository::turn_activity::{ITurnActivityRepository, TurnActivityPageParams, TurnActivityPageResult};
+use crate::repository::turn_activity::{
+    ITurnActivityRepository, TurnActivityPageParams, TurnActivityPageResult, UnfinishedTurnActivityRow,
+};
 
 /// SQLite-backed implementation of [`ITurnActivityRepository`].
 #[derive(Clone, Debug)]
@@ -140,19 +142,56 @@ impl ITurnActivityRepository for SqliteTurnActivityRepository {
         Ok(TurnActivityPageResult { items, has_more })
     }
 
-    async fn mark_unfinished_interrupted(&self, now_ms: i64) -> Result<u64, DbError> {
-        let result = sqlx::query(
-            "UPDATE turn_activities \
-             SET status = 'stopped', \
-                 ended_at_ms = COALESCE(ended_at_ms, ?), \
-                 revision = revision + 1, \
-                 updated_at_ms = ? \
-             WHERE status IN ('running', 'blocked')",
+    async fn list_unfinished(&self) -> Result<Vec<UnfinishedTurnActivityRow>, DbError> {
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            user_id: String,
+            conversation_id: String,
+            turn_id: String,
+            assistant_msg_id: Option<String>,
+            schema_version: i64,
+            status: String,
+            started_at_ms: i64,
+            ended_at_ms: Option<i64>,
+            revision: i64,
+            header_json: String,
+            blocks_json: String,
+            truncated: bool,
+            created_at_ms: i64,
+            updated_at_ms: i64,
+        }
+        let rows = sqlx::query_as::<_, Row>(
+            "SELECT c.user_id, ta.conversation_id, ta.turn_id, ta.assistant_msg_id, \
+                    ta.schema_version, ta.status, ta.started_at_ms, ta.ended_at_ms, \
+                    ta.revision, ta.header_json, ta.blocks_json, ta.truncated, \
+                    ta.created_at_ms, ta.updated_at_ms \
+             FROM turn_activities ta \
+             JOIN conversations c ON c.id = ta.conversation_id \
+             WHERE ta.status IN ('running', 'blocked') \
+             ORDER BY ta.started_at_ms ASC, ta.turn_id ASC",
         )
-        .bind(now_ms)
-        .bind(now_ms)
-        .execute(&self.pool)
+        .fetch_all(&self.pool)
         .await?;
-        Ok(result.rows_affected())
+        Ok(rows
+            .into_iter()
+            .map(|r| UnfinishedTurnActivityRow {
+                user_id: r.user_id,
+                row: TurnActivityRow {
+                    conversation_id: r.conversation_id,
+                    turn_id: r.turn_id,
+                    assistant_msg_id: r.assistant_msg_id,
+                    schema_version: r.schema_version,
+                    status: r.status,
+                    started_at_ms: r.started_at_ms,
+                    ended_at_ms: r.ended_at_ms,
+                    revision: r.revision,
+                    header_json: r.header_json,
+                    blocks_json: r.blocks_json,
+                    truncated: r.truncated,
+                    created_at_ms: r.created_at_ms,
+                    updated_at_ms: r.updated_at_ms,
+                },
+            })
+            .collect())
     }
 }

@@ -17,6 +17,14 @@ pub struct TurnActivityPageResult {
     pub has_more: bool,
 }
 
+/// One unfinished row plus the owning user id, used by startup recovery to
+/// rewrite the snapshot JSON into stopped semantics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnfinishedTurnActivityRow {
+    pub user_id: String,
+    pub row: TurnActivityRow,
+}
+
 /// Repository for persisted TurnActivity snapshots (REQ-037 stage 2).
 ///
 /// Every read/write is scoped by `user_id` through the owning `conversations`
@@ -46,8 +54,8 @@ pub trait ITurnActivityRepository: Send + Sync {
         params: &TurnActivityPageParams,
     ) -> Result<TurnActivityPageResult, DbError>;
 
-    /// Startup recovery: close rows left running/blocked by a previous process
-    /// (`status='stopped'`, `ended_at_ms` = now when absent, revision + 1).
-    /// Returns the number of rows updated.
-    async fn mark_unfinished_interrupted(&self, now_ms: i64) -> Result<u64, DbError>;
+    /// Startup recovery: list rows left running/blocked by a previous process
+    /// (with their owning user id) so the caller can normalize the snapshot
+    /// header/blocks into stopped semantics and write them back via `upsert`.
+    async fn list_unfinished(&self) -> Result<Vec<UnfinishedTurnActivityRow>, DbError>;
 }

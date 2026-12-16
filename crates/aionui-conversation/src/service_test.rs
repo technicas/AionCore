@@ -7008,12 +7008,14 @@ async fn send_message_auto_replays_clean_retryable_acp_error_once() {
 
 #[derive(Default)]
 struct RecordingTurnActivityRepo {
-    interrupted_at: Mutex<Option<i64>>,
+    unfinished: Mutex<Vec<aionui_db::UnfinishedTurnActivityRow>>,
+    upserts: Mutex<Vec<(String, aionui_db::TurnActivityRow)>>,
 }
 
 #[async_trait::async_trait]
 impl aionui_db::ITurnActivityRepository for RecordingTurnActivityRepo {
-    async fn upsert(&self, _user_id: &str, _row: &aionui_db::TurnActivityRow) -> Result<bool, aionui_db::DbError> {
+    async fn upsert(&self, user_id: &str, row: &aionui_db::TurnActivityRow) -> Result<bool, aionui_db::DbError> {
+        self.upserts.lock().unwrap().push((user_id.to_owned(), row.clone()));
         Ok(true)
     }
     async fn get(
@@ -7032,25 +7034,88 @@ impl aionui_db::ITurnActivityRepository for RecordingTurnActivityRepo {
     ) -> Result<aionui_db::TurnActivityPageResult, aionui_db::DbError> {
         Ok(Default::default())
     }
-    async fn mark_unfinished_interrupted(&self, now_ms: i64) -> Result<u64, aionui_db::DbError> {
-        *self.interrupted_at.lock().unwrap() = Some(now_ms);
-        Ok(2)
+    async fn list_unfinished(&self) -> Result<Vec<aionui_db::UnfinishedTurnActivityRow>, aionui_db::DbError> {
+        Ok(self.unfinished.lock().unwrap().clone())
     }
 }
 
 #[tokio::test]
-async fn startup_recovery_marks_unfinished_turn_activities() {
+async fn startup_recovery_normalizes_unfinished_turn_activities() {
     let (svc, _broadcaster, _repo, _task_mgr) = make_service();
     let activity_repo = Arc::new(RecordingTurnActivityRepo::default());
+    let header_json = serde_json::json!({
+        "title_kind": "WaitingApproval",
+        "title_source": "Status",
+        "step_count": 1,
+        "counts": {"running": 1, "done": 0, "failed": 0, "denied": 0, "blocked": 1, "stopped": 0},
+        "title_rev": 2
+    })
+    .to_string();
+    let blocks_json = serde_json::json!([{
+        "id": "perm:req-1",
+        "seq": 1,
+        "kind": "permission",
+        "status": "blocked",
+        "started_at_ms": 1_000,
+        "children": []
+    }, {
+        "id": "call-1",
+        "seq": 2,
+        "kind": "tool_call",
+        "status": "running",
+        "started_at_ms": 1_000,
+        "children": []
+    }])
+    .to_string();
+    activity_repo
+        .unfinished
+        .lock()
+        .unwrap()
+        .push(aionui_db::UnfinishedTurnActivityRow {
+            user_id: "user_1".into(),
+            row: aionui_db::TurnActivityRow {
+                conversation_id: "conv-1".into(),
+                turn_id: "turn-1".into(),
+                assistant_msg_id: Some("msg-1".into()),
+                schema_version: 1,
+                status: "blocked".into(),
+                started_at_ms: 1_000,
+                ended_at_ms: None,
+                revision: 3,
+                header_json,
+                blocks_json,
+                truncated: false,
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+            },
+        });
     svc.with_turn_activity_repo(activity_repo.clone());
     let before = aionui_common::now_ms();
     svc.recover_stale_runtime_state_on_startup().await;
-    let called_at = activity_repo
-        .interrupted_at
-        .lock()
-        .unwrap()
-        .expect("recovery must call repo");
-    assert!(called_at >= before, "recovery timestamp should be current time");
+
+    let upserts = activity_repo.upserts.lock().unwrap();
+    assert_eq!(upserts.len(), 1, "one unfinished row normalized and written back");
+    let (user_id, row) = &upserts[0];
+    assert_eq!(user_id, "user_1");
+    assert_eq!(row.status, "stopped");
+    assert_eq!(row.revision, 4, "revision incremented");
+    assert!(row.ended_at_ms.is_some_and(|ended| ended >= before));
+    assert_eq!(row.created_at_ms, 1_000, "created_at preserved");
+    let header: aionui_api_types::TurnActivityHeader = serde_json::from_str(&row.header_json).unwrap();
+    assert_eq!(header.title_kind, aionui_api_types::HeaderTitleKind::Stopped);
+    assert_eq!(header.title_source, aionui_api_types::TitleSource::Status);
+    assert_eq!(header.title_rev, 3);
+    assert_eq!(header.counts.running, 0);
+    assert_eq!(header.counts.blocked, 0);
+    assert_eq!(header.counts.stopped, 2);
+    assert_eq!(header.elapsed_ms, Some(row.ended_at_ms.unwrap() - 1_000));
+    let blocks: Vec<aionui_api_types::TurnActivityBlock> = serde_json::from_str(&row.blocks_json).unwrap();
+    assert!(
+        blocks
+            .iter()
+            .all(|b| b.status == aionui_api_types::TurnActivityBlockStatus::Stopped)
+    );
+    assert!(blocks.iter().all(|b| b.ended_at_ms.is_some()));
 }
 
 #[tokio::test]

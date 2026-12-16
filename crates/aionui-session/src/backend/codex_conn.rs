@@ -462,6 +462,47 @@ impl HandshakeParams {
 /// echoes the request_id back verbatim, so the prefix survives the round-trip.
 const ELICIT_PREFIX: &str = "elicit:";
 
+/// Upper bound on remembered explicit permission decisions awaiting codex's
+/// asynchronous `serverRequest/resolved` (P5-818 L2: bounded cleanup).
+const MAX_PENDING_PERMISSION_DECISIONS: usize = 64;
+
+/// Bounded request_id → explicit decision map.
+#[derive(Default)]
+struct PendingPermissionDecisions {
+    entries: HashMap<String, crate::event::ResolutionDecision>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl PendingPermissionDecisions {
+    fn record(&mut self, request_id: String, decision: crate::event::ResolutionDecision) {
+        if !self.entries.contains_key(&request_id) {
+            self.order.push_back(request_id.clone());
+        }
+        self.entries.insert(request_id, decision);
+        while self.entries.len() > MAX_PENDING_PERMISSION_DECISIONS {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+
+    fn remove(&mut self, request_id: &str) {
+        self.entries.remove(request_id);
+    }
+
+    /// Look up by the surfaced id or the raw id. Elicitation surfaces
+    /// `elicit:{id}` while `serverRequest/resolved` carries the raw `id`.
+    fn take_resolved(&mut self, raw_id: &str, prefixed_id: &str) -> Option<(String, crate::event::ResolutionDecision)> {
+        if let Some(decision) = self.entries.remove(prefixed_id) {
+            return Some((prefixed_id.to_owned(), decision));
+        }
+        self.entries
+            .remove(raw_id)
+            .map(|decision| (raw_id.to_owned(), decision))
+    }
+}
+
 /// `initialize` params (REAL codex 0.137.0). ⚠️ `capabilities.experimentalApi:true`
 /// is REQUIRED, not optional: the experimental methods we advertise + use
 /// (thread/settings/update for SetMode/SetModel, thread/turns/list for
@@ -896,7 +937,7 @@ pub struct CodexSessionBackend {
     /// REQ-037 stage 2: request_id → explicit Allow/Deny recorded by
     /// `dispatch(AnswerPermission)`, consumed when codex's asynchronous
     /// `serverRequest/resolved` emits `PermissionResolved` (absent → Unknown).
-    pending_permission_decisions: Arc<std::sync::Mutex<HashMap<String, crate::event::ResolutionDecision>>>,
+    pending_permission_decisions: Arc<std::sync::Mutex<PendingPermissionDecisions>>,
     /// GAP-A: rpc-id → [`PendingSend`] correlation for in-flight `turn/start`
     /// (and review/compact/logout) requests. codex IS a bidirectional JSON-RPC
     /// client: `turn/start` gets a synchronous response
@@ -1028,7 +1069,7 @@ struct CodexReaderState {
     active_turn_id: Arc<Mutex<Option<String>>>,
     pending_auth_id: Arc<Mutex<Option<Value>>>,
     pending_tool_approvals: Arc<std::sync::Mutex<HashMap<String, String>>>,
-    pending_permission_decisions: Arc<std::sync::Mutex<HashMap<String, crate::event::ResolutionDecision>>>,
+    pending_permission_decisions: Arc<std::sync::Mutex<PendingPermissionDecisions>>,
     pending_sends: Arc<Mutex<HashMap<u64, PendingSend>>>,
     pending_discovery: Arc<Mutex<HashMap<u64, DiscoveryKind>>>,
     pending_set: Arc<Mutex<HashMap<u64, String>>>,
@@ -1278,7 +1319,7 @@ impl CodexSessionBackend {
         let active_turn_id = Arc::new(Mutex::new(None));
         let pending_auth_id = Arc::new(Mutex::new(None));
         let pending_tool_approvals = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let pending_permission_decisions = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let pending_permission_decisions = Arc::new(std::sync::Mutex::new(PendingPermissionDecisions::default()));
         let current_model = Arc::new(Mutex::new(None));
         let pending_sends = Arc::new(Mutex::new(HashMap::new()));
         let pending_discovery = Arc::new(Mutex::new(HashMap::new()));
@@ -1621,7 +1662,7 @@ async fn reader_task(
     active_turn_id: Arc<Mutex<Option<String>>>,
     pending_auth_id: Arc<Mutex<Option<Value>>>,
     pending_tool_approvals: Arc<std::sync::Mutex<HashMap<String, String>>>,
-    pending_permission_decisions: Arc<std::sync::Mutex<HashMap<String, crate::event::ResolutionDecision>>>,
+    pending_permission_decisions: Arc<std::sync::Mutex<PendingPermissionDecisions>>,
     pending_sends: Arc<Mutex<HashMap<u64, PendingSend>>>,
     pending_discovery: Arc<Mutex<HashMap<u64, DiscoveryKind>>>,
     pending_set: Arc<Mutex<HashMap<u64, String>>>,
@@ -1882,24 +1923,39 @@ async fn reader_task(
                                 *pending_auth_id.lock().await = None;
                             }
                             let resolved_id = req_id.map(|v| v.to_string()).unwrap_or_default();
+                            // P5-818 L2: elicitation surfaces `elicit:{id}` while
+                            // `serverRequest/resolved` carries the raw id. Resolve the
+                            // surfaced request_id from the recorded decision (either
+                            // key), falling back to the pending-approval registry, so
+                            // the emitted PermissionResolved matches the tracker's
+                            // `perm:{request_id}` block and carries the decision.
+                            let prefixed_id = format!("{ELICIT_PREFIX}{resolved_id}");
+                            let (surfaced_id, decision) = {
+                                let mut decisions =
+                                    pending_permission_decisions.lock().unwrap_or_else(|e| e.into_inner());
+                                match decisions.take_resolved(&resolved_id, &prefixed_id) {
+                                    Some((id, decision)) => (id, decision),
+                                    None => {
+                                        let pending = pending_tool_approvals.lock().unwrap_or_else(|e| e.into_inner());
+                                        let id = if pending.contains_key(&prefixed_id) {
+                                            prefixed_id.clone()
+                                        } else {
+                                            resolved_id.clone()
+                                        };
+                                        (id, crate::event::ResolutionDecision::Unknown)
+                                    }
+                                }
+                            };
                             // Drop the recovered-card entry: codex resolved this approval
                             // (answered elsewhere or retracted), so it is no longer a
-                            // pending confirmation for REST recovery. The registry keys
-                            // by the surfaced request_id (raw for tool/file approvals,
-                            // ELICIT_PREFIX-tagged for elicitation), matching the id shape
-                            // stored on the requestApproval emit below.
+                            // pending confirmation for REST recovery.
                             remove_pending_tool_approval(&pending_tool_approvals, &resolved_id);
-                            let decision = pending_permission_decisions
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .remove(&resolved_id)
-                                .unwrap_or(crate::event::ResolutionDecision::Unknown);
                             emit(
                                 &event_tx,
                                 &session_id,
                                 cur,
                                 SessionEvent::PermissionResolved {
-                                    request_id: resolved_id,
+                                    request_id: surfaced_id,
                                     kind,
                                     decision,
                                 },
@@ -4627,14 +4683,10 @@ impl SessionBackend for CodexSessionBackend {
                         "result": { "decision": decision_str }
                     })
                 };
-                self.write_frame(frame).await?;
-                // We answered it → drop from the REST-recovery registry so a
-                // subsequent GET /confirmations no longer resurfaces a card the user
-                // already resolved. `request_id` is the exact stored key (raw for
-                // tool/file, ELICIT_PREFIX-tagged for elicitation).
-                remove_pending_tool_approval(&self.pending_tool_approvals, &request_id);
-                // REQ-037 stage 2: remember the explicit decision so the later
-                // asynchronous `serverRequest/resolved` can carry Allow/Deny.
+                // REQ-037 stage 2 / P5-818 L2: record the explicit decision
+                // BEFORE writing the response frame so the reader cannot observe
+                // `serverRequest/resolved` first and fall back to Unknown. On a
+                // write failure, drop the record again (no stale decision).
                 let recorded = if approved {
                     crate::event::ResolutionDecision::Allow
                 } else {
@@ -4643,7 +4695,19 @@ impl SessionBackend for CodexSessionBackend {
                 self.pending_permission_decisions
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(request_id.clone(), recorded);
+                    .record(request_id.clone(), recorded);
+                if let Err(error) = self.write_frame(frame).await {
+                    self.pending_permission_decisions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&request_id);
+                    return Err(error);
+                }
+                // We answered it → drop from the REST-recovery registry so a
+                // subsequent GET /confirmations no longer resurfaces a card the user
+                // already resolved. `request_id` is the exact stored key (raw for
+                // tool/file, ELICIT_PREFIX-tagged for elicitation).
+                remove_pending_tool_approval(&self.pending_tool_approvals, &request_id);
                 Ok(CommandReceipt {
                     accepted: true,
                     admission: Admission::NoTurn,
@@ -8135,6 +8199,95 @@ mod tests {
             .await
             .expect_err("no pending auth → reject");
         assert!(matches!(err, BackendError::Transport(m) if m.contains("no pending auth")));
+    }
+
+    #[tokio::test]
+    async fn elicitation_permission_resolved_matches_prefixed_id_and_decision() {
+        let fake = FakeAgentIo::never_exits(Vec::new()).with_gated_segments(vec![
+            concat!(
+                r#"{"jsonrpc":"2.0","id":9,"method":"mcpServer/elicitation/request","params":{"message":"Pick"}}"#,
+                "\n",
+            )
+            .as_bytes()
+            .to_vec(),
+            concat!(
+                r#"{"jsonrpc":"2.0","method":"serverRequest/resolved","params":{"threadId":"th1","request_id":9}}"#,
+                "\n",
+            )
+            .as_bytes()
+            .to_vec(),
+        ]);
+        let release = fake.segment_releaser();
+        let backend = CodexSessionBackend::build_with_io("codex-1", Box::new(fake)).await;
+        let mut events = backend.events();
+        release();
+
+        let request_id = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while let Some(env) = events.next().await {
+                if let SessionEvent::Permission { request_id, .. } = env.event {
+                    return Some(request_id);
+                }
+            }
+            None
+        })
+        .await
+        .expect("timed out waiting for Permission")
+        .expect("Permission surfaced");
+        assert_eq!(
+            request_id, "elicit:9",
+            "elicitation is surfaced with the elicitation prefix"
+        );
+
+        backend
+            .dispatch(Command::AnswerPermission {
+                request_id: request_id.clone(),
+                decision: super::super::types::PermissionDecision::Approved,
+                selected: None,
+                answers: vec![],
+            })
+            .await
+            .expect("AnswerPermission accepted");
+        release();
+
+        let resolved = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while let Some(env) = events.next().await {
+                if let SessionEvent::PermissionResolved {
+                    request_id, decision, ..
+                } = env.event
+                {
+                    return Some((request_id, decision));
+                }
+            }
+            None
+        })
+        .await
+        .expect("timed out waiting for PermissionResolved")
+        .expect("PermissionResolved emitted");
+        assert_eq!(
+            resolved.0, "elicit:9",
+            "resolved request_id must match the surfaced (prefixed) id"
+        );
+        assert_eq!(resolved.1, crate::event::ResolutionDecision::Allow);
+    }
+
+    #[test]
+    fn pending_permission_decisions_is_bounded_and_removes_stale_entries() {
+        let mut map = PendingPermissionDecisions::default();
+        for i in 0..(MAX_PENDING_PERMISSION_DECISIONS + 5) {
+            map.record(format!("r{i}"), crate::event::ResolutionDecision::Allow);
+        }
+        assert_eq!(map.entries.len(), MAX_PENDING_PERMISSION_DECISIONS);
+        assert!(!map.entries.contains_key("r0"), "oldest evicted");
+        assert!(
+            map.entries
+                .contains_key(&format!("r{}", MAX_PENDING_PERMISSION_DECISIONS + 4))
+        );
+        assert!(map.take_resolved("missing", "elicit:missing").is_none());
+        assert_eq!(
+            map.take_resolved("r10", "elicit:r10"),
+            Some(("r10".into(), crate::event::ResolutionDecision::Allow))
+        );
+        assert!(!map.entries.contains_key("r10"));
     }
 
     #[tokio::test]

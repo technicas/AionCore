@@ -228,9 +228,17 @@ async fn deleting_conversation_cascades_turn_activities() {
 }
 
 #[tokio::test]
-async fn startup_recovery_marks_running_and_blocked_interrupted() {
+async fn list_unfinished_returns_running_and_blocked_with_owner() {
     let (conv, repo, _db) = setup().await;
+    sqlx::query(
+        "INSERT INTO users (id, username, password_hash, created_at, updated_at) \
+         VALUES ('other_user', 'other', 'hash', 1000, 1000)",
+    )
+    .execute(_db.pool())
+    .await
+    .unwrap();
     conv.create(&conversation("conv-1", USER_ID)).await.unwrap();
+    conv.create(&conversation("conv-2", OTHER_USER)).await.unwrap();
     repo.upsert(USER_ID, &activity("conv-1", "turn-run", 100, "running", 3))
         .await
         .unwrap();
@@ -240,22 +248,24 @@ async fn startup_recovery_marks_running_and_blocked_interrupted() {
     repo.upsert(USER_ID, &activity("conv-1", "turn-done", 300, "done", 1))
         .await
         .unwrap();
+    repo.upsert(OTHER_USER, &activity("conv-2", "turn-other", 50, "running", 1))
+        .await
+        .unwrap();
 
-    let count = repo.mark_unfinished_interrupted(9_999).await.unwrap();
-    assert_eq!(count, 2);
-
-    let run = repo.get(USER_ID, "conv-1", "turn-run").await.unwrap().unwrap();
-    assert_eq!(run.status, "stopped");
-    assert_eq!(run.ended_at_ms, Some(9_999));
-    assert_eq!(run.revision, 4);
-    assert_eq!(run.updated_at_ms, 9_999);
-    let blocked = repo.get(USER_ID, "conv-1", "turn-blocked").await.unwrap().unwrap();
-    assert_eq!(blocked.status, "stopped");
-    assert_eq!(blocked.revision, 2);
-    let done = repo.get(USER_ID, "conv-1", "turn-done").await.unwrap().unwrap();
-    assert_eq!(done.status, "done");
-    assert_eq!(done.revision, 1);
-
-    // Idempotent second startup sweep: no running/blocked rows left.
-    assert_eq!(repo.mark_unfinished_interrupted(10_500).await.unwrap(), 0);
+    let rows = repo.list_unfinished().await.unwrap();
+    assert_eq!(rows.len(), 3, "only running/blocked rows are returned");
+    assert!(
+        rows.iter()
+            .all(|r| r.row.status == "running" || r.row.status == "blocked")
+    );
+    assert!(rows.iter().any(|r| r.user_id == USER_ID && r.row.turn_id == "turn-run"));
+    assert!(
+        rows.iter()
+            .any(|r| r.user_id == OTHER_USER && r.row.turn_id == "turn-other")
+    );
+    assert!(rows.iter().all(|r| r.row.turn_id != "turn-done"));
+    // Ordered by started_at_ms ASC for deterministic recovery.
+    assert_eq!(rows[0].row.turn_id, "turn-other");
+    assert_eq!(rows[1].row.turn_id, "turn-run");
+    assert_eq!(rows[2].row.turn_id, "turn-blocked");
 }

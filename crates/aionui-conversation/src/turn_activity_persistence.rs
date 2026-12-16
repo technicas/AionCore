@@ -7,7 +7,10 @@
 
 use std::sync::Arc;
 
-use aionui_api_types::{TurnActivity, TurnActivityHeader, TurnActivityStatus};
+use aionui_api_types::{
+    HeaderTitleKind, TitleSource, TurnActivity, TurnActivityBlock, TurnActivityBlockKind, TurnActivityBlockStatus,
+    TurnActivityCounts, TurnActivityHeader, TurnActivityStatus,
+};
 use aionui_common::ErrorChain;
 use aionui_db::{ITurnActivityRepository, TurnActivityRow};
 use tracing::{debug, warn};
@@ -65,7 +68,7 @@ pub(crate) fn activity_from_row(row: &TurnActivityRow) -> Option<TurnActivity> {
     let status = status_from_wire(&row.status)?;
     let schema_version = u32::try_from(row.schema_version).ok()?;
     let revision = u64::try_from(row.revision).ok()?;
-    Some(TurnActivity {
+    let mut snapshot = TurnActivity {
         schema_version,
         conversation_id: row.conversation_id.clone(),
         turn_id: row.turn_id.clone(),
@@ -77,7 +80,95 @@ pub(crate) fn activity_from_row(row: &TurnActivityRow) -> Option<TurnActivity> {
         header,
         blocks,
         truncated: row.truncated,
-    })
+    };
+    // Read-path defense: a recovered `stopped` row written by an older build
+    // can still carry a stale WaitingApproval/Working header and running/blocked
+    // blocks. Normalize on read so the DTO is always internally consistent.
+    if snapshot.status == TurnActivityStatus::Stopped {
+        let now_ms = snapshot.ended_at_ms.unwrap_or(row.updated_at_ms);
+        normalize_stopped_snapshot(&mut snapshot, now_ms);
+    }
+    Some(snapshot)
+}
+
+/// Rewrite a snapshot into crash-recovery stopped semantics, matching live
+/// `finish(Stopped)`: status=stopped, ended_at closed, every open block
+/// (running/pending/blocked, recursively) closed to stopped, header title
+/// `Stopped`/`Status` with elapsed, counts/step_count recomputed and title_rev
+/// bumped only when the title actually changed (idempotent).
+pub(crate) fn normalize_stopped_snapshot(snapshot: &mut TurnActivity, now_ms: i64) {
+    let ended_at = snapshot.ended_at_ms.unwrap_or(now_ms);
+    snapshot.status = TurnActivityStatus::Stopped;
+    snapshot.ended_at_ms = Some(ended_at);
+    for block in &mut snapshot.blocks {
+        close_block_for_stopped(block, ended_at);
+    }
+    let (counts, step_count) = count_stopped_blocks(&snapshot.blocks);
+    let header = &mut snapshot.header;
+    let title_changed = header.title_kind != HeaderTitleKind::Stopped
+        || header.title_source != TitleSource::Status
+        || header.title_text.is_some()
+        || header.title_label.is_some()
+        || header.raw_tool_name.is_some();
+    header.title_kind = HeaderTitleKind::Stopped;
+    header.title_source = TitleSource::Status;
+    header.title_text = None;
+    header.title_label = None;
+    header.raw_tool_name = None;
+    header.elapsed_ms = Some((ended_at - snapshot.started_at_ms).max(0));
+    header.counts = counts;
+    header.step_count = step_count;
+    if title_changed {
+        header.title_rev = header.title_rev.saturating_add(1);
+    }
+}
+
+fn close_block_for_stopped(block: &mut TurnActivityBlock, ended_at: i64) {
+    if matches!(
+        block.status,
+        TurnActivityBlockStatus::Pending | TurnActivityBlockStatus::Running | TurnActivityBlockStatus::Blocked
+    ) {
+        block.status = TurnActivityBlockStatus::Stopped;
+    }
+    if block.status == TurnActivityBlockStatus::Stopped && block.ended_at_ms.is_none() {
+        block.ended_at_ms = Some(ended_at);
+    }
+    for child in &mut block.children {
+        close_block_for_stopped(child, ended_at);
+    }
+}
+
+fn count_stopped_blocks(blocks: &[TurnActivityBlock]) -> (TurnActivityCounts, u32) {
+    fn walk(block: &TurnActivityBlock, counts: &mut TurnActivityCounts, step_count: &mut u32) {
+        if block.kind == TurnActivityBlockKind::ToolCall {
+            *step_count = step_count.saturating_add(1);
+        }
+        if !matches!(
+            block.kind,
+            TurnActivityBlockKind::Thinking
+                | TurnActivityBlockKind::TextNote
+                | TurnActivityBlockKind::Status
+                | TurnActivityBlockKind::ToolGroup
+        ) {
+            match block.status {
+                TurnActivityBlockStatus::Pending | TurnActivityBlockStatus::Running => counts.running += 1,
+                TurnActivityBlockStatus::Done => counts.done += 1,
+                TurnActivityBlockStatus::Failed => counts.failed += 1,
+                TurnActivityBlockStatus::Denied => counts.denied += 1,
+                TurnActivityBlockStatus::Blocked => counts.blocked += 1,
+                TurnActivityBlockStatus::Stopped => counts.stopped += 1,
+            }
+        }
+        for child in &block.children {
+            walk(child, counts, step_count);
+        }
+    }
+    let mut counts = TurnActivityCounts::default();
+    let mut step_count = 0u32;
+    for block in blocks {
+        walk(block, &mut counts, &mut step_count);
+    }
+    (counts, step_count)
 }
 
 /// Debounced DB writer for one turn's activity snapshots.
@@ -365,8 +456,125 @@ mod tests {
         ) -> Result<aionui_db::TurnActivityPageResult, aionui_db::DbError> {
             Ok(Default::default())
         }
-        async fn mark_unfinished_interrupted(&self, _now_ms: i64) -> Result<u64, aionui_db::DbError> {
-            Ok(0)
+        async fn list_unfinished(&self) -> Result<Vec<aionui_db::UnfinishedTurnActivityRow>, aionui_db::DbError> {
+            Ok(Vec::new())
         }
+    }
+
+    #[test]
+    fn normalize_stopped_snapshot_closes_header_blocks_and_counts() {
+        use aionui_api_types::{ActivityDetailRef, TurnActivityBlockKind, TurnActivityBlockStatus};
+        let mut snap = snapshot(2, TurnActivityStatus::Blocked, Some("waiting"));
+        snap.header.title_kind = HeaderTitleKind::WaitingApproval;
+        snap.header.title_source = TitleSource::Status;
+        snap.blocks = vec![
+            TurnActivityBlock {
+                id: "perm:req-1".into(),
+                seq: 1,
+                kind: TurnActivityBlockKind::Permission,
+                status: TurnActivityBlockStatus::Blocked,
+                started_at_ms: 1_000,
+                ended_at_ms: None,
+                parent_id: None,
+                title_kind: Some(HeaderTitleKind::WaitingApproval),
+                title_text: Some("Write file".into()),
+                label: None,
+                raw_name: None,
+                description: None,
+                detail_ref: Some(ActivityDetailRef {
+                    message_id: None,
+                    call_id: Some("req-1".into()),
+                    source: Some("permission".into()),
+                }),
+                progress: None,
+                group_kind: None,
+                children: Vec::new(),
+            },
+            TurnActivityBlock {
+                id: "parallel:1".into(),
+                seq: 2,
+                kind: TurnActivityBlockKind::ToolGroup,
+                status: TurnActivityBlockStatus::Running,
+                started_at_ms: 1_000,
+                ended_at_ms: None,
+                parent_id: None,
+                title_kind: Some(HeaderTitleKind::ParallelTasks),
+                title_text: None,
+                label: None,
+                raw_name: None,
+                description: None,
+                detail_ref: None,
+                progress: None,
+                group_kind: Some(aionui_api_types::ToolGroupKind::ParallelTasks),
+                children: vec![TurnActivityBlock {
+                    id: "call-1".into(),
+                    seq: 3,
+                    kind: TurnActivityBlockKind::ToolCall,
+                    status: TurnActivityBlockStatus::Running,
+                    started_at_ms: 1_000,
+                    ended_at_ms: None,
+                    parent_id: Some("parallel:1".into()),
+                    title_kind: Some(HeaderTitleKind::ToolStep),
+                    title_text: None,
+                    label: None,
+                    raw_name: Some("Bash".into()),
+                    description: None,
+                    detail_ref: None,
+                    progress: None,
+                    group_kind: None,
+                    children: Vec::new(),
+                }],
+            },
+        ];
+        let title_rev_before = snap.header.title_rev;
+        normalize_stopped_snapshot(&mut snap, 9_000);
+        assert_eq!(snap.status, TurnActivityStatus::Stopped);
+        assert_eq!(snap.ended_at_ms, Some(9_000));
+        assert_eq!(snap.header.title_kind, HeaderTitleKind::Stopped);
+        assert_eq!(snap.header.title_source, TitleSource::Status);
+        assert!(snap.header.title_text.is_none());
+        assert_eq!(snap.header.elapsed_ms, Some(8_000));
+        assert_eq!(snap.header.title_rev, title_rev_before + 1);
+        assert_eq!(snap.header.step_count, 1);
+        assert_eq!(snap.header.counts.running, 0);
+        assert_eq!(snap.header.counts.blocked, 0);
+        assert_eq!(snap.header.counts.stopped, 2, "permission + tool_call counted stopped");
+        for block in &snap.blocks {
+            assert_eq!(block.status, TurnActivityBlockStatus::Stopped);
+            for child in &block.children {
+                assert_eq!(child.status, TurnActivityBlockStatus::Stopped);
+                assert_eq!(child.ended_at_ms, Some(9_000));
+            }
+        }
+        // Idempotent: second normalize keeps status/title_rev/counts stable.
+        let header_after_first = snap.header.clone();
+        normalize_stopped_snapshot(&mut snap, 12_000);
+        assert_eq!(
+            snap.header, header_after_first,
+            "second normalize must be a no-op for header"
+        );
+    }
+
+    #[test]
+    fn activity_from_row_normalizes_legacy_stopped_rows_on_read() {
+        let mut snap = snapshot(4, TurnActivityStatus::Blocked, Some("waiting"));
+        snap.header.title_kind = HeaderTitleKind::WaitingApproval;
+        snap.header.title_source = TitleSource::Status;
+        let mut row = row_from_activity("conv-1", "turn-1", &snap, 5_000).unwrap();
+        // Simulate the old cb719881 recovery: status column flipped, JSON stale.
+        row.status = "stopped".into();
+        row.ended_at_ms = Some(8_000);
+        row.revision = 5;
+        let back = activity_from_row(&row).unwrap();
+        assert_eq!(back.status, TurnActivityStatus::Stopped);
+        assert_eq!(back.header.title_kind, HeaderTitleKind::Stopped);
+        assert_eq!(back.header.title_source, TitleSource::Status);
+        assert_eq!(back.ended_at_ms, Some(8_000));
+        assert_eq!(back.revision, 5);
+        assert!(
+            back.blocks
+                .iter()
+                .all(|b| b.status != TurnActivityBlockStatus::Running && b.status != TurnActivityBlockStatus::Blocked)
+        );
     }
 }
