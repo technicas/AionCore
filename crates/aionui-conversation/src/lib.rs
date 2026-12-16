@@ -27,6 +27,7 @@ pub mod state;
 mod stream_persistence;
 pub mod stream_relay;
 pub mod task_options;
+pub mod turn_activity;
 mod turn_continuation_policy;
 pub mod turn_delivery;
 mod turn_orchestrator;

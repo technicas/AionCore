@@ -4425,6 +4425,8 @@ impl ConversationService {
             turn_id: turn_id.clone(),
             turn_claim,
             origin,
+            hidden: user_msg.hidden,
+            user_message_created_at_ms: Some(user_msg.created_at),
         });
 
         info!(
@@ -4453,6 +4455,8 @@ impl ConversationService {
             });
         }
         let origin = request.origin;
+        let user_message_hidden = request.user_message_hidden;
+        let mut user_message_created_at_ms = None;
 
         let row = self
             .conversation_repo
@@ -4470,6 +4474,8 @@ impl ConversationService {
             .try_claim_turn_with_origin(&request.conversation_id, &turn_id, origin)?;
         if request.persist_user_message {
             let user_msg_id = Self::mint_msg_id();
+            let created_at = now_ms();
+            user_message_created_at_ms = Some(created_at);
             let user_msg = aionui_db::models::MessageRow {
                 id: user_msg_id.clone(),
                 conversation_id: request.conversation_id.clone(),
@@ -4479,7 +4485,7 @@ impl ConversationService {
                 position: Some("right".into()),
                 status: Some("finish".into()),
                 hidden: request.user_message_hidden,
-                created_at: now_ms(),
+                created_at,
                 backend_turn_id: None,
             };
             if self
@@ -4564,6 +4570,8 @@ impl ConversationService {
                 turn_id: turn_id.clone(),
                 turn_claim,
                 origin,
+                hidden: user_message_hidden,
+                user_message_created_at_ms,
             })
             .await;
 

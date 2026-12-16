@@ -1,0 +1,2510 @@
+//! Turn Activity folder (REQ-037, stage 1).
+//!
+//! `TurnActivityTracker` observes the same `AgentStreamEvent` stream that
+//! `StreamRelay` consumes and folds it into a `TurnActivity` snapshot (header +
+//! ordered blocks) for every backend. It never mutates relay state, message
+//! rows, or channel delivery.
+//!
+//! Stage 1 derives everything from existing events: it does not consume
+//! `tool_use_summary` / `thinking_summary_delta` / `tool_progress` (P5-798
+//! captured 0 occurrences from Claude CLI 2.1.347).
+
+use std::sync::Arc;
+
+use aionui_ai_agent::AgentStreamEvent;
+use aionui_ai_agent::protocol::events::tool_call::{
+    BackgroundTaskKind as SourceBgKind, ToolGroupEntryProgress, ToolProgress, WorkflowAgentProgress,
+    WorkflowPhaseProgress,
+};
+use aionui_ai_agent::protocol::events::{
+    AcpPermissionEventData, AcpToolCallEventData, AcpToolCallStatus, AgentStatusEventData, ErrorEventData,
+    PlanEventData, ThinkingEventData, TipType, TipsEventData, ToolCallEventData, ToolCallStatus, ToolGroupEntry,
+    ToolGroupStatus, ToolStepKind as SourceStepKind, ToolStepLabel as SourceLabel, WorkflowProgressData,
+};
+use aionui_api_types::{
+    ActivityDetailRef, ActivityProgress, ActivityToolProgress, BackgroundTaskKind, HeaderTitleKind,
+    TURN_ACTIVITY_SCHEMA_VERSION, TitleSource, ToolGroupKind, ToolStepKind, TurnActivity, TurnActivityBlock,
+    TurnActivityBlockKind, TurnActivityBlockStatus, TurnActivityCounts, TurnActivityHeader, TurnActivityStatus,
+    TurnActivityToolLabel, WorkflowAgentProgress as WireAgent, WorkflowPhaseProgress as WirePhase,
+    WorkflowToolSummary as WireSummary,
+};
+
+/// Throttle window for content-only updates (running snapshots).
+pub const TURN_ACTIVITY_THROTTLE_MS: i64 = 250;
+pub const MAX_HEADER_TITLE_TEXT: usize = 200;
+pub const MAX_TEXT_NOTE: usize = 512;
+pub const MAX_ERROR_TEXT: usize = 1024;
+pub const MAX_DESCRIPTION: usize = 256;
+pub const MAX_BLOCKS: usize = 200;
+pub const MAX_ACTIVITY_JSON_BYTES: usize = 256 * 1024;
+
+/// Injectable clock so throttle/revision tests can run deterministically.
+pub trait ActivityClock: Send + Sync {
+    fn now_ms(&self) -> i64;
+}
+
+#[derive(Debug, Default)]
+pub struct SystemActivityClock;
+
+impl ActivityClock for SystemActivityClock {
+    fn now_ms(&self) -> i64 {
+        aionui_common::now_ms()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TurnActivitySeed {
+    pub conversation_id: String,
+    pub turn_id: String,
+    pub assistant_msg_id: Option<String>,
+    pub started_at_ms: Option<i64>,
+    pub hidden: bool,
+}
+
+struct BlockState {
+    block: TurnActivityBlock,
+    /// Text-note content (capped) or thinking prefix for first-line derivation.
+    buffer: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TitleKey {
+    kind: HeaderTitleKind,
+    source: TitleSource,
+    text: Option<String>,
+    label: Option<TurnActivityToolLabel>,
+    raw_name: Option<String>,
+}
+
+pub struct TurnActivityTracker {
+    conversation_id: String,
+    turn_id: String,
+    assistant_msg_id: Option<String>,
+    started_at_ms: Option<i64>,
+    ended_at_ms: Option<i64>,
+    status: TurnActivityStatus,
+    hidden: bool,
+    clock: Arc<dyn ActivityClock>,
+    throttle_ms: i64,
+    revision: u64,
+    title_rev: u64,
+    last_title_key: Option<TitleKey>,
+    blocks: Vec<BlockState>,
+    next_seq: u64,
+    think_segments: u32,
+    text_segments: u32,
+    parallel_rounds: u32,
+    pending_permissions: Vec<String>,
+    truncated: bool,
+    dirty: bool,
+    pending_until_ms: Option<i64>,
+    last_emit_ms: Option<i64>,
+    last_emitted: Option<TurnActivity>,
+}
+
+impl TurnActivityTracker {
+    pub fn new(seed: TurnActivitySeed) -> Self {
+        let clock: Arc<dyn ActivityClock> = Arc::new(SystemActivityClock);
+        Self {
+            conversation_id: seed.conversation_id,
+            turn_id: seed.turn_id,
+            assistant_msg_id: seed.assistant_msg_id,
+            started_at_ms: seed.started_at_ms,
+            ended_at_ms: None,
+            status: TurnActivityStatus::Running,
+            hidden: seed.hidden,
+            clock,
+            throttle_ms: TURN_ACTIVITY_THROTTLE_MS,
+            revision: 0,
+            title_rev: 0,
+            last_title_key: None,
+            blocks: Vec::new(),
+            next_seq: 1,
+            think_segments: 0,
+            text_segments: 0,
+            parallel_rounds: 0,
+            pending_permissions: Vec::new(),
+            truncated: false,
+            dirty: false,
+            pending_until_ms: None,
+            last_emit_ms: None,
+            last_emitted: None,
+        }
+    }
+
+    pub fn with_clock(mut self, clock: Arc<dyn ActivityClock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    pub fn with_throttle_ms(mut self, ms: i64) -> Self {
+        self.throttle_ms = ms;
+        self
+    }
+
+    pub fn set_hidden(&mut self, hidden: bool) {
+        self.hidden = hidden;
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Current clock time (same clock used for deadlines).
+    pub fn now_ms(&self) -> i64 {
+        self.clock.now_ms()
+    }
+
+    /// When the next throttled snapshot is due, if any.
+    pub fn next_deadline_ms(&self) -> Option<i64> {
+        self.pending_until_ms
+    }
+
+    /// Fold one stream event into the activity state.
+    pub fn observe(&mut self, event: &AgentStreamEvent) {
+        let now = self.clock.now_ms();
+        if !self.is_terminal() {
+            match event {
+                AgentStreamEvent::Start(_) => {}
+                AgentStreamEvent::Thinking(data) => self.on_thinking(data, now),
+                AgentStreamEvent::Text(data) => self.on_text(data, now),
+                AgentStreamEvent::ToolCall(data) => self.on_tool_call(data, now),
+                AgentStreamEvent::AcpToolCall(data) => self.on_acp_tool_call(data, now),
+                AgentStreamEvent::ToolGroup(entries) => self.on_tool_group(entries, now),
+                AgentStreamEvent::WorkflowProgress(data) => self.on_workflow_progress(data, now),
+                AgentStreamEvent::Plan(data) => self.on_plan(data, now),
+                AgentStreamEvent::Permission(value) => self.on_permission_value(value, now),
+                AgentStreamEvent::AcpPermission(data) => self.on_acp_permission(data, now),
+                AgentStreamEvent::Ask(value) => self.on_ask(value, now),
+                AgentStreamEvent::AgentStatus(data) => self.on_agent_status(data, now),
+                AgentStreamEvent::Tips(data) => self.on_tips(data, now),
+                AgentStreamEvent::Error(data) => self.on_error(data, now),
+                AgentStreamEvent::Finish(_) => self.finish(TurnActivityStatus::Done),
+                AgentStreamEvent::SegmentBreak => {
+                    self.close_thinking(TurnActivityBlockStatus::Done, now);
+                    self.close_text_note(TurnActivityBlockStatus::Done, now);
+                }
+                _ => {}
+            }
+        } else if let AgentStreamEvent::Error(data) = event
+            && !self.has_error_block()
+        {
+            self.on_error(data, now);
+        }
+        self.dirty = true;
+    }
+
+    /// Explicit permission resolution (future confirm-path hook).
+    pub fn resolve_permission(&mut self, request_id: &str, allowed: bool) {
+        let now = self.clock.now_ms();
+        let id = format!("perm:{request_id}");
+        if let Some(state) = self.blocks.iter_mut().find(|b| b.block.id == id) {
+            state.block.status = if allowed {
+                TurnActivityBlockStatus::Done
+            } else {
+                TurnActivityBlockStatus::Denied
+            };
+            state.block.ended_at_ms = Some(now);
+        }
+        self.pending_permissions.retain(|p| p != request_id);
+        if self.pending_permissions.is_empty() && self.status == TurnActivityStatus::Blocked {
+            self.status = TurnActivityStatus::Running;
+        }
+        self.dirty = true;
+    }
+
+    /// Terminal transition driven by the relay (e.g. channel closed → stopped).
+    pub fn finish(&mut self, status: TurnActivityStatus) {
+        if self.is_terminal() {
+            return;
+        }
+        let now = self.clock.now_ms();
+        self.status = status;
+        self.ended_at_ms = Some(now);
+        let block_status = if status == TurnActivityStatus::Done {
+            TurnActivityBlockStatus::Done
+        } else {
+            TurnActivityBlockStatus::Stopped
+        };
+        self.close_thinking(block_status, now);
+        self.close_text_note(block_status, now);
+        self.close_open_tool_calls(block_status, now);
+        let pending: Vec<String> = self.pending_permissions.drain(..).collect();
+        for entry in pending {
+            let target = format!("perm:{entry}");
+            if let Some(state) = self.blocks.iter_mut().find(|b| b.block.id == target) {
+                state.block.status = if status == TurnActivityStatus::Denied {
+                    TurnActivityBlockStatus::Denied
+                } else if status == TurnActivityStatus::Blocked {
+                    TurnActivityBlockStatus::Blocked
+                } else {
+                    TurnActivityBlockStatus::Done
+                };
+                state.block.ended_at_ms = Some(now);
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Poll for a due snapshot. Returns `None` when nothing changed or the
+    /// change is still inside the 250ms throttle window.
+    pub fn poll(&mut self) -> Option<TurnActivity> {
+        if self.hidden {
+            self.dirty = false;
+            self.pending_until_ms = None;
+            return None;
+        }
+        if !self.dirty && self.pending_until_ms.is_none() {
+            return None;
+        }
+        let now = self.clock.now_ms();
+        let candidate = self.synthesize();
+        let Some(previous) = self.last_emitted.clone() else {
+            return Some(self.emit(candidate, now));
+        };
+        let mut previous_zero = previous;
+        previous_zero.revision = 0;
+        if candidate == previous_zero {
+            self.dirty = false;
+            self.pending_until_ms = None;
+            return None;
+        }
+        if is_structural_change(&previous_zero, &candidate) {
+            return Some(self.emit(candidate, now));
+        }
+        let due = self
+            .last_emit_ms
+            .is_none_or(|last| now.saturating_sub(last) >= self.throttle_ms);
+        if due {
+            return Some(self.emit(candidate, now));
+        }
+        self.pending_until_ms = self.last_emit_ms.map(|last| last.saturating_add(self.throttle_ms));
+        None
+    }
+
+    /// Current snapshot without emitting (revision = last emitted revision).
+    pub fn snapshot(&mut self) -> TurnActivity {
+        self.synthesize()
+    }
+
+    fn emit(&mut self, mut snapshot: TurnActivity, now: i64) -> TurnActivity {
+        self.revision = self.revision.saturating_add(1);
+        snapshot.revision = self.revision;
+        self.last_emitted = Some(snapshot.clone());
+        self.last_emit_ms = Some(now);
+        self.dirty = false;
+        self.pending_until_ms = None;
+        snapshot
+    }
+
+    fn is_terminal(&self) -> bool {
+        self.status != TurnActivityStatus::Running && self.status != TurnActivityStatus::Blocked
+    }
+
+    fn has_error_block(&self) -> bool {
+        self.blocks.iter().any(|b| b.block.kind == TurnActivityBlockKind::Error)
+    }
+
+    // ── Event handlers ───────────────────────────────────────────────
+
+    fn on_thinking(&mut self, data: &ThinkingEventData, now: i64) {
+        if data.status.as_deref() == Some("done") {
+            self.close_thinking(TurnActivityBlockStatus::Done, now);
+            return;
+        }
+        if data.content.is_empty() && data.subject.is_none() {
+            return;
+        }
+        self.clear_blocked_on_output(now);
+        self.close_text_note(TurnActivityBlockStatus::Done, now);
+
+        let existing = self.blocks.iter().position(|b| {
+            b.block.kind == TurnActivityBlockKind::Thinking && b.block.status == TurnActivityBlockStatus::Running
+        });
+        let index = if let Some(index) = existing {
+            index
+        } else {
+            let id = format!("think:{}", self.think_segments + 1);
+            self.think_segments += 1;
+            let Some(index) = self.push_block(
+                TurnActivityBlock {
+                    id,
+                    seq: 0,
+                    kind: TurnActivityBlockKind::Thinking,
+                    status: TurnActivityBlockStatus::Running,
+                    started_at_ms: now,
+                    ended_at_ms: None,
+                    parent_id: None,
+                    title_kind: Some(HeaderTitleKind::ThinkingText),
+                    title_text: None,
+                    label: None,
+                    raw_name: None,
+                    description: None,
+                    detail_ref: Some(ActivityDetailRef {
+                        message_id: None,
+                        call_id: None,
+                        source: Some("thinking".into()),
+                    }),
+                    progress: None,
+                    group_kind: None,
+                    children: Vec::new(),
+                },
+                now,
+            ) else {
+                return;
+            };
+            index
+        };
+        let state = &mut self.blocks[index];
+        if state.buffer.len() < 512 {
+            state.buffer.push_str(&data.content);
+        }
+        let excerpt = thinking_excerpt(&state.buffer);
+        if !excerpt.is_empty() {
+            state.block.title_text = Some(excerpt);
+        }
+    }
+
+    fn on_text(&mut self, data: &aionui_ai_agent::protocol::events::TextEventData, now: i64) {
+        self.clear_blocked_on_output(now);
+        self.close_thinking(TurnActivityBlockStatus::Done, now);
+        if data.content.is_empty() {
+            return;
+        }
+        let existing = self.blocks.iter().position(|b| {
+            b.block.kind == TurnActivityBlockKind::TextNote && b.block.status == TurnActivityBlockStatus::Running
+        });
+        let index = if let Some(index) = existing {
+            index
+        } else {
+            let id = format!("text:{}", self.text_segments + 1);
+            self.text_segments += 1;
+            let Some(index) = self.push_block(
+                TurnActivityBlock {
+                    id,
+                    seq: 0,
+                    kind: TurnActivityBlockKind::TextNote,
+                    status: TurnActivityBlockStatus::Running,
+                    started_at_ms: now,
+                    ended_at_ms: None,
+                    parent_id: None,
+                    title_kind: None,
+                    title_text: None,
+                    label: None,
+                    raw_name: None,
+                    description: None,
+                    detail_ref: Some(ActivityDetailRef {
+                        message_id: None,
+                        call_id: None,
+                        source: Some("text".into()),
+                    }),
+                    progress: None,
+                    group_kind: None,
+                    children: Vec::new(),
+                },
+                now,
+            ) else {
+                return;
+            };
+            index
+        };
+        let state = &mut self.blocks[index];
+        if state.buffer.chars().count() < MAX_TEXT_NOTE {
+            state.buffer.push_str(&data.content);
+        }
+    }
+
+    fn on_tool_call(&mut self, data: &ToolCallEventData, now: i64) {
+        self.clear_blocked_on_output(now);
+        self.close_thinking(TurnActivityBlockStatus::Done, now);
+        self.close_text_note(TurnActivityBlockStatus::Done, now);
+
+        if !data.call_id.trim().is_empty() {
+            let status = map_tool_status(data.status);
+            let label = data.label.as_ref().map(convert_label);
+            let raw_name = (!data.name.trim().is_empty()).then(|| truncate_chars(data.name.trim(), 120));
+            let description = data.description.as_deref().map(|d| truncate_chars(d, MAX_DESCRIPTION));
+            let is_workflow = matches!(data.progress, Some(ToolProgress::Workflow { .. }));
+            if is_workflow {
+                self.upsert_workflow_group(data, status, now);
+            } else if let Some(existing) = self.find_block_index(&data.call_id) {
+                let block = &mut self.blocks[existing].block;
+                block.status = status;
+                if let Some(label) = label {
+                    block.label = Some(label);
+                }
+                if let Some(raw_name) = raw_name {
+                    block.raw_name = Some(raw_name);
+                }
+                if let Some(description) = description {
+                    block.description = Some(description);
+                }
+                if status.is_terminal_status() && block.ended_at_ms.is_none() {
+                    block.ended_at_ms = Some(now);
+                }
+            } else {
+                let block = TurnActivityBlock {
+                    id: data.call_id.clone(),
+                    seq: 0,
+                    kind: TurnActivityBlockKind::ToolCall,
+                    status,
+                    started_at_ms: now,
+                    ended_at_ms: status.is_terminal_status().then_some(now),
+                    parent_id: None,
+                    title_kind: Some(HeaderTitleKind::ToolStep),
+                    title_text: None,
+                    label: label.clone(),
+                    raw_name: raw_name.clone(),
+                    description,
+                    detail_ref: Some(ActivityDetailRef {
+                        message_id: None,
+                        call_id: Some(data.call_id.clone()),
+                        source: Some("tool_call".into()),
+                    }),
+                    progress: data.progress.as_ref().map(convert_progress),
+                    group_kind: None,
+                    children: Vec::new(),
+                };
+                if self.push_block(block, now).is_none() {
+                    return;
+                }
+            }
+
+            if status == TurnActivityBlockStatus::Running && !is_workflow {
+                self.maybe_group_running_tool(&data.call_id, now);
+            }
+            if matches!(data.progress, Some(ToolProgress::BackgroundTask { .. })) {
+                self.upsert_background_task(data, status, now);
+            }
+            if is_workflow {
+                self.sync_workflow_children(&data.call_id, data.progress.as_ref(), now);
+            }
+            self.refresh_groups(now);
+        }
+    }
+
+    fn on_acp_tool_call(&mut self, data: &AcpToolCallEventData, now: i64) {
+        self.clear_blocked_on_output(now);
+        self.close_thinking(TurnActivityBlockStatus::Done, now);
+        self.close_text_note(TurnActivityBlockStatus::Done, now);
+        let call_id = data.update.tool_call_id.clone();
+        if call_id.trim().is_empty() {
+            return;
+        }
+        let status = match data.update.status {
+            Some(AcpToolCallStatus::Pending) | Some(AcpToolCallStatus::InProgress) => TurnActivityBlockStatus::Running,
+            Some(AcpToolCallStatus::Completed) => TurnActivityBlockStatus::Done,
+            Some(AcpToolCallStatus::Failed) => TurnActivityBlockStatus::Failed,
+            None => self
+                .find_block_index(&call_id)
+                .map(|i| self.blocks[i].block.status)
+                .unwrap_or(TurnActivityBlockStatus::Running),
+        };
+        let title = data
+            .update
+            .title
+            .as_deref()
+            .map(|t| truncate_chars(t.trim(), MAX_HEADER_TITLE_TEXT));
+        if let Some(index) = self.find_block_index(&call_id) {
+            let block = &mut self.blocks[index].block;
+            block.status = status;
+            if let Some(title) = title {
+                block.title_text = Some(title);
+            }
+            if status.is_terminal_status() && block.ended_at_ms.is_none() {
+                block.ended_at_ms = Some(now);
+            }
+        } else {
+            let block = TurnActivityBlock {
+                id: call_id.clone(),
+                seq: 0,
+                kind: TurnActivityBlockKind::ToolCall,
+                status,
+                started_at_ms: now,
+                ended_at_ms: status.is_terminal_status().then_some(now),
+                parent_id: None,
+                title_kind: Some(HeaderTitleKind::ToolStep),
+                title_text: title,
+                label: None,
+                raw_name: None,
+                description: None,
+                detail_ref: Some(ActivityDetailRef {
+                    message_id: None,
+                    call_id: Some(call_id.clone()),
+                    source: Some("acp_tool_call".into()),
+                }),
+                progress: None,
+                group_kind: None,
+                children: Vec::new(),
+            };
+            if self.push_block(block, now).is_none() {
+                return;
+            }
+        }
+        if status == TurnActivityBlockStatus::Running {
+            self.maybe_group_running_tool(&call_id, now);
+        }
+        self.refresh_groups(now);
+    }
+
+    fn on_tool_group(&mut self, entries: &[ToolGroupEntry], now: i64) {
+        if entries.is_empty() {
+            return;
+        }
+        self.clear_blocked_on_output(now);
+        self.close_thinking(TurnActivityBlockStatus::Done, now);
+        self.close_text_note(TurnActivityBlockStatus::Done, now);
+
+        // A standalone ToolGroup event carries a workflow roster when one of
+        // its entries already belongs to a running workflow group.
+        let workflow_group = self.blocks.iter().find_map(|b| {
+            (b.block.kind == TurnActivityBlockKind::ToolGroup
+                && b.block.group_kind == Some(ToolGroupKind::Workflow)
+                && entries.iter().any(|entry| entry.call_id == b.block.id))
+            .then(|| b.block.id.clone())
+        });
+        let group_id = if let Some(id) = workflow_group {
+            id
+        } else {
+            self.ensure_parallel_group_for_entries(entries, now)
+        };
+        for entry in entries {
+            let status = map_tool_group_status(entry.status);
+            let description = entry.description.as_deref().map(|d| truncate_chars(d, MAX_DESCRIPTION));
+            if let Some(index) = self.find_block_index(&entry.call_id) {
+                let block = &mut self.blocks[index].block;
+                block.status = status;
+                if block.parent_id.is_none() {
+                    block.parent_id = Some(group_id.clone());
+                }
+                if let Some(description) = description {
+                    block.description = Some(description);
+                }
+                if entry.name.trim() != "" {
+                    block.raw_name = Some(truncate_chars(entry.name.trim(), 120));
+                }
+                if status.is_terminal_status() && block.ended_at_ms.is_none() {
+                    block.ended_at_ms = Some(now);
+                }
+            } else {
+                let block = TurnActivityBlock {
+                    id: entry.call_id.clone(),
+                    seq: 0,
+                    kind: TurnActivityBlockKind::ToolCall,
+                    status,
+                    started_at_ms: now,
+                    ended_at_ms: status.is_terminal_status().then_some(now),
+                    parent_id: Some(group_id.clone()),
+                    title_kind: Some(HeaderTitleKind::ToolStep),
+                    title_text: None,
+                    label: None,
+                    raw_name: (!entry.name.trim().is_empty()).then(|| truncate_chars(entry.name.trim(), 120)),
+                    description,
+                    detail_ref: Some(ActivityDetailRef {
+                        message_id: None,
+                        call_id: Some(entry.call_id.clone()),
+                        source: Some("tool_group".into()),
+                    }),
+                    progress: None,
+                    group_kind: None,
+                    children: Vec::new(),
+                };
+                if self.push_block(block, now).is_none() {
+                    continue;
+                }
+            }
+        }
+        self.refresh_groups(now);
+    }
+
+    fn on_workflow_progress(&mut self, data: &WorkflowProgressData, now: i64) {
+        let call_id = data.card.call_id.clone();
+        let status = map_tool_status(data.card.status);
+        if data.settle_only && self.find_block_index(&call_id).is_none() {
+            return;
+        }
+        self.upsert_workflow_group(&data.card, status, now);
+        self.sync_workflow_children(&call_id, data.card.progress.as_ref(), now);
+        for (index, entry) in data.agents.iter().enumerate() {
+            let child_id = format!("subagent:{}:{}", call_id, index);
+            let child_status = map_tool_group_status(entry.status);
+            let title = if entry.name.trim().is_empty() {
+                None
+            } else {
+                Some(truncate_chars(entry.name.trim(), MAX_HEADER_TITLE_TEXT))
+            };
+            let description = entry.description.as_deref().map(|d| truncate_chars(d, MAX_DESCRIPTION));
+            if let Some(existing) = self.find_block_index(&child_id) {
+                let block = &mut self.blocks[existing].block;
+                block.status = child_status;
+                if let Some(title) = title {
+                    block.title_text = Some(title);
+                }
+                if let Some(description) = description {
+                    block.description = Some(description);
+                }
+                if child_status.is_terminal_status() && block.ended_at_ms.is_none() {
+                    block.ended_at_ms = Some(now);
+                }
+            } else if let Some(entry_progress) = entry.progress.as_ref() {
+                let block = make_subagent_block(&child_id, &call_id, entry_progress, child_status, now);
+                if self.push_block(block, now).is_none() {
+                    break;
+                }
+            } else {
+                let block = TurnActivityBlock {
+                    id: child_id,
+                    seq: 0,
+                    kind: TurnActivityBlockKind::Subagent,
+                    status: child_status,
+                    started_at_ms: now,
+                    ended_at_ms: child_status.is_terminal_status().then_some(now),
+                    parent_id: Some(call_id.clone()),
+                    title_kind: None,
+                    title_text: title,
+                    label: None,
+                    raw_name: None,
+                    description,
+                    detail_ref: Some(ActivityDetailRef {
+                        message_id: None,
+                        call_id: Some(call_id.clone()),
+                        source: Some("workflow".into()),
+                    }),
+                    progress: None,
+                    group_kind: None,
+                    children: Vec::new(),
+                };
+                if self.push_block(block, now).is_none() {
+                    break;
+                }
+            }
+        }
+        self.refresh_groups(now);
+    }
+
+    fn on_plan(&mut self, data: &PlanEventData, now: i64) {
+        let msg_id = self.assistant_msg_id.clone().unwrap_or_else(|| "turn".into());
+        let id = format!("plan:{msg_id}");
+        if let Some(index) = self.find_block_index(&id) {
+            let block = &mut self.blocks[index].block;
+            block.status = TurnActivityBlockStatus::Done;
+            block.ended_at_ms = Some(now);
+            block.description = Some(format!("{} entries", data.entries.len()));
+            return;
+        }
+        let block = TurnActivityBlock {
+            id: id.clone(),
+            seq: 0,
+            kind: TurnActivityBlockKind::TaskPlan,
+            status: TurnActivityBlockStatus::Done,
+            started_at_ms: now,
+            ended_at_ms: Some(now),
+            parent_id: None,
+            title_kind: Some(HeaderTitleKind::Plan),
+            title_text: None,
+            label: None,
+            raw_name: None,
+            description: Some(format!("{} entries", data.entries.len())),
+            detail_ref: Some(ActivityDetailRef {
+                message_id: Some(id),
+                call_id: None,
+                source: Some("plan".into()),
+            }),
+            progress: None,
+            group_kind: None,
+            children: Vec::new(),
+        };
+        let _ = self.push_block(block, now);
+    }
+
+    fn on_permission_value(&mut self, value: &serde_json::Value, now: i64) {
+        let request_id = value
+            .get("request_id")
+            .or_else(|| value.get("id"))
+            .or_else(|| value.get("call_id"))
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("n{}", self.next_seq));
+        let title = value
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| value.get("description").and_then(serde_json::Value::as_str))
+            .map(|t| truncate_chars(t.trim(), MAX_HEADER_TITLE_TEXT));
+        self.add_permission(&request_id, title, now);
+    }
+
+    fn on_acp_permission(&mut self, data: &AcpPermissionEventData, now: i64) {
+        let (request_id, title) = match data {
+            AcpPermissionEventData::Request(req) => (
+                req.tool_call.tool_call_id.clone(),
+                req.tool_call
+                    .title
+                    .as_deref()
+                    .map(|t| truncate_chars(t.trim(), MAX_HEADER_TITLE_TEXT)),
+            ),
+            AcpPermissionEventData::Confirmation(conf) => (
+                if conf.id.trim().is_empty() {
+                    conf.call_id.clone()
+                } else {
+                    conf.id.clone()
+                },
+                conf.title
+                    .as_deref()
+                    .or(Some(conf.description.as_str()))
+                    .map(|t| truncate_chars(t.trim(), MAX_HEADER_TITLE_TEXT)),
+            ),
+        };
+        self.add_permission(&request_id, title, now);
+    }
+
+    fn on_ask(&mut self, value: &serde_json::Value, now: i64) {
+        let request_id = value
+            .get("request_id")
+            .or_else(|| value.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("n{}", self.next_seq));
+        let title = value
+            .get("questions")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|items| items.first())
+            .and_then(|q| q.get("question"))
+            .and_then(serde_json::Value::as_str)
+            .map(|t| truncate_chars(t.trim(), MAX_HEADER_TITLE_TEXT));
+        self.add_permission(&request_id, title, now);
+    }
+
+    fn on_agent_status(&mut self, data: &AgentStatusEventData, now: i64) {
+        let status = match data.status.as_str() {
+            "error" | "failed" => TurnActivityBlockStatus::Failed,
+            "completed" | "done" | "finished" | "idle" => TurnActivityBlockStatus::Done,
+            "stopped" | "cancelled" | "canceled" => TurnActivityBlockStatus::Stopped,
+            _ => TurnActivityBlockStatus::Running,
+        };
+        let id = format!("status:{}", self.next_seq);
+        let _ = self.push_block(
+            TurnActivityBlock {
+                id,
+                seq: 0,
+                kind: TurnActivityBlockKind::Status,
+                status,
+                started_at_ms: now,
+                ended_at_ms: status.is_terminal_status().then_some(now),
+                parent_id: None,
+                title_kind: None,
+                title_text: data.agent_name.as_deref().map(|n| truncate_chars(n, MAX_DESCRIPTION)),
+                label: None,
+                raw_name: None,
+                description: Some(truncate_chars(&data.status, MAX_DESCRIPTION)),
+                detail_ref: Some(ActivityDetailRef {
+                    message_id: None,
+                    call_id: None,
+                    source: Some("agent_status".into()),
+                }),
+                progress: None,
+                group_kind: None,
+                children: Vec::new(),
+            },
+            now,
+        );
+    }
+
+    fn on_tips(&mut self, data: &TipsEventData, now: i64) {
+        let status = match data.tip_type {
+            TipType::Error => TurnActivityBlockStatus::Failed,
+            TipType::Info | TipType::Success | TipType::Warning => TurnActivityBlockStatus::Done,
+        };
+        let id = format!("status:{}", self.next_seq);
+        let _ = self.push_block(
+            TurnActivityBlock {
+                id,
+                seq: 0,
+                kind: TurnActivityBlockKind::Status,
+                status,
+                started_at_ms: now,
+                ended_at_ms: Some(now),
+                parent_id: None,
+                title_kind: None,
+                title_text: None,
+                label: None,
+                raw_name: None,
+                description: Some(truncate_chars(data.content.trim(), MAX_DESCRIPTION)),
+                detail_ref: Some(ActivityDetailRef {
+                    message_id: None,
+                    call_id: data.code.clone(),
+                    source: Some("tips".into()),
+                }),
+                progress: None,
+                group_kind: None,
+                children: Vec::new(),
+            },
+            now,
+        );
+    }
+
+    fn on_error(&mut self, data: &ErrorEventData, now: i64) {
+        self.close_thinking(TurnActivityBlockStatus::Stopped, now);
+        self.close_text_note(TurnActivityBlockStatus::Stopped, now);
+        self.close_open_tool_calls(TurnActivityBlockStatus::Stopped, now);
+        let id = format!("error:{}", self.next_seq);
+        let _ = self.push_block(
+            TurnActivityBlock {
+                id,
+                seq: 0,
+                kind: TurnActivityBlockKind::Error,
+                status: TurnActivityBlockStatus::Failed,
+                started_at_ms: now,
+                ended_at_ms: Some(now),
+                parent_id: None,
+                title_kind: None,
+                title_text: None,
+                label: None,
+                raw_name: None,
+                description: Some(truncate_chars(data.message.trim(), MAX_ERROR_TEXT)),
+                detail_ref: Some(ActivityDetailRef {
+                    message_id: None,
+                    call_id: data.code.and_then(|code| {
+                        serde_json::to_value(code)
+                            .ok()
+                            .and_then(|v| v.as_str().map(ToOwned::to_owned))
+                    }),
+                    source: Some("error".into()),
+                }),
+                progress: None,
+                group_kind: None,
+                children: Vec::new(),
+            },
+            now,
+        );
+        self.status = TurnActivityStatus::Failed;
+        self.ended_at_ms = Some(now);
+    }
+
+    // ── Block helpers ────────────────────────────────────────────────
+
+    fn add_permission(&mut self, request_id: &str, title: Option<String>, now: i64) {
+        if !self.is_terminal() {
+            self.status = TurnActivityStatus::Blocked;
+        }
+        if !self.pending_permissions.iter().any(|p| p == request_id) {
+            self.pending_permissions.push(request_id.to_owned());
+        }
+        let id = format!("perm:{request_id}");
+        if let Some(index) = self.find_block_index(&id) {
+            let block = &mut self.blocks[index].block;
+            if block.status == TurnActivityBlockStatus::Blocked {
+                return;
+            }
+            block.status = TurnActivityBlockStatus::Blocked;
+            block.ended_at_ms = None;
+            if let Some(title) = title {
+                block.title_text = Some(title);
+            }
+            return;
+        }
+        let _ = self.push_block(
+            TurnActivityBlock {
+                id,
+                seq: 0,
+                kind: TurnActivityBlockKind::Permission,
+                status: TurnActivityBlockStatus::Blocked,
+                started_at_ms: now,
+                ended_at_ms: None,
+                parent_id: None,
+                title_kind: Some(HeaderTitleKind::WaitingApproval),
+                title_text: title,
+                label: None,
+                raw_name: None,
+                description: None,
+                detail_ref: Some(ActivityDetailRef {
+                    message_id: None,
+                    call_id: Some(request_id.to_owned()),
+                    source: Some("permission".into()),
+                }),
+                progress: None,
+                group_kind: None,
+                children: Vec::new(),
+            },
+            now,
+        );
+    }
+
+    /// Once agent output resumes while a permission was pending, treat the
+    /// permission card as answered (the confirm-response path is not a stream
+    /// event in stage 1).
+    fn clear_blocked_on_output(&mut self, now: i64) {
+        if self.pending_permissions.is_empty() {
+            return;
+        }
+        let pending: Vec<String> = self.pending_permissions.drain(..).collect();
+        for request_id in pending {
+            let id = format!("perm:{request_id}");
+            if let Some(state) = self.blocks.iter_mut().find(|b| b.block.id == id)
+                && state.block.status == TurnActivityBlockStatus::Blocked
+            {
+                state.block.status = TurnActivityBlockStatus::Done;
+                state.block.ended_at_ms = Some(now);
+            }
+        }
+        if self.status == TurnActivityStatus::Blocked {
+            self.status = TurnActivityStatus::Running;
+        }
+    }
+
+    fn upsert_background_task(&mut self, data: &ToolCallEventData, status: TurnActivityBlockStatus, now: i64) {
+        let Some(ToolProgress::BackgroundTask {
+            task_kind,
+            task_id,
+            description,
+            elapsed_ms,
+        }) = &data.progress
+        else {
+            return;
+        };
+        let call_id = data.call_id.as_str();
+        let description = description.as_deref();
+        let elapsed_ms = *elapsed_ms;
+        let id = format!("bg:{task_id}");
+        let progress = ActivityProgress::Tool(ActivityToolProgress::BackgroundTask {
+            task_kind: match task_kind {
+                SourceBgKind::BgTask => BackgroundTaskKind::BgTask,
+                SourceBgKind::Subagent => BackgroundTaskKind::Subagent,
+            },
+            task_id: task_id.clone(),
+            description: description.map(|d| truncate_chars(d, MAX_DESCRIPTION)),
+            elapsed_ms,
+        });
+        if let Some(index) = self.find_block_index(&id) {
+            let block = &mut self.blocks[index].block;
+            block.status = status;
+            block.progress = Some(progress);
+            if status.is_terminal_status() && block.ended_at_ms.is_none() {
+                block.ended_at_ms = Some(now);
+            }
+            return;
+        }
+        let _ = self.push_block(
+            TurnActivityBlock {
+                id,
+                seq: 0,
+                kind: TurnActivityBlockKind::BackgroundTask,
+                status,
+                started_at_ms: now,
+                ended_at_ms: status.is_terminal_status().then_some(now),
+                parent_id: (!call_id.trim().is_empty()).then(|| call_id.to_owned()),
+                title_kind: None,
+                title_text: description.map(|d| truncate_chars(d, MAX_HEADER_TITLE_TEXT)),
+                label: None,
+                raw_name: None,
+                description: description.map(|d| truncate_chars(d, MAX_DESCRIPTION)),
+                detail_ref: Some(ActivityDetailRef {
+                    message_id: None,
+                    call_id: (!call_id.trim().is_empty()).then(|| call_id.to_owned()),
+                    source: Some("background_task".into()),
+                }),
+                progress: Some(progress),
+                group_kind: None,
+                children: Vec::new(),
+            },
+            now,
+        );
+    }
+
+    fn upsert_workflow_group(&mut self, card: &ToolCallEventData, status: TurnActivityBlockStatus, now: i64) {
+        let id = card.call_id.clone();
+        if id.trim().is_empty() {
+            return;
+        }
+        let label = card.label.as_ref().map(convert_label);
+        let raw_name = (!card.name.trim().is_empty()).then(|| truncate_chars(card.name.trim(), 120));
+        let description = card.description.as_deref().map(|d| truncate_chars(d, MAX_DESCRIPTION));
+        let progress = card.progress.as_ref().map(convert_progress);
+        if let Some(index) = self.find_block_index(&id) {
+            let block = &mut self.blocks[index].block;
+            block.status = status;
+            if let Some(label) = label {
+                block.label = Some(label);
+            }
+            if let Some(raw_name) = raw_name {
+                block.raw_name = Some(raw_name);
+            }
+            if let Some(description) = description {
+                block.description = Some(description);
+            }
+            if progress.is_some() {
+                block.progress = progress;
+            }
+            if status.is_terminal_status() && block.ended_at_ms.is_none() {
+                block.ended_at_ms = Some(now);
+            }
+            return;
+        }
+        let _ = self.push_block(
+            TurnActivityBlock {
+                id: id.clone(),
+                seq: 0,
+                kind: TurnActivityBlockKind::ToolGroup,
+                status,
+                started_at_ms: now,
+                ended_at_ms: status.is_terminal_status().then_some(now),
+                parent_id: None,
+                title_kind: Some(HeaderTitleKind::ParallelTasks),
+                title_text: None,
+                label,
+                raw_name,
+                description,
+                detail_ref: Some(ActivityDetailRef {
+                    message_id: None,
+                    call_id: Some(id),
+                    source: Some("workflow".into()),
+                }),
+                progress,
+                group_kind: Some(ToolGroupKind::Workflow),
+                children: Vec::new(),
+            },
+            now,
+        );
+    }
+
+    fn sync_workflow_children(&mut self, group_id: &str, progress: Option<&ToolProgress>, now: i64) {
+        let Some(ToolProgress::Workflow { agents, .. }) = progress else {
+            return;
+        };
+        for (index, agent) in agents.iter().enumerate() {
+            let child_id = format!("subagent:{}:{}", group_id, index);
+            let status = if agent.done {
+                TurnActivityBlockStatus::Done
+            } else {
+                TurnActivityBlockStatus::Running
+            };
+            let title = agent
+                .label
+                .as_deref()
+                .or(agent.model.as_deref())
+                .map(|t| truncate_chars(t, MAX_HEADER_TITLE_TEXT));
+            let description = agent
+                .last_tool
+                .as_ref()
+                .map(|t| truncate_chars(&t.name, MAX_DESCRIPTION));
+            if let Some(existing) = self.find_block_index(&child_id) {
+                let block = &mut self.blocks[existing].block;
+                block.status = status;
+                if let Some(title) = title {
+                    block.title_text = Some(title);
+                }
+                if let Some(description) = description {
+                    block.description = Some(description);
+                }
+                if status.is_terminal_status() && block.ended_at_ms.is_none() {
+                    block.ended_at_ms = Some(now);
+                }
+            } else {
+                let _ = self.push_block(
+                    TurnActivityBlock {
+                        id: child_id,
+                        seq: 0,
+                        kind: TurnActivityBlockKind::Subagent,
+                        status,
+                        started_at_ms: now,
+                        ended_at_ms: status.is_terminal_status().then_some(now),
+                        parent_id: Some(group_id.to_owned()),
+                        title_kind: None,
+                        title_text: title,
+                        label: None,
+                        raw_name: None,
+                        description,
+                        detail_ref: Some(ActivityDetailRef {
+                            message_id: None,
+                            call_id: Some(group_id.to_owned()),
+                            source: Some("workflow".into()),
+                        }),
+                        progress: None,
+                        group_kind: None,
+                        children: Vec::new(),
+                    },
+                    now,
+                );
+            }
+        }
+    }
+
+    fn maybe_group_running_tool(&mut self, call_id: &str, now: i64) {
+        let Some(index) = self.find_block_index(call_id) else {
+            return;
+        };
+        if self.blocks[index].block.parent_id.is_some() {
+            return;
+        }
+        // Join an already-open parallel group if one exists.
+        if let Some(group_id) = self.blocks.iter().find_map(|b| {
+            (b.block.kind == TurnActivityBlockKind::ToolGroup
+                && b.block.group_kind == Some(ToolGroupKind::ParallelTasks)
+                && b.block.status == TurnActivityBlockStatus::Running)
+                .then(|| b.block.id.clone())
+        }) {
+            self.blocks[index].block.parent_id = Some(group_id);
+            return;
+        }
+        // Otherwise group with another concurrently running top-level tool.
+        let other = self.blocks.iter().position(|b| {
+            b.block.id != call_id
+                && b.block.kind == TurnActivityBlockKind::ToolCall
+                && b.block.status == TurnActivityBlockStatus::Running
+                && b.block.parent_id.is_none()
+        });
+        let Some(other_index) = other else {
+            return;
+        };
+        self.parallel_rounds += 1;
+        let group_id = format!("parallel:{}", self.parallel_rounds);
+        let started = self.blocks[index]
+            .block
+            .started_at_ms
+            .min(self.blocks[other_index].block.started_at_ms);
+        let group = TurnActivityBlock {
+            id: group_id.clone(),
+            seq: 0,
+            kind: TurnActivityBlockKind::ToolGroup,
+            status: TurnActivityBlockStatus::Running,
+            started_at_ms: started,
+            ended_at_ms: None,
+            parent_id: None,
+            title_kind: Some(HeaderTitleKind::ParallelTasks),
+            title_text: None,
+            label: None,
+            raw_name: None,
+            description: None,
+            detail_ref: None,
+            progress: None,
+            group_kind: Some(ToolGroupKind::ParallelTasks),
+            children: Vec::new(),
+        };
+        let _ = self.push_block(group, now);
+        self.blocks[other_index].block.parent_id = Some(group_id.clone());
+        if let Some(current) = self.find_block_index(call_id) {
+            self.blocks[current].block.parent_id = Some(group_id);
+        }
+    }
+
+    fn ensure_parallel_group_for_entries(&mut self, entries: &[ToolGroupEntry], now: i64) -> String {
+        if let Some(group_id) = self.blocks.iter().find_map(|b| {
+            (b.block.kind == TurnActivityBlockKind::ToolGroup
+                && b.block.group_kind == Some(ToolGroupKind::ParallelTasks)
+                && b.block.status == TurnActivityBlockStatus::Running)
+                .then(|| b.block.id.clone())
+        }) {
+            return group_id;
+        }
+        self.parallel_rounds += 1;
+        let group_id = format!("parallel:{}", self.parallel_rounds);
+        let _ = entries;
+        let _ = self.push_block(
+            TurnActivityBlock {
+                id: group_id.clone(),
+                seq: 0,
+                kind: TurnActivityBlockKind::ToolGroup,
+                status: TurnActivityBlockStatus::Running,
+                started_at_ms: now,
+                ended_at_ms: None,
+                parent_id: None,
+                title_kind: Some(HeaderTitleKind::ParallelTasks),
+                title_text: None,
+                label: None,
+                raw_name: None,
+                description: None,
+                detail_ref: None,
+                progress: None,
+                group_kind: Some(ToolGroupKind::ParallelTasks),
+                children: Vec::new(),
+            },
+            now,
+        );
+        group_id
+    }
+
+    fn refresh_groups(&mut self, now: i64) {
+        let mut updates: Vec<(usize, TurnActivityBlockStatus, bool)> = Vec::new();
+        for (index, state) in self.blocks.iter().enumerate() {
+            if state.block.kind != TurnActivityBlockKind::ToolGroup
+                || state.block.group_kind != Some(ToolGroupKind::ParallelTasks)
+            {
+                continue;
+            }
+            let children: Vec<&BlockState> = self
+                .blocks
+                .iter()
+                .filter(|b| b.block.parent_id.as_deref() == Some(state.block.id.as_str()))
+                .collect();
+            if children.is_empty() {
+                continue;
+            }
+            let status = aggregate_group_status(&children);
+            let terminal = status.is_terminal_status();
+            if state.block.status != status && terminal {
+                updates.push((index, status, true));
+            }
+        }
+        for (index, status, terminal) in updates {
+            let block = &mut self.blocks[index].block;
+            block.status = status;
+            if terminal && block.ended_at_ms.is_none() {
+                block.ended_at_ms = Some(now);
+            }
+        }
+    }
+
+    fn close_thinking(&mut self, status: TurnActivityBlockStatus, now: i64) {
+        for state in &mut self.blocks {
+            if state.block.kind == TurnActivityBlockKind::Thinking
+                && state.block.status == TurnActivityBlockStatus::Running
+            {
+                state.block.status = status;
+                state.block.ended_at_ms = Some(now);
+            }
+        }
+    }
+
+    fn close_text_note(&mut self, status: TurnActivityBlockStatus, now: i64) {
+        for state in &mut self.blocks {
+            if state.block.kind == TurnActivityBlockKind::TextNote
+                && state.block.status == TurnActivityBlockStatus::Running
+            {
+                state.block.status = status;
+                state.block.ended_at_ms = Some(now);
+                if status == TurnActivityBlockStatus::Done && !state.buffer.is_empty() {
+                    state.block.description = Some(truncate_chars(&state.buffer, MAX_TEXT_NOTE));
+                }
+            }
+        }
+    }
+
+    fn close_open_tool_calls(&mut self, status: TurnActivityBlockStatus, now: i64) {
+        for state in &mut self.blocks {
+            if matches!(
+                state.block.kind,
+                TurnActivityBlockKind::ToolCall | TurnActivityBlockKind::BackgroundTask
+            ) && state.block.status == TurnActivityBlockStatus::Running
+            {
+                state.block.status = status;
+                state.block.ended_at_ms = Some(now);
+            }
+        }
+        let group_targets: Vec<(usize, bool)> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                b.block.kind == TurnActivityBlockKind::ToolGroup
+                    && b.block.status == TurnActivityBlockStatus::Running
+                    && b.block.group_kind == Some(ToolGroupKind::ParallelTasks)
+            })
+            .map(|(index, b)| {
+                let has_running_child = self.blocks.iter().any(|c| {
+                    c.block.parent_id.as_deref() == Some(b.block.id.as_str())
+                        && c.block.status == TurnActivityBlockStatus::Running
+                });
+                (index, !has_running_child)
+            })
+            .collect();
+        for (index, should_close) in group_targets {
+            if should_close {
+                self.blocks[index].block.status = status;
+                self.blocks[index].block.ended_at_ms = Some(now);
+            }
+        }
+    }
+
+    fn find_block_index(&self, id: &str) -> Option<usize> {
+        self.blocks.iter().position(|b| b.block.id == id)
+    }
+
+    fn push_block(&mut self, mut block: TurnActivityBlock, _now: i64) -> Option<usize> {
+        if self.blocks.len() >= MAX_BLOCKS {
+            self.truncated = true;
+            return None;
+        }
+        block.seq = self.next_seq;
+        self.next_seq += 1;
+        block.children.clear();
+        self.blocks.push(BlockState {
+            block,
+            buffer: String::new(),
+        });
+        Some(self.blocks.len() - 1)
+    }
+
+    // ── Snapshot synthesis ───────────────────────────────────────────
+
+    fn synthesize(&mut self) -> TurnActivity {
+        let started_at_ms = self.started_at_ms.unwrap_or_else(|| self.clock.now_ms());
+        let elapsed_ms = self.ended_at_ms.map(|end| (end - started_at_ms).max(0));
+        let counts = compute_counts(&self.blocks);
+        let step_count = self
+            .blocks
+            .iter()
+            .filter(|b| b.block.kind == TurnActivityBlockKind::ToolCall)
+            .count() as u32;
+        let title = self.compute_title();
+        let key = TitleKey {
+            kind: title.0,
+            source: title.1,
+            text: title.2.clone(),
+            label: title.3.clone(),
+            raw_name: title.4.clone(),
+        };
+        if self.last_title_key.as_ref() != Some(&key) {
+            if self.last_title_key.is_some() {
+                self.title_rev = self.title_rev.saturating_add(1);
+            } else {
+                self.title_rev = 1;
+            }
+            self.last_title_key = Some(key);
+        }
+        let header = TurnActivityHeader {
+            title_kind: title.0,
+            title_text: title.2,
+            title_label: title.3,
+            raw_tool_name: title.4,
+            title_source: title.1,
+            elapsed_ms,
+            step_count,
+            counts,
+            title_rev: self.title_rev,
+        };
+
+        // Top-level blocks ordered by seq; children nest only under ToolGroup
+        // containers (other parent_id links stay flat references).
+        let group_ids: Vec<&str> = self
+            .blocks
+            .iter()
+            .filter(|b| b.block.kind == TurnActivityBlockKind::ToolGroup)
+            .map(|b| b.block.id.as_str())
+            .collect();
+        let mut top_indices: Vec<usize> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                b.block
+                    .parent_id
+                    .as_deref()
+                    .is_none_or(|parent| !group_ids.contains(&parent))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        top_indices.sort_by_key(|&index| self.blocks[index].block.seq);
+        let mut blocks = Vec::with_capacity(top_indices.len());
+        for index in top_indices {
+            let mut block = self.blocks[index].block.clone();
+            let mut child_indices: Vec<usize> = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.block.parent_id.as_deref() == Some(block.id.as_str()))
+                .map(|(index, _)| index)
+                .collect();
+            child_indices.sort_by_key(|&i| self.blocks[i].block.seq);
+            block.children = child_indices
+                .into_iter()
+                .map(|i| self.blocks[i].block.clone())
+                .collect();
+            blocks.push(block);
+        }
+
+        let truncated = self.truncated;
+        let mut snapshot = TurnActivity {
+            schema_version: TURN_ACTIVITY_SCHEMA_VERSION,
+            conversation_id: self.conversation_id.clone(),
+            turn_id: self.turn_id.clone(),
+            assistant_msg_id: self.assistant_msg_id.clone(),
+            started_at_ms,
+            ended_at_ms: self.ended_at_ms,
+            status: self.status,
+            revision: self.revision,
+            header,
+            blocks,
+            truncated,
+        };
+        if serde_json::to_string(&snapshot).map(|s| s.len()).unwrap_or(0) > MAX_ACTIVITY_JSON_BYTES {
+            self.truncated = true;
+            for block in &mut snapshot.blocks {
+                clear_block_details(block);
+            }
+            snapshot.truncated = true;
+        }
+        snapshot
+    }
+
+    /// Running-state header priority (REQ-037 §4, revised for P5-798):
+    /// blocking permission → thinking first line / parallel thinking → latest
+    /// tool label / raw name → parallel/workflow group → plan → text_note →
+    /// Working; terminal states map to WorkedFor/CompletedSteps/...
+    fn compute_title(
+        &self,
+    ) -> (
+        HeaderTitleKind,
+        TitleSource,
+        Option<String>,
+        Option<TurnActivityToolLabel>,
+        Option<String>,
+    ) {
+        let blocked = !self.pending_permissions.is_empty()
+            || self.status == TurnActivityStatus::Blocked
+            || self.blocks.iter().any(|b| {
+                b.block.kind == TurnActivityBlockKind::Permission && b.block.status == TurnActivityBlockStatus::Blocked
+            });
+        match self.status {
+            TurnActivityStatus::Running | TurnActivityStatus::Blocked => {
+                if blocked {
+                    return (HeaderTitleKind::WaitingApproval, TitleSource::Status, None, None, None);
+                }
+                let running_thinking = self.blocks.iter().find(|b| {
+                    b.block.kind == TurnActivityBlockKind::Thinking
+                        && b.block.status == TurnActivityBlockStatus::Running
+                });
+                let running_tool = self.blocks.iter().any(|b| {
+                    b.block.kind == TurnActivityBlockKind::ToolCall
+                        && b.block.status == TurnActivityBlockStatus::Running
+                });
+                if let Some(thinking) = running_thinking {
+                    if running_tool {
+                        return (
+                            HeaderTitleKind::ThinkingParallel,
+                            TitleSource::ThinkingParallel,
+                            None,
+                            None,
+                            None,
+                        );
+                    }
+                    if let Some(text) = thinking.block.title_text.clone().filter(|t| !t.is_empty()) {
+                        return (
+                            HeaderTitleKind::ThinkingText,
+                            TitleSource::ThinkingFirstLine,
+                            Some(text),
+                            None,
+                            None,
+                        );
+                    }
+                    return (HeaderTitleKind::Thinking, TitleSource::Fallback, None, None, None);
+                }
+                // Latest tool block (tool_call, newest by seq).
+                let latest_tool = self
+                    .blocks
+                    .iter()
+                    .filter(|b| b.block.kind == TurnActivityBlockKind::ToolCall)
+                    .max_by_key(|b| b.block.seq);
+                if let Some(tool) = latest_tool {
+                    if let Some(label) = tool.block.label.clone() {
+                        return (
+                            HeaderTitleKind::ToolStep,
+                            TitleSource::ToolLabel,
+                            None,
+                            Some(label),
+                            tool.block.raw_name.clone(),
+                        );
+                    }
+                    if let Some(text) = tool.block.title_text.clone().filter(|t| !t.is_empty()) {
+                        return (
+                            HeaderTitleKind::ToolStep,
+                            TitleSource::ToolName,
+                            Some(text),
+                            None,
+                            tool.block.raw_name.clone(),
+                        );
+                    }
+                    if let Some(raw) = tool.block.raw_name.clone().filter(|n| !n.is_empty()) {
+                        return (HeaderTitleKind::ToolStep, TitleSource::ToolName, None, None, Some(raw));
+                    }
+                }
+                let running_group = self.blocks.iter().max_by_key(|b| b.block.seq).filter(|b| {
+                    b.block.kind == TurnActivityBlockKind::ToolGroup
+                        && b.block.status == TurnActivityBlockStatus::Running
+                });
+                if running_group.is_some() {
+                    let source = running_group
+                        .filter(|b| b.block.group_kind == Some(ToolGroupKind::Workflow))
+                        .map(|_| TitleSource::ToolGroup)
+                        .unwrap_or(TitleSource::ParallelTasks);
+                    return (HeaderTitleKind::ParallelTasks, source, None, None, None);
+                }
+                if self
+                    .blocks
+                    .iter()
+                    .any(|b| b.block.kind == TurnActivityBlockKind::TaskPlan)
+                {
+                    return (HeaderTitleKind::Plan, TitleSource::Plan, None, None, None);
+                }
+                if self
+                    .blocks
+                    .iter()
+                    .any(|b| b.block.kind == TurnActivityBlockKind::TextNote)
+                {
+                    return (HeaderTitleKind::Working, TitleSource::TextNote, None, None, None);
+                }
+                (HeaderTitleKind::Working, TitleSource::Fallback, None, None, None)
+            }
+            TurnActivityStatus::Done => {
+                let kind = if self
+                    .blocks
+                    .iter()
+                    .filter(|b| b.block.kind == TurnActivityBlockKind::ToolCall)
+                    .count()
+                    == 0
+                {
+                    HeaderTitleKind::WorkedFor
+                } else {
+                    HeaderTitleKind::CompletedSteps
+                };
+                (kind, TitleSource::Completed, None, None, None)
+            }
+            TurnActivityStatus::Failed => (HeaderTitleKind::Failed, TitleSource::Status, None, None, None),
+            TurnActivityStatus::Stopped => (HeaderTitleKind::Stopped, TitleSource::Status, None, None, None),
+            TurnActivityStatus::Denied => (HeaderTitleKind::Denied, TitleSource::Status, None, None, None),
+        }
+    }
+}
+
+fn clear_block_details(block: &mut TurnActivityBlock) {
+    block.description = None;
+    block.title_text = None;
+    for child in &mut block.children {
+        clear_block_details(child);
+    }
+}
+
+fn compute_counts(blocks: &[BlockState]) -> TurnActivityCounts {
+    let mut counts = TurnActivityCounts::default();
+    for state in blocks {
+        let kind = state.block.kind;
+        if matches!(
+            kind,
+            TurnActivityBlockKind::Thinking
+                | TurnActivityBlockKind::TextNote
+                | TurnActivityBlockKind::Status
+                | TurnActivityBlockKind::ToolGroup
+        ) {
+            continue;
+        }
+        match state.block.status {
+            TurnActivityBlockStatus::Pending | TurnActivityBlockStatus::Running => counts.running += 1,
+            TurnActivityBlockStatus::Done => counts.done += 1,
+            TurnActivityBlockStatus::Failed => counts.failed += 1,
+            TurnActivityBlockStatus::Denied => counts.denied += 1,
+            TurnActivityBlockStatus::Blocked => counts.blocked += 1,
+            TurnActivityBlockStatus::Stopped => counts.stopped += 1,
+        }
+    }
+    counts
+}
+
+fn aggregate_group_status(children: &[&BlockState]) -> TurnActivityBlockStatus {
+    if children
+        .iter()
+        .any(|c| c.block.status == TurnActivityBlockStatus::Running)
+    {
+        return TurnActivityBlockStatus::Running;
+    }
+    if children
+        .iter()
+        .any(|c| c.block.status == TurnActivityBlockStatus::Failed)
+    {
+        return TurnActivityBlockStatus::Failed;
+    }
+    if children
+        .iter()
+        .any(|c| c.block.status == TurnActivityBlockStatus::Stopped)
+    {
+        return TurnActivityBlockStatus::Stopped;
+    }
+    if children
+        .iter()
+        .any(|c| c.block.status == TurnActivityBlockStatus::Denied)
+    {
+        return TurnActivityBlockStatus::Denied;
+    }
+    TurnActivityBlockStatus::Done
+}
+
+fn is_structural_change(previous: &TurnActivity, next: &TurnActivity) -> bool {
+    if previous.status != next.status
+        || previous.ended_at_ms != next.ended_at_ms
+        || previous.started_at_ms != next.started_at_ms
+    {
+        return true;
+    }
+    let a = &previous.header;
+    let b = &next.header;
+    if a.title_kind != b.title_kind
+        || a.title_source != b.title_source
+        || a.title_label != b.title_label
+        || a.raw_tool_name != b.raw_tool_name
+        || a.step_count != b.step_count
+        || a.counts != b.counts
+    {
+        return true;
+    }
+    blocks_structurally_differ(&previous.blocks, &next.blocks)
+}
+
+fn blocks_structurally_differ(a: &[TurnActivityBlock], b: &[TurnActivityBlock]) -> bool {
+    if a.len() != b.len() {
+        return true;
+    }
+    a.iter().zip(b.iter()).any(|(x, y)| {
+        x.id != y.id
+            || x.seq != y.seq
+            || x.kind != y.kind
+            || x.status != y.status
+            || x.parent_id != y.parent_id
+            || x.group_kind != y.group_kind
+            || x.label != y.label
+            || x.raw_name != y.raw_name
+            || x.detail_ref != y.detail_ref
+            || x.title_kind != y.title_kind
+            || blocks_structurally_differ(&x.children, &y.children)
+    })
+}
+
+fn map_tool_status(status: ToolCallStatus) -> TurnActivityBlockStatus {
+    match status {
+        ToolCallStatus::Running => TurnActivityBlockStatus::Running,
+        ToolCallStatus::Completed => TurnActivityBlockStatus::Done,
+        ToolCallStatus::Error => TurnActivityBlockStatus::Failed,
+        ToolCallStatus::Canceled => TurnActivityBlockStatus::Stopped,
+    }
+}
+
+fn map_tool_group_status(status: ToolGroupStatus) -> TurnActivityBlockStatus {
+    match status {
+        ToolGroupStatus::Pending | ToolGroupStatus::Confirming | ToolGroupStatus::Executing => {
+            TurnActivityBlockStatus::Running
+        }
+        ToolGroupStatus::Success => TurnActivityBlockStatus::Done,
+        ToolGroupStatus::Error => TurnActivityBlockStatus::Failed,
+        ToolGroupStatus::Canceled => TurnActivityBlockStatus::Stopped,
+    }
+}
+
+fn convert_label(label: &SourceLabel) -> TurnActivityToolLabel {
+    let kind = match label.kind {
+        SourceStepKind::Run => ToolStepKind::Run,
+        SourceStepKind::Read => ToolStepKind::Read,
+        SourceStepKind::Edit => ToolStepKind::Edit,
+        SourceStepKind::Write => ToolStepKind::Write,
+        SourceStepKind::Search => ToolStepKind::Search,
+        SourceStepKind::Glob => ToolStepKind::Glob,
+        SourceStepKind::Fetch => ToolStepKind::Fetch,
+        SourceStepKind::Skill => ToolStepKind::Skill,
+        SourceStepKind::ListFiles => ToolStepKind::ListFiles,
+        SourceStepKind::Agent => ToolStepKind::Agent,
+        SourceStepKind::TaskCreate => ToolStepKind::TaskCreate,
+        SourceStepKind::TaskUpdate => ToolStepKind::TaskUpdate,
+        SourceStepKind::StopTask => ToolStepKind::StopTask,
+        SourceStepKind::Message => ToolStepKind::Message,
+        SourceStepKind::Monitor => ToolStepKind::Monitor,
+        SourceStepKind::Raw => ToolStepKind::Raw,
+    };
+    TurnActivityToolLabel {
+        kind,
+        detail: label
+            .detail
+            .as_deref()
+            .map(|d| truncate_chars(d, MAX_HEADER_TITLE_TEXT)),
+        detail_source: label.detail_source.clone(),
+        task_id: label.task_id.clone(),
+        status: label.status.clone(),
+        action_count: label.action_count,
+    }
+}
+
+fn convert_phase(phase: &WorkflowPhaseProgress) -> WirePhase {
+    WirePhase {
+        index: phase.index,
+        title: truncate_chars(&phase.title, MAX_HEADER_TITLE_TEXT),
+        done: phase.done,
+        known: phase.known,
+    }
+}
+
+fn convert_agent(agent: &WorkflowAgentProgress) -> WireAgent {
+    WireAgent {
+        label: agent.label.as_deref().map(|s| truncate_chars(s, MAX_HEADER_TITLE_TEXT)),
+        model: agent.model.as_deref().map(|s| truncate_chars(s, MAX_HEADER_TITLE_TEXT)),
+        done: agent.done,
+        tokens: agent.tokens,
+        tool_calls: agent.tool_calls,
+        last_tool: agent.last_tool.as_ref().map(|t| WireSummary {
+            name: truncate_chars(&t.name, MAX_DESCRIPTION),
+            summary: t.summary.as_deref().map(|s| truncate_chars(s, MAX_DESCRIPTION)),
+        }),
+        duration_ms: agent.duration_ms,
+        phase_index: agent.phase_index,
+        phase_title: agent
+            .phase_title
+            .as_deref()
+            .map(|s| truncate_chars(s, MAX_HEADER_TITLE_TEXT)),
+    }
+}
+
+fn convert_progress(progress: &ToolProgress) -> ActivityProgress {
+    match progress {
+        ToolProgress::BackgroundTask {
+            task_kind,
+            task_id,
+            description,
+            elapsed_ms,
+        } => ActivityProgress::Tool(ActivityToolProgress::BackgroundTask {
+            task_kind: match task_kind {
+                SourceBgKind::BgTask => BackgroundTaskKind::BgTask,
+                SourceBgKind::Subagent => BackgroundTaskKind::Subagent,
+            },
+            task_id: task_id.clone(),
+            description: description.as_deref().map(|d| truncate_chars(d, MAX_DESCRIPTION)),
+            elapsed_ms: *elapsed_ms,
+        }),
+        ToolProgress::Workflow {
+            phase,
+            agent_label,
+            agents_count,
+            tokens,
+            elapsed_ms,
+            phases,
+            agents,
+        } => ActivityProgress::Tool(ActivityToolProgress::Workflow {
+            phase: phase.as_ref().map(convert_phase),
+            agent_label: agent_label.as_deref().map(|s| truncate_chars(s, MAX_HEADER_TITLE_TEXT)),
+            agents_count: *agents_count,
+            tokens: *tokens,
+            elapsed_ms: *elapsed_ms,
+            phases: phases.iter().map(convert_phase).collect(),
+            agents: agents.iter().map(convert_agent).collect(),
+        }),
+    }
+}
+
+fn make_subagent_block(
+    id: &str,
+    parent_id: &str,
+    progress: &ToolGroupEntryProgress,
+    status: TurnActivityBlockStatus,
+    now: i64,
+) -> TurnActivityBlock {
+    let title = progress
+        .label
+        .as_deref()
+        .or(progress.model.as_deref())
+        .map(|t| truncate_chars(t, MAX_HEADER_TITLE_TEXT));
+    let description = progress
+        .last_tool
+        .as_ref()
+        .map(|t| truncate_chars(&t.name, MAX_DESCRIPTION));
+    TurnActivityBlock {
+        id: id.to_owned(),
+        seq: 0,
+        kind: TurnActivityBlockKind::Subagent,
+        status,
+        started_at_ms: now,
+        ended_at_ms: status.is_terminal_status().then_some(now),
+        parent_id: Some(parent_id.to_owned()),
+        title_kind: None,
+        title_text: title,
+        label: None,
+        raw_name: None,
+        description,
+        detail_ref: Some(ActivityDetailRef {
+            message_id: None,
+            call_id: Some(parent_id.to_owned()),
+            source: Some("workflow".into()),
+        }),
+        progress: None,
+        group_kind: None,
+        children: Vec::new(),
+    }
+}
+
+/// Single-line, ≤200-char summary from a thinking buffer's first line, with
+/// trailing sentence punctuation stripped.
+pub fn thinking_excerpt(raw: &str) -> String {
+    let first_line = raw.lines().next().unwrap_or("");
+    let collapsed: String = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim();
+    let without_punct = trimmed
+        .trim_end_matches(['。', '.', '!', '！', '?', '？', '…'])
+        .trim_end();
+    truncate_chars(without_punct, MAX_HEADER_TITLE_TEXT)
+}
+
+fn truncate_chars(input: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    let count = input.chars().count();
+    if count <= max {
+        return input.to_owned();
+    }
+    let mut out: String = input.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aionui_ai_agent::protocol::events::tool_call::{
+        WorkflowAgentProgress as SrcAgent, WorkflowPhaseProgress as SrcPhase,
+    };
+    use aionui_ai_agent::protocol::events::{FinishEventData, TextEventData};
+    use aionui_api_types::AgentStreamErrorData;
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    #[derive(Default)]
+    struct FakeClock {
+        now: AtomicI64,
+    }
+
+    impl FakeClock {
+        fn new(start: i64) -> Arc<Self> {
+            Arc::new(Self {
+                now: AtomicI64::new(start),
+            })
+        }
+        fn advance(&self, ms: i64) {
+            self.now.fetch_add(ms, Ordering::SeqCst);
+        }
+    }
+
+    impl ActivityClock for FakeClock {
+        fn now_ms(&self) -> i64 {
+            self.now.load(Ordering::SeqCst)
+        }
+    }
+
+    fn tracker_with(clock: Arc<FakeClock>) -> TurnActivityTracker {
+        TurnActivityTracker::new(TurnActivitySeed {
+            conversation_id: "conv-1".into(),
+            turn_id: "turn-1".into(),
+            assistant_msg_id: Some("msg-1".into()),
+            started_at_ms: Some(1_000),
+            hidden: false,
+        })
+        .with_clock(clock)
+    }
+
+    fn new_tracker() -> TurnActivityTracker {
+        tracker_with(FakeClock::new(1_000))
+    }
+
+    fn observe_and_poll(tracker: &mut TurnActivityTracker, event: AgentStreamEvent) -> Option<TurnActivity> {
+        tracker.observe(&event);
+        tracker.poll()
+    }
+
+    fn thinking(content: &str) -> AgentStreamEvent {
+        AgentStreamEvent::Thinking(ThinkingEventData {
+            content: content.into(),
+            subject: None,
+            duration: None,
+            status: None,
+        })
+    }
+
+    fn text(content: &str) -> AgentStreamEvent {
+        AgentStreamEvent::Text(TextEventData {
+            content: content.into(),
+        })
+    }
+
+    fn tool_running(call_id: &str, name: &str, label: Option<SourceLabel>) -> AgentStreamEvent {
+        AgentStreamEvent::ToolCall(ToolCallEventData {
+            call_id: call_id.into(),
+            name: name.into(),
+            args: serde_json::Value::Null,
+            status: ToolCallStatus::Running,
+            input: None,
+            output: None,
+            description: None,
+            parent_call_id: None,
+            image: None,
+            label,
+            progress: None,
+        })
+    }
+
+    fn tool_done(call_id: &str, status: ToolCallStatus) -> AgentStreamEvent {
+        AgentStreamEvent::ToolCall(ToolCallEventData {
+            call_id: call_id.into(),
+            name: String::new(),
+            args: serde_json::Value::Null,
+            status,
+            input: None,
+            output: None,
+            description: None,
+            parent_call_id: None,
+            image: None,
+            label: None,
+            progress: None,
+        })
+    }
+
+    fn read_label(detail: &str) -> SourceLabel {
+        SourceLabel {
+            kind: SourceStepKind::Read,
+            detail: Some(detail.into()),
+            detail_source: None,
+            task_id: None,
+            status: None,
+            action_count: None,
+        }
+    }
+
+    #[test]
+    fn thinking_first_line_is_header_title_with_punctuation_stripped() {
+        let mut tracker = new_tracker();
+        let snap = observe_and_poll(&mut tracker, thinking("Let me check the file。\nsecond line")).unwrap();
+        assert_eq!(snap.revision, 1);
+        assert_eq!(snap.status, TurnActivityStatus::Running);
+        assert_eq!(snap.header.title_kind, HeaderTitleKind::ThinkingText);
+        assert_eq!(snap.header.title_source, TitleSource::ThinkingFirstLine);
+        assert_eq!(snap.header.title_text.as_deref(), Some("Let me check the file"));
+        assert_eq!(snap.blocks.len(), 1);
+        assert_eq!(snap.blocks[0].id, "think:1");
+        assert_eq!(snap.blocks[0].kind, TurnActivityBlockKind::Thinking);
+        assert_eq!(snap.blocks[0].status, TurnActivityBlockStatus::Running);
+        assert_eq!(snap.header.step_count, 0);
+    }
+
+    #[test]
+    fn thinking_excerpt_prefers_first_line_and_bounds_length() {
+        assert_eq!(thinking_excerpt("Step one！\nstep two"), "Step one");
+        assert_eq!(thinking_excerpt("  multiple   spaces  ..."), "multiple spaces");
+        let long = "x".repeat(500);
+        let excerpt = thinking_excerpt(&long);
+        assert_eq!(excerpt.chars().count(), MAX_HEADER_TITLE_TEXT);
+        assert!(excerpt.ends_with('…'));
+    }
+
+    #[test]
+    fn running_thinking_with_running_tool_becomes_thinking_parallel() {
+        let mut tracker = new_tracker();
+        observe_and_poll(&mut tracker, thinking("Analyzing"));
+        let snap = observe_and_poll(&mut tracker, tool_running("c1", "Bash", None)).unwrap();
+        // A tool call closes the active thinking block; header shows the tool.
+        assert_eq!(snap.header.title_kind, HeaderTitleKind::ToolStep);
+        assert_eq!(snap.blocks[0].status, TurnActivityBlockStatus::Done);
+        // A thinking delta arriving while the tool is still running opens a new
+        // thinking block; running thinking + running tool => ThinkingParallel.
+        let snap = observe_and_poll(&mut tracker, thinking("Thinking while tool runs")).unwrap();
+        assert_eq!(snap.header.title_kind, HeaderTitleKind::ThinkingParallel);
+        assert_eq!(snap.header.title_source, TitleSource::ThinkingParallel);
+    }
+
+    #[test]
+    fn header_priority_uses_tool_label_then_raw_name() {
+        let mut tracker = new_tracker();
+        let snap = observe_and_poll(
+            &mut tracker,
+            tool_running("c1", "Read file", Some(read_label("service.rs"))),
+        )
+        .unwrap();
+        assert_eq!(snap.header.title_kind, HeaderTitleKind::ToolStep);
+        assert_eq!(snap.header.title_source, TitleSource::ToolLabel);
+        assert_eq!(
+            snap.header.title_label.as_ref().unwrap().detail.as_deref(),
+            Some("service.rs")
+        );
+        assert_eq!(snap.header.raw_tool_name.as_deref(), Some("Read file"));
+
+        let mut aionrs = new_tracker();
+        let snap = observe_and_poll(&mut aionrs, tool_running("c9", "shell_exec", None)).unwrap();
+        assert_eq!(snap.header.title_kind, HeaderTitleKind::ToolStep);
+        assert_eq!(snap.header.title_source, TitleSource::ToolName);
+        assert_eq!(snap.header.raw_tool_name.as_deref(), Some("shell_exec"));
+        assert!(snap.header.title_label.is_none());
+    }
+
+    #[test]
+    fn header_priority_plan_and_text_note_and_fallback() {
+        let mut plan = new_tracker();
+        let snap = observe_and_poll(
+            &mut plan,
+            AgentStreamEvent::Plan(PlanEventData {
+                session_id: None,
+                entries: vec![serde_json::json!({"content": "a", "status": "pending"})],
+            }),
+        )
+        .unwrap();
+        assert_eq!(snap.header.title_kind, HeaderTitleKind::Plan);
+        assert_eq!(snap.header.title_source, TitleSource::Plan);
+        assert_eq!(snap.blocks[0].id, "plan:msg-1");
+        assert_eq!(snap.blocks[0].status, TurnActivityBlockStatus::Done);
+
+        let mut note = new_tracker();
+        let snap = observe_and_poll(&mut note, text("Working on it")).unwrap();
+        assert_eq!(snap.header.title_kind, HeaderTitleKind::Working);
+        assert_eq!(snap.header.title_source, TitleSource::TextNote);
+        let snap = observe_and_poll(&mut note, text(" more"));
+        // Content-only update is throttled: no snapshot.
+        assert!(snap.is_none());
+        assert_eq!(note.snapshot().blocks[0].description.as_deref(), None);
+    }
+
+    #[test]
+    fn header_fallback_working_without_blocks() {
+        let mut tracker = new_tracker();
+        let snap = observe_and_poll(&mut tracker, AgentStreamEvent::Start(Default::default())).unwrap();
+        assert_eq!(snap.header.title_kind, HeaderTitleKind::Working);
+        assert_eq!(snap.header.title_source, TitleSource::Fallback);
+        assert_eq!(snap.header.step_count, 0);
+    }
+
+    #[test]
+    fn tool_status_mapping_and_block_order() {
+        let mut tracker = new_tracker();
+        observe_and_poll(&mut tracker, tool_running("c1", "Read", Some(read_label("a.rs"))));
+        let snap = observe_and_poll(&mut tracker, tool_running("c2", "Bash", None)).unwrap();
+        // Two concurrently running tools auto-group into parallel:1.
+        assert_eq!(snap.blocks.len(), 1);
+        assert_eq!(snap.blocks[0].id, "parallel:1");
+        assert_eq!(snap.blocks[0].kind, TurnActivityBlockKind::ToolGroup);
+        assert_eq!(snap.blocks[0].group_kind, Some(ToolGroupKind::ParallelTasks));
+        assert_eq!(snap.blocks[0].children.len(), 2);
+        assert_eq!(snap.blocks[0].children[0].id, "c1");
+        assert_eq!(snap.blocks[0].children[1].id, "c2");
+
+        let snap = observe_and_poll(&mut tracker, tool_done("c1", ToolCallStatus::Completed)).unwrap();
+        assert_eq!(snap.blocks[0].children[0].status, TurnActivityBlockStatus::Done);
+        assert_eq!(snap.blocks[0].status, TurnActivityBlockStatus::Running);
+        let snap = observe_and_poll(&mut tracker, tool_done("c2", ToolCallStatus::Error)).unwrap();
+        assert_eq!(snap.blocks[0].children[1].status, TurnActivityBlockStatus::Failed);
+        assert_eq!(snap.blocks[0].status, TurnActivityBlockStatus::Failed);
+        assert_eq!(snap.header.counts.failed, 1);
+        assert_eq!(snap.header.counts.done, 1);
+        assert_eq!(snap.header.step_count, 2);
+    }
+
+    #[test]
+    fn canceled_tool_maps_to_stopped() {
+        let mut tracker = new_tracker();
+        observe_and_poll(&mut tracker, tool_running("c1", "Bash", None));
+        let snap = observe_and_poll(&mut tracker, tool_done("c1", ToolCallStatus::Canceled)).unwrap();
+        assert_eq!(snap.blocks[0].status, TurnActivityBlockStatus::Stopped);
+        assert_eq!(snap.blocks[0].ended_at_ms, Some(1_000));
+    }
+
+    #[test]
+    fn plan_subagent_background_permission_blocks() {
+        let mut tracker = new_tracker();
+        let snap = observe_and_poll(
+            &mut tracker,
+            AgentStreamEvent::Permission(serde_json::json!({
+                "request_id": "perm-1",
+                "title": "Write file"
+            })),
+        )
+        .unwrap();
+        assert_eq!(snap.status, TurnActivityStatus::Blocked);
+        assert_eq!(snap.header.title_kind, HeaderTitleKind::WaitingApproval);
+        assert_eq!(snap.blocks[0].id, "perm:perm-1");
+        assert_eq!(snap.blocks[0].status, TurnActivityBlockStatus::Blocked);
+
+        // Agent output resuming marks the pending permission answered.
+        let snap = observe_and_poll(&mut tracker, text("continuing")).unwrap();
+        assert_eq!(snap.status, TurnActivityStatus::Running);
+        assert_eq!(snap.blocks[0].status, TurnActivityBlockStatus::Done);
+
+        // Background task progress.
+        let mut bg = new_tracker();
+        let mut event = tool_running("c1", "Bash", None);
+        if let AgentStreamEvent::ToolCall(data) = &mut event {
+            data.progress = Some(ToolProgress::BackgroundTask {
+                task_kind: SourceBgKind::BgTask,
+                task_id: "task-9".into(),
+                description: Some("Sleep 15".into()),
+                elapsed_ms: 900,
+            });
+        }
+        let snap = observe_and_poll(&mut bg, event).unwrap();
+        let bg_block = snap
+            .blocks
+            .iter()
+            .find(|b| b.id == "bg:task-9")
+            .expect("background task block");
+        assert_eq!(bg_block.kind, TurnActivityBlockKind::BackgroundTask);
+        assert_eq!(bg_block.parent_id.as_deref(), Some("c1"));
+        assert!(matches!(
+            bg_block.progress,
+            Some(ActivityProgress::Tool(ActivityToolProgress::BackgroundTask { .. }))
+        ));
+
+        // Workflow group + subagent children.
+        let mut wf = new_tracker();
+        let card = ToolCallEventData {
+            call_id: "wf-1".into(),
+            name: "Workflow".into(),
+            args: serde_json::Value::Null,
+            status: ToolCallStatus::Running,
+            input: None,
+            output: None,
+            description: None,
+            parent_call_id: None,
+            image: None,
+            label: None,
+            progress: Some(ToolProgress::Workflow {
+                phase: Some(SrcPhase {
+                    index: 1,
+                    title: "Run".into(),
+                    done: 0,
+                    known: 1,
+                }),
+                agent_label: None,
+                agents_count: 1,
+                tokens: None,
+                elapsed_ms: 100,
+                phases: vec![SrcPhase {
+                    index: 1,
+                    title: "Run".into(),
+                    done: 0,
+                    known: 1,
+                }],
+                agents: vec![SrcAgent {
+                    label: Some("run:A".into()),
+                    model: Some("opus".into()),
+                    done: false,
+                    tokens: None,
+                    tool_calls: None,
+                    last_tool: None,
+                    duration_ms: None,
+                    phase_index: None,
+                    phase_title: None,
+                }],
+            }),
+        };
+        let snap = observe_and_poll(
+            &mut wf,
+            AgentStreamEvent::WorkflowProgress(WorkflowProgressData {
+                card,
+                agents: vec![],
+                settle_only: false,
+            }),
+        )
+        .unwrap();
+        let group = &snap.blocks[0];
+        assert_eq!(group.id, "wf-1");
+        assert_eq!(group.kind, TurnActivityBlockKind::ToolGroup);
+        assert_eq!(group.group_kind, Some(ToolGroupKind::Workflow));
+        assert_eq!(group.children.len(), 1);
+        let child = &group.children[0];
+        assert_eq!(child.kind, TurnActivityBlockKind::Subagent);
+        assert_eq!(child.id, "subagent:wf-1:0");
+        assert_eq!(child.title_text.as_deref(), Some("run:A"));
+        assert_eq!(child.status, TurnActivityBlockStatus::Running);
+    }
+
+    #[test]
+    fn permission_resolution_and_ask_and_error() {
+        let mut tracker = new_tracker();
+        let snap = observe_and_poll(
+            &mut tracker,
+            AgentStreamEvent::Ask(serde_json::json!({
+                "request_id": "ask-1",
+                "questions": [{"question": "Which one?", "options": []}]
+            })),
+        )
+        .unwrap();
+        assert_eq!(snap.blocks[0].id, "perm:ask-1");
+        assert_eq!(snap.blocks[0].title_text.as_deref(), Some("Which one?"));
+        assert_eq!(snap.header.title_kind, HeaderTitleKind::WaitingApproval);
+        tracker.resolve_permission("ask-1", false);
+        let snap = tracker.poll().unwrap();
+        assert_eq!(snap.blocks[0].status, TurnActivityBlockStatus::Denied);
+        assert_eq!(snap.header.counts.denied, 1);
+
+        let mut failing = new_tracker();
+        observe_and_poll(&mut failing, thinking("hmm"));
+        let snap = observe_and_poll(
+            &mut failing,
+            AgentStreamEvent::Error(AgentStreamErrorData::legacy("boom", None)),
+        )
+        .unwrap();
+        assert_eq!(snap.status, TurnActivityStatus::Failed);
+        assert_eq!(snap.header.title_kind, HeaderTitleKind::Failed);
+        assert_eq!(snap.blocks.last().unwrap().kind, TurnActivityBlockKind::Error);
+        assert_eq!(snap.blocks.last().unwrap().description.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn done_header_worked_for_and_completed_steps() {
+        let mut no_steps = new_tracker();
+        observe_and_poll(&mut no_steps, text("hello"));
+        assert_eq!(no_steps.snapshot().started_at_ms, 1_000);
+        let snap = observe_and_poll(&mut no_steps, AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+        assert_eq!(snap.status, TurnActivityStatus::Done);
+        assert_eq!(snap.header.title_kind, HeaderTitleKind::WorkedFor);
+        assert_eq!(snap.header.title_source, TitleSource::Completed);
+        assert_eq!(snap.ended_at_ms, Some(1_000));
+        assert_eq!(snap.header.elapsed_ms, Some(0));
+
+        let clock = FakeClock::new(1_000);
+        let mut tracker2 = tracker_with(clock.clone());
+        clock.advance(500);
+        observe_and_poll(&mut tracker2, tool_running("c1", "Read", None));
+        let snap = observe_and_poll(&mut tracker2, AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+        assert_eq!(snap.header.title_kind, HeaderTitleKind::CompletedSteps);
+        assert_eq!(snap.header.step_count, 1);
+        assert_eq!(snap.header.elapsed_ms, Some(500));
+    }
+
+    #[test]
+    fn stopped_finish_and_channel_closed() {
+        let clock = FakeClock::new(1_000);
+        let mut tracker = tracker_with(clock.clone());
+        observe_and_poll(&mut tracker, tool_running("c1", "Bash", None));
+        clock.advance(250);
+        tracker.finish(TurnActivityStatus::Stopped);
+        let snap = tracker.poll().unwrap();
+        assert_eq!(snap.status, TurnActivityStatus::Stopped);
+        assert_eq!(snap.header.title_kind, HeaderTitleKind::Stopped);
+        assert_eq!(snap.blocks[0].status, TurnActivityBlockStatus::Stopped);
+        assert_eq!(snap.header.elapsed_ms, Some(250));
+    }
+
+    #[test]
+    fn revision_is_monotonic_and_idempotent_for_duplicate_events() {
+        let clock = FakeClock::new(1_000);
+        let mut tracker = tracker_with(clock);
+        let first = observe_and_poll(&mut tracker, tool_running("c1", "Read", None)).unwrap();
+        assert_eq!(first.revision, 1);
+        assert_eq!(observe_and_poll(&mut tracker, tool_running("c1", "Read", None)), None);
+
+        let clock2 = FakeClock::new(1_000);
+        let mut t2 = tracker_with(clock2.clone());
+        let a = observe_and_poll(&mut t2, thinking("abc")).unwrap();
+        assert_eq!(a.revision, 1);
+        clock2.advance(250);
+        let b = observe_and_poll(&mut t2, thinking("abc more")).unwrap();
+        assert_eq!(b.revision, 2);
+        assert!(b.revision > a.revision);
+    }
+
+    #[test]
+    fn throttle_merges_content_updates_and_flushes_at_window_tail() {
+        let clock = FakeClock::new(1_000);
+        let mut tracker = tracker_with(clock.clone());
+        let first = observe_and_poll(&mut tracker, thinking("alpha")).unwrap();
+        assert_eq!(first.revision, 1);
+        assert_eq!(first.header.title_text.as_deref(), Some("alpha"));
+
+        // Title text change only: throttled (same thinking block).
+        clock.advance(50);
+        assert!(observe_and_poll(&mut tracker, thinking(" more")).is_none());
+        let deadline = tracker.next_deadline_ms().expect("pending deadline");
+        assert_eq!(deadline, 1_250);
+        assert!(observe_and_poll(&mut tracker, thinking(" again")).is_none());
+
+        clock.advance(200); // now 1_250
+        let snap = tracker.poll().unwrap();
+        assert_eq!(snap.revision, 2);
+        assert!(snap.header.title_text.as_deref().unwrap().starts_with("alpha more"));
+        assert!(tracker.next_deadline_ms().is_none());
+    }
+
+    #[test]
+    fn structural_title_and_terminal_changes_are_immediate() {
+        let clock = FakeClock::new(1_000);
+        let mut tracker = tracker_with(clock.clone());
+        observe_and_poll(&mut tracker, text("hello"));
+        // Tool call adds a block + changes title kind immediately within window.
+        clock.advance(10);
+        let snap = observe_and_poll(&mut tracker, tool_running("c1", "Read", Some(read_label("a.rs")))).unwrap();
+        assert_eq!(snap.header.title_kind, HeaderTitleKind::ToolStep);
+        // Terminal immediate.
+        clock.advance(10);
+        let snap = observe_and_poll(&mut tracker, AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+        assert_eq!(snap.status, TurnActivityStatus::Done);
+        assert_eq!(snap.header.title_kind, HeaderTitleKind::CompletedSteps);
+    }
+
+    #[test]
+    fn hidden_turn_emits_nothing() {
+        let clock = FakeClock::new(1_000);
+        let mut tracker = TurnActivityTracker::new(TurnActivitySeed {
+            conversation_id: "c".into(),
+            turn_id: "t".into(),
+            assistant_msg_id: None,
+            started_at_ms: Some(1_000),
+            hidden: true,
+        })
+        .with_clock(clock);
+        tracker.observe(&thinking("secret"));
+        assert!(tracker.poll().is_none());
+        tracker.observe(&AgentStreamEvent::Finish(FinishEventData::default()));
+        assert!(tracker.poll().is_none());
+        assert_eq!(tracker.revision(), 0);
+    }
+
+    #[test]
+    fn started_at_defaults_to_start_event_time_when_absent() {
+        let clock = FakeClock::new(5_000);
+        let mut tracker = TurnActivityTracker::new(TurnActivitySeed {
+            conversation_id: "c".into(),
+            turn_id: "t".into(),
+            assistant_msg_id: None,
+            started_at_ms: None,
+            hidden: false,
+        })
+        .with_clock(clock.clone());
+        let snap = observe_and_poll(&mut tracker, AgentStreamEvent::Start(Default::default())).unwrap();
+        assert_eq!(snap.started_at_ms, 5_000);
+        assert_eq!(snap.assistant_msg_id, None);
+        assert!(!serde_json::to_string(&snap).unwrap().contains(":null"));
+    }
+
+    #[test]
+    fn block_limit_truncates_without_dropping_existing_blocks() {
+        let clock = FakeClock::new(1_000);
+        let mut tracker = tracker_with(clock);
+        for i in 0..(MAX_BLOCKS + 5) {
+            tracker.observe(&tool_running(&format!("c{i}"), "Read", None));
+        }
+        let snap = tracker.snapshot();
+        assert!(snap.truncated);
+        assert!(snap.blocks.len() <= MAX_BLOCKS);
+    }
+
+    #[test]
+    fn oversized_snapshot_clears_details_and_sets_truncated() {
+        let clock = FakeClock::new(1_000);
+        let mut tracker = tracker_with(clock);
+        let big = "a".repeat(900);
+        for i in 0..MAX_BLOCKS {
+            let mut event = tool_running(&format!("c{i}"), "Read", None);
+            if let AgentStreamEvent::ToolCall(data) = &mut event {
+                data.description = Some(big.clone());
+            }
+            tracker.observe(&event);
+        }
+        let snap = tracker.snapshot();
+        assert!(snap.truncated);
+        assert!(serde_json::to_string(&snap).unwrap().len() <= MAX_ACTIVITY_JSON_BYTES);
+    }
+
+    // ── Per-backend fixture-level derivations ────────────────────────
+
+    #[test]
+    fn claude_fixture_derives_thinking_tool_plan_blocks() {
+        let clock = FakeClock::new(1_000);
+        let mut tracker = tracker_with(clock);
+        observe_and_poll(&mut tracker, thinking("I'll inspect the repo"));
+        observe_and_poll(
+            &mut tracker,
+            tool_running("toolu_1", "Read file", Some(read_label("src/lib.rs"))),
+        );
+        observe_and_poll(&mut tracker, tool_done("toolu_1", ToolCallStatus::Completed));
+        let snap = observe_and_poll(
+            &mut tracker,
+            AgentStreamEvent::Plan(PlanEventData {
+                session_id: Some("s".into()),
+                entries: vec![],
+            }),
+        )
+        .unwrap();
+        assert_eq!(snap.blocks[0].kind, TurnActivityBlockKind::Thinking);
+        assert_eq!(snap.blocks[1].kind, TurnActivityBlockKind::ToolCall);
+        assert_eq!(snap.blocks[1].status, TurnActivityBlockStatus::Done);
+        assert_eq!(snap.blocks[2].kind, TurnActivityBlockKind::TaskPlan);
+        assert_eq!(snap.header.title_kind, HeaderTitleKind::ToolStep);
+    }
+
+    #[test]
+    fn codex_fixture_derives_thinking_tool_group_and_text_note() {
+        let clock = FakeClock::new(1_000);
+        let mut tracker = tracker_with(clock);
+        observe_and_poll(&mut tracker, thinking("Planning changes"));
+        observe_and_poll(
+            &mut tracker,
+            AgentStreamEvent::ToolGroup(vec![ToolGroupEntry {
+                call_id: "g1".into(),
+                name: "run:A".into(),
+                status: ToolGroupStatus::Executing,
+                description: Some("working".into()),
+                progress: None,
+            }]),
+        );
+        let snap = tracker.snapshot();
+        assert!(snap.blocks.iter().any(|b| b.kind == TurnActivityBlockKind::ToolGroup));
+        let snap = observe_and_poll(&mut tracker, text("Done")).unwrap();
+        assert!(snap.blocks.iter().any(|b| b.kind == TurnActivityBlockKind::TextNote));
+    }
+
+    #[test]
+    fn aionrs_fixture_uses_raw_tool_name_in_header() {
+        let clock = FakeClock::new(1_000);
+        let mut tracker = tracker_with(clock);
+        observe_and_poll(&mut tracker, thinking("thinking"));
+        let snap = observe_and_poll(&mut tracker, tool_running("a1", "shell_exec", None)).unwrap();
+        assert_eq!(snap.header.title_kind, HeaderTitleKind::ToolStep);
+        assert_eq!(snap.header.title_source, TitleSource::ToolName);
+        assert_eq!(snap.header.raw_tool_name.as_deref(), Some("shell_exec"));
+    }
+
+    #[test]
+    fn acp_fixture_uses_acp_title_and_permission_blocks() {
+        let clock = FakeClock::new(1_000);
+        let mut tracker = tracker_with(clock);
+        let mut update = aionui_ai_agent::protocol::events::AcpToolCallUpdateData {
+            session_update: aionui_ai_agent::protocol::events::AcpToolCallSessionUpdateKind::ToolCall,
+            tool_call_id: "acp-1".into(),
+            status: Some(AcpToolCallStatus::InProgress),
+            title: Some("Terminal: ls".into()),
+            kind: None,
+            raw_input: None,
+            raw_output: None,
+            content: None,
+            locations: None,
+        };
+        observe_and_poll(
+            &mut tracker,
+            AgentStreamEvent::AcpToolCall(AcpToolCallEventData {
+                session_id: "s".into(),
+                update: update.clone(),
+                meta: None,
+            }),
+        );
+        let snap = tracker.snapshot();
+        assert_eq!(snap.blocks[0].id, "acp-1");
+        assert_eq!(snap.blocks[0].title_text.as_deref(), Some("Terminal: ls"));
+        assert_eq!(snap.header.title_kind, HeaderTitleKind::ToolStep);
+        assert_eq!(snap.header.title_text.as_deref(), Some("Terminal: ls"));
+        assert_eq!(snap.header.title_source, TitleSource::ToolName);
+
+        update.session_update = aionui_ai_agent::protocol::events::AcpToolCallSessionUpdateKind::ToolCallUpdate;
+        update.status = Some(AcpToolCallStatus::Completed);
+        let snap = observe_and_poll(
+            &mut tracker,
+            AgentStreamEvent::AcpToolCall(AcpToolCallEventData {
+                session_id: "s".into(),
+                update,
+                meta: None,
+            }),
+        )
+        .unwrap();
+        assert_eq!(snap.blocks[0].status, TurnActivityBlockStatus::Done);
+    }
+
+    #[test]
+    fn wire_shape_is_snake_case_without_null_fields() {
+        let clock = FakeClock::new(1_000);
+        let mut tracker = tracker_with(clock);
+        let snap = observe_and_poll(&mut tracker, thinking("hello")).unwrap();
+        let value = serde_json::to_value(&snap).unwrap();
+        assert_eq!(value["schema_version"], 1);
+        assert_eq!(value["status"], "running");
+        assert_eq!(value["header"]["title_kind"], "thinking_text");
+        assert_eq!(value["header"]["title_source"], "thinking_first_line");
+        assert_eq!(value["blocks"][0]["id"], "think:1");
+        assert_eq!(value["blocks"][0]["kind"], "thinking");
+        let text = serde_json::to_string(&snap).unwrap();
+        assert!(!text.contains(":null"), "snapshot must not serialize null: {text}");
+        assert!(!text.contains("raw_tool_name"), "None optionals skipped: {text}");
+    }
+}

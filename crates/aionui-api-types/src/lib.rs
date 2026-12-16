@@ -38,6 +38,7 @@ mod system;
 mod team;
 mod team_mcp;
 mod team_tools;
+mod turn_activity;
 mod websocket;
 
 pub use acp::{
@@ -228,6 +229,14 @@ pub use team_tools::{
     TeamToolDescriptor, TeamToolErrorCode, TeamToolErrorPayload, TeamToolName, TeamToolPermission, TeamToolRole,
     TeamToolRuntimeCallRequest, TeamToolRuntimeCallResponse, TeamToolTransport, cli_command_for_tool,
     team_tool_descriptor, team_tool_descriptors, team_tool_descriptors_for_role, tool_name_for_cli_path,
+};
+pub use turn_activity::{
+    ActivityDetailRef, ActivityProgress, ActivityToolProgress, BackgroundTaskKind, HeaderTitleKind,
+    TURN_ACTIVITY_SCHEMA_VERSION, TURN_ACTIVITY_WS_EVENT, ThinkingSummaryEventData, TitleSource, ToolGroupKind,
+    ToolProgressEventData, ToolStepKind, ToolUseSummaryEventData, TurnActivity, TurnActivityBlock,
+    TurnActivityBlockKind, TurnActivityBlockStatus, TurnActivityCounts, TurnActivityHeader, TurnActivityStatus,
+    TurnActivityStreamKind, TurnActivityStreamPayload, TurnActivityToolLabel, WorkflowAgentProgress,
+    WorkflowPhaseProgress, WorkflowToolSummary,
 };
 pub use websocket::WebSocketMessage;
 

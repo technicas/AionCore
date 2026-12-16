@@ -90,6 +90,24 @@ pub fn team_remove_slot_reconcile_from(value: Option<&str>) -> bool {
     }
 }
 
+/// Whether the server folds and pushes `TurnActivity` snapshots (REQ-037).
+///
+/// Enabled by default (`AIONUI_TURN_ACTIVITY` unset or empty). Set it to
+/// `0`/`false`/`no`/`off` to fully fall back to the legacy behavior: no
+/// folding and no `message.turnActivity` WebSocket frames.
+pub fn turn_activity_enabled() -> bool {
+    turn_activity_enabled_from(std::env::var("AIONUI_TURN_ACTIVITY").ok().as_deref())
+}
+
+/// Pure decision behind [`turn_activity_enabled`] (unit-test seam: process env
+/// mutations race with parallel tests).
+pub fn turn_activity_enabled_from(value: Option<&str>) -> bool {
+    match value {
+        None => true,
+        Some(raw) => !matches!(raw.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,6 +222,22 @@ mod tests {
     fn other_values_keep_the_switch_off() {
         for value in ["", "0", "false", "off", "no", "segment"] {
             assert!(!parse(value), "{value:?} must not enable segmented delivery");
+        }
+    }
+
+    #[test]
+    fn turn_activity_defaults_on_and_only_explicit_falsy_values_disable_it() {
+        for value in [None, Some("1"), Some("true"), Some(""), Some("maybe")] {
+            assert!(
+                turn_activity_enabled_from(value),
+                "{value:?} must keep turn activity enabled"
+            );
+        }
+        for value in ["0", "false", "FALSE", " no ", "off"] {
+            assert!(
+                !turn_activity_enabled_from(Some(value)),
+                "{value:?} must disable turn activity"
+            );
         }
     }
 }

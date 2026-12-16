@@ -47,6 +47,11 @@ pub(crate) struct TurnStartInput {
     /// BUG-040: who started this turn; decides whether the final answer is
     /// handed to the channel delivery outlet.
     pub origin: crate::turn_delivery::SendOrigin,
+    /// REQ-037: hidden turns (channel/cron/team consult) emit no user-visible
+    /// TurnActivity.
+    pub hidden: bool,
+    /// REQ-037: activity timer origin (user message `created_at`), when known.
+    pub user_message_created_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +85,8 @@ struct TurnAttemptInput {
     allowed_skill_names: Vec<String>,
     required_runtime_mode: Option<String>,
     continuation_count: usize,
+    hidden: bool,
+    user_message_created_at_ms: Option<i64>,
     defer_clean_terminal_errors: bool,
     /// Shared by every attempt of this turn — see the field's use in run_attempt.
     superseding_tips: SupersedingTipTotals,
@@ -307,6 +314,8 @@ impl ConversationTurnOrchestrator {
             .with_runtime_state(Arc::clone(&runtime_state))
             .with_persistence(persistence.clone())
             .with_send_origin(input.origin)
+            .with_hidden(input.hidden)
+            .with_activity_started_at_ms(input.user_message_created_at_ms)
             .with_turn_delivery(self.service.turn_delivery_port())
             .with_turn_completion(false)
             .with_defer_clean_terminal_errors(defer_clean_terminal_errors)
@@ -516,6 +525,8 @@ impl ConversationTurnOrchestrator {
                     defer_clean_terminal_errors: !replayed,
                     superseding_tips: superseding_tips.clone(),
                     origin: input.origin,
+                    hidden: input.hidden,
+                    user_message_created_at_ms: input.user_message_created_at_ms,
                 })
                 .await
             {

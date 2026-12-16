@@ -5,7 +5,10 @@ use aionui_ai_agent::{AgentSendError, AgentStreamEvent, protocol::events::Thinki
 
 use crate::response_middleware::{ISkillLoadService, MessageMiddleware, MiddlewareResult};
 use crate::skill_resolver::{LoadedAgentSkill, SkillResolver};
-use aionui_api_types::{AgentErrorCode, WebSocketMessage};
+use aionui_api_types::{
+    AgentErrorCode, TURN_ACTIVITY_WS_EVENT, TurnActivity, TurnActivityStatus, TurnActivityStreamKind,
+    TurnActivityStreamPayload, WebSocketMessage,
+};
 use aionui_common::channel_send::{ChannelSendBlock, ChannelSendFilter, ChannelSendIssue};
 use aionui_common::{ErrorChain, normalize_keys_to_snake_case, now_ms};
 
@@ -15,6 +18,7 @@ use crate::service::ConversationService;
 use crate::stream_persistence::{
     PersistedTextSegment, StreamPersistenceAdapter, TextSegmentState, ThinkingSegmentState,
 };
+use crate::turn_activity::{ActivityClock, TurnActivitySeed, TurnActivityTracker};
 use aionui_db::IConversationRepository;
 use aionui_realtime::EventBroadcaster;
 use serde_json::json;
@@ -252,6 +256,17 @@ pub struct StreamRelay {
     /// (`AIONUI_CHANNEL_SEGMENTED_DELIVERY`); when off the outlet always gets a
     /// single segment, identical to the pre-REQ-028 behaviour.
     segmented_delivery: bool,
+    /// REQ-037 stage 1: fold and push `message.turnActivity` snapshots.
+    /// Enabled by default (`AIONUI_TURN_ACTIVITY=0` disables both folding and
+    /// WebSocket emission).
+    turn_activity_enabled: bool,
+    /// Hidden turn (channel/cron/team consult): no user-visible activity.
+    hidden: bool,
+    /// Turn start time override (user message `created_at`); defaults to the
+    /// relay's `Start` time.
+    activity_started_at_ms: Option<i64>,
+    /// Test seam for deterministic throttle deadlines.
+    activity_clock: Option<Arc<dyn ActivityClock>>,
 }
 
 impl StreamRelay {
@@ -288,6 +303,10 @@ impl StreamRelay {
             send_origin: crate::turn_delivery::SendOrigin::Rest,
             turn_delivery: None,
             segmented_delivery: aionui_common::feature_flags::channel_segmented_delivery_enabled(),
+            turn_activity_enabled: aionui_common::feature_flags::turn_activity_enabled(),
+            hidden: false,
+            activity_started_at_ms: None,
+            activity_clock: None,
         }
     }
 
@@ -350,6 +369,31 @@ impl StreamRelay {
         self
     }
 
+    /// Override the REQ-037 turn-activity switch (tests; production reads
+    /// `AIONUI_TURN_ACTIVITY` in [`StreamRelay::new`]).
+    pub fn with_turn_activity_enabled(mut self, enabled: bool) -> Self {
+        self.turn_activity_enabled = enabled;
+        self
+    }
+
+    /// Mark this turn as hidden: it produces no user-visible TurnActivity.
+    pub fn with_hidden(mut self, hidden: bool) -> Self {
+        self.hidden = hidden;
+        self
+    }
+
+    /// Override the activity start timestamp (user message `created_at`).
+    pub fn with_activity_started_at_ms(mut self, started_at_ms: Option<i64>) -> Self {
+        self.activity_started_at_ms = started_at_ms;
+        self
+    }
+
+    /// Inject a clock for turn-activity throttling (tests).
+    pub fn with_activity_clock(mut self, clock: Arc<dyn ActivityClock>) -> Self {
+        self.activity_clock = Some(clock);
+        self
+    }
+
     /// Run the relay loop. Consumes `self` and runs until the agent stream ends.
     #[tracing::instrument(
         skip_all,
@@ -387,6 +431,19 @@ impl StreamRelay {
         mut send_error_rx: Option<oneshot::Receiver<AgentSendError>>,
     ) -> RelayOutcome {
         let started_at = now_ms();
+        let mut tracker = self.turn_activity_enabled.then(|| {
+            let mut tracker = TurnActivityTracker::new(TurnActivitySeed {
+                conversation_id: self.conversation_id.clone(),
+                turn_id: self.turn_id.clone(),
+                assistant_msg_id: Some(self.msg_id.clone()),
+                started_at_ms: self.activity_started_at_ms.or(Some(started_at)),
+                hidden: self.hidden,
+            });
+            if let Some(clock) = self.activity_clock.clone() {
+                tracker = tracker.with_clock(clock);
+            }
+            tracker
+        });
         info!(
             target: "aionui_feedback_diagnostics",
             diagnostic_event = "feedback.runtime.turn_start",
@@ -423,9 +480,9 @@ impl StreamRelay {
         let mut channel_send_issues: Vec<ChannelSendIssue> = Vec::new();
 
         loop {
-            let recv_result = if send_error_done {
+            let recv_result: Option<Result<AgentStreamEvent, broadcast::error::RecvError>> = if send_error_done {
                 if let Some(send_error) = pending_send_error.take() {
-                    match rx.try_recv() {
+                    Some(match rx.try_recv() {
                         Ok(event) => {
                             if !matches!(event, AgentStreamEvent::Finish(_) | AgentStreamEvent::Error(_)) {
                                 pending_send_error = Some(send_error);
@@ -443,13 +500,16 @@ impl StreamRelay {
                             Ok(AgentStreamEvent::Error(send_error.into_stream_error()))
                         }
                         Err(TryRecvError::Lagged(n)) => Err(broadcast::error::RecvError::Lagged(n)),
-                    }
+                    })
                 } else {
-                    rx.recv().await
+                    tokio::select! {
+                        recv = rx.recv() => Some(recv),
+                        _ = Self::activity_deadline(tracker.as_ref()) => None,
+                    }
                 }
             } else {
                 tokio::select! {
-                    recv = rx.recv() => recv,
+                    recv = rx.recv() => Some(recv),
                     send_error = send_error_rx.as_mut().expect("send_error_rx exists while pending") => {
                         send_error_done = true;
                         match send_error {
@@ -460,6 +520,14 @@ impl StreamRelay {
                             Err(_) => continue,
                         }
                     }
+                    _ = Self::activity_deadline(tracker.as_ref()) => None,
+                }
+            };
+            let recv_result = match recv_result {
+                Some(result) => result,
+                None => {
+                    self.flush_turn_activity(&mut tracker);
+                    continue;
                 }
             };
 
@@ -472,6 +540,19 @@ impl StreamRelay {
                             "Skipping non-terminal stream event because conversation is deleting"
                         );
                         continue;
+                    }
+
+                    if !matches!(
+                        event,
+                        AgentStreamEvent::Finish(_)
+                            | AgentStreamEvent::Error(_)
+                            | AgentStreamEvent::BackendTurnBound(_)
+                            | AgentStreamEvent::Text(_)
+                    ) {
+                        if let Some(tracker) = tracker.as_mut() {
+                            tracker.observe(&event);
+                        }
+                        self.flush_turn_activity(&mut tracker);
                     }
 
                     if !first_agent_event_logged {
@@ -512,6 +593,10 @@ impl StreamRelay {
                             // lookup key. Never forwarded to the WS, never persisted as an
                             // event itself.
                             self.adapter.set_backend_turn_id(backend_turn_id.clone());
+                            if let Some(tracker) = tracker.as_mut() {
+                                tracker.observe(&event);
+                            }
+                            self.flush_turn_activity(&mut tracker);
                         }
                         AgentStreamEvent::Thinking(data) => {
                             if data.status.as_deref() == Some("done") {
@@ -569,6 +654,12 @@ impl StreamRelay {
                             self.complete_active_thinking(&mut active_thinking).await;
                             let cleaned = channel_send_filter.filter(&data.content);
                             if cleaned.is_empty() {
+                                if let Some(tracker) = tracker.as_mut() {
+                                    tracker.observe(&AgentStreamEvent::Text(TextEventData {
+                                        content: String::new(),
+                                    }));
+                                }
+                                self.flush_turn_activity(&mut tracker);
                                 continue;
                             }
                             if !first_visible_output_logged {
@@ -590,6 +681,7 @@ impl StreamRelay {
                                 &mut active_text,
                                 &mut full_text_buffer,
                                 &mut used_primary_segment_msg_id,
+                                &mut tracker,
                             )
                             .await;
                         }
@@ -653,6 +745,11 @@ impl StreamRelay {
                                 };
                             }
 
+                            if let Some(tracker) = tracker.as_mut() {
+                                tracker.observe(&event);
+                            }
+                            self.flush_turn_activity(&mut tracker);
+
                             if deleting {
                                 debug!("Skipping terminal DB finalization because conversation is deleting");
                             } else {
@@ -665,6 +762,7 @@ impl StreamRelay {
                                         &mut active_text,
                                         &mut full_text_buffer,
                                         &mut used_primary_segment_msg_id,
+                                        &mut tracker,
                                     )
                                     .await;
                                 }
@@ -936,6 +1034,7 @@ impl StreamRelay {
                                 &mut active_text,
                                 &mut full_text_buffer,
                                 &mut used_primary_segment_msg_id,
+                                &mut tracker,
                             )
                             .await;
                         }
@@ -992,6 +1091,10 @@ impl StreamRelay {
                         lagged_dropped_frames,
                         "feedback.runtime.turn_terminal_final"
                     );
+                    if let Some(tracker) = tracker.as_mut() {
+                        tracker.finish(TurnActivityStatus::Stopped);
+                    }
+                    self.flush_turn_activity(&mut tracker);
                     if self.complete_turn && !deleting {
                         self.adapter
                             .complete_conversation(&self.broadcaster, &self.turn_id, None, self.send_origin)
@@ -1073,6 +1176,47 @@ impl StreamRelay {
         }
     }
 
+    /// Sleep until the tracker's throttle deadline (or never when idle).
+    async fn activity_deadline(tracker: Option<&TurnActivityTracker>) {
+        match tracker.and_then(TurnActivityTracker::next_deadline_ms) {
+            Some(deadline_ms) => {
+                let now = tracker.map(TurnActivityTracker::now_ms).unwrap_or_else(now_ms);
+                let wait = (deadline_ms - now).max(0) as u64;
+                tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+    }
+
+    fn flush_turn_activity(&self, tracker: &mut Option<TurnActivityTracker>) {
+        let Some(tracker) = tracker.as_mut() else {
+            return;
+        };
+        if let Some(snapshot) = tracker.poll() {
+            self.broadcast_turn_activity(snapshot);
+        }
+    }
+
+    fn broadcast_turn_activity(&self, activity: TurnActivity) {
+        let payload = TurnActivityStreamPayload {
+            conversation_id: self.conversation_id.clone(),
+            turn_id: self.turn_id.clone(),
+            msg_id: self.msg_id.clone(),
+            user_id: self.user_id.clone(),
+            origin: self.send_origin.as_wire_str().to_owned(),
+            backend_turn_id: self.adapter.current_backend_turn_id(),
+            hidden: self.hidden,
+            kind: TurnActivityStreamKind::Snapshot,
+            activity,
+        };
+        match serde_json::to_value(&payload) {
+            Ok(value) => self
+                .broadcaster
+                .broadcast(WebSocketMessage::new(TURN_ACTIVITY_WS_EVENT, value)),
+            Err(e) => warn!(error = %ErrorChain(&e), "Failed to serialize turn activity payload"),
+        }
+    }
+
     /// Forward an agent event to connected WebSocket clients.
     #[tracing::instrument(skip_all)]
     fn forward_to_websocket(&self, event: &AgentStreamEvent) {
@@ -1113,6 +1257,7 @@ impl StreamRelay {
         active_text: &mut Option<TextSegmentState>,
         full_text_buffer: &mut String,
         used_primary_segment_msg_id: &mut bool,
+        tracker: &mut Option<TurnActivityTracker>,
     ) {
         let event = AgentStreamEvent::Text(TextEventData {
             content: content.clone(),
@@ -1124,6 +1269,10 @@ impl StreamRelay {
             record_created: false,
             flush_counter: 0,
         });
+        if let Some(tracker) = tracker.as_mut() {
+            tracker.observe(&event);
+        }
+        self.flush_turn_activity(tracker);
         self.forward_to_websocket_with_msg_id(&segment.id, &event);
         segment.buffer.push_str(&content);
         full_text_buffer.push_str(&content);
@@ -3552,6 +3701,158 @@ mod tests {
             repo.take_inserts().is_empty(),
             "failed thinking writes must not be recorded as persisted messages"
         );
+    }
+
+    // ── REQ-037 turn activity ───────────────────────────────────
+
+    fn base_relay(repo: Arc<RecordingRepo>, bus: Arc<aionui_realtime::BroadcastEventBus>) -> StreamRelay {
+        StreamRelay::new(
+            "conv-1".into(),
+            "asst-1".into(),
+            "turn-1".into(),
+            "user-1".into(),
+            repo,
+            bus,
+        )
+    }
+
+    #[tokio::test]
+    async fn turn_activity_ws_event_is_emitted_independently_from_message_stream() {
+        let repo = Arc::new(RecordingRepo::new());
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(128));
+        let mut ws_rx = bus.subscribe();
+        let (tx, _) = broadcast::channel(64);
+        let relay = base_relay(repo.clone(), bus.clone())
+            .with_turn_activity_enabled(true)
+            .with_activity_started_at_ms(Some(12_345));
+        let rx = tx.subscribe();
+        tx.send(AgentStreamEvent::Thinking(ThinkingEventData {
+            content: "Let me look".into(),
+            subject: None,
+            duration: None,
+            status: None,
+        }))
+        .unwrap();
+        tx.send(AgentStreamEvent::Text(TextEventData {
+            content: "Hello".into(),
+        }))
+        .unwrap();
+        tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+
+        let outcome = relay.consume(rx).await;
+        assert_eq!(outcome.terminal, RelayTerminal::Finish);
+
+        let mut stream_names = 0usize;
+        let mut activity_messages = Vec::new();
+        while let Ok(msg) = ws_rx.try_recv() {
+            if msg.name == "message.stream" {
+                stream_names += 1;
+            } else if msg.name == "message.turnActivity" {
+                activity_messages.push(msg);
+            }
+        }
+        assert!(stream_names > 0, "legacy message.stream frames must stay intact");
+        assert!(!activity_messages.is_empty(), "turn activity snapshots must be emitted");
+
+        let first = &activity_messages[0];
+        let data = &first.data;
+        assert_eq!(data["conversation_id"], "conv-1");
+        assert_eq!(data["turn_id"], "turn-1");
+        assert_eq!(data["msg_id"], "asst-1");
+        assert_eq!(data["user_id"], "user-1");
+        assert_eq!(data["origin"], "rest");
+        assert_eq!(data["hidden"], false);
+        assert_eq!(data["kind"], "snapshot");
+        assert_eq!(data["activity"]["schema_version"], 1);
+        assert_eq!(data["activity"]["assistant_msg_id"], "asst-1");
+        assert_eq!(data["activity"]["started_at_ms"], 12_345);
+
+        let last = activity_messages.last().unwrap();
+        assert_eq!(last.data["activity"]["status"], "done");
+        assert_eq!(last.data["activity"]["header"]["title_kind"], "worked_for");
+        assert!(last.data["activity"]["ended_at_ms"].is_i64());
+
+        let mut revisions: Vec<u64> = activity_messages
+            .iter()
+            .map(|m| m.data["activity"]["revision"].as_u64().unwrap())
+            .collect();
+        revisions.dedup();
+        assert!(
+            revisions.windows(2).all(|w| w[0] < w[1]),
+            "revisions must increase: {revisions:?}"
+        );
+        let serialized = serde_json::to_string(first).unwrap();
+        assert!(!serialized.contains(":null"), "no null fields allowed: {serialized}");
+    }
+
+    #[tokio::test]
+    async fn turn_activity_feature_flag_disabled_emits_nothing() {
+        let repo = Arc::new(RecordingRepo::new());
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(128));
+        let mut ws_rx = bus.subscribe();
+        let (tx, _) = broadcast::channel(64);
+        let relay = base_relay(repo, bus).with_turn_activity_enabled(false);
+        let rx = tx.subscribe();
+        tx.send(AgentStreamEvent::Text(TextEventData {
+            content: "Hello".into(),
+        }))
+        .unwrap();
+        tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+        let outcome = relay.consume(rx).await;
+        assert_eq!(outcome.terminal, RelayTerminal::Finish);
+        let mut saw_stream = false;
+        while let Ok(msg) = ws_rx.try_recv() {
+            assert_ne!(msg.name, "message.turnActivity", "flag off must disable activity WS");
+            if msg.name == "message.stream" {
+                saw_stream = true;
+            }
+        }
+        assert!(saw_stream, "legacy stream remains when activity is off");
+    }
+
+    #[tokio::test]
+    async fn hidden_turn_emits_no_turn_activity() {
+        let repo = Arc::new(RecordingRepo::new());
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(128));
+        let mut ws_rx = bus.subscribe();
+        let (tx, _) = broadcast::channel(64);
+        let relay = base_relay(repo, bus).with_turn_activity_enabled(true).with_hidden(true);
+        let rx = tx.subscribe();
+        tx.send(AgentStreamEvent::Text(TextEventData {
+            content: "Hello".into(),
+        }))
+        .unwrap();
+        tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+        let _ = relay.consume(rx).await;
+        let mut saw_stream = false;
+        while let Ok(msg) = ws_rx.try_recv() {
+            assert_ne!(msg.name, "message.turnActivity", "hidden turns emit no activity");
+            if msg.name == "message.stream" {
+                saw_stream = true;
+            }
+        }
+        assert!(saw_stream);
+    }
+
+    #[tokio::test]
+    async fn turn_activity_payload_carries_backend_turn_anchor() {
+        let repo = Arc::new(RecordingRepo::new());
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(128));
+        let mut ws_rx = bus.subscribe();
+        let (tx, _) = broadcast::channel(64);
+        let relay = base_relay(repo, bus).with_turn_activity_enabled(true);
+        let rx = tx.subscribe();
+        tx.send(AgentStreamEvent::BackendTurnBound("turn-abc".into())).unwrap();
+        tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+        let _ = relay.consume(rx).await;
+        let mut found = false;
+        while let Ok(msg) = ws_rx.try_recv() {
+            if msg.name == "message.turnActivity" {
+                assert_eq!(msg.data["backend_turn_id"], "turn-abc");
+                found = true;
+            }
+        }
+        assert!(found);
     }
 
     // ── Helpers ──────────────────────────────────────────────────
