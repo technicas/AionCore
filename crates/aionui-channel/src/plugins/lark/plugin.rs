@@ -11,8 +11,9 @@ use crate::constants::{LARK_EVENT_DEDUP_TTL, LARK_MESSAGE_LIMIT};
 use crate::error::ChannelError;
 use crate::plugin::{ChannelPlugin, PluginCallbacks};
 use crate::types::{
-    ActionCategory, ActionContext, BotInfo, MessageContentType, PluginConfig, PluginStatus, PluginType, UnifiedAction,
-    UnifiedAttachment, UnifiedIncomingMessage, UnifiedMessageContent, UnifiedOutgoingMessage, UnifiedUser,
+    ActionCategory, ActionContext, BotInfo, ChannelCapabilities, MediaKind, MessageContentType, OutboundAttachment,
+    PluginConfig, PluginStatus, PluginType, UnifiedAction, UnifiedAttachment, UnifiedIncomingMessage,
+    UnifiedMessageContent, UnifiedOutgoingMessage, UnifiedUser,
 };
 
 use super::api::{LarkApi, LarkDomain};
@@ -27,6 +28,31 @@ const MAX_RECONNECT_ATTEMPTS: u32 = 10;
 
 /// Maximum backoff delay between reconnection attempts.
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
+
+/// Lark's hard upload limits (official docs, 2026-12-16).
+const LARK_MAX_FILE_BYTES: usize = 30 * 1024 * 1024;
+const LARK_MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+
+/// Map a lowercase file extension to Lark's `file_type` enum
+/// (`opus`/`mp4`/`pdf`/`doc`/`xls`/`ppt`/`stream`).
+pub(crate) fn lark_file_type(ext: &str) -> &'static str {
+    match ext.to_ascii_lowercase().as_str() {
+        "pdf" => "pdf",
+        "doc" | "docx" => "doc",
+        "xls" | "xlsx" | "csv" => "xls",
+        "ppt" | "pptx" => "ppt",
+        "mp4" => "mp4",
+        "opus" => "opus",
+        _ => "stream",
+    }
+}
+
+fn file_extension(file_name: &str) -> String {
+    file_name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default()
+}
 
 /// Interval between event dedup cache cleanup sweeps.
 const DEDUP_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
@@ -267,6 +293,116 @@ impl ChannelPlugin for LarkPlugin {
 
     fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()
+    }
+
+    fn capabilities(&self) -> ChannelCapabilities {
+        ChannelCapabilities {
+            file_send: true,
+            image_send: true,
+        }
+    }
+
+    async fn send_file(
+        &self,
+        chat_id: &str,
+        file: &OutboundAttachment,
+        uuid: Option<&str>,
+    ) -> Result<String, ChannelError> {
+        let api = self
+            .api
+            .as_ref()
+            .ok_or_else(|| ChannelError::PlatformApi("Plugin not initialized".into()))?;
+        if file.bytes.is_empty() {
+            return Err(ChannelError::MessageSendFailed("attachment is empty".into()));
+        }
+        match file.media_kind {
+            MediaKind::Image => {
+                if file.bytes.len() > LARK_MAX_IMAGE_BYTES {
+                    return Err(ChannelError::MessageSendFailed(
+                        "image exceeds Lark 10 MB upload limit".into(),
+                    ));
+                }
+                let image_key = api.upload_image("message", file.bytes.clone()).await.map_err(|error| {
+                    warn!(stage = "upload", kind = "image", error = %error, "Lark attachment upload failed");
+                    error
+                })?;
+                self.send_with_retry(chat_id, file, &image_key, uuid, true).await
+            }
+            MediaKind::File => {
+                if file.bytes.len() > LARK_MAX_FILE_BYTES {
+                    return Err(ChannelError::MessageSendFailed(
+                        "file exceeds Lark 30 MB upload limit".into(),
+                    ));
+                }
+                let ext = file_extension(&file.file_name);
+                let file_type = lark_file_type(&ext);
+                let file_key = api
+                    .upload_file(&file.file_name, file_type, file.bytes.clone())
+                    .await
+                    .map_err(|error| {
+                        warn!(stage = "upload", kind = "file", error = %error, "Lark attachment upload failed");
+                        error
+                    })?;
+                self.send_with_retry(chat_id, file, &file_key, uuid, false).await
+            }
+        }
+    }
+}
+
+impl LarkPlugin {
+    /// Send an uploaded file/image message; one retry with the same uuid when
+    /// the message send fails (the upload already succeeded).
+    async fn send_with_retry(
+        &self,
+        chat_id: &str,
+        file: &OutboundAttachment,
+        key: &str,
+        uuid: Option<&str>,
+        is_image: bool,
+    ) -> Result<String, ChannelError> {
+        let api = self
+            .api
+            .as_ref()
+            .ok_or_else(|| ChannelError::PlatformApi("Plugin not initialized".into()))?;
+        for attempt in 0..2 {
+            let result = if is_image {
+                api.send_image_message(chat_id, key, uuid).await
+            } else {
+                api.send_file_message(chat_id, key, uuid).await
+            };
+            match result {
+                Ok(data) => {
+                    info!(
+                        stage = "send",
+                        kind = if is_image { "image" } else { "file" },
+                        size = file.bytes.len(),
+                        message_id = %data.message_id,
+                        "Lark attachment sent"
+                    );
+                    return Ok(data.message_id);
+                }
+                Err(error) if attempt == 0 => {
+                    warn!(
+                        stage = "send",
+                        kind = if is_image { "image" } else { "file" },
+                        size = file.bytes.len(),
+                        error = %error,
+                        "Lark attachment send failed; retrying once with the same uuid"
+                    );
+                }
+                Err(error) => {
+                    warn!(
+                        stage = "send",
+                        kind = if is_image { "image" } else { "file" },
+                        size = file.bytes.len(),
+                        error = %error,
+                        "Lark attachment send failed after retry"
+                    );
+                    return Err(error);
+                }
+            }
+        }
+        Err(ChannelError::MessageSendFailed("Lark attachment send failed".into()))
     }
 }
 
@@ -1736,5 +1872,52 @@ mod tests {
             PluginStatus::Error,
             "a permanently dead WS loop must not keep advertising a live status"
         );
+    }
+}
+
+#[cfg(test)]
+mod bug152_tests {
+    use super::*;
+    use crate::types::{ChannelCapabilities, capabilities_for_platform};
+
+    #[test]
+    fn lark_file_type_mapping_follows_contract() {
+        assert_eq!(lark_file_type("pdf"), "pdf");
+        assert_eq!(lark_file_type("doc"), "doc");
+        assert_eq!(lark_file_type("docx"), "doc");
+        assert_eq!(lark_file_type("xls"), "xls");
+        assert_eq!(lark_file_type("xlsx"), "xls");
+        assert_eq!(lark_file_type("csv"), "xls");
+        assert_eq!(lark_file_type("ppt"), "ppt");
+        assert_eq!(lark_file_type("pptx"), "ppt");
+        assert_eq!(lark_file_type("mp4"), "mp4");
+        assert_eq!(lark_file_type("opus"), "opus");
+        for ext in ["txt", "md", "json", "zip", "7z", "rar", ""] {
+            assert_eq!(lark_file_type(ext), "stream", "ext={ext}");
+        }
+        assert_eq!(lark_file_type("DOCX"), "doc");
+    }
+
+    #[test]
+    fn capability_matrix_only_enables_lark() {
+        let lark = ChannelCapabilities {
+            file_send: true,
+            image_send: true,
+        };
+        assert_eq!(capabilities_for_platform(PluginType::Lark), lark);
+        for platform in [
+            PluginType::Telegram,
+            PluginType::Dingtalk,
+            PluginType::Weixin,
+            PluginType::Slack,
+            PluginType::Discord,
+        ] {
+            assert_eq!(
+                capabilities_for_platform(platform),
+                ChannelCapabilities::default(),
+                "{platform}"
+            );
+        }
+        assert_eq!(LarkPlugin::new().capabilities(), lark);
     }
 }

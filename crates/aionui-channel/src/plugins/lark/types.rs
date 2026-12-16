@@ -333,6 +333,34 @@ pub(crate) struct SendMessageData {
     pub message_id: String,
 }
 
+/// Response from the file upload API (`POST /open-apis/im/v1/files`).
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct UploadFileResponse {
+    pub code: i32,
+    pub msg: String,
+    pub data: Option<UploadFileData>,
+}
+
+/// Data from a successful file upload response.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct UploadFileData {
+    pub file_key: String,
+}
+
+/// Response from the image upload API (`POST /open-apis/im/v1/images`).
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct UploadImageResponse {
+    pub code: i32,
+    pub msg: String,
+    pub data: Option<UploadImageData>,
+}
+
+/// Data from a successful image upload response.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct UploadImageData {
+    pub image_key: String,
+}
+
 /// Request body for updating (patching) a card message.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct UpdateCardRequest {

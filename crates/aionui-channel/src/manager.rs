@@ -564,6 +564,31 @@ impl ChannelManager {
         plugin.send_message(chat_id, message).await
     }
 
+    /// Outbound media capabilities of a running plugin (default text-only when
+    /// the plugin is absent).
+    pub fn capabilities(&self, owner_user_id: &str, plugin_id: &str) -> crate::types::ChannelCapabilities {
+        self.plugins
+            .get(&Self::runtime_key(owner_user_id, plugin_id))
+            .map(|p| p.capabilities())
+            .unwrap_or_default()
+    }
+
+    /// Uploads and sends one attachment through a specific plugin.
+    pub async fn send_file(
+        &self,
+        owner_user_id: &str,
+        plugin_id: &str,
+        chat_id: &str,
+        file: &crate::types::OutboundAttachment,
+        uuid: Option<&str>,
+    ) -> Result<String, ChannelError> {
+        let plugin = self
+            .plugins
+            .get(&Self::runtime_key(owner_user_id, plugin_id))
+            .ok_or_else(|| ChannelError::PluginNotFound(plugin_id.to_owned()))?;
+        plugin.send_file(chat_id, file, uuid).await
+    }
+
     /// Edits an existing message through a specific plugin.
     pub async fn edit_message(
         &self,
@@ -907,6 +932,21 @@ impl crate::stream_relay::ChannelSender for ChannelManager {
     ) -> Result<(), crate::error::ChannelError> {
         self.edit_message(owner_user_id, plugin_id, chat_id, message_id, message)
             .await
+    }
+
+    fn capabilities(&self, owner_user_id: &str, plugin_id: &str) -> crate::types::ChannelCapabilities {
+        self.capabilities(owner_user_id, plugin_id)
+    }
+
+    async fn send_file(
+        &self,
+        owner_user_id: &str,
+        plugin_id: &str,
+        chat_id: &str,
+        file: &crate::types::OutboundAttachment,
+        uuid: Option<&str>,
+    ) -> Result<String, crate::error::ChannelError> {
+        self.send_file(owner_user_id, plugin_id, chat_id, file, uuid).await
     }
 }
 

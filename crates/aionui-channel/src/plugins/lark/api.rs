@@ -9,8 +9,8 @@ use crate::error::ChannelError;
 
 use super::types::{
     BotInfoData, BotInfoResponse, GenericResponse, SendCardRequest, SendMessageData, SendMessageResponse,
-    TenantAccessTokenRequest, TenantAccessTokenResponse, UpdateCardRequest, WsEndpointData, WsEndpointRequest,
-    WsEndpointResponse,
+    TenantAccessTokenRequest, TenantAccessTokenResponse, UpdateCardRequest, UploadFileResponse, UploadImageResponse,
+    WsEndpointData, WsEndpointRequest, WsEndpointResponse,
 };
 
 /// Lark Open Platform domain — Feishu (China) vs Lark (international).
@@ -75,19 +75,38 @@ pub(crate) struct LarkApi {
     app_id: String,
     app_secret: String,
     domain: LarkDomain,
+    /// Open API base (`<scheme>://<host>/open-apis`). Matches
+    /// `domain.open_api_base()` in production; overridable for local mock tests.
+    open_api_base: String,
     token_cache: Arc<RwLock<Option<TokenCache>>>,
 }
 
 impl LarkApi {
     /// Create a new Lark API client for the given domain (Feishu or Lark).
     pub fn new(client: Client, app_id: &str, app_secret: &str, domain: LarkDomain) -> Self {
+        let open_api_base = domain.open_api_base().to_owned();
         Self {
             client,
             app_id: app_id.to_string(),
             app_secret: app_secret.to_string(),
             domain,
+            open_api_base,
             token_cache: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Test constructor pointing at a local mock server base URL.
+    #[cfg(test)]
+    pub(crate) fn with_open_api_base(
+        client: Client,
+        app_id: &str,
+        app_secret: &str,
+        domain: LarkDomain,
+        open_api_base: impl Into<String>,
+    ) -> Self {
+        let mut api = Self::new(client, app_id, app_secret, domain);
+        api.open_api_base = open_api_base.into();
+        api
     }
 
     /// Get a valid tenant access token, refreshing if needed.
@@ -108,7 +127,7 @@ impl LarkApi {
 
     /// Request a new tenant access token from Lark.
     async fn refresh_token(&self) -> Result<String, ChannelError> {
-        let url = format!("{}/auth/v3/tenant_access_token/internal", self.domain.open_api_base());
+        let url = format!("{}/auth/v3/tenant_access_token/internal", self.open_api_base);
         let body = TenantAccessTokenRequest {
             app_id: self.app_id.clone(),
             app_secret: self.app_secret.clone(),
@@ -153,7 +172,7 @@ impl LarkApi {
     /// Get bot identity information.
     pub async fn get_bot_info(&self) -> Result<BotInfoData, ChannelError> {
         let token = self.get_token().await?;
-        let url = format!("{}/bot/v3/info", self.domain.open_api_base());
+        let url = format!("{}/bot/v3/info", self.open_api_base);
 
         let resp: BotInfoResponse = self
             .client
@@ -231,7 +250,7 @@ impl LarkApi {
         uuid: Option<&str>,
     ) -> Result<SendMessageData, ChannelError> {
         let token = self.get_token().await?;
-        let url = format!("{}/im/v1/messages?receive_id_type=chat_id", self.domain.open_api_base());
+        let url = format!("{}/im/v1/messages?receive_id_type=chat_id", self.open_api_base);
 
         debug!(chat_id, has_uuid = uuid.is_some(), "Sending Lark card message");
         let body = SendCardRequest {
@@ -269,10 +288,155 @@ impl LarkApi {
         Ok(data)
     }
 
+    /// Upload a file to Lark (`POST /im/v1/files`), returning its `file_key`.
+    ///
+    /// `file_type` is one of Lark's fixed categories (`opus`/`mp4`/`pdf`/`doc`/
+    /// `xls`/`ppt`/`stream`); `file_name` must contain the extension. Uses a
+    /// 60s timeout (larger than the 30s client default) and never logs content.
+    pub async fn upload_file(&self, file_name: &str, file_type: &str, bytes: Vec<u8>) -> Result<String, ChannelError> {
+        let size = bytes.len();
+        let token = self.get_token().await?;
+        let url = format!("{}/im/v1/files", self.open_api_base);
+        let form = reqwest::multipart::Form::new()
+            .text("file_type", file_type.to_owned())
+            .text("file_name", file_name.to_owned())
+            .part(
+                "file",
+                reqwest::multipart::Part::bytes(bytes).file_name(file_name.to_owned()),
+            );
+        let resp: UploadFileResponse = self
+            .client
+            .post(&url)
+            .timeout(Duration::from_secs(60))
+            .header("Authorization", format!("Bearer {token}"))
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| ChannelError::PlatformApi(format!("Lark upload file request failed: {e}")))?
+            .json()
+            .await
+            .map_err(|e| ChannelError::PlatformApi(format!("Lark upload file parse failed: {e}")))?;
+        if resp.code != 0 {
+            warn!(code = resp.code, msg = %resp.msg, size, "Lark upload file error");
+            return Err(ChannelError::PlatformApi(format!(
+                "Lark upload file error (code={}): {}",
+                resp.code, resp.msg
+            )));
+        }
+        let key = resp
+            .data
+            .map(|data| data.file_key)
+            .filter(|key| !key.is_empty())
+            .ok_or_else(|| ChannelError::PlatformApi("Lark upload file returned no file_key".into()))?;
+        info!(file_type, size, "Lark file uploaded");
+        Ok(key)
+    }
+
+    /// Upload an image to Lark (`POST /im/v1/images`), returning `image_key`.
+    pub async fn upload_image(&self, image_type: &str, bytes: Vec<u8>) -> Result<String, ChannelError> {
+        let size = bytes.len();
+        let token = self.get_token().await?;
+        let url = format!("{}/im/v1/images", self.open_api_base);
+        let form = reqwest::multipart::Form::new()
+            .text("image_type", image_type.to_owned())
+            .part(
+                "image",
+                reqwest::multipart::Part::bytes(bytes).file_name("image".to_owned()),
+            );
+        let resp: UploadImageResponse = self
+            .client
+            .post(&url)
+            .timeout(Duration::from_secs(60))
+            .header("Authorization", format!("Bearer {token}"))
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| ChannelError::PlatformApi(format!("Lark upload image request failed: {e}")))?
+            .json()
+            .await
+            .map_err(|e| ChannelError::PlatformApi(format!("Lark upload image parse failed: {e}")))?;
+        if resp.code != 0 {
+            warn!(code = resp.code, msg = %resp.msg, size, "Lark upload image error");
+            return Err(ChannelError::PlatformApi(format!(
+                "Lark upload image error (code={}): {}",
+                resp.code, resp.msg
+            )));
+        }
+        let key = resp
+            .data
+            .map(|data| data.image_key)
+            .filter(|key| !key.is_empty())
+            .ok_or_else(|| ChannelError::PlatformApi("Lark upload image returned no image_key".into()))?;
+        info!(image_type, size, "Lark image uploaded");
+        Ok(key)
+    }
+
+    async fn send_message_raw(
+        &self,
+        chat_id: &str,
+        msg_type: &str,
+        content: &str,
+        uuid: Option<&str>,
+    ) -> Result<SendMessageData, ChannelError> {
+        let token = self.get_token().await?;
+        let url = format!("{}/im/v1/messages?receive_id_type=chat_id", self.open_api_base);
+        let body = SendCardRequest {
+            receive_id: chat_id.to_string(),
+            msg_type: msg_type.to_string(),
+            content: content.to_string(),
+            uuid: uuid.map(str::to_owned),
+        };
+        let resp: SendMessageResponse = self
+            .client
+            .post(&url)
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| ChannelError::MessageSendFailed(format!("Lark send {msg_type} message request failed: {e}")))?
+            .json()
+            .await
+            .map_err(|e| ChannelError::MessageSendFailed(format!("Lark send {msg_type} message parse failed: {e}")))?;
+        if resp.code != 0 {
+            warn!(chat_id, msg_type, code = resp.code, msg = %resp.msg, "Lark message send error");
+            return Err(ChannelError::MessageSendFailed(format!(
+                "Lark send {msg_type} message error (code={}): {}",
+                resp.code, resp.msg
+            )));
+        }
+        let data = resp
+            .data
+            .ok_or_else(|| ChannelError::MessageSendFailed(format!("Lark send {msg_type} message returned no data")))?;
+        info!(chat_id, msg_type, message_id = %data.message_id, "Lark message sent");
+        Ok(data)
+    }
+
+    /// Send a file message referencing an uploaded `file_key`.
+    pub async fn send_file_message(
+        &self,
+        chat_id: &str,
+        file_key: &str,
+        uuid: Option<&str>,
+    ) -> Result<SendMessageData, ChannelError> {
+        let content = serde_json::json!({ "file_key": file_key }).to_string();
+        self.send_message_raw(chat_id, "file", &content, uuid).await
+    }
+
+    /// Send an image message referencing an uploaded `image_key`.
+    pub async fn send_image_message(
+        &self,
+        chat_id: &str,
+        image_key: &str,
+        uuid: Option<&str>,
+    ) -> Result<SendMessageData, ChannelError> {
+        let content = serde_json::json!({ "image_key": image_key }).to_string();
+        self.send_message_raw(chat_id, "image", &content, uuid).await
+    }
+
     /// Update (patch) an existing interactive card message.
     pub async fn update_card(&self, message_id: &str, card_content: &str) -> Result<(), ChannelError> {
         let token = self.get_token().await?;
-        let url = format!("{}/im/v1/messages/{message_id}", self.domain.open_api_base());
+        let url = format!("{}/im/v1/messages/{message_id}", self.open_api_base);
 
         debug!(message_id, "Updating Lark card message");
 
@@ -371,5 +535,225 @@ mod tests {
     fn api_stores_domain() {
         let api = LarkApi::new(Client::new(), "cli_123", "secret_456", LarkDomain::Lark);
         assert_eq!(api.domain, LarkDomain::Lark);
+    }
+
+    // --- BUG-152: upload + file/image message mock tests ---
+
+    use axum::Router;
+    use axum::body::Bytes;
+    use axum::extract::State;
+    use axum::http::HeaderMap;
+    use axum::routing::post;
+    use serde_json::{Value, json};
+    use std::sync::Mutex;
+
+    #[derive(Clone, Default)]
+    struct MockLark {
+        captured: Arc<Mutex<Vec<(String, String, String)>>>,
+        upload_code: i32,
+        send_code: i32,
+    }
+
+    impl MockLark {
+        fn new() -> Self {
+            Self::default()
+        }
+    }
+
+    async fn mock_token() -> axum::Json<Value> {
+        axum::Json(json!({"code": 0, "msg": "ok", "tenant_access_token": "t-1", "expire": 7200}))
+    }
+
+    async fn mock_upload_file(
+        State(mock): State<MockLark>,
+        uri: axum::http::Uri,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> axum::Json<Value> {
+        mock.captured.lock().unwrap().push((
+            uri.to_string(),
+            headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned(),
+            String::from_utf8_lossy(&body).into_owned(),
+        ));
+        if mock.upload_code != 0 {
+            return axum::Json(json!({"code": mock.upload_code, "msg": "permission denied"}));
+        }
+        axum::Json(json!({"code": 0, "msg": "ok", "data": {"file_key": "file_key_1"}}))
+    }
+
+    async fn mock_upload_image(
+        State(mock): State<MockLark>,
+        uri: axum::http::Uri,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> axum::Json<Value> {
+        mock.captured.lock().unwrap().push((
+            uri.to_string(),
+            headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned(),
+            String::from_utf8_lossy(&body).into_owned(),
+        ));
+        if mock.upload_code != 0 {
+            return axum::Json(json!({"code": mock.upload_code, "msg": "permission denied"}));
+        }
+        axum::Json(json!({"code": 0, "msg": "ok", "data": {"image_key": "image_key_1"}}))
+    }
+
+    async fn mock_send_message(
+        State(mock): State<MockLark>,
+        uri: axum::http::Uri,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> axum::Json<Value> {
+        mock.captured.lock().unwrap().push((
+            uri.to_string(),
+            headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned(),
+            String::from_utf8_lossy(&body).into_owned(),
+        ));
+        if mock.send_code != 0 {
+            return axum::Json(json!({"code": mock.send_code, "msg": "rate limited"}));
+        }
+        axum::Json(json!({"code": 0, "msg": "ok", "data": {"message_id": "om_1"}}))
+    }
+
+    async fn spawn_mock(mock: MockLark) -> String {
+        let app = Router::new()
+            .route("/auth/v3/tenant_access_token/internal", post(mock_token))
+            .route("/im/v1/files", post(mock_upload_file))
+            .route("/im/v1/images", post(mock_upload_image))
+            .route("/im/v1/messages", post(mock_send_message))
+            .with_state(mock);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    fn mock_api(base: String) -> LarkApi {
+        LarkApi::with_open_api_base(Client::new(), "cli_1", "secret_1", LarkDomain::Feishu, base)
+    }
+
+    #[tokio::test]
+    async fn upload_file_sends_multipart_fields_and_bearer_token() {
+        let mock = MockLark::new();
+        let base = spawn_mock(mock.clone()).await;
+        let api = mock_api(base);
+        let key = api
+            .upload_file("report.docx", "doc", b"hello-docx".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(key, "file_key_1");
+        let captured = mock.captured.lock().unwrap();
+        // First request is the token fetch, second is the upload.
+        let (uri, auth, body) = captured.iter().find(|(uri, _, _)| uri == "/im/v1/files").unwrap();
+        assert_eq!(uri, "/im/v1/files");
+        assert_eq!(auth, "Bearer t-1");
+        assert!(body.contains("name=\"file_type\""), "{body}");
+        assert!(body.contains("\r\n\r\ndoc\r\n"), "file_type=doc in multipart: {body}");
+        assert!(body.contains("name=\"file_name\""), "{body}");
+        assert!(
+            body.contains("\r\n\r\nreport.docx\r\n"),
+            "file_name in multipart: {body}"
+        );
+        assert!(body.contains("name=\"file\""), "{body}");
+        assert!(body.contains("filename=\"report.docx\""), "{body}");
+        assert!(body.contains("hello-docx"), "file bytes in multipart: {body}");
+    }
+
+    #[tokio::test]
+    async fn upload_image_and_send_image_message_use_mock_api() {
+        let mock = MockLark::new();
+        let base = spawn_mock(mock.clone()).await;
+        let api = mock_api(base);
+        let key = api.upload_image("message", vec![0x89, 0x50, 0x4E, 0x47]).await.unwrap();
+        assert_eq!(key, "image_key_1");
+        let data = api
+            .send_image_message("oc_1", &key, Some("uuid-image-1"))
+            .await
+            .unwrap();
+        assert_eq!(data.message_id, "om_1");
+
+        let captured = mock.captured.lock().unwrap();
+        let image_upload = captured.iter().find(|(uri, _, _)| uri == "/im/v1/images").unwrap();
+        assert_eq!(image_upload.1, "Bearer t-1");
+        assert!(image_upload.2.contains("name=\"image_type\""), "{}", image_upload.2);
+        assert!(image_upload.2.contains("\r\n\r\nmessage\r\n"), "{}", image_upload.2);
+        assert!(image_upload.2.contains("name=\"image\""), "{}", image_upload.2);
+
+        let message = captured
+            .iter()
+            .find(|(uri, _, _)| uri.starts_with("/im/v1/messages"))
+            .unwrap();
+        assert_eq!(message.0, "/im/v1/messages?receive_id_type=chat_id");
+        assert_eq!(message.1, "Bearer t-1");
+        let sent: Value = serde_json::from_str(&message.2).unwrap();
+        assert_eq!(sent["receive_id"], "oc_1");
+        assert_eq!(sent["msg_type"], "image");
+        assert_eq!(sent["uuid"], "uuid-image-1");
+        let content: Value = serde_json::from_str(sent["content"].as_str().unwrap()).unwrap();
+        assert_eq!(content, json!({"image_key": "image_key_1"}));
+    }
+
+    #[tokio::test]
+    async fn send_file_message_serializes_file_key_and_uuid() {
+        let mock = MockLark::new();
+        let base = spawn_mock(mock.clone()).await;
+        let api = mock_api(base);
+        let data = api
+            .send_file_message("oc_2", "file_key_9", Some("uuid-file-1"))
+            .await
+            .unwrap();
+        assert_eq!(data.message_id, "om_1");
+        let captured = mock.captured.lock().unwrap();
+        let message = captured
+            .iter()
+            .find(|(uri, _, _)| uri.starts_with("/im/v1/messages"))
+            .unwrap();
+        let sent: Value = serde_json::from_str(&message.2).unwrap();
+        assert_eq!(sent["receive_id"], "oc_2");
+        assert_eq!(sent["msg_type"], "file");
+        assert_eq!(sent["uuid"], "uuid-file-1");
+        let content_raw = sent["content"].as_str().unwrap();
+        let content: Value = serde_json::from_str(content_raw).unwrap();
+        assert_eq!(content, json!({"file_key": "file_key_9"}));
+    }
+
+    #[tokio::test]
+    async fn upload_and_send_errors_carry_code_but_never_file_content() {
+        let mock = MockLark {
+            upload_code: 99991672,
+            send_code: 99991663,
+            ..Default::default()
+        };
+        let base = spawn_mock(mock.clone()).await;
+        let api = mock_api(base);
+        let secret_body = b"TOP-SECRET-FILE-CONTENT".to_vec();
+        let upload_err = api.upload_file("secret.txt", "stream", secret_body).await.unwrap_err();
+        let upload_text = upload_err.to_string();
+        assert!(upload_text.contains("99991672"), "{upload_text}");
+        assert!(
+            !upload_text.contains("TOP-SECRET"),
+            "error must not leak content: {upload_text}"
+        );
+        let image_err = api.upload_image("message", vec![1, 2, 3]).await.unwrap_err();
+        assert!(image_err.to_string().contains("99991672"));
+
+        let send_err = api.send_file_message("oc_1", "fk", None).await.unwrap_err();
+        let send_text = send_err.to_string();
+        assert!(send_text.contains("99991663"), "{send_text}");
+        assert!(send_text.contains("rate limited"), "{send_text}");
     }
 }

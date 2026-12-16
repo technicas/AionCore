@@ -1,5 +1,8 @@
 use crate::error::ChannelError;
-use crate::types::{BotInfo, PluginConfig, PluginStatus, PluginType, UnifiedIncomingMessage, UnifiedOutgoingMessage};
+use crate::types::{
+    BotInfo, ChannelCapabilities, OutboundAttachment, PluginConfig, PluginStatus, PluginType, UnifiedIncomingMessage,
+    UnifiedOutgoingMessage,
+};
 
 /// Callback channels for a channel plugin.
 ///
@@ -77,6 +80,24 @@ pub trait ChannelPlugin: Send + Sync {
 
     /// The most recent error message, if status is `Error`.
     fn last_error(&self) -> Option<&str>;
+
+    /// Outbound media capabilities. Defaults to text-only so existing plugins
+    /// and test mocks stay compatible; Lark overrides with file+image send.
+    fn capabilities(&self) -> ChannelCapabilities {
+        ChannelCapabilities::default()
+    }
+
+    /// Upload and send one attachment to `chat_id`. `uuid` is the request-level
+    /// idempotency key (≤50 chars on Lark). Default: unsupported.
+    async fn send_file(
+        &self,
+        chat_id: &str,
+        file: &OutboundAttachment,
+        uuid: Option<&str>,
+    ) -> Result<String, ChannelError> {
+        let _ = (chat_id, file, uuid);
+        Err(ChannelError::Unsupported("file send not supported".into()))
+    }
 }
 
 #[cfg(test)]

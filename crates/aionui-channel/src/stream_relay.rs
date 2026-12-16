@@ -9,7 +9,7 @@ use tracing::{debug, error, info, warn};
 use crate::error::ChannelError;
 use crate::formatter::format_text_for_platform;
 use crate::message_service::{ChannelMessageService, StreamAction};
-use crate::types::{OutgoingMessageType, PluginType, UnifiedOutgoingMessage};
+use crate::types::{ChannelCapabilities, OutboundAttachment, OutgoingMessageType, PluginType, UnifiedOutgoingMessage};
 
 /// Configuration for a stream relay session.
 #[derive(Debug, Clone)]
@@ -55,6 +55,23 @@ pub trait ChannelSender: Send + Sync {
         message_id: &str,
         message: UnifiedOutgoingMessage,
     ) -> Result<(), ChannelError>;
+
+    /// Outbound media capabilities of the target plugin (default text-only).
+    fn capabilities(&self, _owner_user_id: &str, _plugin_id: &str) -> ChannelCapabilities {
+        ChannelCapabilities::default()
+    }
+
+    /// Upload and send one attachment (default unsupported).
+    async fn send_file(
+        &self,
+        _owner_user_id: &str,
+        _plugin_id: &str,
+        _chat_id: &str,
+        _file: &OutboundAttachment,
+        _uuid: Option<&str>,
+    ) -> Result<String, ChannelError> {
+        Err(ChannelError::Unsupported("file send not supported".into()))
+    }
 }
 
 /// Relays agent stream events to an IM platform.

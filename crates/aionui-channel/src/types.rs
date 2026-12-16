@@ -52,6 +52,48 @@ impl PluginType {
     }
 }
 
+/// What outbound media a channel plugin can actually deliver (BUG-152).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelCapabilities {
+    pub file_send: bool,
+    pub image_send: bool,
+}
+
+/// Static capability table by platform, usable before a plugin instance exists
+/// (e.g. when a channel conversation is created and decides whether to inject
+/// the `channel-file-send` skill). Only Lark/Lark international supports file
+/// and image sending in this round (BUG-152).
+pub fn capabilities_for_platform(platform: PluginType) -> ChannelCapabilities {
+    match platform {
+        PluginType::Lark => ChannelCapabilities {
+            file_send: true,
+            image_send: true,
+        },
+        PluginType::Telegram | PluginType::Dingtalk | PluginType::Weixin | PluginType::Slack | PluginType::Discord => {
+            ChannelCapabilities::default()
+        }
+    }
+}
+
+/// Media kind of an outbound attachment (mirrors `[AIONUI_CHANNEL_SEND]`'s
+/// `type` field).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaKind {
+    File,
+    Image,
+}
+
+/// A fully resolved, in-memory outbound attachment. Deliberately carries no
+/// local path: the plugin only ever sees bytes + a sanitised display name, so
+/// the filesystem boundary stays in the app-layer policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboundAttachment {
+    pub file_name: String,
+    pub media_kind: MediaKind,
+    pub bytes: Vec<u8>,
+}
+
 // ---------------------------------------------------------------------------
 // B. Plugin Status (lifecycle state machine)
 // ---------------------------------------------------------------------------

@@ -46,6 +46,11 @@ pub enum ChannelError {
     #[error("Message send failed: {0}")]
     MessageSendFailed(String),
 
+    /// The platform/plugin does not support this operation (e.g. file send on
+    /// a text-only channel). Callers turn this into a plain user notice.
+    #[error("Unsupported: {0}")]
+    Unsupported(String),
+
     #[error("{0}")]
     Database(#[from] aionui_db::DbError),
 
