@@ -15,6 +15,7 @@
 //! channel plugins or HTTP, and it re-checks the conversation's channel binding
 //! before sending.
 
+use aionui_common::channel_send::ChannelSendBlock;
 use async_trait::async_trait;
 
 /// Who started this turn. Server-assigned at the send call site; NEVER taken
@@ -70,6 +71,10 @@ pub struct TurnOutputDelivery {
     pub msg_id: String,
     pub origin: SendOrigin,
     pub segments: Vec<TurnOutputSegment>,
+    /// BUG-152: attachments parsed from `[AIONUI_CHANNEL_SEND]` blocks.
+    /// Carried only by Rest/External outbound turns (an inbound channel turn
+    /// is streamed by its own relay and must not deliver twice).
+    pub attachments: Vec<ChannelSendBlock>,
 }
 
 /// Implemented by the channel layer (wired in `aionui-app`).

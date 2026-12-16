@@ -1,11 +1,12 @@
 use std::sync::Arc;
 
-use aionui_ai_agent::protocol::events::{ErrorEventData, TipType, TipsEventData};
+use aionui_ai_agent::protocol::events::{ErrorEventData, TextEventData, TipType, TipsEventData};
 use aionui_ai_agent::{AgentSendError, AgentStreamEvent, protocol::events::ThinkingEventData};
 
 use crate::response_middleware::{ISkillLoadService, MessageMiddleware, MiddlewareResult};
 use crate::skill_resolver::{LoadedAgentSkill, SkillResolver};
 use aionui_api_types::{AgentErrorCode, WebSocketMessage};
+use aionui_common::channel_send::{ChannelSendBlock, ChannelSendFilter, ChannelSendIssue};
 use aionui_common::{ErrorChain, normalize_keys_to_snake_case, now_ms};
 
 use crate::runtime_persistence::RuntimePersistenceCoordinator;
@@ -407,6 +408,12 @@ impl StreamRelay {
         // shows whether the final text could have been truncated in transit.
         let mut lagged_events: u64 = 0;
         let mut lagged_dropped_frames: u64 = 0;
+        // BUG-152: strip `[AIONUI_CHANNEL_SEND]` blocks from every text chunk
+        // BEFORE WebSocket forwarding and persistence, and collect blocks for
+        // the channel delivery outlet.
+        let mut channel_send_filter = ChannelSendFilter::new();
+        let mut channel_send_blocks: Vec<ChannelSendBlock> = Vec::new();
+        let mut channel_send_issues: Vec<ChannelSendIssue> = Vec::new();
 
         loop {
             let recv_result = if send_error_done {
@@ -553,7 +560,11 @@ impl StreamRelay {
                         }
                         AgentStreamEvent::Text(data) => {
                             self.complete_active_thinking(&mut active_thinking).await;
-                            if !first_visible_output_logged && !data.content.is_empty() {
+                            let cleaned = channel_send_filter.filter(&data.content);
+                            if cleaned.is_empty() {
+                                continue;
+                            }
+                            if !first_visible_output_logged {
                                 first_visible_output_logged = true;
                                 info!(
                                     target: "aionui_feedback_diagnostics",
@@ -566,25 +577,14 @@ impl StreamRelay {
                                     "feedback.runtime.turn_first_visible_output"
                                 );
                             }
-                            if !data.content.is_empty() {
-                                attempt.saw_visible_output = true;
-                            }
-
-                            let segment = active_text.get_or_insert_with(|| TextSegmentState {
-                                id: Self::mint_segment_msg_id(&mut used_primary_segment_msg_id, &self.msg_id),
-                                buffer: String::new(),
-                                created_at: now_ms(),
-                                record_created: false,
-                                flush_counter: 0,
-                            });
-                            self.forward_to_websocket_with_msg_id(&segment.id, &event);
-                            segment.buffer.push_str(&data.content);
-                            full_text_buffer.push_str(&data.content);
-                            segment.flush_counter += 1;
-                            if segment.flush_counter >= FLUSH_INTERVAL {
-                                self.adapter.flush_text_segment(segment).await;
-                                segment.flush_counter = 0;
-                            }
+                            attempt.saw_visible_output = true;
+                            self.push_clean_text(
+                                cleaned,
+                                &mut active_text,
+                                &mut full_text_buffer,
+                                &mut used_primary_segment_msg_id,
+                            )
+                            .await;
                         }
                         AgentStreamEvent::Finish(_) | AgentStreamEvent::Error(_) => {
                             let elapsed_ms = now_ms() - started_at;
@@ -650,6 +650,19 @@ impl StreamRelay {
                                 debug!("Skipping terminal DB finalization because conversation is deleting");
                             } else {
                                 self.complete_active_thinking(&mut active_thinking).await;
+                                let tail = channel_send_filter.finish();
+                                if !tail.is_empty() {
+                                    attempt.saw_visible_output = true;
+                                    self.push_clean_text(
+                                        tail,
+                                        &mut active_text,
+                                        &mut full_text_buffer,
+                                        &mut used_primary_segment_msg_id,
+                                    )
+                                    .await;
+                                }
+                                channel_send_blocks.extend(channel_send_filter.take_blocks());
+                                channel_send_issues.extend(channel_send_filter.take_issues());
                                 self.close_active_text_segment(
                                     &mut active_text,
                                     &mut text_segments,
@@ -676,13 +689,28 @@ impl StreamRelay {
                                     false,
                                 )
                             } else {
-                                self.finalize(&full_text_buffer, &text_segments, &segment_texts, &event, terminal)
-                                    .await
+                                self.finalize(
+                                    &full_text_buffer,
+                                    &text_segments,
+                                    &segment_texts,
+                                    &channel_send_blocks,
+                                    &event,
+                                    terminal,
+                                )
+                                .await
                             };
                             outcome.attempt = attempt.clone();
                             // upstream #4399: derived from the write that just
                             // happened, not from the in-memory buffer.
                             outcome.attempt.persisted_assistant_output = persisted;
+                            if !channel_send_issues.is_empty() {
+                                warn!(
+                                    conversation_id = %self.conversation_id,
+                                    turn_id = %self.turn_id,
+                                    issues = channel_send_issues.len(),
+                                    "channel send protocol blocks were stripped with issues"
+                                );
+                            }
                             info!(
                                 target: "aionui_feedback_diagnostics",
                                 diagnostic_event = "feedback.runtime.turn_terminal_final",
@@ -890,6 +918,19 @@ impl StreamRelay {
                         debug!("Skipping channel-closed DB finalization because conversation is deleting");
                     } else {
                         self.complete_active_thinking(&mut active_thinking).await;
+                        let tail = channel_send_filter.finish();
+                        if !tail.is_empty() {
+                            attempt.saw_visible_output = true;
+                            self.push_clean_text(
+                                tail,
+                                &mut active_text,
+                                &mut full_text_buffer,
+                                &mut used_primary_segment_msg_id,
+                            )
+                            .await;
+                        }
+                        channel_send_blocks.extend(channel_send_filter.take_blocks());
+                        channel_send_issues.extend(channel_send_filter.take_issues());
                         self.close_active_text_segment(
                             &mut active_text,
                             &mut text_segments,
@@ -913,6 +954,7 @@ impl StreamRelay {
                             &full_text_buffer,
                             &text_segments,
                             &segment_texts,
+                            &channel_send_blocks,
                             &AgentStreamEvent::Finish(aionui_ai_agent::protocol::events::FinishEventData::default()),
                             RelayTerminal::ChannelClosed,
                         )
@@ -1050,6 +1092,35 @@ impl StreamRelay {
         self.broadcast_stream_payload(payload);
     }
 
+    /// Push already-filtered visible text through the normal WS + persistence
+    /// path (shared by the Text arm and the end-of-stream tail flush).
+    async fn push_clean_text(
+        &self,
+        content: String,
+        active_text: &mut Option<TextSegmentState>,
+        full_text_buffer: &mut String,
+        used_primary_segment_msg_id: &mut bool,
+    ) {
+        let event = AgentStreamEvent::Text(TextEventData {
+            content: content.clone(),
+        });
+        let segment = active_text.get_or_insert_with(|| TextSegmentState {
+            id: Self::mint_segment_msg_id(used_primary_segment_msg_id, &self.msg_id),
+            buffer: String::new(),
+            created_at: now_ms(),
+            record_created: false,
+            flush_counter: 0,
+        });
+        self.forward_to_websocket_with_msg_id(&segment.id, &event);
+        segment.buffer.push_str(&content);
+        full_text_buffer.push_str(&content);
+        segment.flush_counter += 1;
+        if segment.flush_counter >= FLUSH_INTERVAL {
+            self.adapter.flush_text_segment(segment).await;
+            segment.flush_counter = 0;
+        }
+    }
+
     /// Finalize assistant text on stream end and apply middleware rewrites.
     ///
     /// Returns the outcome plus whether the assistant's final text actually
@@ -1062,6 +1133,7 @@ impl StreamRelay {
         text: &str,
         text_segments: &[PersistedTextSegment],
         segment_texts: &[String],
+        attachments: &[ChannelSendBlock],
         event: &AgentStreamEvent,
         terminal: RelayTerminal,
     ) -> (RelayOutcome, bool) {
@@ -1075,13 +1147,15 @@ impl StreamRelay {
             _ => "finish",
         };
         let mut persisted = false;
+        let mut final_text = String::new();
+        let mut rewrite_segments = false;
 
         if !text.is_empty() {
             let processed = self.process_final_text(text).await;
-            let final_text = processed.message.trim().to_owned();
+            final_text = processed.message.trim().to_owned();
             let hidden = final_text.is_empty();
 
-            let rewrite_segments = processed.message != text || hidden;
+            rewrite_segments = processed.message != text || hidden;
             let write = self
                 .adapter
                 .persist_final_text(text_segments, status, &final_text, hidden, rewrite_segments)
@@ -1093,44 +1167,54 @@ impl StreamRelay {
 
             self.send_system_responses(&processed.system_responses);
             outcome.system_responses = processed.system_responses;
-
-            // BUG-040/BUG-047: a turn that no channel relay is watching (REST /
-            // desktop UI, cross-session report, or a CLI-initiated orphan turn,
-            // which defaults to Rest) has its final answer handed to the channel
-            // outlet so a channel-bound conversation reaches the IM side. Inbound
-            // channel turns keep their own relay, and a team-mailbox wake-up
-            // stays internal to the team — neither may reach a chat. The outlet
-            // repeats this filter as a second guard.
-            if matches!(
-                self.send_origin,
-                crate::turn_delivery::SendOrigin::Rest | crate::turn_delivery::SendOrigin::External
-            ) && matches!(outcome.terminal, RelayTerminal::Finish)
-                && !final_text.is_empty()
-                && let Some(port) = self.turn_delivery.as_ref()
-            {
-                let delivery = crate::turn_delivery::TurnOutputDelivery {
-                    conversation_id: self.conversation_id.clone(),
-                    user_id: self.user_id.clone(),
-                    turn_id: self.turn_id.clone(),
-                    msg_id: self.msg_id.clone(),
-                    origin: self.send_origin,
-                    segments: build_channel_segments(
-                        self.segmented_delivery,
-                        rewrite_segments,
-                        segment_texts,
-                        text,
-                        &final_text,
-                    ),
-                };
-                let port = Arc::clone(port);
-                // Fire-and-forget: a slow IM API must never hold the turn's
-                // claim release open. The port logs its own failure.
-                tokio::spawn(async move {
-                    port.deliver_turn_output(delivery).await;
-                });
-            }
         } else if let AgentStreamEvent::Error(data) = event {
             self.adapter.persist_error_tip(data).await;
+        }
+
+        // BUG-040/BUG-047: a turn that no channel relay is watching (REST /
+        // desktop UI, cross-session report, or a CLI-initiated orphan turn,
+        // which defaults to Rest) has its final answer handed to the channel
+        // outlet so a channel-bound conversation reaches the IM side. Inbound
+        // channel turns keep their own relay, and a team-mailbox wake-up stays
+        // internal to the team — neither may reach a chat. The outlet repeats
+        // this filter as a second guard.
+        //
+        // BUG-152: an attachment-only turn (visible text empty, blocks present)
+        // still reaches the outlet; its segments are empty and the channel
+        // layer sends the files + notices.
+        if matches!(
+            self.send_origin,
+            crate::turn_delivery::SendOrigin::Rest | crate::turn_delivery::SendOrigin::External
+        ) && matches!(outcome.terminal, RelayTerminal::Finish)
+            && (!final_text.is_empty() || !attachments.is_empty())
+            && let Some(port) = self.turn_delivery.as_ref()
+        {
+            let segments = if final_text.is_empty() {
+                Vec::new()
+            } else {
+                build_channel_segments(
+                    self.segmented_delivery,
+                    rewrite_segments,
+                    segment_texts,
+                    text,
+                    &final_text,
+                )
+            };
+            let delivery = crate::turn_delivery::TurnOutputDelivery {
+                conversation_id: self.conversation_id.clone(),
+                user_id: self.user_id.clone(),
+                turn_id: self.turn_id.clone(),
+                msg_id: self.msg_id.clone(),
+                origin: self.send_origin,
+                segments,
+                attachments: attachments.to_vec(),
+            };
+            let port = Arc::clone(port);
+            // Fire-and-forget: a slow IM API must never hold the turn's
+            // claim release open. The port logs its own failure.
+            tokio::spawn(async move {
+                port.deliver_turn_output(delivery).await;
+            });
         }
 
         (outcome, persisted)
@@ -1189,7 +1273,14 @@ impl StreamRelay {
             }) as Box<dyn ISkillLoadService>
         }));
 
-        middleware.process(text, &self.user_id, &self.conversation_id).await
+        let mut processed = middleware.process(text, &self.user_id, &self.conversation_id).await;
+        // Second-layer guard (BUG-152): never let a protocol marker survive a
+        // middleware rewrite into the persisted/final text. Idempotent.
+        let stripped = aionui_common::channel_send::strip_channel_send(&processed.message);
+        if stripped != processed.message {
+            processed.message = stripped;
+        }
+        processed
     }
 
     fn send_final_text_override(&self, msg_id: &str, text: &str, hidden: bool) {
@@ -3318,6 +3409,7 @@ mod tests {
                 "partial answer",
                 &[],
                 &[],
+                &[],
                 &AgentStreamEvent::Finish(FinishEventData::default()),
                 RelayTerminal::Finish,
             )
@@ -3957,5 +4049,196 @@ b9"
             port.deliveries.lock().unwrap().is_empty(),
             "an inbound channel turn is streamed by its own relay, never the outlet"
         );
+    }
+
+    // ── BUG-152: AIONUI_CHANNEL_SEND stripping + attachment delivery ──
+
+    fn channel_send_block_json(path: &str, caption: &str) -> String {
+        format!(
+            "[AIONUI_CHANNEL_SEND]\n{{\"type\":\"file\",\"path\":\"{path}\",\"fileName\":\"report.pdf\",\"caption\":\"{caption}\"}}\n[/AIONUI_CHANNEL_SEND]"
+        )
+    }
+
+    #[tokio::test]
+    async fn channel_send_markers_never_reach_ws_or_persistence() {
+        let repo = Arc::new(RecordingRepo::new());
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
+        let mut ws_rx = bus.subscribe();
+        let port = Arc::new(RecordingDeliveryPort::default());
+        let (tx, rx) = broadcast::channel(16);
+        let relay = StreamRelay::new(
+            "conv-1".into(),
+            "msg-1".into(),
+            "turn-1".into(),
+            "user-1".into(),
+            repo.clone(),
+            bus,
+        )
+        .with_send_origin(crate::turn_delivery::SendOrigin::External)
+        .with_turn_delivery(Some(port.clone()));
+        let block = channel_send_block_json("out/a.pdf", "周报");
+        tx.send(text_event(&format!("before {block} after"))).unwrap();
+        // The marker split across two chunks must not flash mid-stream either.
+        let split = block.len() / 2;
+        tx.send(text_event(&format!("x{}", &block[..split]))).unwrap();
+        tx.send(text_event(&block[split..])).unwrap();
+        tx.send(text_event("\nfinal line")).unwrap();
+        tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+        drop(tx);
+        let _outcome = relay.consume(rx).await;
+
+        // No live WS frame ever carried the marker or block body.
+        let mut frames = Vec::new();
+        while let Ok(evt) = ws_rx.try_recv() {
+            let serialized = serde_json::to_string(&evt.data).unwrap();
+            assert!(
+                !serialized.contains("AIONUI_CHANNEL_SEND") && !serialized.contains("out/a.pdf"),
+                "marker leaked on WS: {serialized}"
+            );
+            frames.push(serialized);
+        }
+        assert!(!frames.is_empty(), "expected live WS frames");
+
+        // Persisted rows contain clean visible text only.
+        let inserts = repo.take_inserts();
+        for row in &inserts {
+            assert!(
+                !row.content.contains("AIONUI_CHANNEL_SEND"),
+                "marker persisted: {}",
+                row.content
+            );
+        }
+        assert!(
+            inserts
+                .iter()
+                .any(|row| row.content.contains("before") && row.content.contains("final line")),
+            "clean text must still persist: {inserts:?}"
+        );
+
+        // Attachments + clean text reach the channel outlet.
+        for _ in 0..40 {
+            if !port.deliveries.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let deliveries = port.deliveries.lock().unwrap();
+        assert_eq!(deliveries.len(), 1, "one delivery for the turn");
+        assert_eq!(deliveries[0].attachments.len(), 1);
+        assert_eq!(deliveries[0].attachments[0].path, "out/a.pdf");
+        assert_eq!(deliveries[0].attachments[0].caption.as_deref(), Some("周报"));
+        let text = deliveries[0].segments[0].text.clone();
+        assert!(
+            text.contains("before") && text.contains("after") && text.contains("final line"),
+            "{text}"
+        );
+        assert!(!text.contains("AIONUI_CHANNEL_SEND"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn attachment_only_turn_still_triggers_outlet_for_rest_and_external() {
+        let block = channel_send_block_json("out/only.pdf", "仅附件");
+        for origin in [
+            crate::turn_delivery::SendOrigin::Rest,
+            crate::turn_delivery::SendOrigin::External,
+        ] {
+            let port = run_relay_with_origin(origin).await;
+            // run_relay_with_origin sends plain text; build the attachment-only
+            // turn explicitly below.
+            drop(port);
+            let repo = Arc::new(RecordingRepo::new());
+            let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
+            let port = Arc::new(RecordingDeliveryPort::default());
+            let (tx, rx) = broadcast::channel(8);
+            let relay = StreamRelay::new(
+                "conv-1".into(),
+                "msg-1".into(),
+                "turn-1".into(),
+                "user-1".into(),
+                repo.clone(),
+                bus,
+            )
+            .with_send_origin(origin)
+            .with_turn_delivery(Some(port.clone()));
+            tx.send(text_event(&block)).unwrap();
+            tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+            drop(tx);
+            relay.consume(rx).await;
+            for _ in 0..40 {
+                if !port.deliveries.lock().unwrap().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            let deliveries = port.deliveries.lock().unwrap();
+            assert_eq!(deliveries.len(), 1, "{origin:?}: attachment-only turn must deliver");
+            assert_eq!(deliveries[0].segments.len(), 0, "no visible text → empty segments");
+            assert_eq!(deliveries[0].attachments.len(), 1);
+            assert_eq!(deliveries[0].attachments[0].path, "out/only.pdf");
+            for row in repo.take_inserts() {
+                assert!(!row.content.contains("AIONUI_CHANNEL_SEND"), "{}", row.content);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inbound_and_team_mailbox_turns_do_not_carry_attachments_to_outlet() {
+        for origin in [
+            crate::turn_delivery::SendOrigin::ChannelInbound,
+            crate::turn_delivery::SendOrigin::TeamMailbox,
+        ] {
+            let repo = Arc::new(RecordingRepo::new());
+            let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
+            let port = Arc::new(RecordingDeliveryPort::default());
+            let (tx, rx) = broadcast::channel(8);
+            let relay = StreamRelay::new(
+                "conv-1".into(),
+                "msg-1".into(),
+                "turn-1".into(),
+                "user-1".into(),
+                repo.clone(),
+                bus,
+            )
+            .with_send_origin(origin)
+            .with_turn_delivery(Some(port.clone()));
+            tx.send(text_event(&format!(
+                "hi {}",
+                channel_send_block_json("out/a.pdf", "cap")
+            )))
+            .unwrap();
+            tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+            drop(tx);
+            relay.consume(rx).await;
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert!(
+                port.deliveries.lock().unwrap().is_empty(),
+                "{origin:?} must not use the external delivery outlet"
+            );
+            // Markers are still stripped from persistence for every origin.
+            for row in repo.take_inserts() {
+                assert!(!row.content.contains("AIONUI_CHANNEL_SEND"), "{}", row.content);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn process_final_text_fallback_strips_channel_send_blocks() {
+        let repo = Arc::new(RecordingRepo::new());
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(8));
+        let relay = StreamRelay::new(
+            "conv-1".into(),
+            "msg-1".into(),
+            "turn-1".into(),
+            "user-1".into(),
+            repo,
+            bus,
+        );
+        let input = format!("hello {}", channel_send_block_json("out/a.pdf", "cap"));
+        let result = relay.process_final_text(&input).await;
+        assert!(!result.message.contains("AIONUI_CHANNEL_SEND"), "{}", result.message);
+        assert_eq!(result.message.trim(), "hello");
+        // Idempotent on clean text.
+        let again = relay.process_final_text(&result.message).await;
+        assert_eq!(again.message, result.message);
     }
 }
