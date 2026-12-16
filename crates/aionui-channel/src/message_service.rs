@@ -11,7 +11,11 @@ use tracing::{debug, info, warn};
 use crate::channel_settings::{ChannelSettingsService, resolved_model_to_provider};
 use crate::constants::{STREAM_THROTTLE_INTERVAL, TOOL_CONFIRM_TIMEOUT};
 use crate::error::ChannelError;
-use crate::types::{ActionButton, OutgoingMessageType, PluginType, UnifiedOutgoingMessage};
+use crate::types::{ActionButton, OutgoingMessageType, PluginType, UnifiedOutgoingMessage, capabilities_for_platform};
+
+/// Builtin skill injected into channel conversations whose platform supports
+/// file sending (BUG-152).
+pub const CHANNEL_FILE_SEND_SKILL: &str = "channel-file-send";
 
 const DEPRECATED_AGENT_TYPE_MESSAGE: &str = "This agent type is no longer supported for new conversations.";
 
@@ -66,6 +70,8 @@ impl ChannelMessageService {
                     .await?
             }
         };
+        self.ensure_channel_file_send_skill(owner_user_id, &conversation_id, platform)
+            .await;
 
         // Send message through ConversationService. `msg_id` is now
         // server-generated inside the service; channel plugins that need to
@@ -178,6 +184,7 @@ impl ChannelMessageService {
         } else {
             agent_config.backend.as_deref()
         });
+        Self::inject_capability_skills(&mut extra, platform);
         let name = assistant_name.unwrap_or_else(|| {
             channel_conversation_name(
                 platform,
@@ -222,6 +229,71 @@ impl ChannelMessageService {
         );
 
         Ok(response.id)
+    }
+
+    /// Add platform-capability skills to a new channel conversation's extra.
+    /// Only platforms with `file_send` (Lark) get `channel-file-send`.
+    pub fn inject_capability_skills(extra: &mut serde_json::Value, platform: PluginType) {
+        if capabilities_for_platform(platform).file_send
+            && let Some(obj) = extra.as_object_mut()
+        {
+            obj.insert(
+                "preset_enabled_skills".to_owned(),
+                serde_json::json!([CHANNEL_FILE_SEND_SKILL]),
+            );
+        }
+    }
+
+    /// Backfill `channel-file-send` into an existing channel conversation's
+    /// frozen `extra.skills` so the next session rebuild injects it (BUG-152).
+    /// Best-effort: failures are logged and never fail the message send.
+    async fn ensure_channel_file_send_skill(&self, owner_user_id: &str, conversation_id: &str, platform: PluginType) {
+        if !capabilities_for_platform(platform).file_send {
+            return;
+        }
+        let conversation = match self.conversation_svc.get(owner_user_id, conversation_id).await {
+            Ok(conversation) => conversation,
+            Err(error) => {
+                warn!(
+                    conversation_id,
+                    error = %error,
+                    "failed to read conversation for channel file-send skill backfill"
+                );
+                return;
+            }
+        };
+        let mut skills: Vec<String> = conversation
+            .extra
+            .get("skills")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if skills.iter().any(|name| name == CHANNEL_FILE_SEND_SKILL) {
+            return;
+        }
+        skills.push(CHANNEL_FILE_SEND_SKILL.to_owned());
+        if let Err(error) = self
+            .conversation_svc
+            .update_extra(owner_user_id, conversation_id, serde_json::json!({ "skills": skills }))
+            .await
+        {
+            warn!(
+                conversation_id,
+                error = %error,
+                "failed to backfill channel-file-send skill into conversation extra"
+            );
+        } else {
+            info!(
+                conversation_id,
+                "backfilled channel-file-send skill into channel conversation"
+            );
+        }
     }
 
     /// Processes a stream event from the AI agent and converts it to
@@ -694,6 +766,28 @@ mod tests {
     }
 
     // ── build_channel_extra ───────────────────────────────────────────
+
+    #[test]
+    fn lark_channel_extra_injects_channel_file_send_skill() {
+        let mut extra = ChannelMessageService::build_channel_extra(None);
+        ChannelMessageService::inject_capability_skills(&mut extra, PluginType::Lark);
+        assert_eq!(extra["preset_enabled_skills"], serde_json::json!(["channel-file-send"]));
+    }
+
+    #[test]
+    fn non_lark_channel_extra_does_not_inject_file_send_skill() {
+        for platform in [
+            PluginType::Telegram,
+            PluginType::Dingtalk,
+            PluginType::Weixin,
+            PluginType::Slack,
+            PluginType::Discord,
+        ] {
+            let mut extra = ChannelMessageService::build_channel_extra(None);
+            ChannelMessageService::inject_capability_skills(&mut extra, platform);
+            assert!(extra.get("preset_enabled_skills").is_none(), "{platform}");
+        }
+    }
 
     #[test]
     fn yolo_extra_contains_session_mode() {

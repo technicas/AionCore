@@ -6,6 +6,7 @@
 //! submodules. All logic lives in the modules below.
 
 mod assistant_rules_listener;
+mod channel_attachment_policy;
 mod config;
 mod fs_sandbox;
 mod router;

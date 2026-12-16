@@ -783,6 +783,20 @@ pub async fn build_channel_state(
 
     let message_service = build_channel_message_service(services, Arc::clone(&channel_settings)).await;
 
+    // BUG-152: app-layer path policy for channel attachments. Shares the same
+    // pref repo / project service / conversation repo as the rest of the app.
+    let attachment_pref_repo: Arc<dyn aionui_db::IClientPreferenceRepository> = Arc::new(
+        aionui_db::SqliteClientPreferenceRepository::new(services.database.pool().clone()),
+    );
+    let attachment_policy: Arc<dyn aionui_channel::attachment::AttachmentResolver> =
+        Arc::new(crate::channel_attachment_policy::ChannelAttachmentPolicy::new(
+            services.conversation_repo.clone(),
+            services.project_service.clone(),
+            attachment_pref_repo,
+            services.data_dir.clone(),
+            services.work_dir.clone(),
+        ));
+
     let outbound = Arc::new(aionui_channel::outbound::OutboundRegistry::default());
     let orchestrator = aionui_channel::orchestrator::ChannelOrchestrator::new(
         action_executor,
@@ -790,18 +804,22 @@ pub async fn build_channel_state(
         Arc::clone(&session_manager),
         manager.clone() as Arc<dyn aionui_channel::stream_relay::ChannelSender>,
         Arc::clone(&outbound),
-    );
+    )
+    .with_attachment_resolver(Some(Arc::clone(&attachment_policy)));
 
     // BUG-040: give the conversation layer a channel-side outlet for turns that
     // no inbound relay watched (cross-session reports). The port is a trait in
     // `aionui-conversation`, so the dependency direction stays channel →
     // conversation; both paths share the same per-chat registry.
-    let turn_delivery = Arc::new(aionui_channel::outbound::ChannelTurnDelivery::new(
-        services.conversation_repo.clone(),
-        manager.clone() as Arc<dyn aionui_channel::stream_relay::ChannelSender>,
-        // Shares the same inner map as the orchestrator's registry.
-        (*outbound).clone(),
-    ));
+    let turn_delivery = Arc::new(
+        aionui_channel::outbound::ChannelTurnDelivery::new(
+            services.conversation_repo.clone(),
+            manager.clone() as Arc<dyn aionui_channel::stream_relay::ChannelSender>,
+            // Shares the same inner map as the orchestrator's registry.
+            (*outbound).clone(),
+        )
+        .with_attachment_resolver(Some(attachment_policy)),
+    );
     services.conversation_service.set_turn_delivery_port(turn_delivery);
 
     let state = ChannelRouterState {
@@ -1767,6 +1785,113 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(second.conversation_id, first.conversation_id);
+
+        services.database.close().await;
+    }
+
+    #[tokio::test]
+    async fn lark_channel_conversation_gets_channel_file_send_skill_and_backfills() {
+        let db = aionui_db::init_database_memory().await.unwrap();
+        let services = AppServices::from_config(db, &AppConfig::default())
+            .await
+            .unwrap()
+            .with_worker_task_manager(mock_worker_task_manager());
+
+        let pool = services.database.pool().clone();
+        let definition_repo = SqliteAssistantDefinitionRepository::new(pool.clone());
+        definition_repo
+            .upsert(&channel_state_assistant_definition())
+            .await
+            .unwrap();
+        let pref_repo = SqliteClientPreferenceRepository::new(pool.clone());
+        pref_repo
+            .upsert_batch(
+                "system_default_user",
+                &[(
+                    "assistant.lark.agent",
+                    r#"{"assistant_id":"bare-channel-aionrs","name":"Lark Aionrs"}"#,
+                )],
+            )
+            .await
+            .unwrap();
+
+        let settings = build_channel_settings_service(&services, None);
+        let message_service = build_channel_message_service(&services, settings).await;
+        let session = AssistantSessionRow {
+            id: "session-channel-lark".to_owned(),
+            user_id: "channel-user-lark".to_owned(),
+            agent_type: "aionrs".to_owned(),
+            conversation_id: None,
+            workspace: None,
+            chat_id: Some("oc_lark_state".to_owned()),
+            created_at: 1,
+            last_activity: 1,
+        };
+        let first = message_service
+            .send_to_agent("system_default_user", &session, "hello", PluginType::Lark)
+            .await
+            .unwrap();
+
+        let conversation_repo = SqliteConversationRepository::new(pool.clone());
+        let user_id = conversation_repo
+            .owner_user_id(&first.conversation_id)
+            .await
+            .unwrap()
+            .expect("channel-created conversation should have an owner");
+        let conversation = conversation_repo
+            .get(&user_id, &first.conversation_id)
+            .await
+            .unwrap()
+            .expect("conversation persisted");
+        let extra: serde_json::Value = serde_json::from_str(&conversation.extra).unwrap();
+        let skills: Vec<&str> = extra["skills"]
+            .as_array()
+            .expect("skills snapshot")
+            .iter()
+            .filter_map(|s| s.as_str())
+            .collect();
+        assert!(
+            skills.contains(&"channel-file-send"),
+            "Lark channel conversation must inject channel-file-send: {extra}"
+        );
+
+        // Existing conversation missing the skill gets backfilled on the next
+        // send_to_agent (effective after the next session rebuild).
+        let mut stripped = extra.clone();
+        stripped["skills"] = serde_json::json!([]);
+        conversation_repo
+            .update(
+                &user_id,
+                &first.conversation_id,
+                &aionui_db::ConversationRowUpdate {
+                    extra: Some(stripped.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let second_session = AssistantSessionRow {
+            conversation_id: Some(first.conversation_id.clone()),
+            ..session
+        };
+        let _second = message_service
+            .send_to_agent("system_default_user", &second_session, "again", PluginType::Lark)
+            .await
+            .unwrap();
+        let conversation = conversation_repo
+            .get(&user_id, &first.conversation_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let extra: serde_json::Value = serde_json::from_str(&conversation.extra).unwrap();
+        assert!(
+            extra["skills"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s.as_str() == Some("channel-file-send")),
+            "missing skill must be backfilled: {extra}"
+        );
 
         services.database.close().await;
     }

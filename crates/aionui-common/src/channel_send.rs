@@ -321,6 +321,22 @@ pub fn sanitize_file_name(raw: &str) -> String {
         })
         .collect();
     let trimmed = cleaned.trim();
+    let count = trimmed.chars().count();
+    if count <= MAX_CLEAN_FILE_NAME_CHARS {
+        return trimmed.to_owned();
+    }
+    // Preserve the extension when truncating: Lark's `upload_file` needs a
+    // file_name with an extension.
+    if let Some((stem, ext)) = trimmed.rsplit_once('.')
+        && !stem.is_empty()
+        && !ext.is_empty()
+        && ext.chars().count() < MAX_CLEAN_FILE_NAME_CHARS / 2
+    {
+        let ext_chars = ext.chars().count();
+        let stem_cap = MAX_CLEAN_FILE_NAME_CHARS.saturating_sub(ext_chars + 1);
+        let kept_stem: String = stem.chars().take(stem_cap).collect();
+        return format!("{kept_stem}.{ext}");
+    }
     trimmed.chars().take(MAX_CLEAN_FILE_NAME_CHARS).collect()
 }
 
@@ -393,7 +409,7 @@ mod tests {
     #[test]
     fn single_block_at_start_middle_and_end_is_stripped() {
         for (input, expected_visible) in [
-            (format!("{BLOCK}"), ""),
+            (BLOCK.to_string(), ""),
             (format!("before\n{BLOCK}\nafter"), "before\n\nafter"),
             (format!("before {BLOCK}"), "before "),
             (format!("{BLOCK} after"), " after"),
