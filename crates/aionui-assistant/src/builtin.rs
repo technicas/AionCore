@@ -312,6 +312,56 @@ mod tests {
     }
 
     #[test]
+    fn load_embedded_ui_ux_pro_max_enables_builtin_skill_and_has_clean_rule_entries() {
+        let reg = BuiltinAssistantRegistry::load_embedded();
+        let assistant = reg
+            .get("ui-ux-pro-max")
+            .expect("ui-ux-pro-max should be shipped in the embedded manifest");
+        assert_eq!(assistant.agent_ref, "aionrs");
+        assert_eq!(assistant.enabled_skills, vec!["ui-ux-pro-max".to_string()]);
+        assert!(assistant.disabled_builtin_skills.is_empty());
+        assert!(assistant.rule_file.is_some());
+        let description = assistant.description.as_deref().expect("description");
+        assert!(description.contains("194 color palettes"), "description: {description}");
+        assert!(
+            !description.contains("57 styles"),
+            "stale capability口径: {description}"
+        );
+        let i18n = &assistant.description_i18n;
+        for locale in ["en-US", "zh-CN", "ru-RU", "uk-UA"] {
+            let text = i18n
+                .get(locale)
+                .unwrap_or_else(|| panic!("missing {locale} description"));
+            assert!(
+                text.contains("194"),
+                "locale {locale} description should use new counts: {text}"
+            );
+        }
+
+        for locale in ["en-US", "zh-CN", "ru-RU"] {
+            let bytes = reg
+                .rule_bytes("ui-ux-pro-max", locale)
+                .unwrap_or_else(|| panic!("missing {locale} rule"));
+            let text = std::str::from_utf8(&bytes).expect("rule should be utf-8");
+            assert!(text.contains("ui-ux-pro-max"), "{locale} rule should name the skill");
+            assert!(text.contains("python3"), "{locale} rule should document python3");
+            assert!(
+                text.contains("scripts/search.py"),
+                "{locale} rule should reference the skill script"
+            );
+            assert!(
+                !text.contains("assistant/ui-ux-pro-max"),
+                "{locale} rule still references the removed legacy path"
+            );
+            assert!(
+                text.len() < 8 * 1024,
+                "{locale} rule should stay a compact entry: {} B",
+                text.len()
+            );
+        }
+    }
+
+    #[test]
     fn embedded_rule_missing_locale_returns_none() {
         let reg = BuiltinAssistantRegistry::load_embedded();
         // The manifest declares rule_file as "rules/{id}.{locale}.md"; a

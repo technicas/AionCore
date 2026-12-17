@@ -1,3 +1,4 @@
 *.sh text eol=lf
 *.ps1 text eol=crlf
 *.sql text eol=lf
+crates/aionui-app/assets/builtin-skills/ui-ux-pro-max/** -whitespace

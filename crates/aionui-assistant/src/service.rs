@@ -3930,9 +3930,18 @@ mod tests {
                     serde_json::json!({
                         "id": b.id,
                         "name": b.name,
+                        "name_i18n": b.name_i18n,
+                        "description": b.description,
+                        "description_i18n": b.description_i18n,
                         "avatar": b.avatar,
                         "agent_ref": b.agent_ref,
+                        "enabled_skills": b.enabled_skills,
+                        "custom_skill_names": b.custom_skill_names,
+                        "disabled_builtin_skills": b.disabled_builtin_skills,
                         "rule_file": b.rule_file,
+                        "prompts": b.prompts,
+                        "prompts_i18n": b.prompts_i18n,
+                        "models": b.models,
                         "sort_order": b.sort_order,
                         "default_enabled": b.default_enabled,
                     })
@@ -5390,6 +5399,88 @@ mod tests {
             .find(|assistant| assistant.id == "bare:agent-claude")
             .expect("generated assistant should still exist");
         assert_eq!(bare_after_reconcile.sort_order, 9000);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_refreshes_builtin_skill_and_description_for_new_and_existing_rows() {
+        let mut builtin = mk_builtin("ui-ux-pro-max", "UI/UX Pro Max");
+        builtin.agent_ref = "aionrs".into();
+        builtin.rule_file = Some("rules/ui-ux-pro-max.{locale}.md".into());
+        builtin.description = Some("new description: 194 palettes".into());
+        builtin
+            .description_i18n
+            .insert("zh-CN".into(), "新描述：194 套配色".into());
+        builtin.enabled_skills = vec!["ui-ux-pro-max".into()];
+        let fx = fixture_with_builtins(vec![builtin]).await;
+
+        let created = fx
+            .definition_repo
+            .get_by_assistant_id("ui-ux-pro-max")
+            .await
+            .unwrap()
+            .expect("builtin definition should be materialized");
+        assert_eq!(created.default_skill_ids, r#"["ui-ux-pro-max"]"#);
+        assert_eq!(created.default_skills_mode, "fixed");
+        assert_eq!(created.description.as_deref(), Some("new description: 194 palettes"));
+        assert_eq!(created.rule_resource_ref.as_deref(), Some("ui-ux-pro-max"));
+
+        // Simulate an existing user DB row written by an older build: stale
+        // description, empty default_skill_ids, plus a user model override.
+        fx.definition_repo
+            .upsert(&UpsertAssistantDefinitionParams {
+                id: &created.id,
+                assistant_id: &created.assistant_id,
+                source: "builtin",
+                owner_type: "system",
+                source_ref: Some("ui-ux-pro-max"),
+                name: &created.name,
+                name_i18n: &created.name_i18n,
+                description: Some("old description: 57 styles"),
+                description_i18n: "{}",
+                avatar_type: &created.avatar_type,
+                avatar_value: created.avatar_value.as_deref(),
+                agent_id: &created.agent_id,
+                rule_resource_type: &created.rule_resource_type,
+                rule_resource_ref: created.rule_resource_ref.as_deref(),
+                recommended_prompts: &created.recommended_prompts,
+                recommended_prompts_i18n: &created.recommended_prompts_i18n,
+                default_model_mode: "fixed",
+                default_model_value: Some("deepseek-flash"),
+                default_permission_mode: "auto",
+                default_permission_value: None,
+                default_thought_level_mode: "auto",
+                default_thought_level_value: None,
+                default_skills_mode: "auto",
+                default_skill_ids: "[]",
+                custom_skill_names: "[]",
+                default_disabled_builtin_skill_ids: "[]",
+                default_mcps_mode: "auto",
+                default_mcp_ids: "[]",
+            })
+            .await
+            .unwrap();
+
+        fx.service.bootstrap_assistant_storage().await.unwrap();
+
+        let refreshed = fx
+            .definition_repo
+            .get_by_assistant_id("ui-ux-pro-max")
+            .await
+            .unwrap()
+            .expect("existing builtin definition must stay");
+        assert_eq!(refreshed.default_skill_ids, r#"["ui-ux-pro-max"]"#);
+        assert_eq!(refreshed.default_skills_mode, "fixed");
+        assert_eq!(refreshed.description.as_deref(), Some("new description: 194 palettes"));
+        assert!(
+            refreshed.description_i18n.contains("新描述：194 套配色"),
+            "description_i18n should refresh: {}",
+            refreshed.description_i18n
+        );
+        assert_eq!(
+            refreshed.default_model_mode, "fixed",
+            "user model override must survive"
+        );
+        assert_eq!(refreshed.default_model_value.as_deref(), Some("deepseek-flash"));
     }
 
     #[tokio::test]

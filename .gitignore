@@ -568,6 +568,8 @@ flamegraph.svg
 
 # Runtime data (never commit DBs)
 data/
+# Bundled upstream skill datasets are committed assets (REQ-038).
+!crates/aionui-app/assets/builtin-skills/*/data/
 
 
 .graphify_python

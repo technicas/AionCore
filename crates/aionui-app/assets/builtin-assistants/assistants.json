@@ -662,16 +662,16 @@
         "ru-RU": "UI/UX Pro Max",
         "uk-UA": "UI/UX Pro Max"
       },
-      "description": "Professional UI/UX design intelligence with 57 styles, 95 color palettes, 56 font pairings, and stack-specific best practices.",
+      "description": "Professional UI/UX design intelligence with a built-in searchable skill: 80 styles, 194 color palettes, 74 font pairings, 141 UX guidelines, 25 chart types, 23 tech stacks, and design-system generation.",
       "description_i18n": {
-        "en-US": "Professional UI/UX design intelligence with 57 styles, 95 color palettes, 56 font pairings, and stack-specific best practices.",
-        "zh-CN": "专业 UI/UX 设计智能助手，包含 57 种风格、95 个配色方案、56 个字体配对及技术栈最佳实践。",
-        "ru-RU": "Профессиональный UI/UX-помощник с 57 стилями, 95 цветовыми палитрами, 56 сочетаниями шрифтов и лучшими практиками для разных стеков.",
-        "uk-UA": "Професійний UI/UX-помічник з 57 стилями, 95 кольоровими палітрами, 56 поєднаннями шрифтів та найкращими практиками для різних технологій."
+        "en-US": "Professional UI/UX design intelligence with a built-in searchable skill: 80 styles, 194 color palettes, 74 font pairings, 141 UX guidelines, 25 chart types, 23 tech stacks, and design-system generation.",
+        "zh-CN": "专业 UI/UX 设计智能助手，内置可检索设计技能：80 种风格、194 套配色方案、74 组字体配对、141 条 UX 指南、25 种图表类型、23 个技术栈，并支持生成设计系统。",
+        "ru-RU": "Профессиональный UI/UX-помощник со встроенным навыком поиска по дизайн-данным: 80 стилей, 194 цветовые палитры, 74 сочетания шрифтов, 141 UX-рекомендация, 25 типов диаграмм, 23 технологических стека и генерация дизайн-систем.",
+        "uk-UA": "Професійний UI/UX-помічник із вбудованим навиком пошуку дизайн-даних: 80 стилів, 194 колірні палітри, 74 поєднання шрифтів, 141 UX-порада, 25 типів діаграм, 23 технологічні стеки та генерація дизайн-систем."
       },
       "avatar": "avatars/ui-ux-pro-max.jpg",
       "agent_ref": "aionrs",
-      "enabled_skills": [],
+      "enabled_skills": ["ui-ux-pro-max"],
       "custom_skill_names": [],
       "disabled_builtin_skills": [],
       "rule_file": "rules/ui-ux-pro-max.{locale}.md",
