@@ -1707,12 +1707,38 @@ pub(crate) mod workspace_harness {
         }
     }
 
-    struct EmptyProviderRepo;
+    /// Enabled provider used by the shared harness so `aionrs` members can
+    /// resolve a real provider/model (provisioning rejects the `"default"`
+    /// placeholder and never falls back to the backend literal).
+    struct DefaultProviderRepo;
+
+    fn default_test_provider() -> aionui_db::models::Provider {
+        aionui_db::models::Provider {
+            id: "test-provider".into(),
+            user_id: "user1".into(),
+            platform: "custom".into(),
+            name: "Test Provider".into(),
+            base_url: "https://example.invalid".into(),
+            api_key_encrypted: String::new(),
+            models: serde_json::to_string(&["deepseek-flash", "claude-sonnet", "claude"]).unwrap(),
+            enabled: true,
+            capabilities: "[]".into(),
+            context_limit: None,
+            model_protocols: None,
+            model_enabled: None,
+            model_health: None,
+            model_settings: "{}".into(),
+            bedrock_config: None,
+            is_full_url: false,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
 
     #[async_trait]
-    impl IProviderRepository for EmptyProviderRepo {
+    impl IProviderRepository for DefaultProviderRepo {
         async fn list(&self, _user_id: &str) -> Result<Vec<aionui_db::models::Provider>, DbError> {
-            Ok(vec![])
+            Ok(vec![default_test_provider()])
         }
 
         async fn find_by_id(&self, _user_id: &str, _id: &str) -> Result<Option<aionui_db::models::Provider>, DbError> {
@@ -1820,7 +1846,7 @@ pub(crate) mod workspace_harness {
             Arc::new(EmptyTeamAssistantCatalog),
             Arc::new(EmptyAssistantDefinitionRepo),
             Arc::new(EmptyAssistantOverlayRepo),
-            Arc::new(EmptyProviderRepo),
+            Arc::new(DefaultProviderRepo),
             conversation_port,
             projection_store,
             broadcaster_dyn,

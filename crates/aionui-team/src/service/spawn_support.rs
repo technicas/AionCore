@@ -78,6 +78,23 @@ pub(crate) fn session_mode_for_backend(
     agent_type.full_auto_mode_id(Some(backend)).to_owned()
 }
 
+/// First model of the first enabled provider, used as the default model for
+/// internal (`aionrs`) agents. Shared by the spawn path and team provisioning
+/// so both resolve the same model. `None` when no enabled provider offers one.
+pub(crate) async fn default_provider_model(
+    provider_repo: &Arc<dyn IProviderRepository>,
+    user_id: &str,
+) -> Option<String> {
+    let Ok(providers) = provider_repo.list(user_id).await else {
+        return None;
+    };
+    providers
+        .into_iter()
+        .filter(|p| p.enabled)
+        .flat_map(|p| serde_json::from_str::<Vec<String>>(&p.models).unwrap_or_default())
+        .find(|model| !model.trim().is_empty())
+}
+
 pub(crate) async fn resolve_runtime_backend(
     agent_metadata_repo: &Arc<dyn IAgentMetadataRepository>,
     user_id: &str,
@@ -168,22 +185,9 @@ impl TeamSessionService {
             .collect()
     }
 
-    /// Collect all enabled provider model IDs grouped by provider name.
-    /// Returns a flat list of model IDs for use by internal agents (aionrs).
-    async fn collect_provider_models(&self, user_id: &str) -> Vec<String> {
-        let Ok(providers) = self.provider_repo.list(user_id).await else {
-            return vec![];
-        };
-        providers
-            .into_iter()
-            .filter(|p| p.enabled)
-            .flat_map(|p| serde_json::from_str::<Vec<String>>(&p.models).unwrap_or_default())
-            .collect()
-    }
-
     pub(crate) async fn default_model_for_backend(&self, user_id: &str, backend: &str) -> Option<String> {
         if backend == "aionrs" {
-            return self.collect_provider_models(user_id).await.into_iter().next();
+            return default_provider_model(&self.provider_repo, user_id).await;
         }
         let row = self
             .agent_metadata_repo

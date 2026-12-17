@@ -1683,12 +1683,37 @@ impl TeamAssistantCatalogPort for TestTeamAssistantCatalog {
     }
 }
 
-struct EmptyProviderRepo;
+/// Enabled provider so `aionrs` members resolve a real provider/model during
+/// provisioning (the backend literal fallback was removed).
+struct DefaultProviderRepo;
+
+fn default_test_provider() -> aionui_db::models::Provider {
+    aionui_db::models::Provider {
+        id: "test-provider".into(),
+        user_id: "user1".into(),
+        platform: "custom".into(),
+        name: "Test Provider".into(),
+        base_url: "https://example.invalid".into(),
+        api_key_encrypted: String::new(),
+        models: serde_json::to_string(&["deepseek-flash", "claude", "claude-sonnet"]).unwrap(),
+        enabled: true,
+        capabilities: "[]".into(),
+        context_limit: None,
+        model_protocols: None,
+        model_enabled: None,
+        model_health: None,
+        model_settings: "{}".into(),
+        bedrock_config: None,
+        is_full_url: false,
+        created_at: 0,
+        updated_at: 0,
+    }
+}
 
 #[async_trait::async_trait]
-impl IProviderRepository for EmptyProviderRepo {
+impl IProviderRepository for DefaultProviderRepo {
     async fn list(&self, _user_id: &str) -> Result<Vec<aionui_db::models::Provider>, DbError> {
-        Ok(vec![])
+        Ok(vec![default_test_provider()])
     }
     async fn find_by_id(&self, _user_id: &str, _id: &str) -> Result<Option<aionui_db::models::Provider>, DbError> {
         Ok(None)
@@ -2148,7 +2173,7 @@ fn setup_with_factory_metadata_team_repo_and_conversation_repo(
     let task_manager = Arc::new(CountingTaskManager::new(factory));
     let task_manager_dyn: Arc<dyn IWorkerTaskManager> = task_manager.clone();
     let backend_binary_path = Arc::new(std::path::PathBuf::from("/tmp/aioncore-test"));
-    let provider_repo: Arc<dyn IProviderRepository> = Arc::new(EmptyProviderRepo);
+    let provider_repo: Arc<dyn IProviderRepository> = Arc::new(DefaultProviderRepo);
     let svc = TeamSessionService::new_with_capability_port(
         team_repo_dyn,
         agent_metadata_repo,
@@ -2189,7 +2214,7 @@ fn setup_with_factory_metadata_assistants_and_conversation_repo(
     let task_manager = Arc::new(CountingTaskManager::new(factory));
     let task_manager_dyn: Arc<dyn IWorkerTaskManager> = task_manager.clone();
     let backend_binary_path = Arc::new(std::path::PathBuf::from("/tmp/aioncore-test"));
-    let provider_repo: Arc<dyn IProviderRepository> = Arc::new(EmptyProviderRepo);
+    let provider_repo: Arc<dyn IProviderRepository> = Arc::new(DefaultProviderRepo);
     let assistant_catalog: Arc<dyn TeamAssistantCatalogPort> = Arc::new(TestTeamAssistantCatalog {
         agent_metadata_repo: agent_metadata_repo.clone(),
         assistant_definition_repo: assistant_definition_repo.clone(),
@@ -2256,7 +2281,7 @@ fn setup_with_ports_metadata_assistants_and_conversation_repo(
     let task_manager = Arc::new(CountingTaskManager::new(factory));
     let task_manager_dyn: Arc<dyn IWorkerTaskManager> = task_manager.clone();
     let backend_binary_path = Arc::new(std::path::PathBuf::from("/tmp/aioncore-test"));
-    let provider_repo: Arc<dyn IProviderRepository> = Arc::new(EmptyProviderRepo);
+    let provider_repo: Arc<dyn IProviderRepository> = Arc::new(DefaultProviderRepo);
     let assistant_catalog: Arc<dyn TeamAssistantCatalogPort> = Arc::new(TestTeamAssistantCatalog {
         agent_metadata_repo: agent_metadata_repo.clone(),
         assistant_definition_repo: assistant_definition_repo.clone(),
@@ -2297,7 +2322,7 @@ fn setup_with_recording_turn_port() -> (
     let task_manager: Arc<dyn IWorkerTaskManager> = Arc::new(CountingTaskManager::new(success_factory()));
     let turn_port = Arc::new(RecordingTurnPort::default());
     let backend_binary_path = Arc::new(std::path::PathBuf::from("/tmp/aioncore-test"));
-    let provider_repo: Arc<dyn IProviderRepository> = Arc::new(EmptyProviderRepo);
+    let provider_repo: Arc<dyn IProviderRepository> = Arc::new(DefaultProviderRepo);
     let svc = TeamSessionService::new_with_capability_port(
         team_repo_dyn,
         Arc::new(StubAgentMetadataRepo::empty()),
@@ -2503,7 +2528,7 @@ fn setup_with_recording_broadcaster() -> (Arc<TeamSessionService>, Arc<Recording
     let projection_store: Arc<dyn TeamProjectionMessageStore> = conversation_ports.clone();
     let task_manager: Arc<dyn IWorkerTaskManager> = Arc::new(CountingTaskManager::new(success_factory()));
     let backend_binary_path = Arc::new(std::path::PathBuf::from("/tmp/aioncore-test"));
-    let provider_repo: Arc<dyn IProviderRepository> = Arc::new(EmptyProviderRepo);
+    let provider_repo: Arc<dyn IProviderRepository> = Arc::new(DefaultProviderRepo);
     let svc = TeamSessionService::new_with_capability_port(
         team_repo,
         agent_metadata_repo,
@@ -2557,7 +2582,7 @@ fn setup_with_factory_recording_broadcaster_and_conversation_repo(factory: Agent
     let task_manager = Arc::new(CountingTaskManager::new(factory));
     let task_manager_dyn: Arc<dyn IWorkerTaskManager> = task_manager.clone();
     let backend_binary_path = Arc::new(std::path::PathBuf::from("/tmp/aioncore-test"));
-    let provider_repo: Arc<dyn IProviderRepository> = Arc::new(EmptyProviderRepo);
+    let provider_repo: Arc<dyn IProviderRepository> = Arc::new(DefaultProviderRepo);
     let svc = TeamSessionService::new_with_capability_port(
         team_repo_dyn,
         agent_metadata_repo,

@@ -18,7 +18,9 @@ use crate::mcp::TeamMcpStdioConfig;
 use crate::ports::TeamConversationBindingLookup;
 use crate::ports::{TeamAssistantCatalogPort, TeamToolCapabilityPort};
 use crate::service::inherit_team_workspace;
-use crate::service::spawn_support::{agent_type_for_backend, cli_backend_metadata, session_mode_for_backend};
+use crate::service::spawn_support::{
+    agent_type_for_backend, cli_backend_metadata, default_provider_model, session_mode_for_backend,
+};
 use crate::types::{Team, TeamAgent, TeammateRole};
 use crate::workspace::TeamWorkspaceResolver;
 
@@ -44,6 +46,23 @@ pub(crate) struct InitialProvisioningResult {
 struct ProvisionedConversation {
     conversation_id: String,
     workspace: Option<String>,
+    /// Effective model after backend-specific resolution (e.g. the `aionrs`
+    /// `"default"` placeholder is replaced with a real provider model).
+    model: String,
+}
+
+/// Frontend placeholder sent when a member has no explicit/fixed model.
+const DEFAULT_MODEL_PLACEHOLDER: &str = "default";
+
+/// Returns the model to use when the caller supplied a real one, or `None` when
+/// the request carries no model or the `"default"` placeholder.
+fn normalize_requested_model(model: &str) -> Option<&str> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(DEFAULT_MODEL_PLACEHOLDER) {
+        None
+    } else {
+        Some(trimmed)
+    }
 }
 
 struct NewAgentProvisioning {
@@ -346,7 +365,7 @@ impl TeamAgentProvisioner {
             role: leader_role,
             conversation_id: leader_conversation.conversation_id,
             backend: leader_backend,
-            model: leader_input.model.clone(),
+            model: leader_conversation.model,
             assistant_id: leader_assistant_id,
             status: None,
             conversation_type: None,
@@ -387,7 +406,7 @@ impl TeamAgentProvisioner {
                 role: *role,
                 conversation_id: conversation.conversation_id,
                 backend,
-                model: input.model.clone(),
+                model: conversation.model,
                 assistant_id,
                 status: None,
                 conversation_type: None,
@@ -527,6 +546,17 @@ impl TeamAgentProvisioner {
         kill_existing: bool,
     ) -> Result<Option<String>, TeamError> {
         let team_id = mcp_stdio_cfg.team_id.clone();
+        let cli_metadata = cli_backend_metadata(&self.agent_metadata_repo, user_id, &agent.backend).await?;
+        let agent_type = agent_type_for_backend(cli_metadata.as_ref(), &agent.backend)?;
+        if agent_type == AgentType::Aionrs && normalize_requested_model(&agent.model).is_none() {
+            // Legacy rows persisted before model resolution existed carry the
+            // `"default"` placeholder; tell the operator how to recover instead
+            // of failing later inside the aionrs factory with a bogus provider.
+            return Err(TeamError::InvalidRequest(format!(
+                "team member {} has unresolved aionrs model '{}'; remove and re-add the member so a configured provider model is assigned",
+                agent.slot_id, agent.model
+            )));
+        }
         let (transport, capabilities) = self.resolve_team_tool_transport(user_id, agent).await?;
         info!(
             team_id = %team_id,
@@ -792,7 +822,7 @@ impl TeamAgentProvisioner {
             role: input.role,
             conversation_id: conversation.conversation_id,
             backend: input.backend,
-            model: input.model,
+            model: conversation.model,
             assistant_id: input.assistant_id,
             status: None,
             conversation_type: None,
@@ -817,6 +847,15 @@ impl TeamAgentProvisioner {
     ) -> Result<ProvisionedConversation, TeamError> {
         let cli_metadata = cli_backend_metadata(&self.agent_metadata_repo, user_id, backend).await?;
         let agent_type = agent_type_for_backend(cli_metadata.as_ref(), backend)?;
+        // Internal (aionrs) members must carry a real provider id + model.
+        // Placeholder/empty requests fall back to the same default provider
+        // model the spawn path uses; a missing provider is a validation error
+        // raised before any conversation row or team agent is persisted.
+        let (effective_model, provider_id) = if agent_type == AgentType::Aionrs {
+            self.resolve_aionrs_model_and_provider(user_id, model).await?
+        } else {
+            (model.to_owned(), backend.to_owned())
+        };
         // Explicit team mode wins; otherwise inherit the assistant's fixed
         // permission (build_team_extra falls back to the backend full-auto).
         let session_mode = match session_mode.map(str::trim).filter(|mode| !mode.is_empty()) {
@@ -828,7 +867,7 @@ impl TeamAgentProvisioner {
             slot_id,
             role,
             backend,
-            model,
+            &effective_model,
             assistant_id,
             workspace,
             agent_type,
@@ -836,18 +875,11 @@ impl TeamAgentProvisioner {
             session_mode.as_deref(),
             mcp_selection,
         );
-        let provider_id = if agent_type == AgentType::Aionrs {
-            self.resolve_provider_for_model(user_id, model)
-                .await
-                .unwrap_or_else(|| backend.to_owned())
-        } else {
-            backend.to_owned()
-        };
         let (top_level_model, extra) = if agent_type == AgentType::Aionrs {
             (
                 Some(ProviderWithModel {
                     provider_id,
-                    model: model.to_owned(),
+                    model: effective_model.clone(),
                     use_model: None,
                 }),
                 extra,
@@ -855,7 +887,7 @@ impl TeamAgentProvisioner {
         } else {
             let mut extra = extra;
             extra["provider_id"] = serde_json::Value::String(provider_id);
-            extra["current_model_id"] = serde_json::Value::String(model.to_owned());
+            extra["current_model_id"] = serde_json::Value::String(effective_model.clone());
             (None, extra)
         };
         let created = self
@@ -881,7 +913,36 @@ impl TeamAgentProvisioner {
         Ok(ProvisionedConversation {
             conversation_id: conv_id,
             workspace: Some(resolved_workspace),
+            model: effective_model,
         })
+    }
+
+    /// Resolve the effective model and provider for an `aionrs` member.
+    ///
+    /// An empty or `"default"` placeholder request resolves the same backend
+    /// default as the spawn path (`default_provider_model`, the first model of
+    /// the first enabled provider). The provider id is always an enabled
+    /// provider that actually lists the model — never the backend literal.
+    async fn resolve_aionrs_model_and_provider(
+        &self,
+        user_id: &str,
+        requested_model: &str,
+    ) -> Result<(String, String), TeamError> {
+        let model = match normalize_requested_model(requested_model) {
+            Some(model) => model.to_owned(),
+            None => default_provider_model(&self.provider_repo, user_id).await.ok_or_else(|| {
+                TeamError::InvalidRequest(
+                    "cannot resolve a model for backend 'aionrs': no enabled provider with a model is configured; add or enable a model provider first"
+                        .into(),
+                )
+            })?,
+        };
+        let provider_id = self.resolve_provider_for_model(user_id, &model).await.ok_or_else(|| {
+            TeamError::InvalidRequest(format!(
+                "cannot resolve a provider for backend 'aionrs' model '{model}': no enabled provider offers this model"
+            ))
+        })?;
+        Ok((model, provider_id))
     }
 
     async fn resolve_initial_leader_workspace(
@@ -1302,7 +1363,49 @@ mod tests {
             Ok(Vec::new())
         }
         async fn list_all_for_user(&self, _user_id: &str) -> Result<Vec<AgentMetadataRow>, DbError> {
-            self.list_all().await
+            // A builtin CLI backend row (like the real `claude` row): backend
+            // slug `claude` resolves to runtime AgentType::Acp.
+            Ok(vec![AgentMetadataRow {
+                id: "agent-claude".into(),
+                user_id: None,
+                icon: None,
+                name: "claude agent".into(),
+                name_i18n: None,
+                description: None,
+                description_i18n: None,
+                backend: Some("claude".into()),
+                agent_type: AgentType::Acp.serde_name().to_owned(),
+                agent_source: "builtin".into(),
+                agent_source_info: None,
+                enabled: true,
+                command: None,
+                args: None,
+                env: None,
+                native_skills_dirs: None,
+                skill_delivery: None,
+                behavior_policy: None,
+                yolo_id: None,
+                agent_capabilities: None,
+                auth_methods: None,
+                config_options: None,
+                available_modes: None,
+                available_models: None,
+                available_commands: None,
+                sort_order: 0,
+                last_check_status: None,
+                last_check_kind: None,
+                last_check_error_code: None,
+                last_check_error_message: None,
+                last_check_guidance: None,
+                last_check_latency_ms: None,
+                last_check_at: None,
+                last_success_at: None,
+                last_failure_at: None,
+                command_override: None,
+                env_override: None,
+                created_at: 0,
+                updated_at: 0,
+            }])
         }
         async fn get(&self, _id: &str) -> Result<Option<AgentMetadataRow>, DbError> {
             Ok(None)
@@ -2025,5 +2128,382 @@ mod tests {
         assert_eq!(patch["mcp_servers"], serde_json::json!([]));
         assert_eq!(patch["mcp_statuses"], serde_json::json!([]));
         assert_eq!(patch["assistant_mcp_fingerprint"], "[]");
+    }
+
+    // ── BUG-158: aionrs model/provider resolution on provisioning ─────────
+
+    struct StaticProviderRepo {
+        rows: Vec<Provider>,
+    }
+
+    #[async_trait]
+    impl IProviderRepository for StaticProviderRepo {
+        async fn list(&self, _user_id: &str) -> Result<Vec<Provider>, DbError> {
+            Ok(self.rows.clone())
+        }
+        async fn find_by_id(&self, _user_id: &str, _id: &str) -> Result<Option<Provider>, DbError> {
+            Ok(None)
+        }
+        async fn create(&self, _params: CreateProviderParams<'_>) -> Result<Provider, DbError> {
+            Err(DbError::Init("unused".into()))
+        }
+        async fn update(
+            &self,
+            _user_id: &str,
+            _id: &str,
+            _params: UpdateProviderParams<'_>,
+        ) -> Result<Provider, DbError> {
+            Err(DbError::Init("unused".into()))
+        }
+        async fn delete(&self, _user_id: &str, _id: &str) -> Result<(), DbError> {
+            Ok(())
+        }
+    }
+
+    fn static_provider(id: &str, models: &[&str], enabled: bool) -> Provider {
+        Provider {
+            id: id.into(),
+            user_id: "user-1".into(),
+            platform: "custom".into(),
+            name: id.into(),
+            base_url: "https://example.invalid".into(),
+            api_key_encrypted: "should-never-surface".into(),
+            models: serde_json::to_string(models).unwrap(),
+            enabled,
+            capabilities: "[]".into(),
+            context_limit: None,
+            model_protocols: None,
+            model_enabled: None,
+            model_health: None,
+            model_settings: "{}".into(),
+            bedrock_config: None,
+            is_full_url: false,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    #[derive(Debug)]
+    struct CapturedCreate {
+        agent_type: Option<AgentType>,
+        top_level_model: Option<ProviderWithModel>,
+        assistant_id: Option<String>,
+        extra: serde_json::Value,
+    }
+
+    struct CapturingProvisioningPort {
+        creates: Arc<Mutex<Vec<CapturedCreate>>>,
+    }
+
+    #[async_trait]
+    impl TeamConversationProvisioningPort for CapturingProvisioningPort {
+        async fn create_team_conversation(
+            &self,
+            request: TeamConversationCreateRequest,
+        ) -> Result<TeamConversationCreateResult, TeamError> {
+            self.creates.lock().unwrap().push(CapturedCreate {
+                agent_type: request.agent_type,
+                top_level_model: request.top_level_model,
+                assistant_id: request.assistant_id,
+                extra: request.extra,
+            });
+            Ok(TeamConversationCreateResult {
+                conversation_id: generate_id(),
+                workspace: "/ws".into(),
+            })
+        }
+
+        async fn conversation_workspace(&self, _conversation_id: &str) -> Result<Option<String>, TeamError> {
+            Ok(None)
+        }
+
+        async fn conversation_assistant_id(&self, _conversation_id: &str) -> Result<Option<String>, TeamError> {
+            Ok(None)
+        }
+
+        async fn create_team_temp_workspace(&self, _user_id: &str, _team_id: &str) -> Result<String, TeamError> {
+            Err(TeamError::InvalidRequest("unused".into()))
+        }
+
+        async fn patch_runtime_config(
+            &self,
+            _conversation_id: &str,
+            _patch: serde_json::Value,
+        ) -> Result<(), TeamError> {
+            Ok(())
+        }
+
+        async fn save_acp_runtime_mode(&self, _conversation_id: &str, _mode: &str) -> Result<(), TeamError> {
+            Ok(())
+        }
+
+        async fn get_config_options(&self, _conversation_id: &str) -> Result<GetConfigOptionsResponse, TeamError> {
+            Ok(GetConfigOptionsResponse {
+                config_options: Vec::new(),
+            })
+        }
+
+        async fn warmup_agent_process(
+            &self,
+            _user_id: &str,
+            _conversation_id: &str,
+            _task_manager: &Arc<dyn IWorkerTaskManager>,
+        ) -> Result<(), TeamError> {
+            Ok(())
+        }
+
+        async fn resolve_assistant_mcp_selection(
+            &self,
+            _user_id: &str,
+            _assistant_id: &str,
+        ) -> Result<Option<TeamMcpSelection>, TeamError> {
+            Ok(Some(TeamMcpSelection::default()))
+        }
+
+        async fn resolve_conversation_mcp_snapshot(
+            &self,
+            _user_id: &str,
+            _conversation_id: &str,
+            _assistant_id: Option<&str>,
+        ) -> Result<TeamMcpSnapshotResolution, TeamError> {
+            Ok(TeamMcpSnapshotResolution::default())
+        }
+
+        async fn delete_team_conversation(&self, _user_id: &str, _conversation_id: &str) -> Result<(), TeamError> {
+            Ok(())
+        }
+    }
+
+    fn provisioner_with_providers(providers: Vec<Provider>) -> (TeamAgentProvisioner, Arc<Mutex<Vec<CapturedCreate>>>) {
+        let creates = Arc::new(Mutex::new(Vec::new()));
+        let provisioner = TeamAgentProvisioner::new(
+            Arc::new(crate::test_utils::MockTeamRepo::new()),
+            Arc::new(UnusedAgentMetadataRepo),
+            Arc::new(EmptyTeamAssistantCatalog),
+            Arc::new(StaticProviderRepo { rows: providers }),
+            Arc::new(CapturingProvisioningPort {
+                creates: Arc::clone(&creates),
+            }),
+            Arc::new(TestCapabilityPort),
+            Arc::new(crate::test_utils::workspace_harness::EmptyAssistantDefinitionRepo),
+        );
+        (provisioner, creates)
+    }
+
+    fn test_team_row() -> TeamRow {
+        TeamRow {
+            id: "team-1".into(),
+            user_id: "user-1".into(),
+            name: "Team".into(),
+            workspace: std::env::temp_dir().to_string_lossy().into_owned(),
+            workspace_mode: "shared".into(),
+            agents: "[]".into(),
+            lead_agent_id: None,
+            session_mode: None,
+            agents_version: "1.0.1".into(),
+            created_at: 0,
+            updated_at: 0,
+            project_id: None,
+            folder_id: None,
+        }
+    }
+
+    async fn add_teammate(
+        provisioner: &TeamAgentProvisioner,
+        backend: Option<&str>,
+        model: &str,
+    ) -> Result<TeamAgent, TeamError> {
+        let row = test_team_row();
+        let mut team = Team::from_row(&row).unwrap();
+        provisioner
+            .add_agent(
+                "user-1",
+                &row,
+                &mut team,
+                AddAgentRequest {
+                    name: "Worker".into(),
+                    role: "teammate".into(),
+                    backend: backend.map(str::to_owned),
+                    model: model.into(),
+                    assistant_id: None,
+                },
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn add_agent_aionrs_resolves_default_and_empty_placeholder_to_enabled_provider_model() {
+        for placeholder in ["default", "", "  DEFAULT  "] {
+            let (provisioner, creates) =
+                provisioner_with_providers(vec![static_provider("ba8eacba", &["deepseek-flash"], true)]);
+
+            let agent = add_teammate(&provisioner, Some("aionrs"), placeholder)
+                .await
+                .unwrap_or_else(|e| panic!("placeholder {placeholder:?} must resolve, got {e}"));
+
+            assert_eq!(agent.backend, "aionrs");
+            assert_eq!(agent.model, "deepseek-flash", "placeholder {placeholder:?}");
+            let creates = creates.lock().unwrap();
+            assert_eq!(creates.len(), 1);
+            let create = &creates[0];
+            assert_eq!(create.agent_type, Some(AgentType::Aionrs));
+            let model = create.top_level_model.as_ref().expect("aionrs conversation model");
+            assert_eq!(model.provider_id, "ba8eacba");
+            assert_eq!(model.model, "deepseek-flash");
+            assert!(model.use_model.is_none());
+            assert_eq!(create.extra["backend"], "aionrs");
+            assert!(create.assistant_id.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn add_agent_aionrs_applies_default_model_to_initial_team_agents_too() {
+        let (provisioner, creates) =
+            provisioner_with_providers(vec![static_provider("ba8eacba", &["deepseek-flash"], true)]);
+        let inputs = vec![TeamAgentInput {
+            name: "Lead".into(),
+            role: "lead".into(),
+            backend: Some("aionrs".into()),
+            model: "default".into(),
+            assistant_id: None,
+            conversation_id: None,
+        }];
+
+        let result = provisioner
+            .provision_initial_agents("user-1", "team-1", &inputs, Some("/ws"))
+            .await
+            .unwrap();
+
+        assert_eq!(result.agents[0].model, "deepseek-flash");
+        let creates = creates.lock().unwrap();
+        let model = creates[0].top_level_model.as_ref().expect("aionrs conversation model");
+        assert_eq!(model.provider_id, "ba8eacba");
+        assert_eq!(model.model, "deepseek-flash");
+    }
+
+    #[tokio::test]
+    async fn add_agent_aionrs_keeps_real_available_model_and_matches_its_provider() {
+        let (provisioner, creates) = provisioner_with_providers(vec![
+            static_provider("prov-a", &["model-a"], true),
+            static_provider("prov-b", &["model-b"], true),
+        ]);
+
+        let agent = add_teammate(&provisioner, Some("aionrs"), "model-b").await.unwrap();
+
+        assert_eq!(agent.model, "model-b");
+        let creates = creates.lock().unwrap();
+        let model = creates[0].top_level_model.as_ref().expect("aionrs conversation model");
+        assert_eq!(model.provider_id, "prov-b");
+        assert_eq!(model.model, "model-b");
+    }
+
+    #[tokio::test]
+    async fn add_agent_aionrs_rejects_when_no_enabled_provider_model_exists() {
+        for providers in [
+            vec![],
+            vec![static_provider("disabled", &["deepseek-flash"], false)],
+            vec![static_provider("empty", &[], true)],
+        ] {
+            let (provisioner, creates) = provisioner_with_providers(providers);
+
+            let err = add_teammate(&provisioner, Some("aionrs"), "default")
+                .await
+                .expect_err("aionrs without an enabled provider model must be rejected");
+
+            match &err {
+                TeamError::InvalidRequest(message) => {
+                    assert!(
+                        message.contains("no enabled provider with a model is configured"),
+                        "unexpected message: {message}"
+                    );
+                    assert!(!message.contains("should-never-surface"), "must not leak credentials");
+                }
+                other => panic!("expected InvalidRequest, got {other:?}"),
+            }
+            assert!(
+                creates.lock().unwrap().is_empty(),
+                "no conversation may be created when model resolution fails"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn add_agent_aionrs_rejects_model_not_offered_by_enabled_provider() {
+        let (provisioner, creates) =
+            provisioner_with_providers(vec![static_provider("ba8eacba", &["deepseek-flash"], true)]);
+
+        let err = add_teammate(&provisioner, Some("aionrs"), "unknown-model")
+            .await
+            .expect_err("unavailable model must be rejected");
+
+        match &err {
+            TeamError::InvalidRequest(message) => {
+                assert!(
+                    message.contains("no enabled provider offers this model"),
+                    "unexpected message: {message}"
+                );
+                assert!(message.contains("unknown-model"));
+            }
+            other => panic!("expected InvalidRequest, got {other:?}"),
+        }
+        assert!(
+            creates.lock().unwrap().is_empty(),
+            "no conversation may be created when the provider cannot serve the model"
+        );
+    }
+
+    #[tokio::test]
+    async fn add_agent_non_aionrs_backend_keeps_placeholder_model_without_providers() {
+        for backend in ["claude", "acp", "antigravity"] {
+            let (provisioner, creates) = provisioner_with_providers(vec![]);
+
+            let agent = add_teammate(&provisioner, Some(backend), "default")
+                .await
+                .unwrap_or_else(|e| panic!("{backend} add_agent must stay compatible, got {e}"));
+
+            assert_eq!(agent.backend, backend);
+            assert_eq!(agent.model, "default");
+            let creates = creates.lock().unwrap();
+            let create = &creates[0];
+            assert!(
+                create.top_level_model.is_none(),
+                "{backend} must not persist a top-level provider model"
+            );
+            assert_eq!(create.extra["provider_id"], backend);
+            assert_eq!(create.extra["current_model_id"], "default");
+        }
+    }
+
+    #[tokio::test]
+    async fn attach_agent_process_rejects_unresolved_aionrs_placeholder_model() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let provisioner = test_provisioner(Arc::clone(&events));
+        let task_manager: Arc<dyn IWorkerTaskManager> = Arc::new(NoopKillTaskManager);
+        let mut agent = test_agent();
+        agent.backend = "aionrs".into();
+        agent.model = "default".into();
+
+        let err = provisioner
+            .attach_agent_process("user-1", &agent, test_mcp_config(), &task_manager, false)
+            .await
+            .expect_err("unresolved placeholder model must fail clearly before warmup");
+
+        match &err {
+            TeamError::InvalidRequest(message) => {
+                assert!(
+                    message.contains("unresolved aionrs model 'default'"),
+                    "unexpected message: {message}"
+                );
+                assert!(
+                    message.contains("remove and re-add"),
+                    "must tell operator how to recover"
+                );
+            }
+            other => panic!("expected InvalidRequest, got {other:?}"),
+        }
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "attach must not patch, kill or warm up an unresolved member"
+        );
     }
 }
