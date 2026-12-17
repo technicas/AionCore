@@ -380,6 +380,49 @@ mod tests {
     }
 
     #[test]
+    fn large_snapshot_with_tool_group_children_round_trips() {
+        let mut snap = snapshot(1, TurnActivityStatus::Done, Some("done"));
+        let template = snap.blocks[0].clone();
+        let mut blocks: Vec<TurnActivityBlock> = (0..148)
+            .map(|i| {
+                let mut block = template.clone();
+                block.id = format!("b{i}");
+                block.seq = i as u64 + 1;
+                block.kind = TurnActivityBlockKind::ToolCall;
+                block.status = TurnActivityBlockStatus::Done;
+                block
+            })
+            .collect();
+        let mut group = template.clone();
+        group.id = "parallel:1".into();
+        group.seq = 149;
+        group.kind = TurnActivityBlockKind::ToolGroup;
+        group.status = TurnActivityBlockStatus::Done;
+        group.children = (0..52)
+            .map(|i| {
+                let mut child = template.clone();
+                child.id = format!("g-c{i}");
+                child.seq = 150 + i as u64;
+                child.kind = TurnActivityBlockKind::ToolCall;
+                child.status = TurnActivityBlockStatus::Done;
+                child.parent_id = Some("parallel:1".into());
+                child
+            })
+            .collect();
+        blocks.push(group);
+        snap.blocks = blocks;
+        snap.header.step_count = 200;
+        snap.header.counts.done = 200;
+
+        let row = row_from_activity("conv-1", "turn-1", &snap, 5_000).unwrap();
+        assert!(row.blocks_json.len() > 200 * 100);
+        let back = activity_from_row(&row).unwrap();
+        assert_eq!(back, snap);
+        assert_eq!(back.blocks.len(), 149);
+        assert_eq!(back.blocks[148].children.len(), 52);
+    }
+
+    #[test]
     fn corrupt_row_is_rejected() {
         let snap = snapshot(1, TurnActivityStatus::Running, None);
         let mut row = row_from_activity("conv-1", "turn-1", &snap, 1_000).unwrap();

@@ -28,6 +28,7 @@ use aionui_api_types::{
     TurnActivityToolLabel, WorkflowAgentProgress as WireAgent, WorkflowPhaseProgress as WirePhase,
     WorkflowToolSummary as WireSummary,
 };
+use tracing::warn;
 
 /// Throttle window for content-only updates (running snapshots).
 pub const TURN_ACTIVITY_THROTTLE_MS: i64 = 250;
@@ -35,7 +36,20 @@ pub const MAX_HEADER_TITLE_TEXT: usize = 200;
 pub const MAX_TEXT_NOTE: usize = 512;
 pub const MAX_ERROR_TEXT: usize = 1024;
 pub const MAX_DESCRIPTION: usize = 256;
-pub const MAX_BLOCKS: usize = 200;
+/// Hard cap on internal activity blocks. Top-level blocks and `tool_group` /
+/// workflow children share the same ordered block list, so both count.
+///
+/// BUG-163 raised this from 200: a 200-internal-block turn serialized to only
+/// ~66 KiB, and 148 top-level blocks (21 of them group containers) plus 52
+/// children already tripped the old cap. The 256 KiB JSON byte budget
+/// (`MAX_ACTIVITY_JSON_BYTES`) remains the effective guard for detailed blocks
+/// (~330 B/block measured ⇒ ~790 blocks); 2000 leaves headroom for long turns
+/// after detail stripping (~120 B/block ⇒ ~2180 blocks fit) and still bounds
+/// pathological tiny-block turns.
+pub const MAX_BLOCKS: usize = 2000;
+/// Final payload safety budget (WS frame / DB TEXT / snapshot history). When
+/// exceeded, details are cleared oldest-first and, only if still needed, the
+/// oldest top-level blocks / children are dropped; `truncated` becomes true.
 pub const MAX_ACTIVITY_JSON_BYTES: usize = 256 * 1024;
 
 /// Injectable clock so throttle/revision tests can run deterministically.
@@ -90,12 +104,17 @@ pub struct TurnActivityTracker {
     title_rev: u64,
     last_title_key: Option<TitleKey>,
     blocks: Vec<BlockState>,
+    max_blocks: usize,
     next_seq: u64,
     think_segments: u32,
     text_segments: u32,
     parallel_rounds: u32,
     pending_permissions: Vec<String>,
     truncated: bool,
+    /// Blocks rejected by `push_block` after `max_blocks` was reached.
+    dropped_blocks: u64,
+    block_limit_logged: bool,
+    byte_trim_logged: bool,
     dirty: bool,
     pending_until_ms: Option<i64>,
     last_emit_ms: Option<i64>,
@@ -119,12 +138,16 @@ impl TurnActivityTracker {
             title_rev: 0,
             last_title_key: None,
             blocks: Vec::new(),
+            max_blocks: MAX_BLOCKS,
             next_seq: 1,
             think_segments: 0,
             text_segments: 0,
             parallel_rounds: 0,
             pending_permissions: Vec::new(),
             truncated: false,
+            dropped_blocks: 0,
+            block_limit_logged: false,
+            byte_trim_logged: false,
             dirty: false,
             pending_until_ms: None,
             last_emit_ms: None,
@@ -139,6 +162,13 @@ impl TurnActivityTracker {
 
     pub fn with_throttle_ms(mut self, ms: i64) -> Self {
         self.throttle_ms = ms;
+        self
+    }
+
+    /// Override the internal block cap (tests use a low threshold to exercise
+    /// truncation without building thousands of events).
+    pub fn with_max_blocks(mut self, max_blocks: usize) -> Self {
+        self.max_blocks = max_blocks.max(1);
         self
     }
 
@@ -300,6 +330,20 @@ impl TurnActivityTracker {
                     }
                 }
             }
+        }
+        if self.dropped_blocks > 0 {
+            let (top_level_blocks, child_blocks) = self.block_counts();
+            warn!(
+                conversation_id = %self.conversation_id,
+                turn_id = %self.turn_id,
+                max_blocks = self.max_blocks,
+                retained_blocks = self.blocks.len(),
+                retained_top_level_blocks = top_level_blocks,
+                retained_child_blocks = child_blocks,
+                dropped_blocks = self.dropped_blocks,
+                reason = "block_limit",
+                "turn activity finished after block-limit truncation"
+            );
         }
         self.dirty = true;
     }
@@ -1374,9 +1418,32 @@ impl TurnActivityTracker {
         self.blocks.iter().position(|b| b.block.id == id)
     }
 
+    /// Retained internal blocks split into top-level and children (any block
+    /// with a `parent_id`, e.g. `tool_group` / workflow children).
+    fn block_counts(&self) -> (usize, usize) {
+        let child_blocks = self.blocks.iter().filter(|b| b.block.parent_id.is_some()).count();
+        (self.blocks.len().saturating_sub(child_blocks), child_blocks)
+    }
+
     fn push_block(&mut self, mut block: TurnActivityBlock, _now: i64) -> Option<usize> {
-        if self.blocks.len() >= MAX_BLOCKS {
+        if self.blocks.len() >= self.max_blocks {
             self.truncated = true;
+            self.dropped_blocks = self.dropped_blocks.saturating_add(1);
+            if !self.block_limit_logged {
+                self.block_limit_logged = true;
+                let (top_level_blocks, child_blocks) = self.block_counts();
+                warn!(
+                    conversation_id = %self.conversation_id,
+                    turn_id = %self.turn_id,
+                    max_blocks = self.max_blocks,
+                    retained_blocks = self.blocks.len(),
+                    retained_top_level_blocks = top_level_blocks,
+                    retained_child_blocks = child_blocks,
+                    dropped_blocks = self.dropped_blocks,
+                    reason = "block_limit",
+                    "turn activity truncated: block limit reached, further blocks dropped"
+                );
+            }
             return None;
         }
         block.seq = self.next_seq;
@@ -1483,7 +1550,27 @@ impl TurnActivityTracker {
         };
         if serde_json::to_string(&snapshot).map(|s| s.len()).unwrap_or(0) > MAX_ACTIVITY_JSON_BYTES {
             self.truncated = true;
-            enforce_activity_limit(&mut snapshot);
+            let stats = enforce_activity_limit(&mut snapshot);
+            if !self.byte_trim_logged {
+                self.byte_trim_logged = true;
+                let (top_level_blocks, child_blocks) = self.block_counts();
+                warn!(
+                    conversation_id = %self.conversation_id,
+                    turn_id = %self.turn_id,
+                    max_bytes = MAX_ACTIVITY_JSON_BYTES,
+                    bytes_before = stats.bytes_before,
+                    bytes_after = stats.bytes_after,
+                    observed_blocks = self.blocks.len(),
+                    observed_top_level_blocks = top_level_blocks,
+                    observed_child_blocks = child_blocks,
+                    cleared_detail_blocks = stats.cleared_detail_blocks,
+                    clipped_identifier_blocks = stats.clipped_identifier_blocks,
+                    dropped_oldest_blocks = stats.dropped_oldest_blocks,
+                    dropped_oldest_children = stats.dropped_oldest_children,
+                    reason = "activity_json_byte_budget",
+                    "turn activity truncated: snapshot exceeds JSON byte budget, details/steps trimmed"
+                );
+            }
         }
         snapshot
     }
@@ -1663,46 +1750,159 @@ fn clear_block_progress(block: &mut TurnActivityBlock) -> bool {
     changed
 }
 
+#[derive(Debug, Default)]
+struct ActivityTrimStats {
+    bytes_before: usize,
+    bytes_after: usize,
+    cleared_detail_blocks: usize,
+    clipped_identifier_blocks: usize,
+    dropped_oldest_blocks: usize,
+    dropped_oldest_children: usize,
+}
+
+fn block_json_len(block: &TurnActivityBlock) -> usize {
+    serde_json::to_string(block).map(|s| s.len()).unwrap_or(usize::MAX)
+}
+
 /// Enforce the 256 KiB snapshot cap. Details are cleared oldest-first in
-/// decreasing order of importance (text → labels → progress → oldest blocks),
-/// re-checking the serialized size after each step. Always sets `truncated`.
-fn enforce_activity_limit(snapshot: &mut TurnActivity) {
+/// decreasing order of importance (text → labels → progress → identifiers),
+/// then the oldest top-level blocks and finally the oldest children are
+/// dropped if still over budget. Always sets `truncated` and returns trim
+/// stats so the caller can warn-log the cause and drop counts.
+fn enforce_activity_limit(snapshot: &mut TurnActivity) -> ActivityTrimStats {
     snapshot.truncated = true;
-    if activity_json_len(snapshot) <= MAX_ACTIVITY_JSON_BYTES {
-        return;
+    let mut stats = ActivityTrimStats {
+        bytes_before: activity_json_len(snapshot),
+        ..Default::default()
+    };
+    let mut len = stats.bytes_before;
+    if len <= MAX_ACTIVITY_JSON_BYTES {
+        stats.bytes_after = len;
+        return stats;
     }
-    'text: for i in 0..snapshot.blocks.len() {
-        let changed = clear_block_text(&mut snapshot.blocks[i]);
-        if changed && activity_json_len(snapshot) <= MAX_ACTIVITY_JSON_BYTES {
-            break 'text;
-        }
-    }
-    if activity_json_len(snapshot) <= MAX_ACTIVITY_JSON_BYTES {
-        return;
-    }
+
     for i in 0..snapshot.blocks.len() {
-        let changed = clear_block_labels(&mut snapshot.blocks[i]);
-        if changed && activity_json_len(snapshot) <= MAX_ACTIVITY_JSON_BYTES {
-            return;
+        if len <= MAX_ACTIVITY_JSON_BYTES {
+            break;
+        }
+        let before = block_json_len(&snapshot.blocks[i]);
+        if clear_block_text(&mut snapshot.blocks[i]) {
+            let after = block_json_len(&snapshot.blocks[i]);
+            len = len.saturating_sub(before).saturating_add(after);
+            stats.cleared_detail_blocks += 1;
         }
     }
-    if activity_json_len(snapshot) <= MAX_ACTIVITY_JSON_BYTES {
-        return;
-    }
-    for i in 0..snapshot.blocks.len() {
-        let changed = clear_block_progress(&mut snapshot.blocks[i]);
-        if changed && activity_json_len(snapshot) <= MAX_ACTIVITY_JSON_BYTES {
-            return;
+    if len > MAX_ACTIVITY_JSON_BYTES {
+        for i in 0..snapshot.blocks.len() {
+            if len <= MAX_ACTIVITY_JSON_BYTES {
+                break;
+            }
+            let before = block_json_len(&snapshot.blocks[i]);
+            if clear_block_labels(&mut snapshot.blocks[i]) {
+                let after = block_json_len(&snapshot.blocks[i]);
+                len = len.saturating_sub(before).saturating_add(after);
+                stats.cleared_detail_blocks += 1;
+            }
         }
     }
-    if activity_json_len(snapshot) > MAX_ACTIVITY_JSON_BYTES {
-        for block in &mut snapshot.blocks {
-            clip_block_identifiers(block);
+    if len > MAX_ACTIVITY_JSON_BYTES {
+        for i in 0..snapshot.blocks.len() {
+            if len <= MAX_ACTIVITY_JSON_BYTES {
+                break;
+            }
+            let before = block_json_len(&snapshot.blocks[i]);
+            if clear_block_progress(&mut snapshot.blocks[i]) {
+                let after = block_json_len(&snapshot.blocks[i]);
+                len = len.saturating_sub(before).saturating_add(after);
+                stats.cleared_detail_blocks += 1;
+            }
         }
     }
-    while activity_json_len(snapshot) > MAX_ACTIVITY_JSON_BYTES && snapshot.blocks.len() > 1 {
+    if len > MAX_ACTIVITY_JSON_BYTES {
+        for i in 0..snapshot.blocks.len() {
+            let before = block_json_len(&snapshot.blocks[i]);
+            clip_block_identifiers(&mut snapshot.blocks[i]);
+            let after = block_json_len(&snapshot.blocks[i]);
+            if after != before {
+                len = len.saturating_sub(before).saturating_add(after);
+                stats.clipped_identifier_blocks += 1;
+            }
+        }
+    }
+
+    // Drop oldest top-level blocks first (keep at least one), then oldest
+    // children inside a remaining block (e.g. one huge tool_group).
+    while len > MAX_ACTIVITY_JSON_BYTES && snapshot.blocks.len() > 1 {
+        let removed = snapshot.blocks.remove(0);
+        len = len.saturating_sub(block_json_len(&removed) + 1);
+        stats.dropped_oldest_blocks += 1;
+    }
+    if len > MAX_ACTIVITY_JSON_BYTES {
+        'children: for block in &mut snapshot.blocks {
+            while len > MAX_ACTIVITY_JSON_BYTES && !block.children.is_empty() {
+                let removed = block.children.remove(0);
+                let removed_len = serde_json::to_string(&removed).map(|s| s.len()).unwrap_or(usize::MAX);
+                let separator = usize::from(!block.children.is_empty());
+                len = len.saturating_sub(removed_len + separator);
+                stats.dropped_oldest_children += 1;
+            }
+            if len <= MAX_ACTIVITY_JSON_BYTES {
+                break 'children;
+            }
+        }
+    }
+
+    let mut actual = activity_json_len(snapshot);
+    // Defensive: if delta accounting ever drifted, trim with exact
+    // re-measurement until under budget (or a single block remains).
+    while actual > MAX_ACTIVITY_JSON_BYTES && snapshot.blocks.len() > 1 {
         snapshot.blocks.remove(0);
+        stats.dropped_oldest_blocks += 1;
+        actual = activity_json_len(snapshot);
     }
+    if stats.dropped_oldest_blocks > 0 || stats.dropped_oldest_children > 0 {
+        // Counts/step_count must describe the blocks still present in the
+        // snapshot, never blocks dropped by the byte budget.
+        recount_snapshot_counts(snapshot);
+    }
+    stats.bytes_after = actual;
+    stats
+}
+
+/// Recompute header counts + step_count from the serialized (nested) blocks.
+fn recount_snapshot_counts(snapshot: &mut TurnActivity) {
+    fn walk(block: &TurnActivityBlock, counts: &mut TurnActivityCounts, step_count: &mut u32) {
+        if block.kind == TurnActivityBlockKind::ToolCall {
+            *step_count = step_count.saturating_add(1);
+        }
+        if !matches!(
+            block.kind,
+            TurnActivityBlockKind::Thinking
+                | TurnActivityBlockKind::TextNote
+                | TurnActivityBlockKind::Status
+                | TurnActivityBlockKind::ToolGroup
+        ) {
+            let slot = match block.status {
+                TurnActivityBlockStatus::Pending | TurnActivityBlockStatus::Running => &mut counts.running,
+                TurnActivityBlockStatus::Done => &mut counts.done,
+                TurnActivityBlockStatus::Failed => &mut counts.failed,
+                TurnActivityBlockStatus::Denied => &mut counts.denied,
+                TurnActivityBlockStatus::Blocked => &mut counts.blocked,
+                TurnActivityBlockStatus::Stopped => &mut counts.stopped,
+            };
+            *slot = slot.saturating_add(1);
+        }
+        for child in &block.children {
+            walk(child, counts, step_count);
+        }
+    }
+    let mut counts = TurnActivityCounts::default();
+    let mut step_count = 0u32;
+    for block in &snapshot.blocks {
+        walk(block, &mut counts, &mut step_count);
+    }
+    snapshot.header.counts = counts;
+    snapshot.header.step_count = step_count;
 }
 
 fn clip_block_identifiers(block: &mut TurnActivityBlock) {
@@ -2719,6 +2919,172 @@ mod tests {
         let snap = tracker.snapshot();
         assert!(snap.truncated);
         assert!(snap.blocks.len() <= MAX_BLOCKS);
+    }
+
+    /// (top-level blocks, nested children, ToolCall blocks incl. children)
+    fn count_snapshot_blocks(blocks: &[TurnActivityBlock]) -> (usize, usize, u32) {
+        fn walk(block: &TurnActivityBlock, children: &mut usize, tool_calls: &mut u32) {
+            if block.kind == TurnActivityBlockKind::ToolCall {
+                *tool_calls += 1;
+            }
+            for child in &block.children {
+                *children += 1;
+                walk(child, children, tool_calls);
+            }
+        }
+        let mut children = 0;
+        let mut tool_calls = 0;
+        for block in blocks {
+            walk(block, &mut children, &mut tool_calls);
+        }
+        (blocks.len(), children, tool_calls)
+    }
+
+    /// BUG-163 repro shape: 148 top-level + 52 tool_group children = 200
+    /// internal blocks used to trip the old cap of 200. The raised cap must
+    /// keep every block without setting `truncated` and keep counts coherent.
+    #[test]
+    fn long_turn_with_148_top_level_and_52_children_is_not_truncated() {
+        fn replay(tracker: &mut TurnActivityTracker) {
+            for i in 0..64 {
+                tracker.observe(&thinking(&format!("step {i}")));
+                tracker.observe(&tool_running(&format!("c{i}"), "Read", None));
+                tracker.observe(&tool_done(&format!("c{i}"), ToolCallStatus::Completed));
+            }
+            let child_counts = [3usize; 10].into_iter().chain([2usize; 11]);
+            for (round, n) in child_counts.enumerate() {
+                let ids: Vec<String> = (0..n).map(|i| format!("g{round}-c{i}")).collect();
+                tracker.observe(&AgentStreamEvent::ToolGroup(
+                    ids.iter()
+                        .map(|id| ToolGroupEntry {
+                            call_id: id.clone(),
+                            name: "run".into(),
+                            status: ToolGroupStatus::Executing,
+                            description: None,
+                            progress: None,
+                        })
+                        .collect(),
+                ));
+                tracker.observe(&AgentStreamEvent::ToolGroup(
+                    ids.iter()
+                        .map(|id| ToolGroupEntry {
+                            call_id: id.clone(),
+                            name: "run".into(),
+                            status: ToolGroupStatus::Success,
+                            description: None,
+                            progress: None,
+                        })
+                        .collect(),
+                ));
+            }
+        }
+
+        // Old cap reproduced the BUG-163 failure on this exact shape.
+        let mut legacy = new_tracker().with_max_blocks(200);
+        replay(&mut legacy);
+        let legacy_snap = legacy.snapshot();
+        assert!(legacy_snap.truncated, "old 200-internal-block cap must trip");
+        assert!(legacy.dropped_blocks > 0);
+
+        let mut tracker = new_tracker();
+        replay(&mut tracker);
+        let snap = tracker.snapshot();
+        assert!(
+            !snap.truncated,
+            "raised cap must not truncate a 201-internal-block turn"
+        );
+        let (top, children, tool_calls) = count_snapshot_blocks(&snap.blocks);
+        assert_eq!(top, 149, "64 thinking + 64 tool calls + 21 tool_group containers");
+        assert_eq!(children, 52);
+        assert_eq!(top + children, 201);
+        assert_eq!(tool_calls, 116, "64 top-level + 52 child tool calls");
+        assert_eq!(snap.header.step_count, tool_calls);
+        assert_eq!(snap.header.counts.done, tool_calls);
+        assert_eq!(snap.header.counts.failed, 0);
+
+        // Global seq stays contiguous 1..=201.
+        fn collect_seqs(block: &TurnActivityBlock, out: &mut Vec<u64>) {
+            out.push(block.seq);
+            for child in &block.children {
+                collect_seqs(child, out);
+            }
+        }
+        let mut seqs = Vec::new();
+        for block in &snap.blocks {
+            collect_seqs(block, &mut seqs);
+        }
+        seqs.sort_unstable();
+        assert_eq!(seqs, (1..=201).collect::<Vec<u64>>());
+        assert!(serde_json::to_string(&snap).unwrap().len() <= MAX_ACTIVITY_JSON_BYTES);
+    }
+
+    /// Several hundred ordinary steps (thinking + tool call) stay well under
+    /// the 256 KiB byte budget and are no longer cut at 200 blocks.
+    #[test]
+    fn long_turn_hundreds_of_blocks_stays_untruncated_under_byte_budget() {
+        let mut tracker = new_tracker();
+        for i in 0..300 {
+            tracker.observe(&thinking(&format!("thinking step {i}")));
+            tracker.observe(&tool_running(&format!("c{i}"), "Read", None));
+            tracker.observe(&tool_done(&format!("c{i}"), ToolCallStatus::Completed));
+        }
+        let snap = tracker.snapshot();
+        assert!(!snap.truncated);
+        let (top, children, tool_calls) = count_snapshot_blocks(&snap.blocks);
+        assert_eq!(top, 600);
+        assert_eq!(children, 0);
+        assert_eq!(tool_calls, 300);
+        assert_eq!(snap.header.step_count, 300);
+        assert_eq!(snap.header.counts.done, 300);
+        let len = serde_json::to_string(&snap).unwrap().len();
+        assert!(len <= MAX_ACTIVITY_JSON_BYTES, "len={len} exceeds budget");
+    }
+
+    /// Low block threshold: truncation flag/counters are set, and counts /
+    /// step_count only reflect blocks still in the snapshot. The warn-log
+    /// output is pinned by `tests/turn_activity_truncation_log.rs` (a
+    /// single-test binary so a thread-local tracing subscriber is reliable).
+    #[test]
+    fn block_limit_truncates_at_threshold_and_keeps_counts_consistent() {
+        let mut tracker = new_tracker().with_max_blocks(5);
+        for i in 0..8 {
+            tracker.observe(&tool_done(&format!("c{i}"), ToolCallStatus::Completed));
+        }
+        tracker.finish(TurnActivityStatus::Done);
+        let snap = tracker.snapshot();
+        assert!(snap.truncated);
+        assert!(tracker.block_limit_logged);
+        assert_eq!(snap.blocks.len(), 5);
+        assert_eq!(tracker.dropped_blocks, 3);
+        let (top, children, tool_calls) = count_snapshot_blocks(&snap.blocks);
+        assert_eq!((top, children, tool_calls), (5, 0, 5));
+        assert_eq!(snap.header.step_count, 5, "dropped blocks must not inflate step_count");
+        assert_eq!(snap.header.counts.done, 5);
+        let json = serde_json::to_string(&snap).unwrap();
+        assert!(!json.contains("c7"), "dropped block must not be serialized");
+    }
+
+    /// A single huge tool_group cannot stay over budget just because dropping
+    /// top-level blocks is not possible: oldest children are dropped and
+    /// counts are recomputed (warn-log pinned by the integration test).
+    #[test]
+    fn byte_budget_drops_oldest_children_and_recounts_header() {
+        let mut tracker = new_tracker();
+        for i in 0..1_400 {
+            tracker.observe(&tool_running(&format!("c{i}"), "Read", None));
+        }
+        let snap = tracker.snapshot();
+        assert!(tracker.byte_trim_logged);
+        assert!(snap.truncated);
+        let len = serde_json::to_string(&snap).unwrap().len();
+        assert!(len <= MAX_ACTIVITY_JSON_BYTES, "len={len} exceeds budget");
+        assert_eq!(snap.blocks.len(), 1, "all concurrent tools nest under one group");
+        let (top, children, tool_calls) = count_snapshot_blocks(&snap.blocks);
+        assert_eq!(top, 1);
+        assert!(children > 0 && children < 1_400, "children={children}");
+        assert_eq!(snap.header.step_count, tool_calls);
+        assert_eq!(snap.header.counts.running, tool_calls);
+        assert_eq!(snap.header.counts.done, 0);
     }
 
     #[test]
