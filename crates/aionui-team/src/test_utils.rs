@@ -1232,15 +1232,27 @@ pub(crate) mod workspace_harness {
         async fn supports_context_reset(&self, user_id: &str, conversation_id: &str) -> Result<bool, TeamError> {
             let conversation = self.repo.get(user_id, conversation_id).await?;
             Ok(conversation.is_some_and(|row| {
-                row.r#type == AgentType::Acp.serde_name()
-                    && serde_json::from_str::<serde_json::Value>(&row.extra)
-                        .ok()
-                        .and_then(|extra| extra.get("mock_has_acp_session").and_then(serde_json::Value::as_bool))
-                        .unwrap_or(false)
+                row.r#type == AgentType::Aionrs.serde_name()
+                    || (row.r#type == AgentType::Acp.serde_name()
+                        && serde_json::from_str::<serde_json::Value>(&row.extra)
+                            .ok()
+                            .and_then(|extra| extra.get("mock_has_acp_session").and_then(serde_json::Value::as_bool))
+                            .unwrap_or(false))
             }))
         }
 
         async fn clear_context_anchor(&self, user_id: &str, conversation_id: &str) -> Result<bool, TeamError> {
+            let Some(row) = self.repo.get(user_id, conversation_id).await? else {
+                return Ok(false);
+            };
+            if row.r#type == AgentType::Aionrs.serde_name() {
+                self.patch_runtime_config(
+                    conversation_id,
+                    serde_json::json!({ "mock_aionrs_session_cleared": true }),
+                )
+                .await?;
+                return Ok(true);
+            }
             if !self.supports_context_reset(user_id, conversation_id).await? {
                 return Ok(false);
             }

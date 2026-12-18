@@ -315,6 +315,11 @@ fn reject_deprecated_runtime_row(row: &ConversationRow) -> Result<(), Conversati
 #[derive(Clone)]
 pub struct ConversationService {
     workspace_root: PathBuf,
+    /// App data directory (`{data_dir}/aionrs-sessions/...` holds persisted
+    /// aionrs session state). Defaults to `workspace_root` for lightweight
+    /// test constructions; the composition root wires the real data dir via
+    /// [`Self::with_data_dir`].
+    data_dir: PathBuf,
     broadcaster: Arc<dyn EventBroadcaster>,
     skill_resolver: Arc<dyn SkillResolver>,
     task_manager: Arc<dyn IWorkerTaskManager>,
@@ -451,6 +456,7 @@ impl ConversationService {
         acp_session_repo: Arc<dyn IAcpSessionRepository>,
     ) -> Self {
         Self {
+            data_dir: workspace_root.clone(),
             workspace_root,
             broadcaster,
             skill_resolver,
@@ -477,6 +483,14 @@ impl ConversationService {
             agent_metadata_repo,
             acp_session_repo,
         }
+    }
+
+    /// Set the app data directory used to locate persisted aionrs session
+    /// state for context resets. The composition root passes the same
+    /// `data_dir` the aionrs factory uses for `aionrs-sessions`.
+    pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
+        self.data_dir = data_dir;
+        self
     }
 
     pub fn with_runtime_state(mut self, runtime_state: Arc<ConversationRuntimeStateService>) -> Self {
@@ -2795,9 +2809,13 @@ impl ConversationService {
         Ok(())
     }
 
-    /// Whether this owned conversation has the ACP session row required for
-    /// an in-place Fresh-session reset. AionRS conversations intentionally do
-    /// not create `acp_session` state and therefore return `false`.
+    /// Whether this owned conversation can run an in-place Fresh-session
+    /// context reset.
+    ///
+    /// - ACP: needs the persisted `acp_session` row that anchors resume.
+    /// - AionRS (BUG-169): state lives in `{data_dir}/aionrs-sessions/`, so any
+    ///   owned aionrs conversation is resettable (the next build starts Fresh
+    ///   once that state is cleared).
     pub async fn supports_acp_context_reset(
         &self,
         user_id: &str,
@@ -2810,6 +2828,9 @@ impl ConversationService {
             .ok_or_else(|| ConversationError::NotFound {
                 id: conversation_id.to_owned(),
             })?;
+        if conversation.r#type == AgentType::Aionrs.serde_name() {
+            return Ok(true);
+        }
         if conversation.r#type != AgentType::Acp.serde_name() {
             return Ok(false);
         }
@@ -2822,25 +2843,64 @@ impl ConversationService {
 
     /// Drop only the persisted backend resume anchor. Runtime mode/model and
     /// the visible conversation history are preserved, so the next rebuilt
-    /// ACP runtime opens `SessionSpec::Fresh` with the same conversation id.
-    /// The persisted `context_usage` snapshot is dropped with the anchor
-    /// (BUG-085): it belongs to the backend session that is being discarded, so
-    /// seeding it into the Fresh session would show the old utilisation.
+    /// runtime opens a Fresh session with the same conversation id.
+    ///
+    /// - ACP: clears `acp_session.session_id` and its `context_usage` snapshot
+    ///   (BUG-085) — it belongs to the backend session being discarded.
+    /// - AionRS (BUG-169): removes the persisted aionrs session state
+    ///   (`{data_dir}/aionrs-sessions/sessions/<encode(id)>/`, legacy flat
+    ///   session JSON files / scoped `index.json` entries in the same root, and
+    ///   the same two layouts under `<workspace>/.aionrs/sessions`). The next
+    ///   factory build finds no session to resume and starts Fresh; the visible
+    ///   DB message history is untouched. No persisted `context_usage` exists
+    ///   outside that state for aionrs (its usage latch is per runtime
+    ///   instance), so no DB snapshot needs clearing.
+    ///
+    /// Returns `true` when the reset is applied. For aionrs an already-clean
+    /// conversation is still a successful reset (idempotent `true`).
     pub async fn clear_acp_context_anchor(
         &self,
         user_id: &str,
         conversation_id: &str,
     ) -> Result<bool, ConversationError> {
-        self.conversation_repo
+        let conversation = self
+            .conversation_repo
             .get(user_id, conversation_id)
             .await?
             .ok_or_else(|| ConversationError::NotFound {
                 id: conversation_id.to_owned(),
             })?;
+        if conversation.r#type == AgentType::Aionrs.serde_name() {
+            return self.clear_aionrs_session_state(&conversation);
+        }
         self.acp_session_repo
             .clear_session_id_for_user(user_id, conversation_id)
             .await
             .map_err(|error| ConversationError::internal(format!("Failed to clear ACP session anchor: {error}")))
+    }
+
+    fn clear_aionrs_session_state(&self, conversation: &ConversationRow) -> Result<bool, ConversationError> {
+        let encoded = aionrs_session_dir_name(&conversation.id)?;
+        let workspace = session_mentions::workspace_from_extra(&conversation.extra);
+        let primary_root = self.data_dir.join("aionrs-sessions");
+        let mut stats = AionrsSessionCleanup::default();
+        stats.primary_changed = clear_aionrs_session_root(&primary_root, &conversation.id, &encoded, &mut stats)?;
+        if let Some(workspace) = workspace.as_deref() {
+            let legacy_root = Path::new(workspace).join(".aionrs/sessions");
+            stats.workspace_legacy_changed =
+                clear_aionrs_session_root(&legacy_root, &conversation.id, &encoded, &mut stats)?;
+        }
+        info!(
+            conversation_id = %conversation.id,
+            removed_session_dirs = stats.removed_session_dirs,
+            removed_legacy_files = stats.removed_legacy_files,
+            removed_index_entries = stats.removed_index_entries,
+            primary_changed = stats.primary_changed,
+            workspace_legacy_checked = workspace.is_some(),
+            workspace_legacy_changed = stats.workspace_legacy_changed,
+            "cleared aionrs persisted session state for context reset"
+        );
+        Ok(true)
     }
 
     /// Delete a conversation (messages cascade via FK).
@@ -5666,6 +5726,146 @@ fn conversation_label(agent_type: &AgentType, backend: Option<&serde_json::Value
         return s.clone();
     }
     agent_type.serde_name().to_owned()
+}
+
+/// Mirror of aionrs `SessionManager::encode_session_id`: ASCII alphanumerics
+/// and `-_.` stay literal, every other byte becomes `%XX` (uppercase hex).
+pub(crate) fn encode_aionrs_session_id(session_id: &str) -> String {
+    let mut encoded = String::with_capacity(session_id.len());
+    for byte in session_id.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+/// Safe single path component for the aionrs session directory. The encoder
+/// percent-encodes path separators; reject the remaining degenerate names
+/// (`""`, `"."`, `".."`) so a crafted id can never escape `sessions/`.
+pub(crate) fn aionrs_session_dir_name(conversation_id: &str) -> Result<String, ConversationError> {
+    let encoded = encode_aionrs_session_id(conversation_id);
+    if encoded.is_empty() || encoded == "." || encoded == ".." || encoded.contains(['/', '\\']) {
+        return Err(ConversationError::internal(
+            "cannot derive a safe aionrs session directory name for this conversation",
+        ));
+    }
+    Ok(encoded)
+}
+
+#[derive(Default)]
+struct AionrsSessionCleanup {
+    removed_session_dirs: u32,
+    removed_legacy_files: u32,
+    removed_index_entries: u32,
+    primary_changed: bool,
+    workspace_legacy_changed: bool,
+}
+
+/// Remove every on-disk aionrs session artifact for one conversation under a
+/// single `SessionManager` root directory:
+/// - current layout: `<root>/sessions/<encode(conversation_id)>/`
+/// - legacy flat layout: `<root>/*.json` whose `id` equals the conversation id
+/// - legacy index: drop matching entries from `<root>/index.json`
+///
+/// Returns whether anything under this root changed. Missing directories are
+/// a successful no-op.
+fn clear_aionrs_session_root(
+    root: &Path,
+    conversation_id: &str,
+    encoded: &str,
+    stats: &mut AionrsSessionCleanup,
+) -> Result<bool, ConversationError> {
+    let mut changed = false;
+
+    let session_dir = root.join("sessions").join(encoded);
+    match std::fs::symlink_metadata(&session_dir) {
+        Ok(meta) => {
+            let removed = if meta.file_type().is_symlink() || !meta.is_dir() {
+                std::fs::remove_file(&session_dir)
+            } else {
+                std::fs::remove_dir_all(&session_dir)
+            };
+            removed.map_err(|error| {
+                ConversationError::internal(format!("Failed to clear aionrs session directory: {error}"))
+            })?;
+            stats.removed_session_dirs = stats.removed_session_dirs.saturating_add(1);
+            changed = true;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(ConversationError::internal(format!(
+                "Failed to inspect aionrs session directory: {error}"
+            )));
+        }
+    }
+
+    match std::fs::read_dir(root) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(|error| {
+                    ConversationError::internal(format!("Failed to read aionrs session root: {error}"))
+                })?;
+                let path = entry.path();
+                if entry.file_name() == "index.json" {
+                    continue;
+                }
+                let is_json_file = entry.file_type().map(|kind| kind.is_file()).unwrap_or(false)
+                    && path
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+                if !is_json_file {
+                    continue;
+                }
+                let Ok(content) = std::fs::read_to_string(&path) else {
+                    // aionrs skips unreadable/invalid legacy files too.
+                    continue;
+                };
+                let matches_session = serde_json::from_str::<serde_json::Value>(&content)
+                    .ok()
+                    .and_then(|value| value.get("id").and_then(serde_json::Value::as_str).map(str::to_owned))
+                    .is_some_and(|id| id == conversation_id);
+                if matches_session {
+                    std::fs::remove_file(&path).map_err(|error| {
+                        ConversationError::internal(format!("Failed to remove legacy aionrs session file: {error}"))
+                    })?;
+                    stats.removed_legacy_files = stats.removed_legacy_files.saturating_add(1);
+                    changed = true;
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(ConversationError::internal(format!(
+                "Failed to read aionrs session root: {error}"
+            )));
+        }
+    }
+
+    let index_path = root.join("index.json");
+    if let Ok(content) = std::fs::read_to_string(&index_path)
+        && let Ok(mut index) = serde_json::from_str::<serde_json::Value>(&content)
+        && let Some(sessions) = index.get_mut("sessions").and_then(serde_json::Value::as_array_mut)
+    {
+        let before = sessions.len();
+        sessions.retain(|entry| entry.get("id").and_then(serde_json::Value::as_str) != Some(conversation_id));
+        let removed = before.saturating_sub(sessions.len());
+        if removed > 0 {
+            let body = serde_json::to_string_pretty(&index).map_err(|error| {
+                ConversationError::internal(format!("Failed to encode legacy aionrs session index: {error}"))
+            })?;
+            std::fs::write(&index_path, body).map_err(|error| {
+                ConversationError::internal(format!("Failed to update legacy aionrs session index: {error}"))
+            })?;
+            stats.removed_index_entries = stats.removed_index_entries.saturating_add(removed as u32);
+            changed = true;
+        }
+    }
+
+    Ok(changed)
 }
 
 fn auto_workspace_parent(workspace_root: &Path, user_id: &str) -> PathBuf {

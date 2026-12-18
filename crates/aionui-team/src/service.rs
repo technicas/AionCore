@@ -5699,17 +5699,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clear_agent_context_rejects_wrong_owner_and_aionrs_before_kill() {
+    async fn clear_agent_context_rejects_wrong_owner_and_resets_aionrs_member() {
         let task_manager = Arc::new(MutableTaskManager::new());
-        let (svc, _repo, _task_manager, _conv_repo, _broadcaster) =
+        let (svc, _repo, _task_manager, conv_repo, _broadcaster) =
             setup_with_factory_metadata_team_repo_conversation_repo_broadcaster_and_task_manager(task_manager.clone());
         let created = svc
-            .create_team("user-test", team_with_aionrs_worker_request("Clear Unsupported"))
+            .create_team("user-test", team_with_aionrs_worker_request("Clear Aionrs"))
             .await
             .unwrap();
         let butler = created.assistants.iter().find(|agent| agent.name == "Butler").unwrap();
         let lead = created.assistants.iter().find(|agent| agent.role == "lead").unwrap();
         svc.ensure_session("user-test", &created.id).await.unwrap();
+        let session = Arc::clone(&svc.sessions.get(&created.id).unwrap().session);
+        mark_member_runtime_ready(&session, &butler.slot_id);
         task_manager.insert_mode_agent(&lead.conversation_id);
         task_manager.reset_kills();
 
@@ -5732,17 +5734,15 @@ mod tests {
             leader_capability.availability,
             TeamContextResetAvailability::LeaderNotTargetable
         );
-        let unsupported_capability = &refreshed
+        // BUG-169: aionrs teammates are resettable (no longer Unsupported).
+        let aionrs_capability = &refreshed
             .assistants
             .iter()
             .find(|agent| agent.slot_id == butler.slot_id)
             .unwrap()
             .context_reset;
-        assert!(!unsupported_capability.supported);
-        assert_eq!(
-            unsupported_capability.availability,
-            TeamContextResetAvailability::Unsupported
-        );
+        assert!(aionrs_capability.supported, "{aionrs_capability:?}");
+        assert_eq!(aionrs_capability.availability, TeamContextResetAvailability::Ready);
 
         let leader_error = svc
             .clear_agent_context("user-test", &created.id, &lead.slot_id)
@@ -5754,12 +5754,18 @@ mod tests {
         ));
         assert!(task_manager.kills().is_empty());
 
-        let unsupported = svc
+        task_manager.insert_mode_agent(&butler.conversation_id);
+        let outcome = svc
             .clear_agent_context("user-test", &created.id, &butler.slot_id)
             .await
-            .unwrap_err();
-        assert!(matches!(&unsupported, TeamError::MemberUnsupported { backend, .. } if backend == "aionrs"));
-        assert!(task_manager.kills().is_empty());
+            .unwrap();
+        assert_eq!(outcome.reset_status, TeamContextResetStatus::Completed);
+        assert_eq!(outcome.runtime_status, TeamContextResetRuntimeStatus::Ready);
+        assert_eq!(task_manager.kills(), vec![butler.conversation_id.clone()]);
+        assert_eq!(
+            conv_repo.get_extra(&butler.conversation_id).unwrap()["mock_aionrs_session_cleared"],
+            serde_json::Value::Bool(true)
+        );
     }
 
     #[tokio::test]
@@ -7001,7 +7007,7 @@ mod tests {
     // -- REQ-034: conversation-scoped team context clear -----------------------
 
     #[tokio::test]
-    async fn context_reset_offer_uses_live_roster_and_excludes_lead_non_acp_and_non_team() {
+    async fn context_reset_offer_uses_live_roster_and_excludes_lead_and_non_team() {
         let (svc, _repo, _task_manager, _conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
         let created = svc
             .create_team("user-test", two_agent_team_request("Offer Roster"))
@@ -7053,16 +7059,23 @@ mod tests {
             "the demoted former lead is now a non-lead ACP member"
         );
 
-        // aionrs (unsupported backend) is never eligible.
+        // BUG-169: aionrs non-lead members are eligible for CLEAR too.
         let aionrs_team = svc
             .create_team("user-test", team_with_aionrs_worker_request("Offer Aionrs"))
             .await
             .unwrap();
         svc.ensure_session("user-test", &aionrs_team.id).await.unwrap();
         let butler = aionrs_team.assistants.iter().find(|a| a.name == "Butler").unwrap();
+        let aionrs_lead = aionrs_team.assistants.iter().find(|a| a.role == "lead").unwrap();
         assert!(
-            !svc.context_reset_offer_for_conversation("user-test", &butler.conversation_id)
-                .await
+            svc.context_reset_offer_for_conversation("user-test", &butler.conversation_id)
+                .await,
+            "aionrs non-lead member must be offered CLEAR"
+        );
+        assert!(
+            !svc.context_reset_offer_for_conversation("user-test", &aionrs_lead.conversation_id)
+                .await,
+            "the aionrs team lead is never offered CLEAR"
         );
     }
 
@@ -7210,7 +7223,7 @@ mod tests {
         let aionrs_team = svc
             .create_team(
                 "user-test",
-                team_with_aionrs_worker_request("Conversation Clear Unsupported"),
+                team_with_aionrs_worker_request("Conversation Clear Aionrs"),
             )
             .await
             .unwrap();
@@ -7220,13 +7233,21 @@ mod tests {
             .find(|a| a.name == "Butler")
             .unwrap()
             .clone();
-        let unsupported = svc
+        // BUG-169: aionrs is supported now; without a live session the reset
+        // is rejected as SessionStopped (not MemberUnsupported) before kill.
+        let stopped_aionrs = svc
             .clear_agent_context_for_conversation("user-test", &butler.conversation_id)
             .await
             .unwrap_err();
         assert!(
-            matches!(&unsupported, TeamError::MemberUnsupported { backend, .. } if backend == "aionrs"),
-            "{unsupported:?}"
+            matches!(
+                stopped_aionrs,
+                TeamError::ContextResetUnavailable {
+                    availability: TeamContextResetAvailability::SessionStopped,
+                    ..
+                }
+            ),
+            "{stopped_aionrs:?}"
         );
         assert!(task_manager.kills().is_empty());
     }

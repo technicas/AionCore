@@ -1227,7 +1227,7 @@ async fn clear_acp_context_anchor_drops_only_the_resume_anchor() {
 }
 
 #[tokio::test]
-async fn aionrs_conversation_does_not_support_acp_context_reset() {
+async fn aionrs_conversation_supports_context_reset() {
     let (service, _broadcaster, _repo, _task_manager) = make_service();
     let request = serde_json::from_value(json!({
         "type": "aionrs",
@@ -1237,11 +1237,147 @@ async fn aionrs_conversation_does_not_support_acp_context_reset() {
     let conversation = service.create("user_1", request).await.unwrap();
 
     assert!(
-        !service
+        service
             .supports_acp_context_reset("user_1", &conversation.id)
             .await
             .unwrap()
     );
+    assert!(matches!(
+        service
+            .supports_acp_context_reset("other_user", &conversation.id)
+            .await
+            .unwrap_err(),
+        ConversationError::NotFound { .. }
+    ));
+}
+
+#[test]
+fn aionrs_session_dir_name_matches_upstream_encoding_and_rejects_traversal() {
+    use crate::service::aionrs_session_dir_name;
+    assert_eq!(aionrs_session_dir_name("conv-1_a.b").unwrap(), "conv-1_a.b");
+    assert_eq!(aionrs_session_dir_name("conv:1/2 x").unwrap(), "conv%3A1%2F2%20x");
+    // Path separators are percent-encoded; degenerate dot names are rejected.
+    assert!(aionrs_session_dir_name("").is_err());
+    assert!(aionrs_session_dir_name("..").is_err());
+    assert!(aionrs_session_dir_name(".").is_err());
+}
+
+#[tokio::test]
+async fn clear_acp_context_anchor_clears_aionrs_session_state_and_is_idempotent() {
+    use crate::service::encode_aionrs_session_id;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let work_root = tmp.path().join("work");
+    let data_dir = tmp.path().join("data");
+    let workspace = tmp.path().join("project");
+    std::fs::create_dir_all(&work_root).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let (svc, _broadcaster, repo, _task_manager) = make_service_with_workspace_root(work_root.to_path_buf());
+    let service = svc.with_data_dir(data_dir.clone());
+    let request = serde_json::from_value(json!({
+        "type": "aionrs",
+        "extra": { "workspace": workspace.to_string_lossy() }
+    }))
+    .unwrap();
+    let conversation = service.create("user_1", request).await.unwrap();
+    let id = conversation.id.clone();
+    let encoded = encode_aionrs_session_id(&id);
+    assert!(!encoded.contains('/') && !encoded.contains('\\'));
+
+    // Persisted visible history must survive the reset.
+    repo.messages.lock().unwrap().push(MessageRow {
+        id: "msg-visible-history".to_owned(),
+        conversation_id: id.clone(),
+        msg_id: None,
+        r#type: "text".to_owned(),
+        content: "{}".to_owned(),
+        position: Some("left".into()),
+        status: Some("finish".into()),
+        hidden: false,
+        created_at: 10,
+        backend_turn_id: None,
+    });
+
+    let primary_root = data_dir.join("aionrs-sessions");
+    let primary_current = primary_root.join("sessions").join(&encoded);
+    std::fs::create_dir_all(&primary_current).unwrap();
+    std::fs::write(
+        primary_current.join("state.json"),
+        json!({ "id": id, "messages": [{"role": "user"}] }).to_string(),
+    )
+    .unwrap();
+    std::fs::write(primary_current.join("state.json.tmp"), "tmp").unwrap();
+    let primary_other = primary_root.join("other-session.json");
+    std::fs::write(&primary_other, json!({ "id": "other-conv" }).to_string()).unwrap();
+    let primary_matching = primary_root.join("legacy-flat.json");
+    std::fs::write(&primary_matching, json!({ "id": id }).to_string()).unwrap();
+    std::fs::write(
+        primary_root.join("index.json"),
+        json!({ "sessions": [
+            { "id": id, "summary": "reset me" },
+            { "id": "other-conv", "summary": "keep me" }
+        ] })
+        .to_string(),
+    )
+    .unwrap();
+
+    let legacy_root = workspace.join(".aionrs/sessions");
+    let legacy_current = legacy_root.join("sessions").join(&encoded);
+    std::fs::create_dir_all(&legacy_current).unwrap();
+    std::fs::write(legacy_current.join("state.json"), json!({ "id": id }).to_string()).unwrap();
+    let legacy_keep = legacy_root.join("keep.json");
+    std::fs::write(&legacy_keep, json!({ "id": "other-conv" }).to_string()).unwrap();
+    let legacy_matching = legacy_root.join("old-flat.json");
+    std::fs::write(&legacy_matching, json!({ "id": id }).to_string()).unwrap();
+    std::fs::write(
+        legacy_root.join("index.json"),
+        json!({ "sessions": [{ "id": id }, { "id": "other-conv" }] }).to_string(),
+    )
+    .unwrap();
+
+    assert!(service.clear_acp_context_anchor("user_1", &id).await.unwrap());
+
+    assert!(!primary_current.exists(), "current aionrs session dir must be removed");
+    assert!(
+        !primary_matching.exists(),
+        "primary legacy flat session file must be removed"
+    );
+    assert!(primary_other.is_file(), "other sessions must be untouched");
+    let primary_index: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(primary_root.join("index.json")).unwrap()).unwrap();
+    let primary_ids: Vec<&str> = primary_index["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["id"].as_str())
+        .collect();
+    assert_eq!(primary_ids, vec!["other-conv"]);
+
+    assert!(!legacy_current.exists(), "legacy workspace session dir must be removed");
+    assert!(
+        !legacy_matching.exists(),
+        "legacy workspace flat session file must be removed"
+    );
+    assert!(legacy_keep.is_file(), "unrelated legacy session must be untouched");
+    let legacy_index: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(legacy_root.join("index.json")).unwrap()).unwrap();
+    let legacy_ids: Vec<&str> = legacy_index["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["id"].as_str())
+        .collect();
+    assert_eq!(legacy_ids, vec!["other-conv"]);
+
+    // Conversation row + visible history remain.
+    assert!(repo.get("user_1", &id).await.unwrap().is_some());
+    assert_eq!(repo.messages.lock().unwrap().len(), 1);
+    assert_eq!(repo.messages.lock().unwrap()[0].id, "msg-visible-history");
+
+    // Already clean: reset is still applied (idempotent success).
+    assert!(service.clear_acp_context_anchor("user_1", &id).await.unwrap());
 }
 
 fn make_service() -> (
