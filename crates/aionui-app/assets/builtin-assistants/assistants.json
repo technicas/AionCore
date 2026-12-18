@@ -864,6 +864,112 @@
       "models": []
     },
     {
+      "id": "huashu-design",
+      "sort_order": 128,
+      "default_enabled": false,
+      "name": "Huashu Design",
+      "name_i18n": {
+        "en-US": "Huashu Design",
+        "zh-CN": "花叔设计师",
+        "ru-RU": "Huashu Design",
+        "uk-UA": "Huashu Design"
+      },
+      "description": "HTML-native design assistant powered by Huashu Design v3.5: three-direction drafts, 92-style library, prototypes, decks, animations, infographics and expert review (not for production web apps).",
+      "description_i18n": {
+        "en-US": "HTML-native design assistant powered by Huashu Design v3.5: three-direction drafts, 92-style library, prototypes, decks, animations, infographics and expert review (not for production web apps).",
+        "zh-CN": "HTML 原生设计助手，基于花叔Design v3.5：三方向初稿、92 种风格库、高保真原型、幻灯片、动画、信息图与专家评审（不适用于生产级 Web App）。",
+        "ru-RU": "Дизайн-помощник на HTML на основе Huashu Design v3.5: три направления-черновика, библиотека из 92 стилей, прототипы, презентации, анимация, инфографика и экспертное ревью (не для production веб-приложений).",
+        "uk-UA": "Дизайн-помічник на HTML на основі Huashu Design v3.5: три напрямки-чернетки, бібліотека з 92 стилів, прототипи, презентації, анімація, інфографіка та експертне рев'ю (не для production веб-застосунків)."
+      },
+      "avatar": "avatars/huashu-design.jpg",
+      "agent_ref": "aionrs",
+      "enabled_skills": ["huashu-design"],
+      "custom_skill_names": [],
+      "disabled_builtin_skills": [],
+      "rule_file": "rules/huashu-design.{locale}.md",
+      "prompts": [
+        "Design a clickable app prototype in three directions",
+        "Create an editable product launch deck",
+        "Make a polished infographic and run a design review"
+      ],
+      "prompts_i18n": {
+        "en-US": [
+          "Design a clickable app prototype in three directions",
+          "Create an editable product launch deck",
+          "Make a polished infographic and run a design review"
+        ],
+        "zh-CN": [
+          "做一个可点击的 App 原型，先给三个方向初稿",
+          "制作一份可编辑的产品发布幻灯片",
+          "做一张印刷级信息图并做设计评审"
+        ],
+        "ru-RU": [
+          "Сделай кликабельный прототип приложения в трёх направлениях",
+          "Создай редактируемую презентацию для запуска продукта",
+          "Сделай качественную инфографику и проведи дизайн-ревью"
+        ],
+        "uk-UA": [
+          "Зроби клікабельний прототип застосунку у трьох напрямках",
+          "Створи редаговану презентацію для запуску продукту",
+          "Зроби якісну інфографіку та проведи дизайн-рев'ю"
+        ]
+      },
+      "models": []
+    },
+    {
+      "id": "unslop",
+      "sort_order": 129,
+      "default_enabled": false,
+      "name": "Unslop",
+      "name_i18n": {
+        "en-US": "Unslop",
+        "zh-CN": "AI 味界面改造",
+        "ru-RU": "Unslop",
+        "uk-UA": "Unslop"
+      },
+      "description": "UI craft assistant powered by Unslop: finds AI-looking tells and redesigns existing interfaces with deliberate spacing, color, icons, copy, type and motion (keeps features and content; CC BY 4.0).",
+      "description_i18n": {
+        "en-US": "UI craft assistant powered by Unslop: finds AI-looking tells and redesigns existing interfaces with deliberate spacing, color, icons, copy, type and motion (keeps features and content; CC BY 4.0).",
+        "zh-CN": "界面工艺改造助手，基于 Unslop：识别 AI 味并有理有据地重做现有界面的间距、颜色、图标、文案、字体与动效（保留功能与内容；CC BY 4.0）。",
+        "ru-RU": "Помощник по ремеслу интерфейсов на основе Unslop: находит «AI-штампы» и осознанно переделывает существующие интерфейсы — отступы, цвет, иконки, текст, типографику и анимацию (сохраняя функции и контент; CC BY 4.0).",
+        "uk-UA": "Помічник з ремесла інтерфейсів на основі Unslop: знаходить «AI-штампи» та свідомо переробляє наявні інтерфейси — відступи, колір, іконки, текст, типографіку й анімацію (зберігаючи функції та контент; CC BY 4.0)."
+      },
+      "avatar": "avatars/unslop.jpg",
+      "agent_ref": "aionrs",
+      "enabled_skills": ["unslop"],
+      "custom_skill_names": [],
+      "disabled_builtin_skills": [],
+      "rule_file": "rules/unslop.{locale}.md",
+      "prompts": [
+        "Unslop this dashboard so it stops looking AI-generated",
+        "Polish the spacing, typography and colors of this settings screen",
+        "Review this landing page for AI-looking tells and fix them"
+      ],
+      "prompts_i18n": {
+        "en-US": [
+          "Unslop this dashboard so it stops looking AI-generated",
+          "Polish the spacing, typography and colors of this settings screen",
+          "Review this landing page for AI-looking tells and fix them"
+        ],
+        "zh-CN": [
+          "改造这个仪表盘，去掉 AI 味",
+          "打磨这个设置页的间距、排版与配色",
+          "检查这个落地页的 AI 味并修正"
+        ],
+        "ru-RU": [
+          "Переделай этот дашборд, убрав «AI-штампы»",
+          "Отполируй отступы, типографику и цвета этого экрана настроек",
+          "Проверь этот лендинг на «AI-штампы» и исправь их"
+        ],
+        "uk-UA": [
+          "Перероби цей дашборд, прибравши «AI-штампи»",
+          "Відполіруй відступи, типографіку та кольори цього екрана налаштувань",
+          "Перевір цей лендинг на «AI-штампи» та виправ їх"
+        ]
+      },
+      "models": []
+    },
+    {
       "id": "planning-with-files",
       "sort_order": 150,
       "default_enabled": false,

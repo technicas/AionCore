@@ -38,7 +38,7 @@ fn skill_paths(root: &Path) -> SkillPaths {
 #[test]
 fn embedded_corpus_ships_three_design_assistant_packets() {
     let corpus = builtin_skills_corpus();
-    let checks: [(&str, usize, &[&str]); 3] = [
+    let checks: [(&str, usize, &[&str]); 5] = [
         (
             "frontend-design/",
             3,
@@ -74,6 +74,34 @@ fn embedded_corpus_ships_three_design_assistant_packets() {
                 "ux-ui-agent-skills/.claude/skills/design-component/SKILL.md",
                 "ux-ui-agent-skills/.claude/skills/design-qa/SKILL.md",
                 "ux-ui-agent-skills/scripts/gate.mjs",
+            ],
+        ),
+        (
+            "huashu-design/",
+            407,
+            &[
+                "huashu-design/SKILL.md",
+                "huashu-design/LICENSE",
+                "huashu-design/PROVENANCE.md",
+                "huashu-design/references/design-styles.md",
+                "huashu-design/scripts/design_lint.py",
+                "huashu-design/scripts/offline.py",
+                "huashu-design/assets/style-specimens/sheet-web.jpg",
+                "huashu-design/assets/vendor/babel.min.js",
+                "huashu-design/assets/animations.jsx",
+            ],
+        ),
+        (
+            "unslop/",
+            19,
+            &[
+                "unslop/SKILL.md",
+                "unslop/LICENSE",
+                "unslop/PROVENANCE.md",
+                "unslop/references/signs.md",
+                "unslop/references/refs/beacon-engraving.webp",
+                "unslop/scripts/snapshot.mjs",
+                "unslop/agents/openai.yaml",
             ],
         ),
     ];
@@ -138,6 +166,29 @@ fn embedded_corpus_ships_three_design_assistant_packets() {
         xias.contains("guidance-only"),
         "XIAS entry must document guidance-only mode"
     );
+
+    let mut huashu_files = Vec::new();
+    corpus_files(corpus, "huashu-design/", &mut huashu_files);
+    assert!(
+        huashu_files
+            .iter()
+            .all(|f| !f.contains("/assets/bgm-") && !f.contains("/assets/showcases/")),
+        "huashu-design BGM and showcases stay omitted"
+    );
+
+    let unslop_license = corpus
+        .get_file("unslop/LICENSE")
+        .expect("unslop LICENSE")
+        .contents_utf8()
+        .expect("utf-8");
+    assert!(unslop_license.contains("Attribution 4.0 International"));
+    let unslop_skill = corpus
+        .get_file("unslop/SKILL.md")
+        .expect("unslop SKILL.md")
+        .contents_utf8()
+        .expect("utf-8");
+    assert!(unslop_skill.contains("Damir Sokolovsky"));
+    assert!(unslop_skill.contains("CC BY 4.0"));
 }
 
 #[tokio::test]
@@ -172,6 +223,27 @@ async fn embedded_design_assistant_skills_materialize_and_list_as_builtin() {
                 ".claude/skills/design-component/SKILL.md",
             ][..],
         ),
+        (
+            "huashu-design",
+            &[
+                "SKILL.md",
+                "LICENSE",
+                "PROVENANCE.md",
+                "scripts/design_lint.py",
+                "references/design-styles.md",
+                "assets/style-specimens/sheet-web.jpg",
+            ][..],
+        ),
+        (
+            "unslop",
+            &[
+                "SKILL.md",
+                "LICENSE",
+                "PROVENANCE.md",
+                "references/signs.md",
+                "scripts/snapshot.mjs",
+            ][..],
+        ),
     ] {
         let target = tmp.path().join("builtin-skills").join(name);
         for rel in files {
@@ -184,10 +256,21 @@ async fn embedded_design_assistant_skills_materialize_and_list_as_builtin() {
             .join("builtin-skills/ux-ui-agent-skills/design-systems")
             .exists()
     );
+    assert!(
+        !tmp.path()
+            .join("builtin-skills/huashu-design/assets/showcases")
+            .exists()
+    );
 
     let paths = skill_paths(tmp.path());
     let skills = list_available_skills(&paths).await.unwrap();
-    for name in ["frontend-design", "hallmark", "ux-ui-agent-skills"] {
+    for name in [
+        "frontend-design",
+        "hallmark",
+        "ux-ui-agent-skills",
+        "huashu-design",
+        "unslop",
+    ] {
         let item = skills
             .iter()
             .find(|s| s.name == name)

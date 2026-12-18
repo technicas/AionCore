@@ -2,3 +2,5 @@
 *.ps1 text eol=crlf
 *.sql text eol=lf
 crates/aionui-app/assets/builtin-skills/ui-ux-pro-max/** -whitespace
+crates/aionui-app/assets/builtin-skills/huashu-design/** -whitespace
+crates/aionui-app/assets/builtin-skills/unslop/** -whitespace

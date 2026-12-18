@@ -368,6 +368,8 @@ mod tests {
             ("frontend-design", "frontend-design", 125, "Anthropic", "guidance-only"),
             ("hallmark", "hallmark", 126, "Hallmark", "sloplint"),
             ("ux-ui-agent-skills", "ux-ui-agent-skills", 127, "XIAS", "guidance-only"),
+            ("huashu-design", "huashu-design", 128, "Design", "design_lint"),
+            ("unslop", "unslop", 129, "Unslop", "CC BY 4.0"),
         ];
         for (id, skill, order, marker, rule_marker) in expected {
             let assistant = reg
