@@ -705,6 +705,165 @@
       "models": []
     },
     {
+      "id": "frontend-design",
+      "sort_order": 125,
+      "default_enabled": false,
+      "name": "Frontend Design",
+      "name_i18n": {
+        "en-US": "Frontend Design",
+        "zh-CN": "前端视觉设计师",
+        "ru-RU": "Frontend Design",
+        "uk-UA": "Frontend Design"
+      },
+      "description": "Visual design lead powered by Anthropic's official frontend-design skill: deliberate typography, palette, and layout choices grounded in the subject, avoiding templated defaults.",
+      "description_i18n": {
+        "en-US": "Visual design lead powered by Anthropic's official frontend-design skill: deliberate typography, palette, and layout choices grounded in the subject, avoiding templated defaults.",
+        "zh-CN": "基于 Anthropic 官方 frontend-design 技能的前端视觉设计师：从主题出发，有意识地选择字体、配色与版式，避免模板化默认审美。",
+        "ru-RU": "Визуальный дизайнер на основе официального навыка frontend-design от Anthropic: осознанный выбор типографики, палитры и компоновки исходя из темы, без шаблонных решений.",
+        "uk-UA": "Візуальний дизайнер на основі офіційного навику frontend-design від Anthropic: усвідомлений вибір типографіки, палітри та компонування виходячи з теми, без шаблонних рішень."
+      },
+      "avatar": "avatars/frontend-design.jpg",
+      "agent_ref": "aionrs",
+      "enabled_skills": ["frontend-design"],
+      "custom_skill_names": [],
+      "disabled_builtin_skills": [],
+      "rule_file": "rules/frontend-design.{locale}.md",
+      "prompts": [
+        "Design a distinctive landing page for a developer tools product",
+        "Rework the visual hierarchy and typography of this settings page",
+        "Choose a typography and color direction for a data dashboard"
+      ],
+      "prompts_i18n": {
+        "en-US": [
+          "Design a distinctive landing page for a developer tools product",
+          "Rework the visual hierarchy and typography of this settings page",
+          "Choose a typography and color direction for a data dashboard"
+        ],
+        "zh-CN": [
+          "为开发者工具产品设计一个有辨识度的落地页",
+          "重构这个设置页的视觉层级与排版",
+          "为数据仪表盘确定字体与配色方向"
+        ],
+        "ru-RU": [
+          "Разработай выразительный лендинг для продукта для разработчиков",
+          "Переработай визуальную иерархию и типографику этой страницы настроек",
+          "Подбери типографику и цветовое направление для дашборда данных"
+        ],
+        "uk-UA": [
+          "Розроби виразний лендинг для продукту для розробників",
+          "Перероби візуальну ієрархію та типографіку цієї сторінки налаштувань",
+          "Підбери типографіку та колірний напрям для дашборду даних"
+        ]
+      },
+      "models": []
+    },
+    {
+      "id": "hallmark",
+      "sort_order": 126,
+      "default_enabled": false,
+      "name": "Hallmark",
+      "name_i18n": {
+        "en-US": "Hallmark",
+        "zh-CN": "Hallmark 设计师",
+        "ru-RU": "Hallmark",
+        "uk-UA": "Hallmark"
+      },
+      "description": "Anti-AI-slop design assistant powered by the Hallmark skill: a hard design floor, tiered gates, 50 themes, component eight-state rules, app-screen scope, redesign/audit workflows, and optional sloplint checks.",
+      "description_i18n": {
+        "en-US": "Anti-AI-slop design assistant powered by the Hallmark skill: a hard design floor, tiered gates, 50 themes, component eight-state rules, app-screen scope, redesign/audit workflows, and optional sloplint checks.",
+        "zh-CN": "反 AI 味设计助手，基于 Hallmark 技能：硬性 Floor 设计底线、分级门禁、50 套主题、组件八态规范、应用屏规则、redesign/audit 流程与可选 sloplint 检查。",
+        "ru-RU": "Дизайн-помощник против «AI-штампов» на основе навыка Hallmark: жёсткий Floor, многоуровневые гейты, 50 тем, 8 состояний компонентов, правила для экранов приложений, сценарии redesign/audit и опциональный sloplint.",
+        "uk-UA": "Дизайн-помічник проти «AI-штампів» на основі навику Hallmark: жорсткий Floor, багаторівневі гейти, 50 тем, 8 станів компонентів, правила для екранів застосунків, сценарії redesign/audit та опційний sloplint."
+      },
+      "avatar": "avatars/hallmark.jpg",
+      "agent_ref": "aionrs",
+      "enabled_skills": ["hallmark"],
+      "custom_skill_names": [],
+      "disabled_builtin_skills": [],
+      "rule_file": "rules/hallmark.{locale}.md",
+      "prompts": [
+        "Design an app settings screen with clear alignment and spacing",
+        "Redesign this dashboard to remove generic AI-looking patterns",
+        "Audit this component against accessibility and the Hallmark Floor"
+      ],
+      "prompts_i18n": {
+        "en-US": [
+          "Design an app settings screen with clear alignment and spacing",
+          "Redesign this dashboard to remove generic AI-looking patterns",
+          "Audit this component against accessibility and the Hallmark Floor"
+        ],
+        "zh-CN": [
+          "设计一个对齐与间距清晰的应用设置页",
+          "改版这个仪表盘，去掉模板化的 AI 味",
+          "按可访问性与 Hallmark Floor 审查这个组件"
+        ],
+        "ru-RU": [
+          "Спроектируй экран настроек приложения с чётким выравниванием и отступами",
+          "Переработай этот дашборд, убрав шаблонные «AI-штампы»",
+          "Проверь этот компонент на доступность и соответствие Floor Hallmark"
+        ],
+        "uk-UA": [
+          "Спроектуй екран налаштувань застосунку з чітким вирівнюванням і відступами",
+          "Перероби цей дашборд, прибравши шаблонні «AI-штампи»",
+          "Перевір цей компонент на доступність і відповідність Floor Hallmark"
+        ]
+      },
+      "models": []
+    },
+    {
+      "id": "ux-ui-agent-skills",
+      "sort_order": 127,
+      "default_enabled": false,
+      "name": "UX/UI Agent Skills",
+      "name_i18n": {
+        "en-US": "UX/UI Agent Skills",
+        "zh-CN": "设计系统工程师（XIAS）",
+        "ru-RU": "UX/UI Agent Skills",
+        "uk-UA": "UX/UI Agent Skills"
+      },
+      "description": "Design systems engineer powered by XIAS (UX/UI Agent Skills): 26 runnable skills, 52 component specs, DTCG tokens, 8 interaction states, 16 framework adapters, WCAG 2.2 AA/AAA, and 52 objective gates (real-browser checks when Node/Python/Chrome are available).",
+      "description_i18n": {
+        "en-US": "Design systems engineer powered by XIAS (UX/UI Agent Skills): 26 runnable skills, 52 component specs, DTCG tokens, 8 interaction states, 16 framework adapters, WCAG 2.2 AA/AAA, and 52 objective gates (real-browser checks when Node/Python/Chrome are available).",
+        "zh-CN": "设计系统工程师，基于 XIAS（UX/UI Agent Skills）：26 个子技能、52 组件规范、DTCG token、交互八态、16 个框架适配、WCAG 2.2 AA/AAA 与 52 项客观门禁（具备 Node/Python/Chrome 时含真实浏览器检查）。",
+        "ru-RU": "Инженер дизайн-систем на основе XIAS (UX/UI Agent Skills): 26 исполняемых навыков, 52 спецификации компонентов, DTCG-токены, 8 состояний интерактивности, 16 адаптеров фреймворков, WCAG 2.2 AA/AAA и 52 объективных гейта (браузерные проверки при наличии Node/Python/Chrome).",
+        "uk-UA": "Інженер дизайн-систем на основі XIAS (UX/UI Agent Skills): 26 виконуваних навиків, 52 специфікації компонентів, DTCG-токени, 8 станів інтерактивності, 16 адаптерів фреймворків, WCAG 2.2 AA/AAA та 52 об’єктивних гейти (браузерні перевірки за наявності Node/Python/Chrome)."
+      },
+      "avatar": "avatars/ux-ui-agent-skills.jpg",
+      "agent_ref": "aionrs",
+      "enabled_skills": ["ux-ui-agent-skills"],
+      "custom_skill_names": [],
+      "disabled_builtin_skills": [],
+      "rule_file": "rules/ux-ui-agent-skills.{locale}.md",
+      "prompts": [
+        "Design a component spec for a settings row with all interaction states",
+        "Review this screen for alignment, spacing, contrast, and RTL issues",
+        "Set up design tokens and accessibility QA gates for this UI"
+      ],
+      "prompts_i18n": {
+        "en-US": [
+          "Design a component spec for a settings row with all interaction states",
+          "Review this screen for alignment, spacing, contrast, and RTL issues",
+          "Set up design tokens and accessibility QA gates for this UI"
+        ],
+        "zh-CN": [
+          "为一行设置项设计组件规范并覆盖全部交互状态",
+          "评审这个页面的对齐、间距、对比度与 RTL 问题",
+          "为这个界面建立设计 token 与可访问性 QA 门禁"
+        ],
+        "ru-RU": [
+          "Спроектируй спецификацию компонента строки настроек со всеми состояниями взаимодействия",
+          "Проверь этот экран на выравнивание, отступы, контраст и RTL",
+          "Настрой дизайн-токены и QA-гейты доступности для этого интерфейса"
+        ],
+        "uk-UA": [
+          "Спроектуй специфікацію компонента рядка налаштувань з усіма станами взаємодії",
+          "Перевір цей екран на вирівнювання, відступи, контраст і RTL",
+          "Налаштуй дизайн-токени та QA-гейти доступності для цього інтерфейсу"
+        ]
+      },
+      "models": []
+    },
+    {
       "id": "planning-with-files",
       "sort_order": 150,
       "default_enabled": false,

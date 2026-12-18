@@ -362,6 +362,81 @@ mod tests {
     }
 
     #[test]
+    fn load_embedded_design_assistants_enable_builtin_skills_and_have_rules() {
+        let reg = BuiltinAssistantRegistry::load_embedded();
+        let expected = [
+            ("frontend-design", "frontend-design", 125, "Anthropic", "guidance-only"),
+            ("hallmark", "hallmark", 126, "Hallmark", "sloplint"),
+            ("ux-ui-agent-skills", "ux-ui-agent-skills", 127, "XIAS", "guidance-only"),
+        ];
+        for (id, skill, order, marker, rule_marker) in expected {
+            let assistant = reg
+                .get(id)
+                .unwrap_or_else(|| panic!("{id} should be shipped in the embedded manifest"));
+            assert_eq!(assistant.agent_ref, "aionrs");
+            assert_eq!(assistant.enabled_skills, vec![skill.to_string()]);
+            assert!(assistant.custom_skill_names.is_empty());
+            assert!(assistant.disabled_builtin_skills.is_empty());
+            assert!(!assistant.default_enabled);
+            assert_eq!(assistant.sort_order, order);
+            let expected_rule_file = format!("rules/{id}.{{locale}}.md");
+            assert_eq!(
+                assistant.rule_file.as_deref(),
+                Some(expected_rule_file.as_str()),
+                "{id} rule_file"
+            );
+            let expected_avatar = format!("avatars/{id}.jpg");
+            assert_eq!(
+                assistant.avatar.as_deref(),
+                Some(expected_avatar.as_str()),
+                "{id} avatar"
+            );
+            assert!(assistant.models.is_empty());
+            let description = assistant.description.as_deref().expect("description");
+            assert!(
+                description.contains(marker),
+                "{id} description should contain {marker}: {description}"
+            );
+            for locale in ["en-US", "zh-CN", "ru-RU", "uk-UA"] {
+                let text = assistant
+                    .description_i18n
+                    .get(locale)
+                    .unwrap_or_else(|| panic!("{id}: missing {locale} description"));
+                assert!(
+                    text.contains(marker),
+                    "{id} {locale} description should contain {marker}: {text}"
+                );
+            }
+            let avatar = reg
+                .avatar_asset(id)
+                .unwrap_or_else(|| panic!("{id} avatar should resolve from embedded assets"));
+            assert!(!avatar.bytes.is_empty());
+            assert_eq!(avatar.extension.as_deref(), Some("jpg"));
+
+            for locale in ["en-US", "zh-CN", "ru-RU"] {
+                let bytes = reg
+                    .rule_bytes(id, locale)
+                    .unwrap_or_else(|| panic!("{id}: missing {locale} rule"));
+                let text = std::str::from_utf8(&bytes).expect("rule should be utf-8");
+                assert!(text.contains(skill), "{id} {locale} rule should name the skill");
+                assert!(
+                    text.contains(rule_marker),
+                    "{id} {locale} rule should contain {rule_marker}"
+                );
+                assert!(
+                    text.contains("guidance-only"),
+                    "{id} {locale} rule should document guidance-only fallback"
+                );
+                assert!(
+                    text.len() < 8 * 1024,
+                    "{id} {locale} rule should stay a compact entry: {} B",
+                    text.len()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn embedded_rule_missing_locale_returns_none() {
         let reg = BuiltinAssistantRegistry::load_embedded();
         // The manifest declares rule_file as "rules/{id}.{locale}.md"; a

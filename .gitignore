@@ -570,6 +570,11 @@ flamegraph.svg
 data/
 # Bundled upstream skill datasets are committed assets (REQ-038).
 !crates/aionui-app/assets/builtin-skills/*/data/
+# XIAS compact packet ships upstream .claude/{skills,rules,agents} and templates (REQ-040).
+!crates/aionui-app/assets/builtin-skills/ux-ui-agent-skills/.claude/
+!crates/aionui-app/assets/builtin-skills/ux-ui-agent-skills/.claude/**
+!crates/aionui-app/assets/builtin-skills/ux-ui-agent-skills/templates/**/.claude/
+!crates/aionui-app/assets/builtin-skills/ux-ui-agent-skills/templates/**/.claude/**
 
 
 .graphify_python
