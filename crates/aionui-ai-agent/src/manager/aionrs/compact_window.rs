@@ -7,14 +7,29 @@
 //! on the provider row, so it points the engine at the real window here.
 //!
 //! Only the window is taken from the provider; the reserve/threshold policy
-//! stays at its configured defaults, except for the two guards below that keep
-//! the derived thresholds from degenerating on tiny windows.
+//! stays at its configured defaults, except for the guards below that keep the
+//! derived thresholds from degenerating on tiny windows or from waiting until
+//! ~97% on large windows.
+//!
+//! aionrs picks `window * autocompact_threshold_pct / 100` when a percentage
+//! is set and `window - output_reserve - autocompact_buffer` otherwise. AionCore
+//! keeps the effective trigger at `min(window - reserves, 75% of window)`:
+//! windows up to 132K (with the default 33K reserves) keep the reserve
+//! formula, larger windows switch to the 75% hard cap so a 1M model compacts
+//! at 750K instead of 967K. The 25% headroom of the cap is at least 33K for
+//! every window above 132K, so it still covers the output reserve + buffer.
 
 use aion_config::compact::CompactConfig;
 
 /// Windows at or below this cannot fit aionrs' fixed ~20K summarization
 /// completion budget, so a successful autocompact is unlikely.
 const MIN_SUMMARIZABLE_WINDOW: usize = 25_000;
+
+/// Upper bound for the autocompact trigger as a percentage of the provider
+/// window. Aligns with AionCore's own hard-compaction threshold
+/// (`compact_policy::COMPACT_FORCE_PERCENT`, 75) which aionrs autocompact does
+/// not consult.
+const AUTOCOMPACT_HARD_CAP_PERCENT: u8 = 75;
 
 /// Apply `provider_context_limit` to `compact`, returning the window used.
 ///
@@ -31,6 +46,17 @@ pub(crate) fn apply_context_window(compact: &mut CompactConfig, provider_context
     let declared_floor = compact.output_reserve.saturating_add(compact.autocompact_buffer);
     if window <= declared_floor {
         compact.autocompact_threshold_pct = Some(50);
+    } else if compact.autocompact_threshold_pct.is_none() {
+        // Keep the effective trigger at min(window - reserves, 75% window).
+        // The reserve formula exceeds 75% once the window is larger than
+        // reserves / 25% (132K with the default 33K reserves); switch to the
+        // percentage mode there so a 1M window compacts at 750K, not 967K.
+        // An explicit aionrs config pct is left untouched as a user override.
+        let reserved_threshold = window - declared_floor;
+        let capped_threshold = window.saturating_mul(AUTOCOMPACT_HARD_CAP_PERCENT as usize) / 100;
+        if reserved_threshold > capped_threshold {
+            compact.autocompact_threshold_pct = Some(AUTOCOMPACT_HARD_CAP_PERCENT);
+        }
     }
 
     // The emergency limit is `window - emergency_buffer`; below the buffer it
@@ -52,9 +78,20 @@ pub(crate) fn apply_context_window(compact: &mut CompactConfig, provider_context
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aion_agent::compact::auto::should_autocompact;
 
     fn default_compact() -> CompactConfig {
         CompactConfig::default()
+    }
+
+    fn threshold(compact: &CompactConfig) -> usize {
+        match compact.autocompact_threshold_pct {
+            Some(pct) => compact.context_window.saturating_mul(pct as usize) / 100,
+            None => compact
+                .context_window
+                .saturating_sub(compact.output_reserve)
+                .saturating_sub(compact.autocompact_buffer),
+        }
     }
 
     #[test]
@@ -67,6 +104,72 @@ mod tests {
             compact.autocompact_threshold_pct, None,
             "the default reserve policy still applies for a normal window"
         );
+        assert_eq!(threshold(&compact), 88_000);
+        assert!(!should_autocompact(87_999, &compact));
+        assert!(should_autocompact(88_000, &compact));
+    }
+
+    #[test]
+    fn large_windows_cap_the_trigger_at_75_percent() {
+        for (window, expected_threshold) in [(200_000usize, 150_000usize), (500_000, 375_000), (1_000_000, 750_000)] {
+            let mut compact = default_compact();
+            apply_context_window(&mut compact, Some(window as i64));
+            assert_eq!(
+                compact.autocompact_threshold_pct,
+                Some(75),
+                "window {window} must switch to the 75% hard cap"
+            );
+            assert_eq!(threshold(&compact), expected_threshold, "window {window}");
+            assert!(!should_autocompact((expected_threshold - 1) as u64, &compact));
+            assert!(should_autocompact(expected_threshold as u64, &compact));
+            assert!(
+                expected_threshold <= window - (compact.output_reserve + compact.autocompact_buffer),
+                "window {window}: 75% cap must not exceed the reserve formula"
+            );
+        }
+    }
+
+    #[test]
+    fn cap_boundary_keeps_the_reserve_formula_until_75_percent_is_smaller() {
+        // With the default 33K reserves, window - reserves == 75% * window at 132K.
+        let mut at_boundary = default_compact();
+        apply_context_window(&mut at_boundary, Some(132_000));
+        assert_eq!(at_boundary.autocompact_threshold_pct, None);
+        assert_eq!(threshold(&at_boundary), 99_000);
+
+        let mut above_boundary = default_compact();
+        apply_context_window(&mut above_boundary, Some(132_001));
+        assert_eq!(above_boundary.autocompact_threshold_pct, Some(75));
+        assert_eq!(threshold(&above_boundary), 99_000);
+
+        let mut above = default_compact();
+        apply_context_window(&mut above, Some(133_000));
+        assert_eq!(above.autocompact_threshold_pct, Some(75));
+        assert_eq!(threshold(&above), 99_750);
+    }
+
+    #[test]
+    fn null_limit_keeps_default_200k_and_167k_trigger() {
+        let mut compact = default_compact();
+        assert_eq!(apply_context_window(&mut compact, None), None);
+        assert_eq!(compact.context_window, 200_000);
+        assert_eq!(compact.autocompact_threshold_pct, None);
+        assert_eq!(threshold(&compact), 167_000);
+        assert!(!should_autocompact(166_999, &compact));
+        assert!(should_autocompact(167_000, &compact));
+    }
+
+    #[test]
+    fn explicit_config_pct_is_preserved_as_an_override() {
+        let mut compact = default_compact();
+        compact.autocompact_threshold_pct = Some(60);
+        apply_context_window(&mut compact, Some(1_000_000));
+        assert_eq!(
+            compact.autocompact_threshold_pct,
+            Some(60),
+            "an explicit aionrs pct override must not be loosened to 75%"
+        );
+        assert_eq!(threshold(&compact), 600_000);
     }
 
     #[test]
