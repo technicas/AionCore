@@ -103,10 +103,12 @@ impl ChannelAttachmentPolicy {
             .and_then(serde_json::Value::as_str)
             .filter(|value| !value.trim().is_empty())
             .map(PathBuf::from);
+        let mut workspace_canonical: Option<PathBuf> = None;
         if let Some(workspace) = &workspace
             && let Ok(canonical) = std::fs::canonicalize(workspace)
             && canonical.is_dir()
         {
+            workspace_canonical = Some(canonical.clone());
             push_unique(&mut roots, canonical);
         }
 
@@ -169,6 +171,7 @@ impl ChannelAttachmentPolicy {
                 return Ok(AllowedRoots {
                     roots: Vec::new(),
                     workspace,
+                    workspace_canonical,
                     strict_roots: Some(Vec::new()),
                 });
             }
@@ -176,6 +179,7 @@ impl ChannelAttachmentPolicy {
             return Ok(AllowedRoots {
                 roots,
                 workspace,
+                workspace_canonical,
                 strict_roots: Some(canonical_strict),
             });
         }
@@ -183,6 +187,7 @@ impl ChannelAttachmentPolicy {
         Ok(AllowedRoots {
             roots,
             workspace,
+            workspace_canonical,
             strict_roots: None,
         })
     }
@@ -191,6 +196,9 @@ impl ChannelAttachmentPolicy {
 struct AllowedRoots {
     roots: Vec<PathBuf>,
     workspace: Option<PathBuf>,
+    /// Canonical conversation workspace (only when it exists and is a
+    /// directory); used to exempt its files from the data_dir exclusion.
+    workspace_canonical: Option<PathBuf>,
     strict_roots: Option<Vec<PathBuf>>,
 }
 
@@ -202,13 +210,26 @@ impl AttachmentResolver for ChannelAttachmentPolicy {
         conversation_id: &str,
         block: &ChannelSendBlock,
     ) -> Result<OutboundAttachment, AttachmentError> {
-        let path = validate_path_syntax(&block.path)?;
+        let path = validate_path_syntax(&block.path).inspect_err(|_| {
+            warn!(
+                conversation_id,
+                rule = "invalid_path",
+                "channel attachment policy rejected"
+            );
+        })?;
         let allowed = self.collect_allowed_roots(user_id, conversation_id).await?;
 
         let candidate = if path.is_absolute() {
             path
         } else {
-            let workspace = allowed.workspace.as_ref().ok_or(AttachmentError::OutsideAllowedRoots)?;
+            let Some(workspace) = allowed.workspace.as_ref() else {
+                warn!(
+                    conversation_id,
+                    rule = "no_workspace",
+                    "channel attachment policy rejected"
+                );
+                return Err(AttachmentError::OutsideAllowedRoots);
+            };
             workspace.join(path)
         };
 
@@ -221,22 +242,50 @@ impl AttachmentResolver for ChannelAttachmentPolicy {
         // Containment: canonical target must start with an allowed root, and
         // (in strict mode) inside a registration root.
         if !allowed.roots.iter().any(|root| canonical.starts_with(root)) {
+            warn!(
+                conversation_id,
+                rule = "outside_allowed_roots",
+                "channel attachment policy rejected"
+            );
             return Err(AttachmentError::OutsideAllowedRoots);
         }
         if let Some(strict) = &allowed.strict_roots
             && !strict.iter().any(|root| canonical.starts_with(root))
         {
+            warn!(
+                conversation_id,
+                rule = "strict_roots",
+                "channel attachment policy rejected"
+            );
             return Err(AttachmentError::OutsideAllowedRoots);
         }
 
-        // Never expose the AionUi data directory (DB/credentials/config).
+        // Never expose the AionUi data directory (DB/credentials/config). The
+        // sole exception (BUG-172) is a file inside the current conversation's
+        // own workspace when that canonical workspace itself lives under
+        // data_dir: default local deployments keep temp session workspaces at
+        // `<data_dir>/conversations/users/<user>/<date>/claude-temp-<id>`.
+        // The workspace must be strictly below data_dir (never data_dir itself
+        // or an ancestor of it), and every other data_dir file — DB/WAL/SHM,
+        // config, credentials, logs, other sessions' workspaces — stays denied.
         if let Ok(data_dir) = std::fs::canonicalize(&self.data_dir)
             && canonical.starts_with(&data_dir)
         {
-            return Err(AttachmentError::OutsideAllowedRoots);
+            let workspace_exempt = allowed.workspace_canonical.as_deref().is_some_and(|workspace| {
+                workspace != data_dir && workspace.starts_with(&data_dir) && canonical.starts_with(workspace)
+            });
+            if !workspace_exempt {
+                warn!(conversation_id, rule = "data_dir", "channel attachment policy rejected");
+                return Err(AttachmentError::OutsideAllowedRoots);
+            }
         }
         // Sensitive path segments / credential filenames.
         if is_sensitive_path(&canonical) {
+            warn!(
+                conversation_id,
+                rule = "sensitive_path",
+                "channel attachment policy rejected"
+            );
             return Err(AttachmentError::OutsideAllowedRoots);
         }
 
@@ -255,6 +304,11 @@ impl AttachmentResolver for ChannelAttachmentPolicy {
         }
         let file_name = resolve_display_name(block.file_name.as_deref(), &actual_name, &actual_ext, media_kind)?;
         if is_sensitive_name(&file_name) {
+            warn!(
+                conversation_id,
+                rule = "sensitive_name",
+                "channel attachment policy rejected"
+            );
             return Err(AttachmentError::OutsideAllowedRoots);
         }
 
@@ -826,6 +880,164 @@ mod tests {
                 .await
                 .unwrap_err(),
             AttachmentError::OutsideAllowedRoots
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_inside_data_dir_allows_only_its_own_files() {
+        let (policy, repo, prefs, user_id, root) = setup().await;
+        let data_dir = root.path().join("data");
+        let sessions = data_dir
+            .join("conversations")
+            .join("users")
+            .join("u1")
+            .join("2026")
+            .join("12")
+            .join("19");
+        let workspace = sessions.join("claude-temp-1");
+        let sibling = sessions.join("claude-temp-2");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(workspace.join("report.docx"), b"docx-bytes").unwrap();
+        std::fs::write(workspace.join(".env"), b"SECRET=1").unwrap();
+        std::fs::write(workspace.join("secret.pem"), b"pem").unwrap();
+        std::fs::write(sibling.join("report.docx"), b"sibling").unwrap();
+        std::fs::write(data_dir.join("aionui-backend.db"), b"db").unwrap();
+        std::fs::write(data_dir.join("aionui-backend.db-wal"), b"wal").unwrap();
+        std::fs::write(data_dir.join("credentials.json"), b"{}").unwrap();
+        std::fs::create_dir_all(data_dir.join("config")).unwrap();
+        std::fs::write(data_dir.join("config").join("settings.json"), b"{}").unwrap();
+        std::fs::create_dir_all(data_dir.join("logs")).unwrap();
+        std::fs::write(data_dir.join("logs").join("aioncore.log"), b"log").unwrap();
+        conversation_with_workspace(&repo, &user_id, "conv-1", &workspace, None).await;
+
+        // Files inside the current session workspace (which lives under
+        // data_dir) are allowed by relative and absolute path.
+        for path in [
+            "report.docx".to_owned(),
+            "./report.docx".to_owned(),
+            workspace.join("report.docx").to_string_lossy().to_string(),
+        ] {
+            let resolved = policy
+                .resolve(&user_id, "conv-1", &block(ChannelSendKind::File, &path))
+                .await
+                .unwrap_or_else(|err| panic!("path={path}: {err:?}"));
+            assert_eq!(resolved.file_name, "report.docx");
+            assert_eq!(resolved.bytes, b"docx-bytes");
+        }
+
+        // data_dir root files stay refused even though the workspace itself is
+        // under data_dir (DB/WAL/config/credentials/logs).
+        for target in [
+            data_dir.join("aionui-backend.db"),
+            data_dir.join("aionui-backend.db-wal"),
+            data_dir.join("credentials.json"),
+            data_dir.join("config").join("settings.json"),
+            data_dir.join("logs").join("aioncore.log"),
+        ] {
+            let err = policy
+                .resolve(
+                    &user_id,
+                    "conv-1",
+                    &block(ChannelSendKind::File, target.to_str().unwrap()),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err, AttachmentError::OutsideAllowedRoots, "target={target:?}");
+        }
+
+        // Another session's workspace under the same data_dir is refused.
+        let sibling_file = sibling.join("report.docx");
+        let err = policy
+            .resolve(
+                &user_id,
+                "conv-1",
+                &block(ChannelSendKind::File, sibling_file.to_str().unwrap()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, AttachmentError::OutsideAllowedRoots);
+
+        // Sensitive filenames inside the workspace are still refused.
+        for path in [".env", "secret.pem"] {
+            let err = policy
+                .resolve(&user_id, "conv-1", &block(ChannelSendKind::File, path))
+                .await
+                .unwrap_err();
+            assert_eq!(err, AttachmentError::OutsideAllowedRoots, "path={path}");
+        }
+
+        // Symlink inside the workspace pointing at a data_dir root file or a
+        // sibling workspace is resolved before containment and refused.
+        for (name, target) in [
+            ("link-db.docx", data_dir.join("aionui-backend.db")),
+            ("link-sibling.docx", sibling.join("report.docx")),
+        ] {
+            let link = workspace.join(name);
+            if make_symlink(&target, &link).is_ok() {
+                let err = policy
+                    .resolve(&user_id, "conv-1", &block(ChannelSendKind::File, name))
+                    .await
+                    .unwrap_err();
+                assert_eq!(err, AttachmentError::OutsideAllowedRoots, "link={name}");
+            }
+        }
+
+        // External absolute path outside every allowed root is refused, then
+        // allowed once `channel.fileSend.allowedDirs` names its directory.
+        let external_dir = root.path().join("doc-center");
+        std::fs::create_dir_all(&external_dir).unwrap();
+        let external = external_dir.join("notice.docx");
+        std::fs::write(&external, b"docx").unwrap();
+        let err = policy
+            .resolve(
+                &user_id,
+                "conv-1",
+                &block(ChannelSendKind::File, external.to_str().unwrap()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, AttachmentError::OutsideAllowedRoots);
+        let value = serde_json::to_string(&vec![external_dir.to_string_lossy().to_string()]).unwrap();
+        prefs
+            .upsert_batch(&user_id, &[(CHANNEL_FILE_ALLOWED_DIRS_KEY, &value)])
+            .await
+            .unwrap();
+        let resolved = policy
+            .resolve(
+                &user_id,
+                "conv-1",
+                &block(ChannelSendKind::File, external.to_str().unwrap()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resolved.file_name, "notice.docx");
+
+        // Strict sandbox still gates the data_dir workspace exemption.
+        let unrelated_strict = root.path().join("strict-only");
+        std::fs::create_dir_all(&unrelated_strict).unwrap();
+        let strict_policy = policy.with_roots_override(Some(Vec::new()), Some(vec![unrelated_strict]));
+        let err = strict_policy
+            .resolve(&user_id, "conv-1", &block(ChannelSendKind::File, "report.docx"))
+            .await
+            .unwrap_err();
+        assert_eq!(err, AttachmentError::OutsideAllowedRoots);
+    }
+
+    #[tokio::test]
+    async fn workspace_equal_to_data_dir_does_not_exempt_data_dir_files() {
+        let (policy, repo, _prefs, user_id, root) = setup().await;
+        let data_dir = root.path().join("data");
+        std::fs::write(data_dir.join("notes.txt"), b"data-root-file").unwrap();
+        conversation_with_workspace(&repo, &user_id, "conv-1", &data_dir, None).await;
+        let err = policy
+            .resolve(&user_id, "conv-1", &block(ChannelSendKind::File, "notes.txt"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            AttachmentError::OutsideAllowedRoots,
+            "a workspace equal to data_dir must not expose data_dir"
         );
     }
 

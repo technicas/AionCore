@@ -267,6 +267,10 @@ pub async fn deliver_attachments(
         {
             Ok(attachment) => attachment,
             Err(error) => {
+                // Resolver rejections are failures too: count them so relay
+                // logs (`attachments/sent/failed`) never report `failed:0`
+                // while nothing was sent (BUG-172 diagnosability).
+                outcome.failed += 1;
                 warn!(
                     conversation_id = %target.conversation_id,
                     turn_id = %target.turn_id,
@@ -553,6 +557,7 @@ mod tests {
             };
             let outcome = deliver_attachments(&sender, Some(&resolver), &target(), &[block("a.pdf")], &[]).await;
             assert_eq!(outcome.sent, 0);
+            assert_eq!(outcome.failed, 1, "a rejected attachment must be counted as failed");
             assert_eq!(outcome.notices, vec![expected.to_owned()]);
         }
         assert!(sender.sent.lock().unwrap().is_empty());
