@@ -20,6 +20,7 @@ use crate::factory::aionrs::{
     map_aionrs_provider, resolve_aionrs_url_and_compat_with_mode, resolve_bedrock_config,
     resolve_model_compat_overrides,
 };
+use crate::manager::aionrs::aionrs_embedded_tool_policy;
 use crate::types::AionrsResolvedConfig;
 
 const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -244,6 +245,7 @@ async fn build_probe_engine(config_extra: AionrsResolvedConfig) -> Result<AgentE
 
     AgentBootstrap::new(config, workspace, sink)
         .runtime_env(config_extra.runtime_env)
+        .tool_policy(aionrs_embedded_tool_policy())
         .build()
         .await
         .map(|result| result.engine)
@@ -469,6 +471,23 @@ mod tests {
         assert_eq!(
             classify_error("Health check timeout (30s)", true),
             ProviderHealthCheckErrorKind::Timeout
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_engine_excludes_native_skill_tool() {
+        let config = test_service()
+            .resolve_probe_config(&test_provider(), "claude-sonnet-4-20250514")
+            .unwrap();
+        let engine = build_probe_engine(config).await.unwrap();
+        let names = engine.tool_names();
+        assert!(
+            !names.iter().any(|name| name == "Skill"),
+            "probe engine must not register native Skill tool: {names:?}"
+        );
+        assert!(
+            names.iter().any(|name| name == "Read"),
+            "probe engine must keep built-in tools: {names:?}"
         );
     }
 }

@@ -40,6 +40,7 @@ use crate::protocol::send_error::AgentSendError;
 use crate::types::{AionrsResolvedConfig, SendMessageData};
 
 use super::content::build_content_blocks;
+use super::embedded_tool_policy::aionrs_embedded_tool_policy;
 use super::error::{aionrs_engine_error_to_send_error, aionrs_runtime_error_summary};
 
 fn resolve_aionui_config(cli_args: &CliArgs) -> Result<Config, AgentError> {
@@ -238,7 +239,19 @@ impl AionrsAgentManager {
         let is_resume = resume_session.is_some();
         let provider_label = config.provider_label.clone();
 
-        let mut bootstrap = AgentBootstrap::new(config, &workspace, sink).runtime_env(runtime_env);
+        // BUG-122: skills reach aionrs through the system-prompt index and the
+        // helper CLI, so exclude its native `Skill` tool (it would otherwise be
+        // registered with an empty registry and fail every call).
+        info!(
+            conversation_id = %conversation_id,
+            skill_tool_enabled = false,
+            skill_index_source = "system_prompt",
+            skills = config_extra.skills.len(),
+            "Aionrs bootstrap tool policy applied"
+        );
+        let mut bootstrap = AgentBootstrap::new(config, &workspace, sink)
+            .runtime_env(runtime_env)
+            .tool_policy(aionrs_embedded_tool_policy());
         if let Some(session) = resume_session {
             info!(
                 conversation_id = %conversation_id,

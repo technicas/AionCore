@@ -574,3 +574,20 @@ async fn aionrs_manager_starts_with_empty_usage_latch() {
     assert_eq!(agent.usage_latch.last_usage_percent(), None);
     assert_eq!(agent.usage_latch.last_usage(), None);
 }
+
+#[tokio::test]
+async fn aionrs_manager_excludes_native_skill_tool() {
+    let agent = AionrsAgentManager::new("conv-skill-deny".into(), "/project".into(), make_test_config(), None)
+        .await
+        .unwrap();
+    let engine = agent.engine.lock().await;
+    let names = engine.tool_names();
+    assert!(
+        !names.iter().any(|name| name == "Skill"),
+        "native Skill tool must not be registered: {names:?}"
+    );
+    assert!(
+        names.iter().any(|name| name == "Read"),
+        "built-in tools must stay registered: {names:?}"
+    );
+}
