@@ -1979,6 +1979,18 @@ async fn map_update(
                                 content,
                                 status,
                                 priority,
+                                active_text: e
+                                    .get("active_text")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|value| !value.is_empty())
+                                    .map(str::to_owned),
+                                id: e
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|value| !value.is_empty())
+                                    .map(str::to_owned),
                             })
                         })
                         .collect()
@@ -2004,9 +2016,12 @@ async fn map_update(
 /// to `InProgress`; unknown → `Pending` (never panic).
 pub(crate) fn map_plan_status(s: &str) -> crate::event::PlanStatus {
     use crate::event::PlanStatus;
-    match s {
-        "inProgress" | "in_progress" => PlanStatus::InProgress,
-        "completed" => PlanStatus::Completed,
+    match s.trim().to_ascii_lowercase().as_str() {
+        "inprogress" | "in_progress" | "active" | "running" => PlanStatus::InProgress,
+        "completed" | "done" => PlanStatus::Completed,
+        "failed" | "error" => PlanStatus::Failed,
+        "cancelled" | "canceled" | "stopped" => PlanStatus::Cancelled,
+        "skipped" => PlanStatus::Skipped,
         _ => PlanStatus::Pending,
     }
 }

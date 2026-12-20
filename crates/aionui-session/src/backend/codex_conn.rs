@@ -3771,6 +3771,8 @@ fn map_plan(params: &Value) -> Vec<SessionEvent> {
                         content,
                         status,
                         priority: None,
+                        active_text: None,
+                        id: None,
                     })
                 })
                 .collect()
@@ -3785,9 +3787,12 @@ fn map_plan(params: &Value) -> Vec<SessionEvent> {
 /// `Pending` (never panic). Shared intent with the ACP plan parse.
 fn map_plan_status(s: &str) -> crate::event::PlanStatus {
     use crate::event::PlanStatus;
-    match s {
-        "inProgress" | "in_progress" => PlanStatus::InProgress,
-        "completed" => PlanStatus::Completed,
+    match s.trim().to_ascii_lowercase().as_str() {
+        "inprogress" | "in_progress" | "active" | "running" => PlanStatus::InProgress,
+        "completed" | "done" => PlanStatus::Completed,
+        "failed" | "error" => PlanStatus::Failed,
+        "cancelled" | "canceled" | "stopped" => PlanStatus::Cancelled,
+        "skipped" => PlanStatus::Skipped,
         _ => PlanStatus::Pending,
     }
 }

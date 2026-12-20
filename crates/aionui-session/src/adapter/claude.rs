@@ -517,6 +517,13 @@ impl ClaudeAdapter {
                                         status,
                                         // claude's todos carry no priority field.
                                         priority: None,
+                                        active_text: t
+                                            .get("activeForm")
+                                            .and_then(Value::as_str)
+                                            .map(str::trim)
+                                            .filter(|value| !value.is_empty())
+                                            .map(str::to_owned),
+                                        id: None,
                                     })
                                 })
                                 .collect();

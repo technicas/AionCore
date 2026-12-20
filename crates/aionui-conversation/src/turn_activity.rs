@@ -801,11 +801,12 @@ impl TurnActivityTracker {
     fn on_plan(&mut self, data: &PlanEventData, now: i64) {
         let msg_id = self.assistant_msg_id.clone().unwrap_or_else(|| "turn".into());
         let id = format!("plan:{msg_id}");
+        let description = Some(plan_description(&data.entries));
         if let Some(index) = self.find_block_index(&id) {
             let block = &mut self.blocks[index].block;
             block.status = TurnActivityBlockStatus::Done;
             block.ended_at_ms = Some(now);
-            block.description = Some(format!("{} entries", data.entries.len()));
+            block.description = description;
             return;
         }
         let block = TurnActivityBlock {
@@ -820,7 +821,7 @@ impl TurnActivityTracker {
             title_text: None,
             label: None,
             raw_name: None,
-            description: Some(format!("{} entries", data.entries.len())),
+            description,
             detail_ref: Some(ActivityDetailRef {
                 message_id: Some(id),
                 call_id: None,
@@ -1707,6 +1708,20 @@ impl TurnActivityTracker {
     }
 }
 
+/// Summary for a plan block: `"{completed}/{total}"` (REQ-043), e.g. `2/5`.
+fn plan_description(entries: &[serde_json::Value]) -> String {
+    let completed = entries
+        .iter()
+        .filter(|entry| {
+            entry
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|status| status.eq_ignore_ascii_case("completed"))
+        })
+        .count();
+    format!("{completed}/{}", entries.len())
+}
+
 fn activity_json_len(snapshot: &TurnActivity) -> usize {
     serde_json::to_string(snapshot).map(|s| s.len()).unwrap_or(usize::MAX)
 }
@@ -2403,6 +2418,22 @@ mod tests {
         assert_eq!(snap.header.title_source, TitleSource::Plan);
         assert_eq!(snap.blocks[0].id, "plan:msg-1");
         assert_eq!(snap.blocks[0].status, TurnActivityBlockStatus::Done);
+        assert_eq!(snap.blocks[0].description.as_deref(), Some("0/1"));
+
+        // Updating the same plan replaces the block and refreshes the progress
+        // summary (`completed/total`, REQ-043).
+        let updated = AgentStreamEvent::Plan(PlanEventData {
+            session_id: None,
+            entries: vec![
+                serde_json::json!({"content": "a", "status": "completed"}),
+                serde_json::json!({"content": "b", "status": "in_progress"}),
+                serde_json::json!({"content": "c", "status": "pending"}),
+            ],
+        });
+        plan.observe(&updated);
+        let snap = plan.snapshot();
+        assert_eq!(snap.blocks.len(), 1, "one task_plan block per turn");
+        assert_eq!(snap.blocks[0].description.as_deref(), Some("1/3"));
 
         let mut note = new_tracker();
         let snap = observe_and_poll(&mut note, text("Working on it")).unwrap();

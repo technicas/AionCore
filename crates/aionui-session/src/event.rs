@@ -867,15 +867,25 @@ pub struct PlanEntry {
     /// ACP-only (codex has no per-step priority). `None` for codex / when absent.
     #[serde(default)]
     pub priority: Option<PlanPriority>,
+    /// Optional wording shown while the item is `InProgress` (REQ-043).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_text: Option<String>,
+    /// Optional stable id across snapshots (REQ-043).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
 }
 
 /// LC-8a: plan-step status. Wire: codex camelCase `inProgress`, ACP snake_case
 /// `in_progress` — both normalized HERE to the canonical `InProgress` (I8).
+/// REQ-043 extends the ACP baseline with `Failed` / `Cancelled` / `Skipped`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PlanStatus {
     Pending,
     InProgress,
     Completed,
+    Failed,
+    Cancelled,
+    Skipped,
 }
 
 /// LC-8a: ACP plan-step priority. codex never sets one (the field is `Option`).
@@ -2036,7 +2046,23 @@ mod additive_tests {
                 assert_eq!(entries[0].status, PlanStatus::InProgress);
                 assert_eq!(entries[0].priority, Some(PlanPriority::High));
                 assert!(entries[1].priority.is_none(), "missing priority → None (serde default)");
+                assert!(entries[0].active_text.is_none(), "missing active_text → None");
+                assert!(entries[0].id.is_none(), "missing id → None");
                 assert_eq!(explanation.as_deref(), Some("why"));
+            }
+            other => panic!("expected Plan, got {other:?}"),
+        }
+        // REQ-043: six states and optional fields round-trip; old 3-state JSON
+        // stays deserializable.
+        let plan_ext = r#"{"Plan":{"entries":[{"content":"a","status":"Failed","active_text":"trying","id":"t1"},{"content":"b","status":"Cancelled"},{"content":"c","status":"Skipped"}]}}"#;
+        let ev: SessionEvent = serde_json::from_str(plan_ext).expect("extended Plan deserializes");
+        match ev {
+            SessionEvent::Plan { entries, .. } => {
+                assert_eq!(entries[0].status, PlanStatus::Failed);
+                assert_eq!(entries[0].active_text.as_deref(), Some("trying"));
+                assert_eq!(entries[0].id.as_deref(), Some("t1"));
+                assert_eq!(entries[1].status, PlanStatus::Cancelled);
+                assert_eq!(entries[2].status, PlanStatus::Skipped);
             }
             other => panic!("expected Plan, got {other:?}"),
         }

@@ -6109,8 +6109,28 @@ fn translate_event(
                         aionui_session::PlanStatus::Pending => "pending",
                         aionui_session::PlanStatus::InProgress => "in_progress",
                         aionui_session::PlanStatus::Completed => "completed",
+                        aionui_session::PlanStatus::Failed => "failed",
+                        aionui_session::PlanStatus::Cancelled => "cancelled",
+                        aionui_session::PlanStatus::Skipped => "skipped",
                     };
-                    serde_json::json!({ "content": e.content, "status": status })
+                    let mut entry = serde_json::Map::new();
+                    entry.insert("content".into(), serde_json::json!(e.content));
+                    entry.insert("status".into(), serde_json::json!(status));
+                    if let Some(priority) = e.priority {
+                        let priority = match priority {
+                            aionui_session::PlanPriority::High => "high",
+                            aionui_session::PlanPriority::Medium => "medium",
+                            aionui_session::PlanPriority::Low => "low",
+                        };
+                        entry.insert("priority".into(), serde_json::json!(priority));
+                    }
+                    if let Some(active_text) = &e.active_text {
+                        entry.insert("active_text".into(), serde_json::json!(active_text));
+                    }
+                    if let Some(id) = &e.id {
+                        entry.insert("id".into(), serde_json::json!(id));
+                    }
+                    serde_json::Value::Object(entry)
                 })
                 .collect();
             vec![AgentStreamEvent::Plan(
@@ -7644,11 +7664,15 @@ mod translate_tests {
                         content: "step one".into(),
                         status: PlanStatus::Completed,
                         priority: None,
+                        active_text: None,
+                        id: None,
                     },
                     PlanEntry {
                         content: "step two".into(),
                         status: PlanStatus::InProgress,
                         priority: None,
+                        active_text: None,
+                        id: None,
                     },
                 ],
                 explanation: None,
@@ -7668,6 +7692,87 @@ mod translate_tests {
             "status must be snake_case for the frontend"
         );
         assert_eq!(data.entries[1]["status"], "in_progress");
+    }
+
+    // REQ-043: the extended six-state enum and optional active_text/id/priority
+    // fields must reach the wire as snake_case keys (serde-PascalCase must not leak).
+    #[test]
+    fn plan_surfaces_six_statuses_and_optional_fields() {
+        use aionui_session::{PlanEntry, PlanPriority, PlanStatus};
+        let events = translate_event(
+            SessionEvent::Plan {
+                entries: vec![
+                    PlanEntry {
+                        content: "pending".into(),
+                        status: PlanStatus::Pending,
+                        priority: None,
+                        active_text: None,
+                        id: None,
+                    },
+                    PlanEntry {
+                        content: "running".into(),
+                        status: PlanStatus::InProgress,
+                        priority: Some(PlanPriority::High),
+                        active_text: Some("Doing it".into()),
+                        id: Some("t2".into()),
+                    },
+                    PlanEntry {
+                        content: "done".into(),
+                        status: PlanStatus::Completed,
+                        priority: Some(PlanPriority::Low),
+                        active_text: None,
+                        id: None,
+                    },
+                    PlanEntry {
+                        content: "failed".into(),
+                        status: PlanStatus::Failed,
+                        priority: Some(PlanPriority::Medium),
+                        active_text: None,
+                        id: None,
+                    },
+                    PlanEntry {
+                        content: "cancelled".into(),
+                        status: PlanStatus::Cancelled,
+                        priority: None,
+                        active_text: None,
+                        id: None,
+                    },
+                    PlanEntry {
+                        content: "skipped".into(),
+                        status: PlanStatus::Skipped,
+                        priority: None,
+                        active_text: None,
+                        id: None,
+                    },
+                ],
+                explanation: None,
+            },
+            "conv-1",
+            false,
+            None,
+        );
+        let crate::protocol::events::AgentStreamEvent::Plan(data) = &events[0] else {
+            panic!("expected Plan, got {:?}", events[0]);
+        };
+        let statuses: Vec<&str> = data
+            .entries
+            .iter()
+            .map(|entry| entry["status"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            statuses,
+            vec!["pending", "in_progress", "completed", "failed", "cancelled", "skipped"]
+        );
+        assert_eq!(data.entries[1]["active_text"], "Doing it");
+        assert_eq!(data.entries[1]["id"], "t2");
+        assert_eq!(data.entries[1]["priority"], "high");
+        assert_eq!(data.entries[2]["priority"], "low");
+        assert_eq!(data.entries[3]["priority"], "medium");
+        assert!(
+            data.entries[0].get("active_text").is_none(),
+            "absent optional fields stay absent: {:?}",
+            data.entries[0]
+        );
     }
 
     // A user-cancelled turn must NOT surface an error Tips (claude reports the

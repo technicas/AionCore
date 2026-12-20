@@ -1,18 +1,29 @@
+use std::collections::HashSet;
+use std::sync::Mutex;
+
 use aion_agent::output::OutputSink;
 use tokio::sync::broadcast;
 
 use crate::protocol::events::{
-    AgentStreamEvent, ErrorEventData, FinishEventData, StartEventData, TextEventData, ThinkingEventData, TipType,
-    TipsEventData, ToolCallEventData, ToolCallStatus,
+    AgentStreamEvent, ErrorEventData, FinishEventData, PlanEventData, StartEventData, TextEventData, ThinkingEventData,
+    TipType, TipsEventData, ToolCallEventData, ToolCallStatus,
 };
 
 pub struct BackendOutputSink {
     event_tx: broadcast::Sender<AgentStreamEvent>,
+    /// Internal call ids (`aionrs-<tool_use_id>`) whose `TodoWrite` call was
+    /// translated into a [`AgentStreamEvent::Plan`] snapshot (REQ-043). The
+    /// paired `tool_result` must be suppressed too, otherwise the renderer gets
+    /// a terminal frame with no tool card to settle.
+    suppressed_tool_calls: Mutex<HashSet<String>>,
 }
 
 impl BackendOutputSink {
     pub fn new(event_tx: broadcast::Sender<AgentStreamEvent>) -> Self {
-        Self { event_tx }
+        Self {
+            event_tx,
+            suppressed_tool_calls: Mutex::new(HashSet::new()),
+        }
     }
 
     fn internal_call_id(tool_use_id: &str) -> Option<String> {
@@ -22,6 +33,92 @@ impl BackendOutputSink {
         } else {
             Some(format!("aionrs-{id}"))
         }
+    }
+
+    fn remember_suppressed(&self, call_id: &str) {
+        self.suppressed_tool_calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(call_id.to_owned());
+    }
+
+    fn take_suppressed(&self, call_id: &str) -> bool {
+        self.suppressed_tool_calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(call_id)
+    }
+
+    fn clear_suppressed(&self) {
+        self.suppressed_tool_calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+}
+
+/// Plan entries for an aionrs `TodoWrite` call, or `None` when the payload is
+/// not a usable snapshot.
+///
+/// `input.todos` must be an array and yield at least one valid entry
+/// (`content` non-empty string; optional `active_text` / `id` / `priority`).
+/// Anything else falls through to the ordinary tool path so a malformed call
+/// is never silently swallowed (same policy as the claude/ACP lanes).
+fn todo_plan_entries(input: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
+    let todos = input.get("todos")?.as_array()?;
+    let entries: Vec<serde_json::Value> = todos.iter().filter_map(todo_plan_entry).collect();
+    (!entries.is_empty()).then_some(entries)
+}
+
+fn todo_plan_entry(todo: &serde_json::Value) -> Option<serde_json::Value> {
+    let content = todo.get("content")?.as_str()?;
+    if content.trim().is_empty() {
+        return None;
+    }
+    let status = map_todo_status(todo.get("status").and_then(serde_json::Value::as_str));
+    let mut entry = serde_json::Map::new();
+    entry.insert("content".to_owned(), serde_json::Value::String(content.to_owned()));
+    entry.insert("status".to_owned(), serde_json::Value::String(status.to_owned()));
+    if let Some(active_text) = todo
+        .get("active_text")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        entry.insert(
+            "active_text".to_owned(),
+            serde_json::Value::String(active_text.to_owned()),
+        );
+    }
+    if let Some(id) = todo
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        entry.insert("id".to_owned(), serde_json::Value::String(id.to_owned()));
+    }
+    if let Some(priority) = todo.get("priority").and_then(serde_json::Value::as_str) {
+        let priority = priority.trim().to_ascii_lowercase();
+        if matches!(priority.as_str(), "low" | "medium" | "high") {
+            entry.insert("priority".to_owned(), serde_json::Value::String(priority));
+        }
+    }
+    Some(serde_json::Value::Object(entry))
+}
+
+/// Normalize a todo status to the wire contract
+/// (`pending` / `in_progress` / `completed` / `failed` / `cancelled` /
+/// `skipped`). Unknown values degrade to `pending` for forward compatibility.
+fn map_todo_status(status: Option<&str>) -> &'static str {
+    let normalized = status.unwrap_or("").trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "in_progress" | "inprogress" | "active" | "running" | "doing" => "in_progress",
+        "completed" | "done" | "complete" => "completed",
+        "failed" | "error" => "failed",
+        "cancelled" | "canceled" | "stopped" => "cancelled",
+        "skipped" => "skipped",
+        _ => "pending",
     }
 }
 
@@ -52,6 +149,26 @@ impl OutputSink for BackendOutputSink {
         }
 
         let parsed_input = serde_json::from_str(input).unwrap_or(serde_json::Value::String(input.to_owned()));
+
+        // REQ-043: aionrs `TodoWrite` is a plan SNAPSHOT, not a tool step.
+        // Emit it as `Plan` and remember the call id so its paired result is
+        // suppressed too. A malformed payload falls through to the tool path.
+        if name == "TodoWrite"
+            && let Some(entries) = todo_plan_entries(&parsed_input)
+        {
+            self.remember_suppressed(&call_id);
+            tracing::info!(
+                tool_use_id = %tool_use_id,
+                call_id = %call_id,
+                entries = entries.len(),
+                "Emitting aionrs TodoWrite as plan snapshot"
+            );
+            let _ = self.event_tx.send(AgentStreamEvent::Plan(PlanEventData {
+                session_id: None,
+                entries,
+            }));
+            return;
+        }
 
         tracing::debug!(
             tool_use_id = %tool_use_id,
@@ -92,6 +209,14 @@ impl OutputSink for BackendOutputSink {
             tracing::error!(tool_use_id = %tool_use_id, "Cannot emit tool_result with empty tool name");
             return;
         }
+        if self.take_suppressed(&call_id) {
+            tracing::debug!(
+                tool_use_id = %tool_use_id,
+                call_id = %call_id,
+                "Suppressing aionrs TodoWrite tool_result after plan snapshot"
+            );
+            return;
+        }
 
         let status = if is_error {
             ToolCallStatus::Error
@@ -127,6 +252,7 @@ impl OutputSink for BackendOutputSink {
     }
 
     fn emit_stream_start(&self, _msg_id: &str) {
+        self.clear_suppressed();
         let _ = self
             .event_tx
             .send(AgentStreamEvent::Start(StartEventData { session_id: None }));
@@ -154,12 +280,14 @@ impl OutputSink for BackendOutputSink {
         ) {
             let _ = self.event_tx.send(frame);
         }
+        self.clear_suppressed();
         let _ = self
             .event_tx
             .send(AgentStreamEvent::Finish(FinishEventData { session_id: None }));
     }
 
     fn emit_error(&self, msg: &str) {
+        self.clear_suppressed();
         let _ = self
             .event_tx
             .send(AgentStreamEvent::Error(ErrorEventData::legacy(msg, None)));
@@ -565,5 +693,210 @@ mod tests {
     fn usage_delta_frame_falls_back_to_turn_tokens_without_context_status() {
         let frame = usage_json(usage_delta_frame(0, None, 40, 2, 0, 0).expect("turn tokens emit"));
         assert_eq!(frame["used"], 42);
+    }
+
+    #[test]
+    fn todo_write_maps_to_plan_and_suppresses_its_tool_result() {
+        let (sink, mut rx) = make_sink();
+        let input = r#"{"todos":[
+            {"content":"read the code","status":"completed"},
+            {"content":"write the fix","status":"in_progress","active_text":"Editing the file","priority":"high"},
+            {"content":"run tests","status":"pending"}
+        ]}"#;
+
+        sink.emit_tool_call("toolu_todo_1", "TodoWrite", input);
+        let event = rx.try_recv().unwrap();
+        let AgentStreamEvent::Plan(plan) = event else {
+            panic!("expected Plan, got {event:?}");
+        };
+        assert_eq!(plan.session_id, None);
+        assert_eq!(plan.entries.len(), 3);
+        assert_eq!(plan.entries[0]["content"], "read the code");
+        assert_eq!(plan.entries[0]["status"], "completed");
+        assert_eq!(plan.entries[1]["content"], "write the fix");
+        assert_eq!(plan.entries[1]["status"], "in_progress");
+        assert_eq!(plan.entries[1]["active_text"], "Editing the file");
+        assert_eq!(plan.entries[1]["priority"], "high");
+        assert_eq!(plan.entries[2]["content"], "run tests");
+        assert_eq!(plan.entries[2]["status"], "pending");
+        assert!(
+            plan.entries[0].get("active_text").is_none(),
+            "absent optional fields stay absent"
+        );
+
+        sink.emit_tool_result("toolu_todo_1", "TodoWrite", false, "Todo list updated: 3 items");
+        assert!(
+            rx.try_recv().is_err(),
+            "the paired TodoWrite tool_result must be suppressed"
+        );
+    }
+
+    #[test]
+    fn todo_write_preserves_six_statuses_and_normalizes_synonyms() {
+        let (sink, mut rx) = make_sink();
+        let input = r#"{"todos":[
+            {"content":"a","status":"pending"},
+            {"content":"b","status":"in_progress"},
+            {"content":"c","status":"completed"},
+            {"content":"d","status":"failed"},
+            {"content":"e","status":"cancelled"},
+            {"content":"f","status":"skipped"},
+            {"content":"g","status":"done"},
+            {"content":"h","status":"error"},
+            {"content":"i","status":"canceled"},
+            {"content":"j","status":"bogus"},
+            {"content":"k","status":"InProgress"}
+        ]}"#;
+        sink.emit_tool_call("toolu_todo_2", "TodoWrite", input);
+        let AgentStreamEvent::Plan(plan) = rx.try_recv().unwrap() else {
+            panic!("expected Plan");
+        };
+        let statuses: Vec<&str> = plan
+            .entries
+            .iter()
+            .map(|entry| entry["status"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            statuses,
+            vec![
+                "pending",
+                "in_progress",
+                "completed",
+                "failed",
+                "cancelled",
+                "skipped",
+                "completed",
+                "failed",
+                "cancelled",
+                "pending",
+                "in_progress"
+            ]
+        );
+    }
+
+    #[test]
+    fn todo_write_keeps_valid_entries_and_drops_empty_or_malformed_ones() {
+        let (sink, mut rx) = make_sink();
+        let input = r#"{"todos":[
+            {"content":"valid","status":"pending","id":"t1","priority":"LOW"},
+            {"content":"   ","status":"pending"},
+            {"status":"completed"},
+            "not-an-object",
+            {"content":"second","status":"skipped","active_text":"  ","priority":"urgent"}
+        ]}"#;
+        sink.emit_tool_call("toolu_todo_3", "TodoWrite", input);
+        let AgentStreamEvent::Plan(plan) = rx.try_recv().unwrap() else {
+            panic!("expected Plan");
+        };
+        assert_eq!(plan.entries.len(), 2);
+        assert_eq!(plan.entries[0]["id"], "t1");
+        assert_eq!(plan.entries[0]["priority"], "low");
+        assert_eq!(plan.entries[1]["content"], "second");
+        assert_eq!(plan.entries[1]["status"], "skipped");
+        assert!(
+            plan.entries[1].get("active_text").is_none(),
+            "blank active_text is omitted"
+        );
+        assert!(plan.entries[1].get("priority").is_none(), "invalid priority is omitted");
+    }
+
+    #[test]
+    fn malformed_todo_write_falls_back_to_tool_call_and_keeps_result() {
+        for (case, input) in [
+            ("missing todos", r#"{"unexpected":1}"#),
+            ("todos not array", r#"{"todos":"nope"}"#),
+            ("empty todos", r#"{"todos":[]}"#),
+            ("no valid entry", r#"{"todos":[{"content":"   ","status":"pending"}]}"#),
+            ("not json object", r#"not-json"#),
+        ] {
+            let (sink, mut rx) = make_sink();
+            sink.emit_tool_call("toolu_todo_bad", "TodoWrite", input);
+            let event = rx.try_recv().unwrap_or_else(|_| panic!("{case}: expected ToolCall"));
+            match event {
+                AgentStreamEvent::ToolCall(data) => {
+                    assert_eq!(data.name, "TodoWrite", "{case}");
+                    assert_eq!(data.status, ToolCallStatus::Running, "{case}");
+                }
+                other => panic!("{case}: expected ToolCall, got {other:?}"),
+            }
+            sink.emit_tool_result("toolu_todo_bad", "TodoWrite", true, "Invalid todo list");
+            match rx.try_recv().unwrap_or_else(|_| panic!("{case}: expected result")) {
+                AgentStreamEvent::ToolCall(data) => {
+                    assert_eq!(data.status, ToolCallStatus::Error, "{case}");
+                    assert_eq!(data.name, "TodoWrite", "{case}");
+                }
+                other => panic!("{case}: expected ToolCall result, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn other_tools_still_emit_around_todo_write() {
+        let (sink, mut rx) = make_sink();
+        sink.emit_tool_call(
+            "call_todo",
+            "TodoWrite",
+            r#"{"todos":[{"content":"step","status":"pending"}]}"#,
+        );
+        sink.emit_tool_call("call_read", "Read", r#"{"path":"/tmp/a.txt"}"#);
+        sink.emit_tool_result("call_todo", "TodoWrite", false, "updated");
+        sink.emit_tool_result("call_read", "Read", false, "file contents");
+
+        assert!(
+            matches!(rx.try_recv().unwrap(), AgentStreamEvent::Plan(_)),
+            "the TodoWrite call becomes a Plan"
+        );
+        let mut names = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let AgentStreamEvent::ToolCall(data) = event {
+                names.push((data.name, data.status));
+            } else {
+                panic!("expected only ToolCall events after the Plan, got {event:?}");
+            }
+        }
+        assert_eq!(
+            names,
+            vec![
+                ("Read".to_owned(), ToolCallStatus::Running),
+                ("Read".to_owned(), ToolCallStatus::Completed),
+            ],
+            "only the TodoWrite call/result pair is suppressed"
+        );
+    }
+
+    #[test]
+    fn todo_write_suppression_is_scoped_to_its_call_id_and_cleared_after_result() {
+        let (sink, mut rx) = make_sink();
+        sink.emit_tool_call(
+            "call_todo",
+            "TodoWrite",
+            r#"{"todos":[{"content":"step","status":"pending"}]}"#,
+        );
+        let _plan = rx.try_recv().unwrap();
+        sink.emit_tool_result("call_todo", "TodoWrite", false, "updated");
+        assert!(rx.try_recv().is_err(), "TodoWrite result is suppressed");
+
+        // A later call reusing the id after the paired result is not suppressed.
+        sink.emit_tool_call("call_todo", "Read", r#"{"path":"/tmp/a.txt"}"#);
+        sink.emit_tool_result("call_todo", "Read", false, "ok");
+        assert!(matches!(rx.try_recv().unwrap(), AgentStreamEvent::ToolCall(_)));
+        assert!(matches!(rx.try_recv().unwrap(), AgentStreamEvent::ToolCall(_)));
+    }
+
+    #[test]
+    fn stream_error_clears_pending_todo_suppression() {
+        let (sink, mut rx) = make_sink();
+        sink.emit_tool_call(
+            "call_todo",
+            "TodoWrite",
+            r#"{"todos":[{"content":"step","status":"pending"}]}"#,
+        );
+        let _plan = rx.try_recv().unwrap();
+        sink.emit_error("aborted");
+        let _error = rx.try_recv().unwrap();
+        // The turn failed before the tool_result arrived; a stale id must not
+        // swallow a future result that happens to reuse it.
+        sink.emit_tool_result("call_todo", "Read", false, "ok");
+        assert!(matches!(rx.try_recv().unwrap(), AgentStreamEvent::ToolCall(_)));
     }
 }
