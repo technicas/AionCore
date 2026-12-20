@@ -42,6 +42,8 @@ fn make_test_config() -> AionrsResolvedConfig {
         bedrock_config: None,
         runtime_env: Vec::new(),
         prompt_dump_dir: None,
+        memory_dir: None,
+        conversation_source: None,
     }
 }
 
@@ -631,4 +633,192 @@ async fn aionrs_manager_tracks_live_background_tasks_and_cancel_settles_them() {
         "cancel must emit a Canceled settle frame; events={events:?}"
     );
     assert_eq!(IAgentTask::live_background_tasks(&agent), 0);
+}
+
+// ── REQ-045 / REQ-046 phase B tests ────────────────────────────────────────
+
+use aion_protocol::AskOutcome;
+use aionui_api_types::AskQuestionAnswer;
+
+fn ask_confirmation(call_id: &str) -> aionui_common::Confirmation {
+    aionui_common::Confirmation {
+        id: call_id.to_owned(),
+        call_id: call_id.to_owned(),
+        title: Some("AskUserQuestion".to_owned()),
+        action: Some("AskUserQuestion".to_owned()),
+        description: "Which database?".to_owned(),
+        questions: Some(serde_json::json!([{ "question": "Which database?", "multiSelect": false }])),
+        command_type: Some("info".to_owned()),
+        options: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn aionrs_manager_registers_ask_user_question_for_aionui_sessions() {
+    let agent = AionrsAgentManager::new("conv-ask".into(), "/project".into(), make_test_config(), None)
+        .await
+        .unwrap();
+    assert!(
+        agent.ask_tool_enabled(),
+        "aionui sessions keep AskUserQuestion in the tool policy"
+    );
+    let engine = agent.engine.lock().await;
+    let names = engine.tool_names();
+    assert!(
+        names.iter().any(|name| name == "AskUserQuestion"),
+        "AskUserQuestion must be registered when a ask_manager is injected: {names:?}"
+    );
+    assert!(
+        names.iter().any(|name| name == "Memory"),
+        "Memory tool stays registered: {names:?}"
+    );
+}
+
+#[tokio::test]
+async fn aionrs_manager_denies_ask_user_question_for_channel_sources() {
+    for source in ["lark", "weixin", "telegram", "dingtalk"] {
+        let mut config = make_test_config();
+        config.conversation_source = Some(source.to_owned());
+        let agent = AionrsAgentManager::new(format!("conv-{source}"), "/project".into(), config, None)
+            .await
+            .unwrap();
+        assert!(
+            !agent.ask_tool_enabled(),
+            "channel source {source} must apply a ToolPolicy that denies AskUserQuestion"
+        );
+        let engine = agent.engine.lock().await;
+        let names = engine.tool_names();
+        assert!(names.iter().any(|name| name == "Read"), "other tools stay: {names:?}");
+    }
+}
+
+#[tokio::test]
+async fn aionrs_manager_answer_ask_answered_delivers_and_emits_allow() {
+    let agent = AionrsAgentManager::new("conv-ask-answer".into(), "/project".into(), make_test_config(), None)
+        .await
+        .unwrap();
+    let mut rx = agent.subscribe();
+    let ask_rx = agent.ask_manager.request_answer("ask-1");
+    agent.confirmations.write().unwrap().push(ask_confirmation("ask-1"));
+
+    agent
+        .answer_ask(
+            "ask-1",
+            Some(vec![AskQuestionAnswer {
+                question: "Which database?".into(),
+                labels: vec!["PostgreSQL".into()],
+            }]),
+        )
+        .expect("answer should be delivered");
+
+    assert_eq!(
+        ask_rx.await.unwrap(),
+        AskOutcome::Answered(vec![QuestionAnswer {
+            question: "Which database?".into(),
+            labels: vec!["PostgreSQL".into()],
+        }])
+    );
+    assert!(agent.get_confirmations().is_empty(), "ask confirmation must be removed");
+    let resolved = rx.try_recv().expect("AskResolved event");
+    match resolved {
+        AgentStreamEvent::AskResolved(data) => {
+            assert_eq!(data.request_id, "ask-1");
+            assert_eq!(data.decision, aionui_session::ResolutionDecision::Allow);
+        }
+        other => panic!("expected AskResolved, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn aionrs_manager_answer_ask_decline_emits_deny() {
+    let agent = AionrsAgentManager::new("conv-ask-decline".into(), "/project".into(), make_test_config(), None)
+        .await
+        .unwrap();
+    let mut rx = agent.subscribe();
+    let ask_rx = agent.ask_manager.request_answer("ask-decline");
+    agent
+        .confirmations
+        .write()
+        .unwrap()
+        .push(ask_confirmation("ask-decline"));
+
+    agent
+        .answer_ask("ask-decline", None)
+        .expect("decline should be delivered");
+
+    assert_eq!(ask_rx.await.unwrap(), AskOutcome::Declined);
+    assert!(agent.get_confirmations().is_empty());
+    match rx.try_recv().expect("AskResolved event") {
+        AgentStreamEvent::AskResolved(data) => {
+            assert_eq!(data.request_id, "ask-decline");
+            assert_eq!(data.decision, aionui_session::ResolutionDecision::Deny);
+        }
+        other => panic!("expected AskResolved, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn aionrs_manager_answer_ask_unknown_request_id_is_bad_request() {
+    let agent = AionrsAgentManager::new("conv-ask-unknown".into(), "/project".into(), make_test_config(), None)
+        .await
+        .unwrap();
+    let mut rx = agent.subscribe();
+    let err = agent.answer_ask("missing-ask", None).unwrap_err();
+    assert!(err.to_string().contains("no pending ask"), "{err}");
+    assert!(rx.try_recv().is_err(), "failed answer must not emit AskResolved");
+}
+
+#[tokio::test]
+async fn aionrs_manager_stop_cancels_pending_ask_and_resolves_unknown() {
+    let agent = AionrsAgentManager::new("conv-ask-stop".into(), "/project".into(), make_test_config(), None)
+        .await
+        .unwrap();
+    let mut rx = agent.subscribe();
+    let ask_rx = agent.ask_manager.request_answer("ask-stop");
+    agent.confirmations.write().unwrap().push(ask_confirmation("ask-stop"));
+    agent.runtime.reset_for_new_turn(ConversationStatus::Running);
+
+    agent.cancel().await.unwrap();
+
+    assert_eq!(ask_rx.await.unwrap(), AskOutcome::Cancelled);
+    assert!(agent.get_confirmations().is_empty());
+    let mut resolved_unknown = false;
+    while let Ok(event) = rx.try_recv() {
+        if let AgentStreamEvent::AskResolved(data) = event {
+            assert_eq!(data.request_id, "ask-stop");
+            assert_eq!(data.decision, aionui_session::ResolutionDecision::Unknown);
+            resolved_unknown = true;
+        }
+    }
+    assert!(resolved_unknown, "stop must emit AskResolved(Unknown) for pending ask");
+    assert!(!agent.ask_manager.has_pending("ask-stop"));
+}
+
+#[tokio::test]
+async fn aionrs_manager_memory_dir_is_created_from_config() {
+    let base = tempfile::tempdir().unwrap();
+    let memory_dir = base.path().join("aionrs-memory/users/u1/projects/default/memory");
+    assert!(!memory_dir.exists());
+    let mut config = make_test_config();
+    config.memory_dir = Some(memory_dir.clone());
+    let _agent = AionrsAgentManager::new("conv-memory".into(), "/project".into(), config, None)
+        .await
+        .unwrap();
+    assert!(
+        memory_dir.is_dir(),
+        "embedded aionrs bootstrap must ensure the configured memory dir"
+    );
+}
+
+#[tokio::test]
+async fn aionrs_manager_without_memory_dir_falls_back_and_stays_usable() {
+    let agent = AionrsAgentManager::new("conv-no-memory".into(), "/project".into(), make_test_config(), None)
+        .await
+        .unwrap();
+    let engine = agent.engine.lock().await;
+    let names = engine.tool_names();
+    assert!(
+        names.iter().any(|name| name == "Memory"),
+        "memory tool registered via fallback: {names:?}"
+    );
 }

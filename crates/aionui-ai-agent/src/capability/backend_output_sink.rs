@@ -169,6 +169,13 @@ impl OutputSink for BackendOutputSink {
             tracing::error!(tool_use_id = %tool_use_id, "Cannot emit tool_call with empty tool name");
             return;
         }
+        // REQ-045: AskUserQuestion is surfaced via the dedicated ask frame /
+        // recovery confirmation; aionrs already suppresses its tool events, and
+        // this is the double-insurance guard against an ordinary tool row.
+        if name == "AskUserQuestion" {
+            tracing::debug!(tool_use_id = %tool_use_id, "Suppressing aionrs AskUserQuestion tool_call");
+            return;
+        }
 
         let parsed_input = serde_json::from_str(input).unwrap_or(serde_json::Value::String(input.to_owned()));
 
@@ -233,6 +240,10 @@ impl OutputSink for BackendOutputSink {
         };
         if name.trim().is_empty() {
             tracing::error!(tool_use_id = %tool_use_id, "Cannot emit tool_result with empty tool name");
+            return;
+        }
+        if name == "AskUserQuestion" {
+            tracing::debug!(tool_use_id = %tool_use_id, "Suppressing aionrs AskUserQuestion tool_result");
             return;
         }
         if self.take_suppressed(&call_id) {
@@ -1145,5 +1156,19 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert!(matches!(&events[0], AgentStreamEvent::ToolCall(data) if data.status == ToolCallStatus::Completed));
         assert_eq!(bridge.live_count(), 0);
+    }
+
+    #[test]
+    fn ask_user_question_tool_events_are_suppressed() {
+        let (sink, mut rx, _bridge) = make_sink_with_bridge();
+
+        sink.emit_tool_call("tu_ask", "AskUserQuestion", r#"{"questions":[]}"#);
+        sink.emit_tool_result("tu_ask", "AskUserQuestion", false, r#"{"answers":[]}"#);
+
+        let events = drain_events(&mut rx);
+        assert!(
+            events.is_empty(),
+            "AskUserQuestion must not surface as an ordinary tool row: {events:?}"
+        );
     }
 }

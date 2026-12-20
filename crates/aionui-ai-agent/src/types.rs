@@ -218,6 +218,13 @@ pub struct AionrsResolvedConfig {
     pub runtime_env: Vec<(String, String)>,
     /// Prompt dump directory when development prompt dumps are enabled.
     pub prompt_dump_dir: Option<PathBuf>,
+    /// Stable memory directory passed to embedded aionrs (REQ-046 phase B).
+    /// `None` lets aionrs fall back to its own `auto_memory_dir(workspace)`.
+    pub memory_dir: Option<PathBuf>,
+    /// Conversation source stored on the conversation row (`aionui`, `lark`,
+    /// `weixin`, `telegram`, `dingtalk`). Channel sessions deny
+    /// `AskUserQuestion` (REQ-045 decision 2).
+    pub conversation_source: Option<String>,
 }
 
 #[cfg(test)]

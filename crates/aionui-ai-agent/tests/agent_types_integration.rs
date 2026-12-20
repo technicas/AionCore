@@ -108,6 +108,8 @@ fn make_aionrs_config() -> AionrsResolvedConfig {
         bedrock_config: None,
         runtime_env: Vec::new(),
         prompt_dump_dir: None,
+        memory_dir: None,
+        conversation_source: None,
     }
 }
 

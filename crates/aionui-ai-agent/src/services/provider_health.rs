@@ -107,6 +107,8 @@ impl ProviderHealthCheckService {
             bedrock_config,
             runtime_env: Vec::new(),
             prompt_dump_dir: None,
+            memory_dir: None,
+            conversation_source: None,
         })
     }
 }

@@ -22,7 +22,7 @@ use crate::agent_task::AgentInstance;
 use crate::error::AgentError;
 use crate::factory::AgentFactoryDeps;
 use crate::factory::context::FactoryContext;
-use crate::manager::aionrs::{AionrsAgentManager, sanitize_session_messages};
+use crate::manager::aionrs::{AionrsAgentManager, memory_dir_for, sanitize_session_messages};
 use crate::runtime_status::conversation_runtime_reporter;
 use crate::session_context::AionrsSessionBuildContext;
 use crate::types::{AionrsCompatOverrides, AionrsResolvedConfig};
@@ -174,6 +174,17 @@ pub(super) async fn build(
     };
 
     let session_directory = deps.data_dir.join("aionrs-sessions");
+    // REQ-046 phase B: stable memory scope — custom workspaces are keyed by
+    // their (sanitized) path, auto-provisioned per-conversation workspaces
+    // share a per-user default scope instead of fragmenting per temp dir.
+    let memory_dir = memory_dir_for(&deps.data_dir, &ctx.user_id, &ctx.workspace, ctx.is_custom_workspace);
+    info!(
+        conversation_id = %ctx.conversation_id,
+        memory_dir = %memory_dir.display(),
+        is_custom_workspace = ctx.is_custom_workspace,
+        conversation_source = ctx.source.as_deref().unwrap_or("none"),
+        "Resolved aionrs memory scope"
+    );
 
     let resume_session = resolve_build_session(
         &session_directory,
@@ -201,6 +212,8 @@ pub(super) async fn build(
         bedrock_config,
         runtime_env: ctx.runtime_env,
         prompt_dump_dir: crate::dev_prompt_dump::dump_dir_for_data_dir(&deps.data_dir, deps.dump_prompts),
+        memory_dir: Some(memory_dir),
+        conversation_source: ctx.source,
     };
 
     if let Some(system_prompt) = config.system_prompt.as_deref()

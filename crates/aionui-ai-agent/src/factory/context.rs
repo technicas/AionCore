@@ -10,6 +10,8 @@ pub(super) struct FactoryContext {
     pub user_id: String,
     pub workspace: String,
     pub is_custom_workspace: bool,
+    /// Conversation row source (`aionui`, `lark`, `weixin`, ...).
+    pub source: Option<String>,
     pub runtime_env: Vec<(String, String)>,
 }
 
@@ -20,6 +22,7 @@ impl FactoryContext {
             user_id: context.conversation.user_id.clone(),
             workspace: context.workspace.path.clone(),
             is_custom_workspace: context.workspace.is_custom,
+            source: context.conversation.source.clone(),
             runtime_env: context.runtime_env.clone(),
         })
     }
@@ -29,7 +32,8 @@ impl FactoryContext {
 mod tests {
     use super::*;
     use crate::session_context::{
-        AcpSessionBuildContext, AgentSessionContext, AgentSessionKind, ConversationContext, WorkspaceContext,
+        AcpSessionBuildContext, AgentSessionContext, AgentSessionKind, AionrsSessionBuildContext, ConversationContext,
+        WorkspaceContext,
     };
     use aionui_common::{AgentType, ProviderWithModel};
 
@@ -70,5 +74,40 @@ mod tests {
             ctx.runtime_env,
             vec![("AIONUI_USER_ID".to_owned(), "user-1".to_owned())]
         );
+        assert_eq!(ctx.source, None);
+    }
+
+    #[tokio::test]
+    async fn resolve_preserves_conversation_source() {
+        let context = AgentSessionContext {
+            conversation: ConversationContext {
+                conversation_id: "conv-lark".into(),
+                user_id: "user-1".into(),
+                agent_type: AgentType::Aionrs,
+                source: Some("lark".into()),
+            },
+            workspace: WorkspaceContext {
+                path: "/tmp/workspace".into(),
+                stored_path: "/tmp/workspace".into(),
+                is_custom: false,
+            },
+            model: ProviderWithModel {
+                provider_id: "provider".into(),
+                model: "model".into(),
+                use_model: None,
+            },
+            skills: vec![],
+            runtime_env: vec![],
+            team: None,
+            kind: AgentSessionKind::Aionrs(Box::new(AionrsSessionBuildContext {
+                config: Default::default(),
+                team: None,
+                belongs_to_team: false,
+            })),
+        };
+
+        let ctx = FactoryContext::resolve(&context).await.unwrap();
+        assert_eq!(ctx.source.as_deref(), Some("lark"));
+        assert!(!ctx.is_custom_workspace);
     }
 }

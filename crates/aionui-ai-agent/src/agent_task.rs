@@ -372,11 +372,12 @@ impl AgentInstance {
         answers: Option<Vec<aionui_api_types::AskQuestionAnswer>>,
     ) -> Result<(), AgentError> {
         match self {
-            // Only the direct-CLI session path has a question channel today
-            // (claude AskUserQuestion); ACP/aionrs have none to answer on.
-            Self::Acp(_) | Self::Aionrs(_) => Err(AgentError::BadRequest(
+            // Only the direct-CLI session path and the embedded aionrs backend
+            // (REQ-045) have a question channel; ACP has none to answer on.
+            Self::Acp(_) => Err(AgentError::BadRequest(
                 "answer_ask is not supported by this agent".into(),
             )),
+            Self::Aionrs(m) => m.answer_ask(request_id, answers),
             Self::Session(m) => m.answer_ask(request_id, answers),
             #[cfg(any(test, feature = "test-support"))]
             Self::Mock(m) => m.answer_ask(request_id, answers),
@@ -665,6 +666,8 @@ mod aionrs_config_option_tests {
             bedrock_config: None,
             runtime_env: Vec::new(),
             prompt_dump_dir: None,
+            memory_dir: None,
+            conversation_source: None,
         }
     }
 
@@ -797,5 +800,54 @@ mod required_full_auto_dispatch_tests {
             event_tx,
         }));
         assert!(matches!(instance.apply_required_full_auto_mode().await, Ok(None)));
+    }
+}
+
+#[cfg(test)]
+mod aionrs_answer_ask_tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use super::AgentInstance;
+    use crate::manager::aionrs::AionrsAgentManager;
+    use crate::types::AionrsResolvedConfig;
+
+    fn test_config() -> AionrsResolvedConfig {
+        AionrsResolvedConfig {
+            provider: "anthropic".into(),
+            api_key: "sk-test-key".into(),
+            model: "claude-sonnet-4-20250514".into(),
+            base_url: None,
+            system_prompt: None,
+            max_tokens: None,
+            max_turns: None,
+            max_tool_call_malformed_turns: None,
+            max_tool_call_failure_turns: None,
+            compat_overrides: Default::default(),
+            context_limit: None,
+            session_directory: std::env::temp_dir().join("aionrs-agent-task-ask-test-sessions"),
+            session_mode: None,
+            skills: Vec::new(),
+            extra_mcp_servers: HashMap::new(),
+            bedrock_config: None,
+            runtime_env: Vec::new(),
+            prompt_dump_dir: None,
+            memory_dir: None,
+            conversation_source: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_instance_routes_answer_ask_to_aionrs_manager() {
+        let manager = AionrsAgentManager::new("conv-answer-ask".into(), "/project".into(), test_config(), None)
+            .await
+            .unwrap();
+        let instance = AgentInstance::Aionrs(Arc::new(manager));
+
+        let err = instance.answer_ask("no-such-request", None).unwrap_err();
+        assert!(
+            err.to_string().contains("no pending ask"),
+            "Aionrs answer_ask must delegate to the manager (not the old unsupported error): {err}"
+        );
     }
 }

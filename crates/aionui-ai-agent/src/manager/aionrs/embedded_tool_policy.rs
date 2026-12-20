@@ -13,7 +13,23 @@ use aion_agent::tool_policy::ToolPolicy;
 /// Tool policy applied to every embedded aionrs bootstrap (session agent and
 /// provider health probe alike).
 pub(crate) fn aionrs_embedded_tool_policy() -> ToolPolicy {
-    ToolPolicy::deny(["Skill"])
+    aionrs_embedded_tool_policy_for_source(None)
+}
+
+/// Tool policy for one embedded aionrs session.
+///
+/// `source` is the conversation source stored on the conversation row
+/// (`aionui`, `telegram`, `lark`, `dingtalk`, `weixin`). IM channel sessions
+/// have no interactive question card, so `AskUserQuestion` is denied there
+/// (REQ-045 decision 2) to avoid a turn that waits forever.
+pub(crate) fn aionrs_embedded_tool_policy_for_source(source: Option<&str>) -> ToolPolicy {
+    let source = source.map(str::trim).filter(|value| !value.is_empty());
+    let is_channel_session = source.is_some_and(|value| !value.eq_ignore_ascii_case("aionui"));
+    if is_channel_session {
+        ToolPolicy::deny(["Skill", "AskUserQuestion"])
+    } else {
+        ToolPolicy::deny(["Skill"])
+    }
 }
 
 #[cfg(test)]
@@ -25,8 +41,37 @@ mod tests {
         let policy = aionrs_embedded_tool_policy();
 
         assert!(!policy.allows("Skill"), "native Skill tool must be excluded");
-        for allowed in ["Read", "Write", "Edit", "ExecCommand", "ToolSearch", "mcp__team__send"] {
+        for allowed in [
+            "Read",
+            "Write",
+            "Edit",
+            "ExecCommand",
+            "ToolSearch",
+            "Memory",
+            "AskUserQuestion",
+            "mcp__team__send",
+        ] {
             assert!(policy.allows(allowed), "{allowed} must stay available");
+        }
+    }
+
+    #[test]
+    fn channel_sources_deny_ask_user_question() {
+        for source in ["lark", "weixin", "telegram", "dingtalk", "Lark"] {
+            let policy = aionrs_embedded_tool_policy_for_source(Some(source));
+            assert!(!policy.allows("Skill"), "source={source}");
+            assert!(!policy.allows("AskUserQuestion"), "source={source}");
+            assert!(policy.allows("Memory"), "source={source}");
+            assert!(policy.allows("Read"), "source={source}");
+        }
+    }
+
+    #[test]
+    fn aionui_and_missing_sources_allow_ask_user_question() {
+        for source in [None, Some(""), Some("aionui"), Some("AionUI")] {
+            let policy = aionrs_embedded_tool_policy_for_source(source);
+            assert!(policy.allows("AskUserQuestion"), "source={source:?}");
+            assert!(!policy.allows("Skill"), "source={source:?}");
         }
     }
 }

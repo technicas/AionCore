@@ -14,7 +14,7 @@ use aion_config::compat::ProviderCompat;
 use aion_config::config::{CliArgs, Config, McpServerConfig, ProviderType};
 use aion_mcp::manager::McpManager;
 use aion_protocol::commands::{ApprovalScope, SessionMode};
-use aion_protocol::{ToolApprovalManager, ToolApprovalResult};
+use aion_protocol::{QuestionAnswer, QuestionManager, ToolApprovalManager, ToolApprovalResult};
 use aionui_api_types::{
     AcpConfigOptionDto, AcpConfigSelectOptionDto, AgentModeResponse, ConfigOptionConfirmation,
     GetConfigOptionsResponse, SetConfigOptionResponse, SlashCommandItem,
@@ -36,13 +36,13 @@ use crate::capability::image_input::resolve_image_input_capability;
 use crate::compact_policy::UsageLatch;
 use crate::dev_prompt_dump::{AgentFinalInputDump, dump_agent_final_input};
 use crate::error::AgentError;
-use crate::protocol::events::AgentStreamEvent;
+use crate::protocol::events::{AgentStreamEvent, AskResolvedEventData};
 use crate::protocol::send_error::AgentSendError;
 use crate::types::{AionrsResolvedConfig, SendMessageData};
 use crate::workflow_progress::CardStatus;
 
 use super::content::build_content_blocks;
-use super::embedded_tool_policy::aionrs_embedded_tool_policy;
+use super::embedded_tool_policy::aionrs_embedded_tool_policy_for_source;
 use super::error::{aionrs_engine_error_to_send_error, aionrs_runtime_error_summary};
 
 fn resolve_aionui_config(cli_args: &CliArgs) -> Result<Config, AgentError> {
@@ -122,6 +122,12 @@ pub struct AionrsAgentManager {
     #[allow(dead_code)] // intentional: lifetime-extension only; see Drop impl
     mcp_managers: Vec<Arc<McpManager>>,
     approval_manager: Arc<ToolApprovalManager>,
+    /// REQ-045: host question channel for `AskUserQuestion`.
+    ask_manager: Arc<QuestionManager>,
+    /// Whether the applied tool policy advertises `AskUserQuestion`
+    /// (false for IM channel sessions; the aionrs engine filters the tool
+    /// surface by this policy).
+    ask_tool_enabled: bool,
     confirmations: Arc<RwLock<Vec<Confirmation>>>,
     final_input_dump: Option<AionrsFinalInputDumpContext>,
     /// Signalled by `cancel()` to abort an in-flight `engine.run()` via
@@ -243,6 +249,9 @@ impl AionrsAgentManager {
         if !config_extra.extra_mcp_servers.is_empty() {
             config.mcp.servers.extend(config_extra.extra_mcp_servers.clone());
         }
+        // REQ-046 phase B: stable memory directory resolved by the factory.
+        // `None` keeps aionrs's `auto_memory_dir(workspace)` fallback.
+        config.memory_dir = config_extra.memory_dir.clone();
 
         let is_resume = resume_session.is_some();
         let provider_label = config.provider_label.clone();
@@ -250,16 +259,24 @@ impl AionrsAgentManager {
         // BUG-122: skills reach aionrs through the system-prompt index and the
         // helper CLI, so exclude its native `Skill` tool (it would otherwise be
         // registered with an empty registry and fail every call).
+        // REQ-045: IM channel sessions additionally deny AskUserQuestion
+        // (no interactive question card there; the turn would wait forever).
+        let tool_policy = aionrs_embedded_tool_policy_for_source(config_extra.conversation_source.as_deref());
+        let ask_tool_enabled = tool_policy.allows("AskUserQuestion");
         info!(
             conversation_id = %conversation_id,
             skill_tool_enabled = false,
             skill_index_source = "system_prompt",
             skills = config_extra.skills.len(),
+            ask_tool_enabled,
+            conversation_source = config_extra.conversation_source.as_deref().unwrap_or("none"),
             "Aionrs bootstrap tool policy applied"
         );
+        let ask_manager = Arc::new(QuestionManager::new());
         let mut bootstrap = AgentBootstrap::new(config, &workspace, sink)
             .runtime_env(runtime_env)
-            .tool_policy(aionrs_embedded_tool_policy());
+            .tool_policy(tool_policy)
+            .ask_manager(ask_manager.clone());
         if let Some(session) = resume_session {
             info!(
                 conversation_id = %conversation_id,
@@ -297,7 +314,8 @@ impl AionrsAgentManager {
         }
 
         let confirmations = Arc::new(RwLock::new(Vec::new()));
-        let protocol_sink = BackendProtocolSink::new(runtime.event_sender(), confirmations.clone());
+        let protocol_sink =
+            BackendProtocolSink::new(runtime.event_sender(), confirmations.clone(), conversation_id.clone());
         engine.set_approval_manager(approval_manager.clone());
         engine.set_protocol_writer(Arc::new(protocol_sink));
         let slash_commands = engine
@@ -320,6 +338,8 @@ impl AionrsAgentManager {
             slash_commands,
             mcp_managers: result.mcp_managers,
             approval_manager,
+            ask_manager,
+            ask_tool_enabled,
             confirmations,
             final_input_dump,
             cancel_notify: Arc::new(Notify::new()),
@@ -352,8 +372,44 @@ impl AionrsAgentManager {
     fn request_stop(&self, reason: Option<AgentKillReason>, operation: &'static str) -> bool {
         let was_running = self.runtime.status() == Some(ConversationStatus::Running);
 
+        // REQ-045: collect pending question ids before clearing confirmations,
+        // then cancel their host waiters and close their activity blocks.
+        let pending_ask_ids: Vec<String> = self
+            .confirmations
+            .read()
+            .map(|confs| {
+                confs
+                    .iter()
+                    .filter(|c| c.questions.is_some() || c.action.as_deref() == Some("AskUserQuestion"))
+                    .map(|c| c.call_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+
         if let Ok(mut confs) = self.confirmations.write() {
             confs.clear();
+        }
+
+        if !pending_ask_ids.is_empty() {
+            self.ask_manager.cancel_all();
+            for request_id in &pending_ask_ids {
+                let _ = self
+                    .runtime
+                    .event_sender()
+                    .send(AgentStreamEvent::AskResolved(AskResolvedEventData {
+                        request_id: request_id.clone(),
+                        decision: aionui_session::ResolutionDecision::Unknown,
+                    }));
+            }
+            info!(
+                conversation_id = %self.runtime.conversation_id(),
+                pending_asks = pending_ask_ids.len(),
+                "Aionrs pending questions cancelled by stop"
+            );
+        } else {
+            // No pending ask reported via confirmations (e.g. registration
+            // raced ahead of the confirmation push); still clear the map.
+            self.ask_manager.cancel_all();
         }
 
         if was_running {
@@ -686,6 +742,65 @@ impl AionrsAgentManager {
 
     pub fn get_confirmations(&self) -> Vec<Confirmation> {
         self.confirmations.read().map(|c| c.clone()).unwrap_or_default()
+    }
+
+    /// Whether the applied tool policy advertises `AskUserQuestion`
+    /// (false for IM channel sessions).
+    pub fn ask_tool_enabled(&self) -> bool {
+        self.ask_tool_enabled
+    }
+
+    /// REQ-045: deliver a structured question answer/decline to the pending
+    /// `AskUserQuestion` wait in the embedded aionrs engine.
+    ///
+    /// `answers: None` = user dismissed the card (wire `AskResolved{Deny}`).
+    /// Removes the recovery confirmation and emits `AskResolved` so the
+    /// turn-activity permission block closes.
+    pub fn answer_ask(
+        &self,
+        request_id: &str,
+        answers: Option<Vec<aionui_api_types::AskQuestionAnswer>>,
+    ) -> Result<(), AgentError> {
+        let declined = answers.is_none();
+        let mapped = answers.map(|list| {
+            list.into_iter()
+                .map(|answer| QuestionAnswer {
+                    question: answer.question,
+                    labels: answer.labels,
+                })
+                .collect::<Vec<_>>()
+        });
+
+        if !self.ask_manager.answer(request_id, mapped) {
+            return Err(AgentError::bad_request(format!(
+                "no pending ask for request_id '{request_id}'"
+            )));
+        }
+
+        if let Ok(mut confs) = self.confirmations.write() {
+            confs.retain(|c| c.call_id != request_id);
+        }
+
+        let decision = if declined {
+            aionui_session::ResolutionDecision::Deny
+        } else {
+            aionui_session::ResolutionDecision::Allow
+        };
+        let _ = self
+            .runtime
+            .event_sender()
+            .send(AgentStreamEvent::AskResolved(AskResolvedEventData {
+                request_id: request_id.to_owned(),
+                decision,
+            }));
+
+        info!(
+            conversation_id = %self.runtime.conversation_id(),
+            request_id,
+            declined,
+            "Aionrs ask answer delivered"
+        );
+        Ok(())
     }
 
     pub fn check_approval(&self, action: &str, _command_type: Option<&str>) -> bool {
