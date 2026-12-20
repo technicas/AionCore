@@ -31,6 +31,7 @@ use crate::agent_runtime::AgentRuntime;
 use crate::agent_task::IAgentTask;
 use crate::capability::backend_output_sink::BackendOutputSink;
 use crate::capability::backend_protocol_sink::BackendProtocolSink;
+use crate::capability::background_task_bridge::BackgroundTaskBridge;
 use crate::capability::image_input::resolve_image_input_capability;
 use crate::compact_policy::UsageLatch;
 use crate::dev_prompt_dump::{AgentFinalInputDump, dump_agent_final_input};
@@ -38,6 +39,7 @@ use crate::error::AgentError;
 use crate::protocol::events::AgentStreamEvent;
 use crate::protocol::send_error::AgentSendError;
 use crate::types::{AionrsResolvedConfig, SendMessageData};
+use crate::workflow_progress::CardStatus;
 
 use super::content::build_content_blocks;
 use super::embedded_tool_policy::aionrs_embedded_tool_policy;
@@ -131,6 +133,8 @@ pub struct AionrsAgentManager {
     /// terminal `context_status()` (mirrors SessionRuntime's pump latch; does
     /// not trigger consultation or compaction by itself).
     usage_latch: UsageLatch,
+    /// REQ-044: aionrs background-command cards shared with the output sink.
+    background_tasks: Arc<BackgroundTaskBridge>,
 }
 
 impl Drop for AionrsAgentManager {
@@ -151,7 +155,11 @@ impl AionrsAgentManager {
         resume_session: Option<Session>,
     ) -> Result<Self, AgentError> {
         let runtime = AgentRuntime::new(conversation_id.clone(), workspace.clone(), 128);
-        let sink: Arc<dyn OutputSink> = Arc::new(BackendOutputSink::new(runtime.event_sender()));
+        let background_tasks = Arc::new(BackgroundTaskBridge::new());
+        let sink: Arc<dyn OutputSink> = Arc::new(BackendOutputSink::with_background_tasks(
+            runtime.event_sender(),
+            Arc::clone(&background_tasks),
+        ));
         let runtime_env = config_extra.runtime_env.clone();
         let image_input_override = config_extra.compat_overrides.image_input;
         let image_input_capability = image_input_override.unwrap_or_else(|| {
@@ -317,7 +325,28 @@ impl AionrsAgentManager {
             cancel_notify: Arc::new(Notify::new()),
             turn_finished_notify: Arc::new(Notify::new()),
             usage_latch: UsageLatch::new(),
+            background_tasks,
         })
+    }
+
+    /// Settle every still-running background-task card and push the frames.
+    fn settle_background_tasks(&self, status: CardStatus) {
+        let frames = self.background_tasks.settle_all(status, now_ms());
+        if frames.is_empty() {
+            return;
+        }
+        info!(
+            conversation_id = %self.runtime.conversation_id(),
+            ?status,
+            cards = frames.len(),
+            "Settling aionrs background task cards"
+        );
+        for data in frames {
+            let _ = self
+                .runtime
+                .event_sender()
+                .send(AgentStreamEvent::WorkflowProgress(data));
+        }
     }
 
     fn request_stop(&self, reason: Option<AgentKillReason>, operation: &'static str) -> bool {
@@ -409,6 +438,10 @@ impl IAgentTask for AionrsAgentManager {
 
     fn last_activity_at(&self) -> TimestampMs {
         self.runtime.last_activity_at()
+    }
+
+    fn live_background_tasks(&self) -> usize {
+        self.background_tasks.live_count()
     }
 
     fn subscribe(&self) -> broadcast::Receiver<AgentStreamEvent> {
@@ -546,10 +579,12 @@ impl IAgentTask for AionrsAgentManager {
                     "feedback.runtime.aionrs_error"
                 );
                 let send_error = aionrs_engine_error_to_send_error(&e);
+                self.settle_background_tasks(CardStatus::Errored);
                 self.runtime.emit_error_data(send_error.stream_error().clone());
                 Err(send_error)
             }
             None => {
+                self.settle_background_tasks(CardStatus::Cancelled);
                 self.runtime.emit_finish(None);
                 Ok(())
             }
@@ -559,11 +594,13 @@ impl IAgentTask for AionrsAgentManager {
     }
 
     async fn cancel(&self) -> Result<(), AgentError> {
+        self.settle_background_tasks(CardStatus::Cancelled);
         self.request_stop(None, "cancel");
         Ok(())
     }
 
     fn kill(&self, reason: Option<AgentKillReason>) -> Result<(), AgentError> {
+        self.settle_background_tasks(CardStatus::Cancelled);
         self.request_stop(reason, "kill");
         Ok(())
     }
@@ -571,6 +608,7 @@ impl IAgentTask for AionrsAgentManager {
 
 impl AionrsAgentManager {
     pub fn kill_and_wait(&self, reason: Option<AgentKillReason>) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        self.settle_background_tasks(CardStatus::Cancelled);
         let was_running = self.request_stop(reason, "kill");
         let turn_finished_notify = Arc::clone(&self.turn_finished_notify);
         let runtime = self.runtime.clone();

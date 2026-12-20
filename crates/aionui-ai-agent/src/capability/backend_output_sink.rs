@@ -1,9 +1,10 @@
 use std::collections::HashSet;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use aion_agent::output::OutputSink;
 use tokio::sync::broadcast;
 
+use crate::capability::background_task_bridge::BackgroundTaskBridge;
 use crate::protocol::events::{
     AgentStreamEvent, ErrorEventData, FinishEventData, PlanEventData, StartEventData, TextEventData, ThinkingEventData,
     TipType, TipsEventData, ToolCallEventData, ToolCallStatus,
@@ -16,13 +17,34 @@ pub struct BackendOutputSink {
     /// paired `tool_result` must be suppressed too, otherwise the renderer gets
     /// a terminal frame with no tool card to settle.
     suppressed_tool_calls: Mutex<HashSet<String>>,
+    /// REQ-044: projects aionrs background commands (`ExecCommand
+    /// run_in_background`, `BashOutput`, `KillShell`, `ListBackgroundTasks`)
+    /// onto the existing background-task card frames.
+    background_tasks: Option<Arc<BackgroundTaskBridge>>,
 }
 
 impl BackendOutputSink {
+    /// Sink without the background-task bridge (unit-test helper; production
+    /// always wires [`Self::with_background_tasks`]).
+    #[cfg(test)]
     pub fn new(event_tx: broadcast::Sender<AgentStreamEvent>) -> Self {
         Self {
             event_tx,
             suppressed_tool_calls: Mutex::new(HashSet::new()),
+            background_tasks: None,
+        }
+    }
+
+    /// Sink wired to the shared background-task bridge (used by
+    /// `AionrsAgentManager`).
+    pub fn with_background_tasks(
+        event_tx: broadcast::Sender<AgentStreamEvent>,
+        background_tasks: Arc<BackgroundTaskBridge>,
+    ) -> Self {
+        Self {
+            event_tx,
+            suppressed_tool_calls: Mutex::new(HashSet::new()),
+            background_tasks: Some(background_tasks),
         }
     }
 
@@ -170,6 +192,10 @@ impl OutputSink for BackendOutputSink {
             return;
         }
 
+        if let Some(bridge) = &self.background_tasks {
+            bridge.on_tool_call(&call_id, name, &parsed_input);
+        }
+
         tracing::debug!(
             tool_use_id = %tool_use_id,
             call_id = %call_id,
@@ -223,6 +249,18 @@ impl OutputSink for BackendOutputSink {
         } else {
             ToolCallStatus::Completed
         };
+        let background_outcome = self
+            .background_tasks
+            .as_ref()
+            .map(|bridge| bridge.on_tool_result(&call_id, name, is_error, content, aionui_common::now_ms()));
+        let status = if background_outcome
+            .as_ref()
+            .is_some_and(|outcome| outcome.keep_result_running)
+        {
+            ToolCallStatus::Running
+        } else {
+            status
+        };
 
         tracing::info!(
             tool_use_id = %tool_use_id,
@@ -249,10 +287,18 @@ impl OutputSink for BackendOutputSink {
             label: None,
             progress: None,
         }));
+        if let Some(outcome) = background_outcome {
+            for data in outcome.frames {
+                let _ = self.event_tx.send(AgentStreamEvent::WorkflowProgress(data));
+            }
+        }
     }
 
     fn emit_stream_start(&self, _msg_id: &str) {
         self.clear_suppressed();
+        if let Some(bridge) = &self.background_tasks {
+            bridge.begin_turn();
+        }
         let _ = self
             .event_tx
             .send(AgentStreamEvent::Start(StartEventData { session_id: None }));
@@ -898,5 +944,206 @@ mod tests {
         // swallow a future result that happens to reuse it.
         sink.emit_tool_result("call_todo", "Read", false, "ok");
         assert!(matches!(rx.try_recv().unwrap(), AgentStreamEvent::ToolCall(_)));
+    }
+
+    fn make_sink_with_bridge() -> (
+        BackendOutputSink,
+        broadcast::Receiver<AgentStreamEvent>,
+        Arc<BackgroundTaskBridge>,
+    ) {
+        let (tx, rx) = broadcast::channel(32);
+        let bridge = Arc::new(BackgroundTaskBridge::new());
+        (
+            BackendOutputSink::with_background_tasks(tx, Arc::clone(&bridge)),
+            rx,
+            bridge,
+        )
+    }
+
+    fn drain_events(rx: &mut broadcast::Receiver<AgentStreamEvent>) -> Vec<AgentStreamEvent> {
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        events
+    }
+
+    fn background_task_progress(event: &AgentStreamEvent) -> (String, String, String) {
+        let AgentStreamEvent::WorkflowProgress(data) = event else {
+            panic!("expected WorkflowProgress, got {event:?}");
+        };
+        assert!(data.agents.is_empty());
+        assert!(!data.settle_only);
+        match data.card.progress.as_ref() {
+            Some(crate::protocol::events::tool_call::ToolProgress::BackgroundTask {
+                task_kind,
+                task_id,
+                description,
+                ..
+            }) => (
+                format!("{task_kind:?}"),
+                task_id.clone(),
+                description.clone().unwrap_or_default(),
+            ),
+            other => panic!("expected BackgroundTask progress, got {other:?}"),
+        }
+    }
+
+    fn launch_background(sink: &BackendOutputSink, rx: &mut broadcast::Receiver<AgentStreamEvent>) -> String {
+        sink.emit_tool_call(
+            "tu_exec_1",
+            "ExecCommand",
+            r#"{"cmd":"sleep 60","run_in_background":true}"#,
+        );
+        let events = drain_events(rx);
+        assert!(matches!(&events[0], AgentStreamEvent::ToolCall(data) if data.name == "ExecCommand"));
+
+        let content =
+            "Command running in background with ID: b0000001\nStatus: running\nOutput file: /tmp/b0000001.log";
+        sink.emit_tool_result("tu_exec_1", "ExecCommand", false, content);
+        let events = drain_events(rx);
+        assert_eq!(events.len(), 2, "{events:?}");
+        match &events[0] {
+            AgentStreamEvent::ToolCall(data) => {
+                assert_eq!(data.call_id, "aionrs-tu_exec_1");
+                assert_eq!(data.name, "ExecCommand");
+                assert_eq!(
+                    data.status,
+                    ToolCallStatus::Running,
+                    "launching result must stay Running while the background card is live"
+                );
+                assert_eq!(data.output.as_deref(), Some(content));
+            }
+            other => panic!("expected shielded ToolCall, got {other:?}"),
+        }
+        let AgentStreamEvent::WorkflowProgress(card) = &events[1] else {
+            panic!("expected WorkflowProgress, got {:?}", events[1]);
+        };
+        assert_eq!(card.card.call_id, "aionrs-tu_exec_1");
+        assert_eq!(card.card.name, "ExecCommand");
+        assert_eq!(card.card.status, ToolCallStatus::Running);
+        assert_eq!(
+            card.card.description.as_deref(),
+            Some("sleep 60 · bg task b0000001 · 00:00")
+        );
+        let (kind, task_id, desc) = background_task_progress(&events[1]);
+        assert_eq!(kind, "BgTask");
+        assert_eq!(task_id, "b0000001");
+        assert_eq!(desc, "sleep 60");
+        "b0000001".to_owned()
+    }
+
+    #[test]
+    fn background_exec_opens_card_and_bash_output_completed_settles_it() {
+        let (sink, mut rx, bridge) = make_sink_with_bridge();
+        let task_id = launch_background(&sink, &mut rx);
+        assert_eq!(bridge.live_count(), 1);
+
+        sink.emit_tool_call("tu_out_1", "BashOutput", r#"{"bash_id":"b0000001"}"#);
+        let _ = drain_events(&mut rx);
+        sink.emit_tool_result(
+            "tu_out_1",
+            "BashOutput",
+            false,
+            "Task ID: b0000001\nStatus: completed (exit code 0)\nOutput file: /tmp/b0000001.log\nOutput:\ndone",
+        );
+        let events = drain_events(&mut rx);
+        assert_eq!(events.len(), 2, "{events:?}");
+        match &events[0] {
+            AgentStreamEvent::ToolCall(data) => {
+                assert_eq!(data.name, "BashOutput");
+                assert_eq!(data.status, ToolCallStatus::Completed);
+            }
+            other => panic!("expected BashOutput ToolCall, got {other:?}"),
+        }
+        let AgentStreamEvent::WorkflowProgress(card) = &events[1] else {
+            panic!("expected WorkflowProgress, got {:?}", events[1]);
+        };
+        assert_eq!(card.card.call_id, "aionrs-tu_exec_1");
+        assert_eq!(card.card.status, ToolCallStatus::Completed);
+        assert_eq!(background_task_progress(&events[1]).1, task_id);
+        assert_eq!(bridge.live_count(), 0);
+    }
+
+    #[test]
+    fn background_failed_and_killed_statuses_map_to_error_and_canceled() {
+        let (sink, mut rx, bridge) = make_sink_with_bridge();
+        let _ = launch_background(&sink, &mut rx);
+        sink.emit_tool_call("tu_out_fail", "BashOutput", r#"{"bash_id":"b0000001"}"#);
+        let _ = drain_events(&mut rx);
+        sink.emit_tool_result(
+            "tu_out_fail",
+            "BashOutput",
+            false,
+            "Task ID: b0000001\nStatus: failed (exit code 2)\nOutput file: x\nOutput:\nboom",
+        );
+        let events = drain_events(&mut rx);
+        let AgentStreamEvent::WorkflowProgress(card) = &events[1] else {
+            panic!("expected WorkflowProgress, got {:?}", events[1]);
+        };
+        assert_eq!(card.card.status, ToolCallStatus::Error);
+        assert_eq!(bridge.live_count(), 0);
+
+        // Fresh launch, terminated with KillShell.
+        sink.emit_tool_call(
+            "tu_exec_2",
+            "ExecCommand",
+            r#"{"cmd":"sleep 60","run_in_background":true}"#,
+        );
+        let _ = drain_events(&mut rx);
+        sink.emit_tool_result(
+            "tu_exec_2",
+            "ExecCommand",
+            false,
+            "Command running in background with ID: b0000002\nStatus: running\nOutput file: /tmp/b0000002.log",
+        );
+        let _ = drain_events(&mut rx);
+        assert_eq!(bridge.live_count(), 1);
+
+        sink.emit_tool_call("tu_kill_1", "KillShell", r#"{"shell_id":"b0000002"}"#);
+        let _ = drain_events(&mut rx);
+        sink.emit_tool_result(
+            "tu_kill_1",
+            "KillShell",
+            false,
+            "Killed background task b0000002.\nStatus: killed\nOutput file: /tmp/b0000002.log",
+        );
+        let events = drain_events(&mut rx);
+        assert_eq!(events.len(), 2, "{events:?}");
+        let AgentStreamEvent::WorkflowProgress(card) = &events[1] else {
+            panic!("expected WorkflowProgress, got {:?}", events[1]);
+        };
+        assert_eq!(card.card.call_id, "aionrs-tu_exec_2");
+        assert_eq!(card.card.status, ToolCallStatus::Canceled);
+        assert_eq!(background_task_progress(&events[1]).1, "b0000002");
+        assert_eq!(bridge.live_count(), 0);
+    }
+
+    #[test]
+    fn non_background_exec_and_malformed_launch_do_not_create_cards() {
+        let (sink, mut rx, bridge) = make_sink_with_bridge();
+        sink.emit_tool_call("tu_fg", "ExecCommand", r#"{"cmd":"echo hi"}"#);
+        let _ = drain_events(&mut rx);
+        sink.emit_tool_result("tu_fg", "ExecCommand", false, "Exit code: 0\nSTDOUT:\nhi\nSTDERR:\n");
+        let events = drain_events(&mut rx);
+        assert_eq!(events.len(), 1, "foreground tool emits no card: {events:?}");
+        assert!(matches!(&events[0], AgentStreamEvent::ToolCall(data) if data.status == ToolCallStatus::Completed));
+        assert_eq!(bridge.live_count(), 0);
+
+        sink.emit_tool_call("tu_bad", "ExecCommand", r#"{"cmd":"bad","run_in_background":true}"#);
+        let _ = drain_events(&mut rx);
+        sink.emit_tool_result("tu_bad", "ExecCommand", true, "Invalid shell");
+        let events = drain_events(&mut rx);
+        assert_eq!(events.len(), 1, "error result emits no card: {events:?}");
+        assert!(matches!(&events[0], AgentStreamEvent::ToolCall(data) if data.status == ToolCallStatus::Error));
+        assert_eq!(bridge.live_count(), 0);
+
+        sink.emit_tool_call("tu_bad2", "ExecCommand", r#"{"cmd":"x","run_in_background":true}"#);
+        let _ = drain_events(&mut rx);
+        sink.emit_tool_result("tu_bad2", "ExecCommand", false, "Exit code: 0");
+        let events = drain_events(&mut rx);
+        assert_eq!(events.len(), 1);
+        assert!(matches!(&events[0], AgentStreamEvent::ToolCall(data) if data.status == ToolCallStatus::Completed));
+        assert_eq!(bridge.live_count(), 0);
     }
 }

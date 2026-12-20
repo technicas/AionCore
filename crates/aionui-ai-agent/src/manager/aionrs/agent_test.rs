@@ -591,3 +591,44 @@ async fn aionrs_manager_excludes_native_skill_tool() {
         "built-in tools must stay registered: {names:?}"
     );
 }
+
+#[tokio::test]
+async fn aionrs_manager_tracks_live_background_tasks_and_cancel_settles_them() {
+    let agent = AionrsAgentManager::new("conv-bg-tasks".into(), "/project".into(), make_test_config(), None)
+        .await
+        .unwrap();
+    let mut rx = agent.subscribe();
+    agent.background_tasks.on_tool_call(
+        "tu_bg",
+        "ExecCommand",
+        &serde_json::json!({"cmd": "sleep 60", "run_in_background": true}),
+    );
+    let outcome = agent.background_tasks.on_tool_result(
+        "tu_bg",
+        "ExecCommand",
+        false,
+        "Command running in background with ID: b0000001\nStatus: running\nOutput file: /tmp/b0000001.log",
+        aionui_common::now_ms(),
+    );
+    assert_eq!(outcome.frames.len(), 1);
+    assert_eq!(IAgentTask::live_background_tasks(&agent), 1);
+
+    agent.cancel().await.unwrap();
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(event);
+    }
+    let saw_canceled_settle = events.iter().any(|event| {
+        matches!(
+            event,
+            AgentStreamEvent::WorkflowProgress(data)
+                if data.card.call_id == "tu_bg"
+                    && data.card.status == crate::protocol::events::ToolCallStatus::Canceled
+        )
+    });
+    assert!(
+        saw_canceled_settle,
+        "cancel must emit a Canceled settle frame; events={events:?}"
+    );
+    assert_eq!(IAgentTask::live_background_tasks(&agent), 0);
+}

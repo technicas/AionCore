@@ -1,0 +1,387 @@
+//! REQ-044 bridge: project aionrs background commands onto the existing
+//! background-task card pipeline.
+//!
+//! aionrs has no `task_started` wire frames (the Claude lane's source of
+//! `SessionEvent::SubagentUpdate`). Instead the launching `ExecCommand`
+//! (`run_in_background=true`) returns `Command running in background with ID:
+//! <id>`, and `BashOutput` / `KillShell` / `ListBackgroundTasks` report the
+//! task status. This bridge turns those tool call/result strings into
+//! [`WorkflowCard`] progress frames (`ToolProgress::BackgroundTask`), so the
+//! relay, persistence and turn-activity projections stay on the one existing
+//! background-task path.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use serde_json::Value;
+
+use crate::protocol::events::tool_call::ToolGroupEntry;
+use crate::protocol::events::{ToolCallEventData, WorkflowProgressData};
+use crate::workflow_progress::{CardStatus, WorkflowCard};
+
+const LAUNCH_PREFIX: &str = "Command running in background with ID: ";
+const TASK_ID_PREFIX: &str = "Task ID: ";
+const STATUS_PREFIX: &str = "Status: ";
+const KILL_PREFIX: &str = "Killed background task ";
+const KILL_NOOP_PREFIX: &str = "Background task ";
+const KILL_NOOP_MARKER: &str = " is not running: ";
+const DESC_MAX_CHARS: usize = 100;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParsedTaskStatus {
+    Running,
+    Completed,
+    Failed,
+    Killed,
+}
+
+impl ParsedTaskStatus {
+    fn from_status_text(raw: &str) -> Self {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.starts_with("completed") {
+            Self::Completed
+        } else if lower.starts_with("failed") {
+            Self::Failed
+        } else if lower.starts_with("killed") {
+            Self::Killed
+        } else {
+            Self::Running
+        }
+    }
+
+    fn card_status(self) -> Option<CardStatus> {
+        match self {
+            Self::Running => None,
+            Self::Completed => Some(CardStatus::Completed),
+            Self::Failed => Some(CardStatus::Errored),
+            Self::Killed => Some(CardStatus::Cancelled),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum PendingTool {
+    BackgroundLaunch { args: Value },
+    BashOutput { bash_id: Option<String> },
+    KillShell { shell_id: Option<String> },
+    ListTasks,
+}
+
+#[derive(Debug)]
+struct ActiveBackground {
+    card: WorkflowCard,
+    call_id: String,
+}
+
+#[derive(Debug, Default)]
+struct BridgeState {
+    pending: HashMap<String, PendingTool>,
+    cards: HashMap<String, ActiveBackground>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ToolResultOutcome {
+    /// Keep the launching `ToolCall` result at `Running`: the background card
+    /// owns the row's terminal status now (plain `Completed` would repaint a
+    /// live card green).
+    pub keep_result_running: bool,
+    pub frames: Vec<WorkflowProgressData>,
+}
+
+pub(crate) struct BackgroundTaskBridge {
+    state: Mutex<BridgeState>,
+}
+
+impl BackgroundTaskBridge {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Mutex::new(BridgeState::default()),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, BridgeState> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Clear per-turn pending tool-call bookkeeping (cards outlive the turn).
+    pub(crate) fn begin_turn(&self) {
+        self.state().pending.clear();
+    }
+
+    /// Number of background tasks still represented by a running card.
+    pub(crate) fn live_count(&self) -> usize {
+        self.state().cards.len()
+    }
+
+    /// Observe a tool call start. Only the background-related tools are kept.
+    pub(crate) fn on_tool_call(&self, call_id: &str, name: &str, input: &Value) {
+        let pending = match name {
+            "ExecCommand" if input.get("run_in_background").and_then(Value::as_bool) == Some(true) => {
+                Some(PendingTool::BackgroundLaunch { args: input.clone() })
+            }
+            "BashOutput" => Some(PendingTool::BashOutput {
+                bash_id: non_empty_str(input.get("bash_id")),
+            }),
+            "KillShell" => Some(PendingTool::KillShell {
+                shell_id: non_empty_str(input.get("shell_id")),
+            }),
+            "ListBackgroundTasks" => Some(PendingTool::ListTasks),
+            _ => None,
+        };
+        if let Some(pending) = pending {
+            self.state().pending.insert(call_id.to_owned(), pending);
+        }
+    }
+
+    /// Observe a tool result and return any card frames to emit (plus whether
+    /// the launching result should stay `Running`).
+    pub(crate) fn on_tool_result(
+        &self,
+        call_id: &str,
+        name: &str,
+        is_error: bool,
+        content: &str,
+        now_ms: i64,
+    ) -> ToolResultOutcome {
+        let mut state = self.state();
+        let pending = state.pending.remove(call_id);
+        let mut outcome = ToolResultOutcome::default();
+        if is_error {
+            return outcome;
+        }
+        match (name, pending) {
+            ("ExecCommand", Some(PendingTool::BackgroundLaunch { args })) => {
+                if let Some(task_id) = parse_background_task_id(content)
+                    && let Some(frame) = open_card(&mut state, call_id, &task_id, args, now_ms)
+                {
+                    outcome.keep_result_running = true;
+                    outcome.frames.push(frame);
+                }
+            }
+            ("BashOutput", pending) => {
+                let task_id = pending
+                    .and_then(|pending| match pending {
+                        PendingTool::BashOutput { bash_id } => bash_id,
+                        _ => None,
+                    })
+                    .or_else(|| parse_task_id_line(content));
+                let Some(task_id) = task_id else {
+                    return outcome;
+                };
+                let Some(status) = parse_status_line(content) else {
+                    return outcome;
+                };
+                match status.card_status() {
+                    Some(card_status) => {
+                        if let Some(frame) = settle_card(&mut state, &task_id, card_status, now_ms) {
+                            outcome.frames.push(frame);
+                        }
+                    }
+                    None => {
+                        if let Some(active) = state.cards.get_mut(&task_id)
+                            && let Some((card, agents)) = active.card.take_emission(now_ms, false)
+                        {
+                            outcome.frames.push(WorkflowProgressData {
+                                card,
+                                agents,
+                                settle_only: false,
+                            });
+                        }
+                    }
+                }
+            }
+            ("KillShell", pending) => {
+                let shell_id = pending.and_then(|pending| match pending {
+                    PendingTool::KillShell { shell_id } => shell_id,
+                    _ => None,
+                });
+                if let Some((task_id, status)) = parse_kill_result(content, shell_id.as_deref()) {
+                    let card_status = status.card_status().unwrap_or(CardStatus::Cancelled);
+                    if let Some(frame) = settle_card(&mut state, &task_id, card_status, now_ms) {
+                        outcome.frames.push(frame);
+                    }
+                }
+            }
+            ("ListBackgroundTasks", Some(PendingTool::ListTasks)) => {
+                for (task_id, status) in parse_task_list(content) {
+                    if let Some(card_status) = status.card_status()
+                        && let Some(frame) = settle_card(&mut state, &task_id, card_status, now_ms)
+                    {
+                        outcome.frames.push(frame);
+                    }
+                }
+            }
+            _ => {}
+        }
+        outcome
+    }
+
+    /// Settle every still-running card (turn error/cancel or session teardown).
+    pub(crate) fn settle_all(&self, status: CardStatus, now_ms: i64) -> Vec<WorkflowProgressData> {
+        let mut state = self.state();
+        state.pending.clear();
+        let task_ids: Vec<String> = state.cards.keys().cloned().collect();
+        let mut frames = Vec::new();
+        for task_id in task_ids {
+            if let Some(frame) = settle_card(&mut state, &task_id, status, now_ms) {
+                frames.push(frame);
+            }
+        }
+        frames
+    }
+}
+
+fn non_empty_str(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn open_card(
+    state: &mut BridgeState,
+    call_id: &str,
+    task_id: &str,
+    args: Value,
+    now_ms: i64,
+) -> Option<WorkflowProgressData> {
+    if state.cards.contains_key(task_id) {
+        return None;
+    }
+    let desc = args.get("cmd").and_then(Value::as_str).and_then(summarize_command);
+    let mut card = WorkflowCard::new_background(
+        call_id.to_owned(),
+        "ExecCommand".to_owned(),
+        args,
+        task_id,
+        desc,
+        now_ms,
+    );
+    let (frame_card, agents): (ToolCallEventData, Vec<ToolGroupEntry>) = card.take_emission(now_ms, true)?;
+    state.cards.insert(
+        task_id.to_owned(),
+        ActiveBackground {
+            card,
+            call_id: call_id.to_owned(),
+        },
+    );
+    tracing::info!(
+        target: "aionui_ai_agent::background_task",
+        task_id,
+        call_id,
+        "aionrs background task card opened"
+    );
+    Some(WorkflowProgressData {
+        card: frame_card,
+        agents,
+        settle_only: false,
+    })
+}
+
+fn settle_card(
+    state: &mut BridgeState,
+    task_id: &str,
+    status: CardStatus,
+    now_ms: i64,
+) -> Option<WorkflowProgressData> {
+    let mut active = state.cards.remove(task_id)?;
+    let call_id = active.call_id.clone();
+    active.card.settle(status);
+    let (card, agents) = active.card.take_emission(now_ms, true)?;
+    tracing::info!(
+        target: "aionui_ai_agent::background_task",
+        task_id,
+        call_id,
+        ?status,
+        "aionrs background task card settled"
+    );
+    Some(WorkflowProgressData {
+        card,
+        agents,
+        settle_only: false,
+    })
+}
+
+/// First non-empty command line, truncated to [`DESC_MAX_CHARS`] characters.
+fn summarize_command(command: &str) -> Option<String> {
+    let line = command.lines().map(str::trim).find(|line| !line.is_empty())?;
+    if line.chars().count() <= DESC_MAX_CHARS {
+        return Some(line.to_owned());
+    }
+    let mut summary: String = line.chars().take(DESC_MAX_CHARS.saturating_sub(1)).collect();
+    summary.push('…');
+    Some(summary)
+}
+
+pub(crate) fn parse_background_task_id(content: &str) -> Option<String> {
+    content
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix(LAUNCH_PREFIX))
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
+fn parse_task_id_line(content: &str) -> Option<String> {
+    content
+        .lines()
+        .find_map(|line| line.strip_prefix(TASK_ID_PREFIX))
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
+fn parse_status_line(content: &str) -> Option<ParsedTaskStatus> {
+    content
+        .lines()
+        .find_map(|line| line.strip_prefix(STATUS_PREFIX))
+        .map(ParsedTaskStatus::from_status_text)
+}
+
+fn parse_kill_result(content: &str, input_shell_id: Option<&str>) -> Option<(String, ParsedTaskStatus)> {
+    let first_line = content.lines().next().unwrap_or("").trim();
+    if let Some(rest) = first_line.strip_prefix(KILL_PREFIX) {
+        let task_id = rest.trim_end_matches('.').trim();
+        let task_id = if task_id.is_empty() {
+            input_shell_id?.to_owned()
+        } else {
+            task_id.to_owned()
+        };
+        let status = parse_status_line(content).unwrap_or(ParsedTaskStatus::Killed);
+        return Some((task_id, status));
+    }
+    if let Some(rest) = first_line.strip_prefix(KILL_NOOP_PREFIX)
+        && let Some((task_id, status_text)) = rest.split_once(KILL_NOOP_MARKER)
+    {
+        let task_id = task_id.trim();
+        if task_id.is_empty() {
+            return None;
+        }
+        return Some((task_id.to_owned(), ParsedTaskStatus::from_status_text(status_text)));
+    }
+    None
+}
+
+fn parse_task_list(content: &str) -> Vec<(String, ParsedTaskStatus)> {
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let Some(rest) = line.strip_prefix("- ") else {
+            continue;
+        };
+        let mut fields = rest.split(" | ");
+        let Some(task_id) = fields.next().map(str::trim).filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        let Some(status) = fields.next() else {
+            continue;
+        };
+        out.push((task_id.to_owned(), ParsedTaskStatus::from_status_text(status)));
+    }
+    out
+}
+
+#[cfg(test)]
+#[path = "background_task_bridge_test.rs"]
+mod background_task_bridge_test;

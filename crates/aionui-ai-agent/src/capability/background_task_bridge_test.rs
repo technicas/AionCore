@@ -1,0 +1,222 @@
+use super::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    use crate::protocol::events::tool_call::{BackgroundTaskKind, ToolCallStatus, ToolProgress};
+    use crate::workflow_progress::CardStatus;
+
+    const LAUNCH_OK: &str =
+        "Command running in background with ID: b0000001\nStatus: running\nOutput file: /tmp/b0000001.log";
+
+    fn background_task_progress(frame: &WorkflowProgressData) -> (String, String) {
+        match frame.card.progress.as_ref() {
+            Some(ToolProgress::BackgroundTask {
+                task_kind,
+                task_id,
+                description,
+                ..
+            }) => {
+                assert_eq!(*task_kind, BackgroundTaskKind::BgTask);
+                (task_id.clone(), description.clone().unwrap_or_default())
+            }
+            other => panic!("expected BackgroundTask progress, got {other:?}"),
+        }
+    }
+
+    fn open_one(bridge: &BackgroundTaskBridge, now: i64) -> WorkflowProgressData {
+        bridge.on_tool_call(
+            "aionrs-tu1",
+            "ExecCommand",
+            &json!({"cmd": "python -m http.server 8000", "run_in_background": true}),
+        );
+        let outcome = bridge.on_tool_result("aionrs-tu1", "ExecCommand", false, LAUNCH_OK, now);
+        assert!(outcome.keep_result_running);
+        outcome.frames.into_iter().next().expect("card frame")
+    }
+
+    #[test]
+    fn parse_background_task_id_requires_first_line_and_ignores_output() {
+        assert_eq!(parse_background_task_id(LAUNCH_OK).as_deref(), Some("b0000001"));
+        assert_eq!(
+            parse_background_task_id("Command running in background with ID:  \nStatus: running"),
+            None
+        );
+        assert_eq!(
+            parse_background_task_id("echo Command running in background with ID: b1"),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_status_line_covers_all_states() {
+        assert_eq!(parse_status_line("Status: running"), Some(ParsedTaskStatus::Running));
+        assert_eq!(
+            parse_status_line("Status: completed (exit code 0)"),
+            Some(ParsedTaskStatus::Completed)
+        );
+        assert_eq!(
+            parse_status_line("Status: failed (exit code 2)"),
+            Some(ParsedTaskStatus::Failed)
+        );
+        assert_eq!(parse_status_line("Status: killed"), Some(ParsedTaskStatus::Killed));
+        assert_eq!(parse_status_line("no status here"), None);
+    }
+
+    #[test]
+    fn open_launch_creates_bg_card_and_shields_result() {
+        let bridge = BackgroundTaskBridge::new();
+        let frame = open_one(&bridge, 1_000);
+        assert_eq!(frame.card.call_id, "aionrs-tu1");
+        assert_eq!(frame.card.name, "ExecCommand");
+        assert_eq!(frame.card.status, ToolCallStatus::Running);
+        assert!(frame.agents.is_empty());
+        assert!(!frame.settle_only);
+        let (task_id, desc) = background_task_progress(&frame);
+        assert_eq!(task_id, "b0000001");
+        assert_eq!(desc, "python -m http.server 8000");
+        assert!(frame.card.description.as_deref().unwrap().contains("bg task b0000001"));
+        assert_eq!(bridge.live_count(), 1);
+    }
+
+    #[test]
+    fn bash_output_completed_failed_and_killed_settle_the_card() {
+        for (status_line, expected) in [
+            ("Status: completed (exit code 0)", ToolCallStatus::Completed),
+            ("Status: failed (exit code 2)", ToolCallStatus::Error),
+            ("Status: killed", ToolCallStatus::Canceled),
+        ] {
+            let bridge = BackgroundTaskBridge::new();
+            let _ = open_one(&bridge, 1_000);
+            bridge.on_tool_call("aionrs-tu2", "BashOutput", &json!({"bash_id": "b0000001"}));
+            let content = format!("Task ID: b0000001\n{status_line}\nOutput file: /tmp/b0000001.log\nOutput:\ndone");
+            let outcome = bridge.on_tool_result("aionrs-tu2", "BashOutput", false, &content, 2_000);
+            assert!(!outcome.keep_result_running);
+            assert_eq!(outcome.frames.len(), 1, "{status_line}");
+            let frame = &outcome.frames[0];
+            assert_eq!(frame.card.call_id, "aionrs-tu1");
+            assert_eq!(frame.card.status, expected, "{status_line}");
+            assert_eq!(frame.card.name, "ExecCommand");
+            assert!(frame.card.description.as_deref().unwrap().contains("bg task b0000001"));
+            assert_eq!(background_task_progress(frame).0, "b0000001");
+            assert_eq!(bridge.live_count(), 0, "{status_line}");
+        }
+    }
+
+    #[test]
+    fn bash_output_running_keeps_the_card_open() {
+        let bridge = BackgroundTaskBridge::new();
+        let _ = open_one(&bridge, 1_000);
+        bridge.on_tool_call("aionrs-tu2", "BashOutput", &json!({"bash_id": "b0000001"}));
+        let content = "Task ID: b0000001\nStatus: running\nOutput file: /tmp/b0000001.log\nOutput:\n(no new output)";
+        let outcome = bridge.on_tool_result("aionrs-tu2", "BashOutput", false, content, 2_000);
+        assert!(!outcome.keep_result_running);
+        assert_eq!(bridge.live_count(), 1);
+        // The running refresh is throttled; any emitted frame must stay Running.
+        for frame in &outcome.frames {
+            assert_eq!(frame.card.status, ToolCallStatus::Running);
+        }
+    }
+
+    #[test]
+    fn kill_shell_result_settles_and_already_finished_noop_parses() {
+        let bridge = BackgroundTaskBridge::new();
+        let _ = open_one(&bridge, 1_000);
+        bridge.on_tool_call("aionrs-tu3", "KillShell", &json!({"shell_id": "b0000001"}));
+        let content = "Killed background task b0000001.\nStatus: killed\nOutput file: /tmp/b0000001.log";
+        let outcome = bridge.on_tool_result("aionrs-tu3", "KillShell", false, content, 3_000);
+        assert_eq!(outcome.frames.len(), 1);
+        assert_eq!(outcome.frames[0].card.status, ToolCallStatus::Canceled);
+        assert_eq!(bridge.live_count(), 0);
+
+        let (task_id, status) = parse_kill_result(
+            "Background task b0000002 is not running: completed (exit code 0).\nOutput file: x",
+            None,
+        )
+        .unwrap();
+        assert_eq!(task_id, "b0000002");
+        assert_eq!(status, ParsedTaskStatus::Completed);
+    }
+
+    #[test]
+    fn list_background_tasks_settles_terminal_cards_only() {
+        let bridge = BackgroundTaskBridge::new();
+        let _ = open_one(&bridge, 1_000);
+        bridge.on_tool_call("aionrs-tu4", "ListBackgroundTasks", &json!({}));
+        let content = "Background tasks (2):\n- b0000001 | completed | exit=0 | 12ms | cmd\n- b0000009 | running | exit=- | 3ms | other";
+        let outcome = bridge.on_tool_result("aionrs-tu4", "ListBackgroundTasks", false, content, 4_000);
+        assert_eq!(outcome.frames.len(), 1);
+        assert_eq!(outcome.frames[0].card.status, ToolCallStatus::Completed);
+        assert_eq!(bridge.live_count(), 0);
+    }
+
+    #[test]
+    fn malformed_or_unrelated_results_do_not_open_cards() {
+        let bridge = BackgroundTaskBridge::new();
+        // Background launch with an error result: no card, result not shielded.
+        bridge.on_tool_call(
+            "aionrs-t1",
+            "ExecCommand",
+            &json!({"cmd": "bad", "run_in_background": true}),
+        );
+        let outcome = bridge.on_tool_result("aionrs-t1", "ExecCommand", true, "Invalid shell", 1_000);
+        assert!(!outcome.keep_result_running);
+        assert!(outcome.frames.is_empty());
+        assert_eq!(bridge.live_count(), 0);
+
+        // Result without the task-id line falls through to the ordinary tool path.
+        bridge.on_tool_call(
+            "aionrs-t2",
+            "ExecCommand",
+            &json!({"cmd": "x", "run_in_background": true}),
+        );
+        let outcome = bridge.on_tool_result("aionrs-t2", "ExecCommand", false, "Exit code: 0", 1_000);
+        assert!(!outcome.keep_result_running);
+        assert!(outcome.frames.is_empty());
+        assert_eq!(bridge.live_count(), 0);
+
+        // Foreground ExecCommand never records a launch.
+        bridge.on_tool_call("aionrs-t3", "ExecCommand", &json!({"cmd": "echo hi"}));
+        let outcome = bridge.on_tool_result("aionrs-t3", "ExecCommand", false, LAUNCH_OK, 1_000);
+        assert!(
+            !outcome.keep_result_running,
+            "foreground calls are not background starts"
+        );
+        assert!(outcome.frames.is_empty());
+        assert_eq!(bridge.live_count(), 0);
+
+        // Unknown task ids on management tools produce nothing.
+        bridge.on_tool_call("aionrs-t4", "BashOutput", &json!({"bash_id": "bmissing"}));
+        let outcome = bridge.on_tool_result(
+            "aionrs-t4",
+            "BashOutput",
+            false,
+            "Task ID: bmissing\nStatus: completed (exit code 0)",
+            1_000,
+        );
+        assert!(outcome.frames.is_empty());
+    }
+
+    #[test]
+    fn settle_all_settles_remaining_cards_and_is_idempotent() {
+        let bridge = BackgroundTaskBridge::new();
+        let _ = open_one(&bridge, 1_000);
+        let frames = bridge.settle_all(CardStatus::Cancelled, 5_000);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].card.status, ToolCallStatus::Canceled);
+        assert_eq!(bridge.live_count(), 0);
+        assert!(bridge.settle_all(CardStatus::Cancelled, 6_000).is_empty());
+    }
+
+    #[test]
+    fn summarize_command_uses_first_line_and_truncates() {
+        assert_eq!(summarize_command("echo hi\necho bye").as_deref(), Some("echo hi"));
+        assert_eq!(summarize_command("   \n  "), None);
+        let long = "x".repeat(150);
+        let summary = summarize_command(&long).unwrap();
+        assert_eq!(summary.chars().count(), DESC_MAX_CHARS);
+        assert!(summary.ends_with('…'));
+    }
+}
