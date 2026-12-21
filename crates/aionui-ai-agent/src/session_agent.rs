@@ -140,6 +140,19 @@ struct SessionRuntime {
     /// A `/compact` dispatch is outstanding: the next terminal clears it. Stops
     /// a second compaction from stacking onto the first.
     compact_in_flight: std::sync::atomic::AtomicBool,
+    /// BUG-181: the expected `turn_gen` of the `/compact` command's own turn
+    /// (from the Send dispatch receipt). A terminal with any other epoch while
+    /// `compact_in_flight` is set is an early/stale terminal (e.g. the
+    /// consultation's deferred result racing the `/compact` dispatch) and must
+    /// not settle the pending compaction. `0` = not recorded yet (untrusted).
+    compact_epoch: std::sync::atomic::AtomicU64,
+    /// BUG-181: the last compaction invalidated the in-memory occupancy reading
+    /// (the compaction turn reports no post-compaction usage). Compaction
+    /// decisions ignore `last_usage` until a fresh non-zero `UsageDelta` lands.
+    usage_stale_after_compaction: std::sync::atomic::AtomicBool,
+    /// BUG-181: when the last compaction completed (ms since epoch); feeds the
+    /// post-compaction cooldown that blocks a model-requested `/compact`.
+    compact_completed_at_ms: std::sync::atomic::AtomicI64,
     /// A compaction already ran for this task — the force path fires once
     /// (the system prompt alone keeps occupancy high right after compaction).
     has_compacted: std::sync::atomic::AtomicBool,
@@ -303,6 +316,9 @@ impl SessionRuntime {
         if let Ok(mut slot) = self.last_usage.lock() {
             *slot = Some((total_tokens, context_window));
         }
+        // BUG-181: a fresh non-zero reading is the post-compaction measurement
+        // the policy was waiting for; stale-usage protection ends here.
+        self.usage_stale_after_compaction.store(false, Ordering::SeqCst);
         if crate::compact_policy::usage_percent(total_tokens, context_window)
             .is_some_and(|pct| pct < crate::compact_policy::COMPACT_FORCE_PERCENT)
         {
@@ -313,7 +329,7 @@ impl SessionRuntime {
         }
     }
 
-    /// BUG-089: the pending compaction produced a visible effect (usage fell
+    /// BUG-181: the pending compaction produced a visible effect (usage fell
     /// below the force threshold). Clears every in-memory pending marker; the
     /// persisted record is cleared by the pump/worker that observes the
     /// terminal.
@@ -324,10 +340,42 @@ impl SessionRuntime {
         self.compact_scheduled_at_ms.store(0, Ordering::SeqCst);
     }
 
+    /// BUG-181: a real compaction completed (claude's `compact_boundary` tip).
+    /// Settle the pending/in-flight state, latch the effect, and invalidate the
+    /// pre-compaction occupancy so no consult/force decision runs on stale data
+    /// until the next real turn reports fresh usage.
+    fn on_compaction_completed(&self, turn_gen: u64, conversation_id: &str) {
+        let was_in_flight = self.compact_in_flight.swap(false, Ordering::SeqCst);
+        let expected_epoch = self.compact_epoch.swap(0, Ordering::SeqCst);
+        self.has_compacted.store(true, Ordering::SeqCst);
+        self.settle_compact_effect();
+        self.usage_stale_after_compaction.store(true, Ordering::SeqCst);
+        self.compact_completed_at_ms.store(now_ms(), Ordering::SeqCst);
+        tracing::info!(
+            conversation_id,
+            turn_gen,
+            expected_epoch,
+            was_in_flight,
+            phase = "completed",
+            result = "settled",
+            "compact: compaction completed; pending cleared and stale usage invalidated"
+        );
+    }
+
     /// Current occupancy percentage, or `None` before the first real report.
     fn last_usage_percent(&self) -> Option<u8> {
         let (used, window) = (*self.last_usage.lock().ok()?)?;
         crate::compact_policy::usage_percent(used, window)
+    }
+
+    /// BUG-181: occupancy used for compaction decisions. `None` while the
+    /// reading is stale after a compaction (until the next fresh UsageDelta).
+    fn policy_usage_percent(&self) -> Option<u8> {
+        if self.usage_stale_after_compaction.load(Ordering::SeqCst) {
+            None
+        } else {
+            self.last_usage_percent()
+        }
     }
 
     /// BUG-043: release the consultation latch without resolving it. Idempotent;
@@ -350,11 +398,34 @@ impl SessionRuntime {
     /// terminal that was itself consumed as the outstanding compaction's
     /// terminal must not (the CLI is still busy with `/compact`, so an invisible
     /// consult would queue behind it — BUG-042).
-    fn compact_on_terminal(&self, model_requested: bool, conversation_id: &str) -> CompactTerminalOutcome {
-        let percent = self.last_usage_percent();
-        // A terminal that lands while a compaction is outstanding IS that
-        // compaction turn's terminal; clear the latch and schedule nothing.
-        if self.compact_in_flight.swap(false, Ordering::SeqCst) {
+    fn compact_on_terminal(
+        &self,
+        model_requested: bool,
+        conversation_id: &str,
+        turn_gen: u64,
+    ) -> CompactTerminalOutcome {
+        let percent = self.policy_usage_percent();
+        // BUG-181: only the `/compact` command's OWN turn may settle the
+        // outstanding compaction. An early/stale terminal (e.g. the
+        // consultation's deferred `result` racing the dispatch) carries another
+        // turn_gen and must leave in-flight/pending intact until the real
+        // compaction completes.
+        if self.compact_in_flight.load(Ordering::SeqCst) {
+            let expected = self.compact_epoch.load(Ordering::SeqCst);
+            if expected == 0 || turn_gen != expected {
+                tracing::info!(
+                    conversation_id,
+                    percent = ?percent,
+                    turn_gen,
+                    expected_epoch = expected,
+                    phase = "terminal",
+                    result = "ignored_other_turn",
+                    "compact: ignoring terminal for another turn while /compact is in flight"
+                );
+                return CompactTerminalOutcome::IgnoredInFlightTerminal;
+            }
+            self.compact_in_flight.store(false, Ordering::SeqCst);
+            self.compact_epoch.store(0, Ordering::SeqCst);
             // BUG-089: the force latch is set by the EFFECT, not by dispatch.
             // A below-force reading proves the compaction shrank the context;
             // otherwise this was a silently failed compaction — allow a
@@ -364,6 +435,10 @@ impl SessionRuntime {
             if settled || !self.compact_pending.load(Ordering::SeqCst) {
                 self.has_compacted.store(true, Ordering::SeqCst);
                 self.settle_compact_effect();
+                // BUG-181: the compact turn does not report post-compaction
+                // occupancy — invalidate the stale reading until the next turn.
+                self.usage_stale_after_compaction.store(true, Ordering::SeqCst);
+                self.compact_completed_at_ms.store(now_ms(), Ordering::SeqCst);
                 tracing::info!(
                     conversation_id,
                     percent = ?percent,
@@ -412,10 +487,37 @@ impl SessionRuntime {
             return CompactTerminalOutcome::NotScheduled;
         }
         let forced = crate::compact_policy::should_force(percent, self.has_compacted.load(Ordering::SeqCst));
-        if !model_requested && !forced {
+        // BUG-181: a model-requested compaction must still be backed by a
+        // plausible occupancy. Below the consult start threshold, with a stale
+        // reading, or inside the post-compaction cooldown window the marker is
+        // ignored (the force backstop still wins when occupancy >= 75%).
+        let model_block_reason = if !model_requested {
+            None
+        } else if percent.is_none() {
+            Some("usage_stale_or_unknown")
+        } else if percent.is_some_and(|p| p < self.consult.start_percent) {
+            Some("below_start_percent")
+        } else {
+            let completed_at = self.compact_completed_at_ms.load(Ordering::SeqCst);
+            (completed_at > 0 && now_ms().saturating_sub(completed_at) < COMPACT_MODEL_COOLDOWN_MS)
+                .then_some("post_compact_cooldown")
+        };
+        let model_allowed = model_requested && model_block_reason.is_none();
+        if !model_allowed && !forced {
+            if let Some(reason) = model_block_reason {
+                tracing::info!(
+                    conversation_id,
+                    percent = ?percent,
+                    reason,
+                    start_percent = self.consult.start_percent,
+                    turn_gen,
+                    phase = "skipped",
+                    "compact: ignoring model compaction marker"
+                );
+            }
             return CompactTerminalOutcome::NotScheduled;
         }
-        let reason = if model_requested {
+        let reason = if model_allowed {
             "model_marker"
         } else {
             "force_threshold"
@@ -436,6 +538,7 @@ impl SessionRuntime {
             self.compact_scheduled_percent
                 .store(percent.unwrap_or(0), Ordering::SeqCst);
             self.compact_scheduled_at_ms.store(now_ms(), Ordering::SeqCst);
+            self.compact_epoch.store(0, Ordering::SeqCst);
             CompactTerminalOutcome::Scheduled
         } else {
             CompactTerminalOutcome::NotScheduled
@@ -463,7 +566,7 @@ impl SessionRuntime {
         let pending = self.pending_user_msg_count();
         let user_queued = pending > 0;
         let busy = self.consult_in_flight.load(Ordering::SeqCst) || self.compact_in_flight.load(Ordering::SeqCst);
-        let percent = self.last_usage_percent();
+        let percent = self.policy_usage_percent();
         let last_asked = self.last_consult_percent.load(Ordering::SeqCst);
         let last_asked = (last_asked > 0).then_some(last_asked);
         if !self.consult.should_consult(percent, last_asked, user_queued, busy) {
@@ -525,6 +628,7 @@ impl SessionRuntime {
     /// treated exactly like `NO_COMPACT` — the level was already recorded at
     /// dispatch time, so the model is not asked again until occupancy grows by
     /// the configured step.
+    #[allow(clippy::too_many_arguments)]
     fn resolve_consult_on_terminal(
         &self,
         requested: bool,
@@ -533,6 +637,7 @@ impl SessionRuntime {
         is_error: bool,
         source: &'static str,
         conversation_id: &str,
+        turn_gen: u64,
     ) -> Option<ConsultDecision> {
         // BUG-042: a marker that only rode the terminal/delta text is as valid as
         // one the streaming filter consumed — the filter holds a marker that ends
@@ -573,7 +678,7 @@ impl SessionRuntime {
                 result = "compact_now",
                 "compact consult: model approved compaction"
             );
-            self.compact_on_terminal(true, conversation_id);
+            self.compact_on_terminal(true, conversation_id, turn_gen);
             return Some(ConsultDecision::Compact);
         }
         if offer_clear && clear_marker {
@@ -1035,6 +1140,9 @@ impl SessionAgentTask {
             caps_fallback: std::sync::Mutex::new(CapsFallback::default()),
             last_usage: std::sync::Mutex::new(None),
             compact_in_flight: std::sync::atomic::AtomicBool::new(false),
+            compact_epoch: std::sync::atomic::AtomicU64::new(0),
+            usage_stale_after_compaction: std::sync::atomic::AtomicBool::new(false),
+            compact_completed_at_ms: std::sync::atomic::AtomicI64::new(0),
             has_compacted: std::sync::atomic::AtomicBool::new(false),
             compact_pending: std::sync::atomic::AtomicBool::new(false),
             compact_scheduled_percent: std::sync::atomic::AtomicU8::new(0),
@@ -1130,6 +1238,7 @@ impl SessionAgentTask {
                     if let Err(error) = IAgentTask::send_message(&*task, data).await {
                         task.runtime.compact_in_flight.store(false, Ordering::SeqCst);
                         task.runtime.compact_pending.store(false, Ordering::SeqCst);
+                        task.runtime.compact_epoch.store(0, Ordering::SeqCst);
                         task.clear_compact_pending().await;
                         tracing::warn!(
                             conversation_id = %task.conversation_id,
@@ -2310,6 +2419,7 @@ impl IAgentTask for SessionAgentTask {
         } else {
             self.runtime.pending_wire_rules()
         };
+        let is_compact_command = data.content.trim() == "/compact";
         let content = self.build_prompt_blocks(&data, wire_rules.as_deref()).await;
         // DEV (`--dump-prompts`): borrow the final blocks BEFORE they move into
         // Command::Send. No-op / best-effort — never affects the dispatch.
@@ -2335,7 +2445,17 @@ impl IAgentTask for SessionAgentTask {
         }));
         self.runtime.set_status(ConversationStatus::Running);
         match self.backend.dispatch(cmd).await {
-            Ok(_receipt) => {
+            Ok(receipt) => {
+                // BUG-181: remember the `/compact` command's own turn so a
+                // terminal from any other turn cannot settle the compaction.
+                if is_compact_command && self.runtime.compact_in_flight.load(Ordering::SeqCst) {
+                    self.runtime.compact_epoch.store(receipt.turn_gen, Ordering::SeqCst);
+                    tracing::info!(
+                        conversation_id = %self.conversation_id,
+                        turn_gen = receipt.turn_gen,
+                        "compact: /compact turn epoch recorded"
+                    );
+                }
                 if let Some(rules) = wire_rules {
                     self.runtime.commit_wire_rules();
                     tracing::info!(
@@ -3789,6 +3909,12 @@ fn emit_config_options_snapshot(modes: &[ModeInfo], models: &[ModelInfo], runtim
 /// set to stop the loop (degraded, logged at warn).
 const MAX_COMPACT_SILENT_RETRIES: u8 = 2;
 
+/// BUG-181: after a compaction completes, a model-requested `[COMPACT_NOW]`
+/// is ignored for this long (ms). Covers the window where the next consult is
+/// still running on a stale reading / immediately re-runs the same decision.
+/// Forced compaction (>= 75%) is unaffected; manual `/compact` is unaffected.
+const COMPACT_MODEL_COOLDOWN_MS: i64 = 120_000;
+
 /// REQ-021/BUG-042: what a turn terminal decided about compaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CompactTerminalOutcome {
@@ -3796,6 +3922,9 @@ enum CompactTerminalOutcome {
     NotScheduled,
     /// This terminal was consumed as the outstanding compaction turn's terminal.
     CompactionTerminal,
+    /// BUG-181: a terminal from another turn arrived while `/compact` is in
+    /// flight (early/stale result). Keep the compaction pending; start no consult.
+    IgnoredInFlightTerminal,
     /// This terminal scheduled a `/compact` dispatch.
     Scheduled,
 }
@@ -4116,6 +4245,7 @@ fn spawn_event_pump(
                                 *is_error,
                                 source,
                                 &conversation_id,
+                                envelope_turn_gen,
                             );
                             if let Some(decision) = decision {
                                 consult_reply.clear();
@@ -4820,6 +4950,7 @@ fn spawn_event_pump(
                             is_error,
                             source,
                             &conversation_id,
+                            envelope_turn_gen,
                         );
                         if let Some(decision) = decision {
                             consult_reply.clear();
@@ -4832,10 +4963,14 @@ fn spawn_event_pump(
                     if !tail.is_empty() {
                         let _ = runtime.tx.send(AgentStreamEvent::Text(TextEventData { content: tail }));
                     }
-                    match runtime.compact_on_terminal(requested, &conversation_id) {
+                    match runtime.compact_on_terminal(requested, &conversation_id, envelope_turn_gen) {
                         CompactTerminalOutcome::NotScheduled => {
                             runtime.maybe_consult_on_terminal(&conversation_id);
                         }
+                        // BUG-181: a terminal from another turn raced the
+                        // `/compact` dispatch. Do not settle and do not start a
+                        // consult; the compaction stays pending for its own turn.
+                        CompactTerminalOutcome::IgnoredInFlightTerminal => {}
                         // BUG-042: do not start an invisible consultation from a
                         // terminal the CLI is still busy with (the compaction turn)
                         // — the prompt would queue behind `/compact` for tens of
@@ -4861,13 +4996,24 @@ fn spawn_event_pump(
                 // REQ-009 P5-221: a compaction rewrote the history, which may
                 // have summarised the injected rules away — re-inject once on
                 // the next user turn. The claude adapter emits this tip for
-                // both manual and automatic compaction.
+                // both manual and automatic compaction. BUG-181: this is also
+                // the real compaction-completed signal — settle pending state,
+                // invalidate stale occupancy, and drop the persisted pending
+                // record (manual compaction included).
                 if matches!(
                     &ev,
                     AgentStreamEvent::Tips(tip)
                         if tip.code.as_deref() == Some(aionui_common::constants::CODE_COMPACTION_COMPLETED)
                 ) {
                     runtime.mark_wire_rules_stale();
+                    runtime.on_compaction_completed(envelope_turn_gen, &conversation_id);
+                    if let Some(repo) = session_repo.as_ref().cloned() {
+                        let user = user_id.clone();
+                        let conv = conversation_id.clone();
+                        tokio::spawn(async move {
+                            clear_pending_compact(repo.as_ref(), &user, &conv).await;
+                        });
+                    }
                 }
                 // REQ-023: nothing from the invisible turn may reach the user,
                 // the persistence layer, or the relay.
@@ -8551,6 +8697,87 @@ mod persist_tests {
         );
     }
 
+    // BUG-181: a real compaction-completed notice drops the persisted pending
+    // record even if the in-memory state was already cleared by an early
+    // terminal (the 12-20 restart-replay case).
+    #[tokio::test]
+    async fn compaction_completed_notice_clears_persisted_pending_compact() {
+        use aionui_session::{
+            Admission, BackendError, Capabilities, Command, CommandReceipt, SessionBackend, SessionEnvelope,
+        };
+        use futures_util::stream::BoxStream;
+
+        struct NoticeBackend;
+        #[async_trait::async_trait]
+        impl SessionBackend for NoticeBackend {
+            async fn dispatch(&self, _c: Command) -> Result<CommandReceipt, BackendError> {
+                Ok(CommandReceipt {
+                    accepted: true,
+                    admission: Admission::NoTurn,
+                    turn_gen: 0,
+                })
+            }
+            fn events(&self) -> BoxStream<'static, SessionEnvelope> {
+                use futures_util::StreamExt as _;
+                let notice: SessionEvent = serde_json::from_value(serde_json::json!({
+                    "Notice": {
+                        "level": "Info",
+                        "message": "Context compacted. The usage indicator refreshes on the next turn.",
+                        "localized": {
+                            "code": aionui_common::constants::CODE_COMPACTION_COMPLETED,
+                            "params": {}
+                        },
+                        "supersedes_key": null
+                    }
+                }))
+                .expect("Notice event deserializes");
+                futures_util::stream::iter(vec![SessionEnvelope {
+                    session_id: "conv-1".into(),
+                    turn_gen: 42,
+                    event: notice,
+                }])
+                .boxed()
+            }
+            fn capabilities(&self) -> Capabilities {
+                Capabilities::default()
+            }
+        }
+
+        let (repo, _db) = seeded_repo().await;
+        persist_pending_record(
+            repo.as_ref(),
+            630_000,
+            1_000_000,
+            serde_json::json!({
+                "client_msg_id": "compact-early-settle",
+                "percent": 63,
+                "at_ms": 1,
+                "attempts": 1,
+                "status": "pending",
+            }),
+        )
+        .await;
+        let _task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-1".into(),
+            "user-1".into(),
+            "/tmp".into(),
+            Arc::new(NoticeBackend) as Arc<dyn SessionBackend>,
+            Some(repo.clone()),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if stored_pending(repo.as_ref()).await.is_none() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "compaction-completed notice must clear the persisted pending record"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
     #[tokio::test]
     async fn backend_bound_persists_resume_anchor() {
         let (repo, _db) = seeded_repo().await;
@@ -9336,7 +9563,7 @@ mod pump_tests {
         );
 
         assert_eq!(
-            task.runtime.compact_on_terminal(false, "c"),
+            task.runtime.compact_on_terminal(false, "c", 1),
             CompactTerminalOutcome::NotScheduled,
             "no usage + no marker must schedule nothing"
         );
@@ -9347,7 +9574,7 @@ mod pump_tests {
 
         *task.runtime.last_usage.lock().unwrap() = Some((75, 100));
         assert_eq!(
-            task.runtime.compact_on_terminal(false, "c"),
+            task.runtime.compact_on_terminal(false, "c", 1),
             CompactTerminalOutcome::Scheduled
         );
         // BUG-089: scheduling records a PENDING compaction; the force latch is
@@ -9365,8 +9592,9 @@ mod pump_tests {
         // latch; the marker on THAT turn must not stack a second compaction,
         // and BUG-042: that terminal must not start a consultation either.
         task.runtime.compact_in_flight.store(true, Ordering::SeqCst);
+        task.runtime.compact_epoch.store(1, Ordering::SeqCst);
         assert_eq!(
-            task.runtime.compact_on_terminal(true, "c"),
+            task.runtime.compact_on_terminal(true, "c", 1),
             CompactTerminalOutcome::CompactionTerminal
         );
         assert!(
@@ -9399,7 +9627,7 @@ mod pump_tests {
 
         task.runtime.record_usage(80_000, 100_000);
         assert_eq!(
-            task.runtime.compact_on_terminal(false, "c"),
+            task.runtime.compact_on_terminal(false, "c", 1),
             CompactTerminalOutcome::Scheduled
         );
         assert!(
@@ -9425,7 +9653,7 @@ mod pump_tests {
         // Climbing back to the threshold forces again.
         task.runtime.record_usage(75_000, 100_000);
         assert_eq!(
-            task.runtime.compact_on_terminal(false, "c"),
+            task.runtime.compact_on_terminal(false, "c", 1),
             CompactTerminalOutcome::Scheduled
         );
         assert!(
@@ -9453,7 +9681,7 @@ mod pump_tests {
         );
         task.runtime.record_usage(80_000, 100_000);
         assert_eq!(
-            task.runtime.compact_on_terminal(false, "c"),
+            task.runtime.compact_on_terminal(false, "c", 1),
             CompactTerminalOutcome::Scheduled
         );
         assert!(!task.runtime.has_compacted.load(Ordering::SeqCst));
@@ -9461,8 +9689,9 @@ mod pump_tests {
         for attempt in 1..=MAX_COMPACT_SILENT_RETRIES {
             // The CLI's terminal lands but usage never drops: silent failure.
             task.runtime.compact_in_flight.store(true, Ordering::SeqCst);
+            task.runtime.compact_epoch.store(1, Ordering::SeqCst);
             assert_eq!(
-                task.runtime.compact_on_terminal(false, "c"),
+                task.runtime.compact_on_terminal(false, "c", 1),
                 CompactTerminalOutcome::CompactionTerminal
             );
             if attempt < MAX_COMPACT_SILENT_RETRIES {
@@ -9471,7 +9700,7 @@ mod pump_tests {
                     "a silent failure must leave the force path open for a retry"
                 );
                 assert_eq!(
-                    task.runtime.compact_on_terminal(false, "c"),
+                    task.runtime.compact_on_terminal(false, "c", 1),
                     CompactTerminalOutcome::Scheduled,
                     "the retry within the budget must be allowed"
                 );
@@ -9481,7 +9710,7 @@ mod pump_tests {
                     "the retry budget is exhausted — the latch stops the loop"
                 );
                 assert_eq!(
-                    task.runtime.compact_on_terminal(false, "c"),
+                    task.runtime.compact_on_terminal(false, "c", 1),
                     CompactTerminalOutcome::NotScheduled,
                     "no further compaction after the budget is spent"
                 );
@@ -9507,7 +9736,7 @@ mod pump_tests {
         );
         task.runtime.record_usage(80_000, 100_000);
         assert_eq!(
-            task.runtime.compact_on_terminal(false, "c"),
+            task.runtime.compact_on_terminal(false, "c", 1),
             CompactTerminalOutcome::Scheduled
         );
         assert!(task.runtime.compact_pending.load(Ordering::SeqCst));
@@ -9515,8 +9744,9 @@ mod pump_tests {
         // The compaction landed: the terminal carries a below-force reading.
         task.runtime.record_usage(50_000, 100_000);
         task.runtime.compact_in_flight.store(true, Ordering::SeqCst);
+        task.runtime.compact_epoch.store(1, Ordering::SeqCst);
         assert_eq!(
-            task.runtime.compact_on_terminal(false, "c"),
+            task.runtime.compact_on_terminal(false, "c", 1),
             CompactTerminalOutcome::CompactionTerminal
         );
         assert!(
@@ -9527,8 +9757,266 @@ mod pump_tests {
 
         // 50% is below the force threshold: no repeat.
         assert_eq!(
-            task.runtime.compact_on_terminal(false, "c"),
+            task.runtime.compact_on_terminal(false, "c", 1),
             CompactTerminalOutcome::NotScheduled
+        );
+    }
+
+    // BUG-181: an early/stale terminal from another turn (e.g. the consult's
+    // deferred result racing the /compact dispatch) must NOT settle the
+    // outstanding compaction; only the /compact command's own turn does.
+    #[tokio::test]
+    async fn early_terminal_from_other_turn_does_not_settle_pending_compaction() {
+        let backend = Arc::new(RecordingBackend {
+            commands: std::sync::Mutex::new(Vec::new()),
+            blocks: aionui_session::BlockSet::default(),
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-compact-early".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend as Arc<dyn SessionBackend>,
+            None,
+        );
+        task.runtime.record_usage(63_000, 100_000);
+        task.runtime.compact_pending.store(true, Ordering::SeqCst);
+        task.runtime.compact_in_flight.store(true, Ordering::SeqCst);
+        task.runtime.compact_epoch.store(10, Ordering::SeqCst);
+        task.runtime
+            .compact_scheduled_at_ms
+            .store(aionui_common::now_ms(), Ordering::SeqCst);
+
+        assert_eq!(
+            task.runtime.compact_on_terminal(false, "c", 9),
+            CompactTerminalOutcome::IgnoredInFlightTerminal,
+            "a terminal from another turn must not settle the compaction"
+        );
+        assert!(task.runtime.compact_in_flight.load(Ordering::SeqCst));
+        assert!(task.runtime.compact_pending.load(Ordering::SeqCst));
+        assert!(!task.runtime.has_compacted.load(Ordering::SeqCst));
+        assert_eq!(task.runtime.policy_usage_percent(), Some(63));
+
+        // The /compact turn's own terminal settles and invalidates stale usage.
+        assert_eq!(
+            task.runtime.compact_on_terminal(false, "c", 10),
+            CompactTerminalOutcome::CompactionTerminal
+        );
+        assert!(!task.runtime.compact_in_flight.load(Ordering::SeqCst));
+        assert!(!task.runtime.compact_pending.load(Ordering::SeqCst));
+        assert_eq!(task.runtime.compact_epoch.load(Ordering::SeqCst), 0);
+        assert!(task.runtime.has_compacted.load(Ordering::SeqCst));
+        assert_eq!(
+            task.runtime.policy_usage_percent(),
+            None,
+            "pre-compaction reading must not be used after the compaction"
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_send_records_turn_epoch_for_terminal_matching() {
+        let backend = Arc::new(RecordingBackend {
+            commands: std::sync::Mutex::new(Vec::new()),
+            blocks: aionui_session::BlockSet::default(),
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-compact-epoch".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend as Arc<dyn SessionBackend>,
+            None,
+        );
+        task.runtime.compact_in_flight.store(true, Ordering::SeqCst);
+        crate::agent_task::IAgentTask::send_message(
+            task.as_ref(),
+            SendMessageData {
+                content: "/compact".into(),
+                msg_id: "compact-123".into(),
+                turn_id: None,
+                files: Vec::new(),
+                inject_skills: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            task.runtime.compact_epoch.load(Ordering::SeqCst),
+            1,
+            "the /compact Send receipt's turn_gen must be recorded"
+        );
+    }
+
+    // BUG-181: after a real compaction completes (boundary tip), the stale
+    // pre-compaction occupancy is invalidated so no consult runs on old data;
+    // the next fresh UsageDelta re-enables policy normally.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn compaction_completion_invalidates_stale_usage_before_consult() {
+        let backend = Arc::new(RecordingBackend {
+            commands: std::sync::Mutex::new(Vec::new()),
+            blocks: aionui_session::BlockSet {
+                text: true,
+                ..Default::default()
+            },
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-compact-tip".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend.clone() as Arc<dyn SessionBackend>,
+            None,
+        );
+        task.runtime.record_usage(63_000, 100_000);
+        task.runtime.compact_pending.store(true, Ordering::SeqCst);
+        task.runtime.compact_in_flight.store(true, Ordering::SeqCst);
+        task.runtime.compact_epoch.store(10, Ordering::SeqCst);
+
+        task.runtime.on_compaction_completed(10, "c");
+        assert!(!task.runtime.compact_in_flight.load(Ordering::SeqCst));
+        assert!(!task.runtime.compact_pending.load(Ordering::SeqCst));
+        assert!(task.runtime.has_compacted.load(Ordering::SeqCst));
+        assert_eq!(task.runtime.policy_usage_percent(), None);
+        assert_eq!(task.runtime.last_usage_percent(), Some(63));
+
+        // The compaction turn's terminal now sees stale usage: no consult.
+        task.runtime.maybe_consult_on_terminal("c");
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert!(
+            backend.commands.lock().unwrap().is_empty(),
+            "stale 63% must not schedule a consult after compaction"
+        );
+
+        // Next real turn reports the compacted context: 7% is below start.
+        task.runtime.record_usage(7_000, 100_000);
+        assert_eq!(task.runtime.policy_usage_percent(), Some(7));
+        task.runtime.maybe_consult_on_terminal("c");
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert!(
+            backend.commands.lock().unwrap().is_empty(),
+            "7% is below the consult start threshold"
+        );
+
+        // Climbing back to 65% consults again normally.
+        task.runtime.record_usage(65_000, 100_000);
+        task.runtime.maybe_consult_on_terminal("c");
+        wait_for_consult_dispatch(&backend, 1).await;
+    }
+
+    // BUG-181: a model-requested [COMPACT_NOW] at low occupancy or inside the
+    // post-compaction cooldown window must not dispatch /compact; the forced
+    // threshold still wins.
+    #[tokio::test]
+    async fn model_requested_compaction_ignored_at_low_occupancy_or_in_cooldown() {
+        let backend = Arc::new(RecordingBackend {
+            commands: std::sync::Mutex::new(Vec::new()),
+            blocks: aionui_session::BlockSet::default(),
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-compact-gate".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend as Arc<dyn SessionBackend>,
+            None,
+        );
+        task.runtime.record_usage(7_000, 100_000);
+        assert_eq!(
+            task.runtime.compact_on_terminal(true, "c", 1),
+            CompactTerminalOutcome::NotScheduled,
+            "7% [COMPACT_NOW] must be ignored"
+        );
+        assert!(!task.runtime.compact_pending.load(Ordering::SeqCst));
+
+        task.runtime.record_usage(30_000, 100_000);
+        assert_eq!(
+            task.runtime.compact_on_terminal(true, "c", 1),
+            CompactTerminalOutcome::NotScheduled,
+            "30% is below the consult start threshold"
+        );
+
+        task.runtime.record_usage(65_000, 100_000);
+        task.runtime
+            .compact_completed_at_ms
+            .store(aionui_common::now_ms(), Ordering::SeqCst);
+        assert_eq!(
+            task.runtime.compact_on_terminal(true, "c", 1),
+            CompactTerminalOutcome::NotScheduled,
+            "a marker inside the post-compaction cooldown must be ignored"
+        );
+        assert!(!task.runtime.compact_pending.load(Ordering::SeqCst));
+
+        // Outside the cooldown window the marker schedules again.
+        task.runtime.compact_completed_at_ms.store(
+            aionui_common::now_ms() - COMPACT_MODEL_COOLDOWN_MS - 1,
+            Ordering::SeqCst,
+        );
+        assert_eq!(
+            task.runtime.compact_on_terminal(true, "c", 1),
+            CompactTerminalOutcome::Scheduled
+        );
+        assert!(task.runtime.compact_pending.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn forced_threshold_compaction_ignores_model_cooldown() {
+        let backend = Arc::new(RecordingBackend {
+            commands: std::sync::Mutex::new(Vec::new()),
+            blocks: aionui_session::BlockSet::default(),
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-compact-force-cooldown".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend as Arc<dyn SessionBackend>,
+            None,
+        );
+        task.runtime.record_usage(80_000, 100_000);
+        task.runtime
+            .compact_completed_at_ms
+            .store(aionui_common::now_ms(), Ordering::SeqCst);
+        assert_eq!(
+            task.runtime.compact_on_terminal(false, "c", 1),
+            CompactTerminalOutcome::Scheduled,
+            "the 75% force backstop is not blocked by the model cooldown"
+        );
+        assert!(task.runtime.compact_pending.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn low_occupancy_marker_does_not_dispatch_compact() {
+        let backend = Arc::new(RecordingBackend {
+            commands: std::sync::Mutex::new(Vec::new()),
+            blocks: aionui_session::BlockSet::default(),
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-compact-low-resolve".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend.clone() as Arc<dyn SessionBackend>,
+            None,
+        );
+        task.runtime.record_usage(7_000, 100_000);
+        task.runtime.consult_in_flight.store(true, Ordering::SeqCst);
+        let decision = task
+            .runtime
+            .resolve_consult_on_terminal(true, false, "", false, "marker", "c", 1);
+        assert_eq!(decision, Some(ConsultDecision::Compact));
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert!(
+            !task.runtime.compact_pending.load(Ordering::SeqCst),
+            "7% marker must not record a pending compaction"
+        );
+        assert!(
+            !backend
+                .commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, Command::Send { content, .. } if content.iter().any(|b| matches!(b, ContentBlock::Text(t) if t == "/compact")))),
+            "no /compact command may be dispatched at 7%"
         );
     }
 
@@ -9750,7 +10238,7 @@ mod pump_tests {
         task.runtime.consult_in_flight.store(true, Ordering::SeqCst);
         let decision =
             task.runtime
-                .resolve_consult_on_terminal(false, false, "I might compact later", false, "result", "c");
+                .resolve_consult_on_terminal(false, false, "I might compact later", false, "result", "c", 1);
         assert_eq!(decision, Some(ConsultDecision::None));
         assert!(!task.runtime.consult_in_flight.load(Ordering::SeqCst));
         assert!(
@@ -9763,7 +10251,7 @@ mod pump_tests {
         task.runtime.consult_in_flight.store(true, Ordering::SeqCst);
         assert_eq!(
             task.runtime
-                .resolve_consult_on_terminal(false, false, "[COMPACT_NOW]", false, "result", "c"),
+                .resolve_consult_on_terminal(false, false, "[COMPACT_NOW]", false, "result", "c", 1),
             Some(ConsultDecision::Compact),
             "a standalone marker in the reply is a valid approval"
         );
@@ -9781,7 +10269,7 @@ mod pump_tests {
         task.runtime.consult_in_flight.store(true, Ordering::SeqCst);
         assert_eq!(
             task.runtime
-                .resolve_consult_on_terminal(true, false, "", false, "marker", "c"),
+                .resolve_consult_on_terminal(true, false, "", false, "marker", "c", 1),
             Some(ConsultDecision::Compact)
         );
         assert!(
@@ -9838,7 +10326,7 @@ mod pump_tests {
         // not an answer (that is exactly how the old result was mislabelled).
         let resolved = task
             .runtime
-            .resolve_consult_on_terminal(false, false, "", false, "none", "c");
+            .resolve_consult_on_terminal(false, false, "", false, "none", "c", 1);
         assert_eq!(resolved, None, "an empty terminal must not resolve");
         assert!(
             task.runtime.consult_in_flight.load(Ordering::SeqCst),
@@ -9850,7 +10338,7 @@ mod pump_tests {
         // The real answer resolves normally and clears the epoch.
         let resolved = task
             .runtime
-            .resolve_consult_on_terminal(false, false, "NO_COMPACT", false, "delta", "c");
+            .resolve_consult_on_terminal(false, false, "NO_COMPACT", false, "delta", "c", 1);
         assert_eq!(resolved, Some(ConsultDecision::None));
         assert!(!task.runtime.consult_in_flight.load(Ordering::SeqCst));
         assert_eq!(task.runtime.consult_epoch.load(Ordering::SeqCst), 0);
@@ -14447,7 +14935,7 @@ mod pump_tests {
         task.runtime.consult_offer_clear.store(true, Ordering::SeqCst);
         assert_eq!(
             task.runtime
-                .resolve_consult_on_terminal(true, true, "", false, "marker", "c"),
+                .resolve_consult_on_terminal(true, true, "", false, "marker", "c", 1),
             Some(ConsultDecision::Compact)
         );
         assert!(task.runtime.compact_pending.load(Ordering::SeqCst));
@@ -14459,7 +14947,7 @@ mod pump_tests {
         task.runtime.consult_offer_clear.store(true, Ordering::SeqCst);
         assert_eq!(
             task.runtime
-                .resolve_consult_on_terminal(false, false, "[CLEAR_NOW]", false, "result", "c"),
+                .resolve_consult_on_terminal(false, false, "[CLEAR_NOW]", false, "result", "c", 1),
             Some(ConsultDecision::Clear)
         );
         assert!(!task.runtime.compact_pending.load(Ordering::SeqCst));
@@ -14470,7 +14958,7 @@ mod pump_tests {
         task.runtime.consult_offer_clear.store(false, Ordering::SeqCst);
         assert_eq!(
             task.runtime
-                .resolve_consult_on_terminal(false, false, "[CLEAR_NOW]", false, "result", "c"),
+                .resolve_consult_on_terminal(false, false, "[CLEAR_NOW]", false, "result", "c", 1),
             Some(ConsultDecision::None)
         );
         assert!(!task.runtime.compact_pending.load(Ordering::SeqCst));
