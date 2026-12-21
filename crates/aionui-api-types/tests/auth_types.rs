@@ -174,6 +174,7 @@ fn auth_status_response_needs_setup() {
         needs_setup: true,
         user_count: 0,
         is_authenticated: false,
+        auth_mode: true,
     };
     let json = serde_json::to_value(&resp).unwrap();
 
@@ -190,6 +191,7 @@ fn auth_status_response_authenticated() {
         needs_setup: false,
         user_count: 2,
         is_authenticated: true,
+        auth_mode: true,
     };
     let json = serde_json::to_value(&resp).unwrap();
 
@@ -205,6 +207,7 @@ fn auth_status_response_uses_snake_case_keys() {
         needs_setup: false,
         user_count: 1,
         is_authenticated: true,
+        auth_mode: true,
     };
     let json = serde_json::to_value(&resp).unwrap();
     let obj = json.as_object().unwrap();
@@ -212,9 +215,11 @@ fn auth_status_response_uses_snake_case_keys() {
     assert!(obj.contains_key("needs_setup"));
     assert!(obj.contains_key("user_count"));
     assert!(obj.contains_key("is_authenticated"));
+    assert!(obj.contains_key("auth_mode"));
     assert!(!obj.contains_key("needsSetup"));
     assert!(!obj.contains_key("userCount"));
     assert!(!obj.contains_key("isAuthenticated"));
+    assert!(!obj.contains_key("authMode"));
 }
 
 #[test]
@@ -224,6 +229,7 @@ fn auth_status_response_round_trip() {
         needs_setup: true,
         user_count: 5,
         is_authenticated: false,
+        auth_mode: false,
     };
     let serialized = serde_json::to_string(&original).unwrap();
     let deserialized: AuthStatusResponse = serde_json::from_str(&serialized).unwrap();
@@ -232,6 +238,14 @@ fn auth_status_response_round_trip() {
     assert_eq!(deserialized.needs_setup, original.needs_setup);
     assert_eq!(deserialized.user_count, original.user_count);
     assert_eq!(deserialized.is_authenticated, original.is_authenticated);
+    assert_eq!(deserialized.auth_mode, original.auth_mode);
+}
+
+#[test]
+fn auth_status_response_auth_mode_defaults_false() {
+    let raw = r#"{"success":true,"needs_setup":true,"user_count":0,"is_authenticated":false}"#;
+    let resp: AuthStatusResponse = serde_json::from_str(raw).unwrap();
+    assert!(!resp.auth_mode);
 }
 
 // --- RefreshTokenRequest ---

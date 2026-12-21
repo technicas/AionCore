@@ -456,6 +456,7 @@ async fn t6_1_status_needs_setup() {
     assert_eq!(json["success"], true);
     assert_eq!(json["needs_setup"], true);
     assert_eq!(json["is_authenticated"], false);
+    assert_eq!(json["auth_mode"], true);
 }
 
 #[tokio::test]
@@ -493,6 +494,32 @@ async fn t6_4_status_unauthenticated() {
 
     let json = body_json(resp).await;
     assert_eq!(json["is_authenticated"], false);
+    // Public endpoint: unauthenticated callers still receive auth_mode.
+    assert_eq!(json["auth_mode"], true);
+}
+
+#[tokio::test]
+async fn t6_5_status_local_mode_auth_mode_false() {
+    let (app, _ctx) = test_app_with_local(true).await;
+
+    let req = get_anonymous("/api/auth/status");
+    let resp = app.oneshot(req).await.unwrap();
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp).await;
+    assert_eq!(json["auth_mode"], false);
+}
+
+#[tokio::test]
+async fn t6_6_status_aionpro_mode_auth_mode_true() {
+    let (app, _ctx) = test_app_with_options_and_hook(false, None, true, None).await;
+
+    let req = get_anonymous("/api/auth/status");
+    let resp = app.oneshot(req).await.unwrap();
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp).await;
+    assert_eq!(json["auth_mode"], true);
 }
 
 // ===========================================================================

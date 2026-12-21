@@ -84,6 +84,11 @@ pub struct AuthStatusResponse {
     pub needs_setup: bool,
     pub user_count: u64,
     pub is_authenticated: bool,
+    /// `true` when the backend expects authenticated user accounts (WebUI or
+    /// AionPro mode); `false` in local embedded mode. Defaults to `false` so
+    /// older payloads stay fail-closed.
+    #[serde(default)]
+    pub auth_mode: bool,
 }
 
 /// Refresh token request body for `POST /api/auth/refresh`.
@@ -384,16 +389,19 @@ mod tests {
             needs_setup: true,
             user_count: 0,
             is_authenticated: false,
+            auth_mode: true,
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json["success"], true);
         assert_eq!(json["needs_setup"], true);
         assert_eq!(json["user_count"], 0);
         assert_eq!(json["is_authenticated"], false);
+        assert_eq!(json["auth_mode"], true);
         // Verify snake_case keys exist, not camelCase
         assert!(json.get("needsSetup").is_none());
         assert!(json.get("userCount").is_none());
         assert!(json.get("isAuthenticated").is_none());
+        assert!(json.get("authMode").is_none());
     }
 
     #[test]
@@ -402,13 +410,28 @@ mod tests {
             "success": true,
             "needs_setup": false,
             "user_count": 3,
-            "is_authenticated": true
+            "is_authenticated": true,
+            "auth_mode": true
         });
         let resp: AuthStatusResponse = serde_json::from_value(raw).unwrap();
         assert!(resp.success);
         assert!(!resp.needs_setup);
         assert_eq!(resp.user_count, 3);
         assert!(resp.is_authenticated);
+        assert!(resp.auth_mode);
+    }
+
+    #[test]
+    fn test_auth_status_response_auth_mode_defaults_false() {
+        // Older payloads without `auth_mode` must deserialize fail-closed.
+        let raw = json!({
+            "success": true,
+            "needs_setup": false,
+            "user_count": 0,
+            "is_authenticated": false
+        });
+        let resp: AuthStatusResponse = serde_json::from_value(raw).unwrap();
+        assert!(!resp.auth_mode);
     }
 
     #[test]

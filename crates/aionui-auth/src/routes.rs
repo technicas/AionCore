@@ -689,6 +689,9 @@ async fn status_handler(
         needs_setup: !has_users,
         user_count: user_count as u64,
         is_authenticated,
+        // Authenticated-account modes (WebUI / AionPro) require auth_mode=true;
+        // local embedded mode runs without user accounts.
+        auth_mode: !state.local,
     }))
 }
 
