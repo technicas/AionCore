@@ -72,12 +72,12 @@ aionui-cron = { path = "crates/aionui-cron" }
 aionui-assistant = { path = "crates/aionui-assistant" }
 aionui-app = { path = "crates/aionui-app" }
 
-aion-agent = { git = "https://github.com/technicas/aionrs.git", rev = "3e5fc4818da30380488f1a8fc89f20ec2d7f67bc" }
-aion-providers = { git = "https://github.com/technicas/aionrs.git", rev = "3e5fc4818da30380488f1a8fc89f20ec2d7f67bc" }
-aion-types = { git = "https://github.com/technicas/aionrs.git", rev = "3e5fc4818da30380488f1a8fc89f20ec2d7f67bc" }
-aion-protocol = { git = "https://github.com/technicas/aionrs.git", rev = "3e5fc4818da30380488f1a8fc89f20ec2d7f67bc" }
-aion-config = { git = "https://github.com/technicas/aionrs.git", rev = "3e5fc4818da30380488f1a8fc89f20ec2d7f67bc" }
-aion-mcp = { git = "https://github.com/technicas/aionrs.git", rev = "3e5fc4818da30380488f1a8fc89f20ec2d7f67bc" }
+aion-agent = { git = "https://github.com/technicas/aionrs.git", tag = "v0.2.24" }
+aion-providers = { git = "https://github.com/technicas/aionrs.git", tag = "v0.2.24" }
+aion-types = { git = "https://github.com/technicas/aionrs.git", tag = "v0.2.24" }
+aion-protocol = { git = "https://github.com/technicas/aionrs.git", tag = "v0.2.24" }
+aion-config = { git = "https://github.com/technicas/aionrs.git", tag = "v0.2.24" }
+aion-mcp = { git = "https://github.com/technicas/aionrs.git", tag = "v0.2.24" }
 
 # Core framework
 tokio = { version = "1", features = ["full"] }

@@ -1019,6 +1019,9 @@ fn subagent_update(status: SubagentStatus) -> SubagentUpdateEvent {
         tokens_in: None,
         tokens_out: None,
         elapsed_ms: None,
+        steps_total: None,
+        result_excerpt: None,
+        error_excerpt: None,
     }
 }
 

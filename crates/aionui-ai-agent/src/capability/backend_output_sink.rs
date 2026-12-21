@@ -1087,6 +1087,9 @@ mod tests {
             tokens_in: None,
             tokens_out: None,
             elapsed_ms: None,
+            steps_total: None,
+            result_excerpt: None,
+            error_excerpt: None,
         };
         sink.emit_subagent_update(&running);
         assert_eq!(subagents.live_count(), 1);

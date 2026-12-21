@@ -16,6 +16,9 @@ fn update(status: SubagentStatus) -> SubagentUpdateEvent {
         tokens_in: Some(20),
         tokens_out: Some(8),
         elapsed_ms: Some(1500),
+        steps_total: None,
+        result_excerpt: None,
+        error_excerpt: None,
     }
 }
 
