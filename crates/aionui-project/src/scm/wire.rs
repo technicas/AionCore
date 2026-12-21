@@ -138,6 +138,31 @@ pub(super) fn map_error(err: &ScmError) -> (i64, &'static str, Value) {
             "provider_unavailable",
             json!({ "path": path, "message": message }),
         ),
+        ScmError::Worktree { reason, data } => {
+            // REQ-053: stable `data.reason` for UI mapping; the JSON-RPC code
+            // keeps the retryable/refusal semantics the client already knows.
+            let (code, name) = match *reason {
+                "worktree_invalid_name" | "worktree_invalid_ref" => (CODE_INVALID_PARAMS, "invalid_params"),
+                "worktree_exists"
+                | "worktree_branch_exists"
+                | "worktree_is_worktree_target"
+                | "worktree_is_primary"
+                | "worktree_in_use"
+                | "worktree_dirty"
+                | "worktree_locked" => (CODE_RESOURCE_BLOCKED, "resource_blocked"),
+                "worktree_not_found" => (CODE_RESOURCE_NOT_FOUND, "resource_not_found"),
+                "worktree_not_a_repository" => (CODE_NOT_A_REPOSITORY, "not_a_repository"),
+                "worktree_unsupported" => (CODE_CAPABILITY_UNSUPPORTED, "capability_unsupported"),
+                "worktree_out_of_scope" => (CODE_OUT_OF_SCOPE, "out_of_scope"),
+                _ => (CODE_SCM_OPERATION_FAILED, "scm_operation_failed"),
+            };
+            let mut payload = match data {
+                serde_json::Value::Object(map) => map.clone(),
+                _ => serde_json::Map::new(),
+            };
+            payload.insert("reason".to_owned(), json!(reason));
+            (code, name, serde_json::Value::Object(payload))
+        }
     }
 }
 

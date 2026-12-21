@@ -878,6 +878,7 @@ fn staged_anchor_is_refused_without_the_staging_capability() {
         local_branches: false,
         history_graph: false,
         remote_ops: false,
+        worktree: false,
     };
 
     let err = check_anchor(caps, ContentRef::Staged).expect_err("staged anchor needs staging");
@@ -2667,5 +2668,373 @@ fn repo_id_folds_relative_path_for_child_repositories() {
         GitScmProvider::repo_id_for("pe1", "svc-a"),
         GitScmProvider::repo_id_for("pe1", "svc-a"),
         "the same child always yields the same repo id"
+    );
+}
+
+// ── REQ-053: worktree management ───────────────────────────────────────────
+
+fn find_worktree_repo<'a>(repos: &'a [ScmRepository], name: &str) -> &'a ScmRepository {
+    let expected = format!(".worktrees/{name}");
+    repos
+        .iter()
+        .find(|r| r.is_worktree && r.root.relative_path == expected)
+        .unwrap_or_else(|| panic!("worktree {name} surfaced; got {:?}", child_names(repos)))
+}
+
+fn worktree_repo_ref(repo: &ScmRepository) -> RepoRef {
+    RepoRef {
+        repo_id: repo.repo_id.clone(),
+    }
+}
+
+#[test]
+fn worktree_name_validation_matrix() {
+    for valid in ["a1", "fix-login", "v1.2_x", "A.B-C"] {
+        assert!(validate_worktree_name(valid).is_ok(), "{valid} must be valid");
+    }
+    for invalid in [
+        "",
+        "..",
+        ".",
+        "a/b",
+        "a\\b",
+        ".hidden",
+        "-x",
+        "x.lock",
+        "x.",
+        "CON",
+        "con.txt",
+        "PRN",
+        "AUX",
+        "NUL",
+        "COM1",
+        "LPT9",
+        "has space",
+        "tab\tname",
+        "a:b",
+        "a*b",
+    ] {
+        let err = validate_worktree_name(invalid).expect_err("must be rejected");
+        assert!(
+            matches!(
+                err,
+                ScmError::Worktree {
+                    reason: "worktree_invalid_name",
+                    ..
+                }
+            ),
+            "{invalid}: got {err:?}"
+        );
+    }
+    let too_long = "a".repeat(65);
+    assert!(matches!(
+        validate_worktree_name(&too_long).unwrap_err(),
+        ScmError::Worktree {
+            reason: "worktree_invalid_name",
+            ..
+        }
+    ));
+    assert!(validate_worktree_name(&"a".repeat(64)).is_ok());
+}
+
+#[tokio::test]
+async fn create_worktree_creates_dir_branch_and_discoverable_descriptor() {
+    let tmp = TempDir::new().expect("tempdir");
+    let repo = init_committed_repo(tmp.path());
+    let (provider, primary_ref) = discovered(tmp.path()).await;
+    let wt = provider.worktree().expect("git advertises worktree");
+
+    let created = wt
+        .create_worktree(&primary_ref, "fix-login", None)
+        .await
+        .expect("create worktree");
+    assert_eq!(created.name, "fix-login");
+    assert_eq!(created.branch, "fix-login");
+    assert_eq!(created.relative_path, ".worktrees/fix-login");
+    assert_eq!(
+        created.from_ref.as_deref(),
+        Some("master").or(Some("main")).or(created.from_ref.as_deref())
+    );
+    assert!(!created.from_commit.is_empty());
+    let target = tmp.path().join(".worktrees").join("fix-login");
+    assert!(target.is_dir(), "worktree directory created: {}", target.display());
+    assert!(target.join("a.txt").is_file(), "start commit checked out");
+    assert!(repo.find_branch("fix-login", git2::BranchType::Local).is_ok());
+
+    // Discovery surfaces the new worktree with root_path + worktree_of.
+    let root = root_at("pe1", tmp.path(), "fixture");
+    let repos = provider.discover(&root).await.expect("discover ok");
+    assert_eq!(repos.len(), 2, "primary + linked worktree: {:?}", child_names(&repos));
+    let linked = find_worktree_repo(&repos, "fix-login");
+    assert_eq!(linked.worktree_of.as_deref(), Some(primary_ref.repo_id.as_str()));
+    assert_eq!(
+        linked.root_path.as_deref(),
+        Some(created.path.as_str()),
+        "root_path carries the real-case worktree path"
+    );
+    assert_eq!(linked.root.relative_path, ".worktrees/fix-login");
+    assert_eq!(linked.head.as_ref().and_then(|h| h.name.as_deref()), Some("fix-login"));
+
+    let status = wt
+        .worktree_status(&worktree_repo_ref(linked))
+        .await
+        .expect("worktree status");
+    assert_eq!(status.status.modified, Some(0));
+    assert_eq!(status.status.untracked, Some(0));
+    assert_eq!(status.status.dirty, Some(false));
+}
+
+#[tokio::test]
+async fn create_worktree_rejects_existing_branch_and_bad_ref() {
+    let tmp = TempDir::new().expect("tempdir");
+    let repo = init_committed_repo(tmp.path());
+    let (provider, primary_ref) = discovered(tmp.path()).await;
+    let wt = provider.worktree().expect("git advertises worktree");
+
+    wt.create_worktree(&primary_ref, "dup", None)
+        .await
+        .expect("first create");
+    let err = wt.create_worktree(&primary_ref, "dup", None).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ScmError::Worktree {
+                reason: "worktree_exists",
+                ..
+            }
+        ),
+        "duplicate name must be worktree_exists, got {err:?}"
+    );
+
+    // Branch exists but no worktree directory yet.
+    let head = repo.head().unwrap().peel_to_commit().unwrap();
+    repo.branch("only-branch", &head, false).unwrap();
+    let err = wt.create_worktree(&primary_ref, "only-branch", None).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ScmError::Worktree {
+                reason: "worktree_branch_exists",
+                ..
+            }
+        ),
+        "existing branch must be worktree_branch_exists, got {err:?}"
+    );
+    assert!(!tmp.path().join(".worktrees").join("only-branch").exists());
+
+    let err = wt
+        .create_worktree(&primary_ref, "bad-ref", Some("no-such-ref"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ScmError::Worktree {
+                reason: "worktree_invalid_ref",
+                ..
+            }
+        ),
+        "unknown from_ref must be worktree_invalid_ref, got {err:?}"
+    );
+    assert!(!tmp.path().join(".worktrees").join("bad-ref").exists());
+
+    let err = wt
+        .create_worktree(&primary_ref, "bad-name", Some("-x"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ScmError::Worktree {
+                reason: "worktree_invalid_ref",
+                ..
+            }
+        ),
+        "dash-prefixed from_ref rejected, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn create_worktree_rejects_worktree_target_and_unknown_repo() {
+    let tmp = TempDir::new().expect("tempdir");
+    let _repo = init_committed_repo(tmp.path());
+    let (provider, primary_ref) = discovered(tmp.path()).await;
+    let wt = provider.worktree().expect("git advertises worktree");
+    wt.create_worktree(&primary_ref, "one", None).await.expect("create");
+    let root = root_at("pe1", tmp.path(), "fixture");
+    let repos = provider.discover(&root).await.expect("discover");
+    let linked = find_worktree_repo(&repos, "one");
+    let linked_ref = worktree_repo_ref(linked);
+
+    let err = wt.create_worktree(&linked_ref, "nested", None).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ScmError::Worktree {
+                reason: "worktree_is_worktree_target",
+                ..
+            }
+        ),
+        "create on a linked worktree must be refused, got {err:?}"
+    );
+    let unknown = RepoRef {
+        repo_id: "scm:does-not-exist".into(),
+    };
+    let err = wt.create_worktree(&unknown, "x", None).await.unwrap_err();
+    assert!(matches!(
+        err,
+        ScmError::Worktree {
+            reason: "worktree_not_found",
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn remove_worktree_enforces_dirty_force_primary_in_use_locked() {
+    let tmp = TempDir::new().expect("tempdir");
+    let repo = init_committed_repo(tmp.path());
+    let (provider, primary_ref) = discovered(tmp.path()).await;
+    let wt = provider.worktree().expect("git advertises worktree");
+    wt.create_worktree(&primary_ref, "rm-me", None).await.expect("create");
+    let root = root_at("pe1", tmp.path(), "fixture");
+    let linked = find_worktree_repo(&provider.discover(&root).await.expect("discover"), "rm-me").clone();
+    let linked_ref = worktree_repo_ref(&linked);
+
+    // In-use refuses even with force.
+    let err = wt
+        .remove_worktree(&linked_ref, true, &["conv-1".to_owned()])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ScmError::Worktree {
+                reason: "worktree_in_use",
+                ..
+            }
+        ),
+        "got {err:?}"
+    );
+
+    // Primary repo is never a remove target.
+    let err = wt.remove_worktree(&primary_ref, true, &[]).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ScmError::Worktree {
+                reason: "worktree_is_primary",
+                ..
+            }
+        ),
+        "got {err:?}"
+    );
+
+    // Unknown repo id maps to worktree_not_found.
+    let unknown = RepoRef {
+        repo_id: "scm:missing".into(),
+    };
+    let err = wt.remove_worktree(&unknown, true, &[]).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ScmError::Worktree {
+                reason: "worktree_not_found",
+                ..
+            }
+        ),
+        "got {err:?}"
+    );
+
+    // Dirty (untracked file) refuses without force.
+    let target = tmp.path().join(".worktrees").join("rm-me");
+    std::fs::write(target.join("scratch.txt"), "wip").expect("write untracked");
+    let err = wt.remove_worktree(&linked_ref, false, &[]).await.unwrap_err();
+    match err {
+        ScmError::Worktree {
+            reason: "worktree_dirty",
+            data,
+        } => {
+            assert_eq!(data["untracked"], 1, "dirty counts ride the error data: {data}");
+        }
+        other => panic!("expected worktree_dirty, got {other:?}"),
+    }
+    assert!(target.exists(), "dirty refusal must not delete the directory");
+
+    // Locked refuses even with force.
+    repo.find_worktree("rm-me")
+        .expect("lookup")
+        .lock(Some("busy"))
+        .expect("lock");
+    let err = wt.remove_worktree(&linked_ref, true, &[]).await.unwrap_err();
+    match err {
+        ScmError::Worktree {
+            reason: "worktree_locked",
+            data,
+        } => {
+            assert_eq!(data["reason"], "busy");
+        }
+        other => panic!("expected worktree_locked, got {other:?}"),
+    }
+    repo.find_worktree("rm-me").expect("lookup").unlock().expect("unlock");
+
+    // force skips only the dirty refusal; the branch is kept.
+    let removed = wt.remove_worktree(&linked_ref, true, &[]).await.expect("force remove");
+    assert!(removed.removed);
+    assert_eq!(removed.branch_kept.as_deref(), Some("rm-me"));
+    assert!(!target.exists(), "worktree directory removed");
+    assert!(
+        repo.find_branch("rm-me", git2::BranchType::Local).is_ok(),
+        "branch kept"
+    );
+    let repos = provider.discover(&root).await.expect("discover after remove");
+    assert!(
+        repos.iter().all(|r| !r.is_worktree),
+        "worktree no longer surfaced: {repos:?}"
+    );
+}
+
+#[tokio::test]
+async fn worktree_status_counts_modified_tracked_and_untracked() {
+    let tmp = TempDir::new().expect("tempdir");
+    let _repo = init_committed_repo(tmp.path());
+    let (provider, primary_ref) = discovered(tmp.path()).await;
+    let wt = provider.worktree().expect("git advertises worktree");
+    wt.create_worktree(&primary_ref, "dirty", None).await.expect("create");
+    let root = root_at("pe1", tmp.path(), "fixture");
+    let linked = find_worktree_repo(&provider.discover(&root).await.expect("discover"), "dirty").clone();
+    let target = tmp.path().join(".worktrees").join("dirty");
+    std::fs::write(target.join("a.txt"), "changed\n").expect("modify tracked");
+    std::fs::write(target.join("new.txt"), "untracked\n").expect("write untracked");
+
+    let report = wt.worktree_status(&worktree_repo_ref(&linked)).await.expect("status");
+    assert_eq!(report.status.modified, Some(1));
+    assert_eq!(report.status.untracked, Some(1));
+    assert_eq!(report.status.dirty, Some(true));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn create_worktree_rejects_escaping_dot_worktrees_symlink() {
+    let tmp = TempDir::new().expect("tempdir");
+    let outside = TempDir::new().expect("outside");
+    let _repo = init_committed_repo(tmp.path());
+    std::os::unix::fs::symlink(outside.path(), tmp.path().join(".worktrees")).expect("symlink");
+    let (provider, primary_ref) = discovered(tmp.path()).await;
+    let wt = provider.worktree().expect("git advertises worktree");
+    let err = wt.create_worktree(&primary_ref, "escape", None).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ScmError::Worktree {
+                reason: "worktree_out_of_scope",
+                ..
+            }
+        ),
+        "symlinked .worktrees outside the repo must be out_of_scope, got {err:?}"
+    );
+    assert!(
+        !outside.path().join("escape").exists(),
+        "nothing written outside the root"
     );
 }

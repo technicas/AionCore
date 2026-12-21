@@ -17,11 +17,12 @@ use async_trait::async_trait;
 use git2::{Delta, DiffOptions, ErrorClass, ErrorCode, Repository, Status, StatusOptions, StatusShow};
 
 use super::error::ScmError;
-use super::provider::{IScmProvider, IScmStaging};
+use super::provider::{IScmProvider, IScmStaging, IScmWorktree};
 use super::trash_sink::{PlatformTrash, TrashSink};
 use super::types::{
     ContentRef, DiffContent, FileRef, RepoRef, ResolvedRoot, ScmActionFailure, ScmActionOutcome, ScmCapabilities,
-    ScmHead, ScmRepository, ScmRepositoryState, ScmResource, ScmResourceState, ScmStatus,
+    ScmCreatedWorktree, ScmHead, ScmRemovedWorktree, ScmRepository, ScmRepositoryState, ScmResource, ScmResourceState,
+    ScmStatus, ScmWorktreeStatus, ScmWorktreeStatusReport,
 };
 
 /// Cap on resources in one status result.
@@ -59,6 +60,10 @@ struct RepoEntry {
     /// `.git` entry beside the work tree is a file pointing elsewhere, so this is
     /// what a metadata watch must be armed on.
     git_dir: PathBuf,
+    /// The pe identity this repository belongs to (for worktree error data).
+    pe_id: String,
+    /// Whether this entry is a linked worktree (REQ-053).
+    is_worktree: bool,
 }
 
 /// git source-control provider.
@@ -118,6 +123,20 @@ impl GitScmProvider {
         self.repos.write().expect("scm repo registry poisoned").remove(repo_id);
     }
 
+    /// Register a freshly created linked worktree so the next request in the
+    /// same runtime can address it without a full re-discovery (REQ-053).
+    pub(super) fn register_worktree(&self, repo_id: &str, workdir: PathBuf, git_dir: PathBuf, pe_id: &str) {
+        self.repos.write().expect("scm repo registry poisoned").insert(
+            repo_id.to_owned(),
+            RepoEntry {
+                workdir,
+                git_dir,
+                pe_id: pe_id.to_owned(),
+                is_worktree: true,
+            },
+        );
+    }
+
     fn entry(&self, repo: &RepoRef) -> Result<RepoEntry, ScmError> {
         self.repos
             .read()
@@ -134,6 +153,14 @@ impl Default for GitScmProvider {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Display string for a repository/worktree working directory: keeps the path
+/// as git2 reports it but drops the trailing separator git2 appends, so the
+/// same directory compares equal whether it came from discovery or creation.
+fn root_path_string(path: &Path) -> String {
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    normalized.trim_end_matches('/').to_owned()
 }
 
 /// Map a git2 failure into the neutral taxonomy, tagged with the operation.
@@ -931,7 +958,13 @@ impl IScmProvider for GitScmProvider {
             // contract must not advertise what the protocol does not expose yet.
             history_graph: false,
             remote_ops: false,
+            // REQ-053: worktree create/remove/status is implemented below.
+            worktree: true,
         }
+    }
+
+    fn worktree(&self) -> Option<&dyn IScmWorktree> {
+        Some(self)
     }
 
     async fn discover(&self, root: &ResolvedRoot) -> Result<Vec<ScmRepository>, ScmError> {
@@ -1019,8 +1052,10 @@ impl IScmProvider for GitScmProvider {
             self.repos.write().expect("scm repo registry poisoned").insert(
                 repo_id.clone(),
                 RepoEntry {
-                    workdir: o.workdir,
+                    workdir: o.workdir.clone(),
                     git_dir: o.git_dir,
+                    pe_id: root.pe_id.clone(),
+                    is_worktree: o.is_worktree,
                 },
             );
 
@@ -1047,6 +1082,9 @@ impl IScmProvider for GitScmProvider {
                 head: o.head,
                 is_worktree: o.is_worktree,
                 worktree_of,
+                root_path: Some(root_path_string(&o.workdir)),
+                worktree_used_by: None,
+                worktree_status: None,
                 capabilities: caps,
                 state: ScmRepositoryState::Idle,
             });
@@ -1214,6 +1252,416 @@ impl IScmStaging for GitScmProvider {
         })
         .await?;
         outcome_of(files, failed)
+    }
+}
+
+// ── REQ-053 worktree management (git2, in-process) ──────────────────────
+
+/// Worktree names double as directory and branch names, so the allowed set is
+/// deliberately narrow: ASCII alphanumerics plus `._-`, starting alphanumeric,
+/// at most 64 chars, never a Windows reserved device name. `Reference::is_valid_name`
+/// is the second gate (git's own ref-name rules).
+fn validate_worktree_name(name: &str) -> Result<(), ScmError> {
+    let invalid = || ScmError::worktree("worktree_invalid_name", serde_json::json!({ "name": name }));
+    if name.is_empty() || name.chars().count() > 64 {
+        return Err(invalid());
+    }
+    if name.starts_with('.') || name.starts_with('-') || name.ends_with('.') || name.ends_with(".lock") {
+        return Err(invalid());
+    }
+    if !name.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) {
+        return Err(invalid());
+    }
+    if name
+        .chars()
+        .any(|c| c.is_control() || c == '\0' || !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+    {
+        return Err(invalid());
+    }
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    const RESERVED: &[&str] = &[
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1",
+        "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    if RESERVED.contains(&stem.as_str()) {
+        return Err(invalid());
+    }
+    if !git2::Reference::is_valid_name(&format!("refs/heads/{name}")) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn validate_from_ref_input(from_ref: &str) -> Result<(), ScmError> {
+    let trimmed = from_ref.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > 255
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(|c| c.is_control() || c == '\0')
+    {
+        return Err(ScmError::worktree(
+            "worktree_invalid_ref",
+            serde_json::json!({ "from_ref": from_ref }),
+        ));
+    }
+    Ok(())
+}
+
+/// Count modified/untracked entries for dirty checks (`dirty` includes
+/// untracked files because removal recursively deletes the directory).
+fn worktree_dirty_counts(repo: &Repository) -> Result<(u32, u32, bool), ScmError> {
+    let mut opts = StatusOptions::new();
+    opts.show(StatusShow::IndexAndWorkdir)
+        .include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .include_ignored(false);
+    let statuses = repo
+        .statuses(Some(&mut opts))
+        .map_err(|e| engine_error("worktree_status", &e))?;
+
+    let mut modified = 0u32;
+    let mut untracked = 0u32;
+    let mut truncated = false;
+    for entry in statuses.iter() {
+        let status = entry.status();
+        if status.is_empty() || status == Status::IGNORED {
+            continue;
+        }
+        let index_side = status.intersects(
+            Status::INDEX_NEW
+                | Status::INDEX_MODIFIED
+                | Status::INDEX_DELETED
+                | Status::INDEX_RENAMED
+                | Status::INDEX_TYPECHANGE,
+        );
+        let wt_change = status.intersects(
+            Status::WT_MODIFIED | Status::WT_DELETED | Status::WT_RENAMED | Status::WT_TYPECHANGE | Status::CONFLICTED,
+        );
+        if status.contains(Status::WT_NEW) && !index_side && !wt_change {
+            untracked = untracked.saturating_add(1);
+        } else {
+            modified = modified.saturating_add(1);
+        }
+        if modified.saturating_add(untracked) >= STATUS_RESOURCE_LIMIT as u32 {
+            truncated = true;
+            break;
+        }
+    }
+    Ok((modified, untracked, truncated))
+}
+
+fn create_worktree_blocking(
+    primary_workdir: &Path,
+    pe_id: &str,
+    name: &str,
+    from_ref: Option<&str>,
+) -> Result<ScmCreatedWorktree, ScmError> {
+    validate_worktree_name(name)?;
+    if let Some(raw) = from_ref {
+        validate_from_ref_input(raw)?;
+    }
+    let primary = Repository::open(primary_workdir).map_err(|e| {
+        if matches!(e.code(), ErrorCode::NotFound) {
+            ScmError::worktree(
+                "worktree_not_a_repository",
+                serde_json::json!({ "root": primary_workdir.to_string_lossy() }),
+            )
+        } else {
+            engine_error("worktree_create", &e)
+        }
+    })?;
+    if primary.is_bare() {
+        return Err(ScmError::worktree(
+            "worktree_not_a_repository",
+            serde_json::json!({ "root": primary_workdir.to_string_lossy() }),
+        ));
+    }
+
+    // Directory constraint: everything lives under `<primary>/.worktrees/<name>`,
+    // and a `.worktrees` symlink pointing outside the primary repository is a
+    // scope escape.
+    let primary_key = canonical_key(primary_workdir);
+    let out_of_scope = || ScmError::worktree("worktree_out_of_scope", serde_json::json!({ "pe_id": pe_id }));
+    let worktrees_dir = primary_workdir.join(".worktrees");
+    match std::fs::symlink_metadata(&worktrees_dir) {
+        Ok(_) => {
+            let protected = canonical_key(&worktrees_dir);
+            if !protected.starts_with(&primary_key) {
+                return Err(out_of_scope());
+            }
+            if !protected.is_dir() {
+                return Err(ScmError::OperationFailed {
+                    context: "worktree_create",
+                    message: format!("{} exists but is not a directory", worktrees_dir.display()),
+                });
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(&worktrees_dir).map_err(|e| ScmError::OperationFailed {
+                context: "worktree_create",
+                message: format!("failed to create {}: {e}", worktrees_dir.display()),
+            })?;
+            if !canonical_key(&worktrees_dir).starts_with(&primary_key) {
+                return Err(out_of_scope());
+            }
+        }
+        Err(err) => {
+            return Err(ScmError::OperationFailed {
+                context: "worktree_create",
+                message: format!("failed to inspect {}: {err}", worktrees_dir.display()),
+            });
+        }
+    }
+
+    let target = worktrees_dir.join(name);
+    // `symlink_metadata` also sees a dangling symlink, which must count as
+    // "already exists" rather than being followed by the worktree checkout.
+    if std::fs::symlink_metadata(&target).is_ok() {
+        return Err(ScmError::worktree(
+            "worktree_exists",
+            serde_json::json!({ "name": name, "path": target.to_string_lossy() }),
+        ));
+    }
+    if primary.find_worktree(name).is_ok() {
+        return Err(ScmError::worktree(
+            "worktree_exists",
+            serde_json::json!({ "name": name, "path": target.to_string_lossy() }),
+        ));
+    }
+    if primary.find_branch(name, git2::BranchType::Local).is_ok() {
+        return Err(ScmError::worktree(
+            "worktree_branch_exists",
+            serde_json::json!({ "branch": name }),
+        ));
+    }
+
+    let invalid_ref = |raw: &str| ScmError::worktree("worktree_invalid_ref", serde_json::json!({ "from_ref": raw }));
+    let start_commit = match from_ref {
+        Some(raw) => primary
+            .revparse_single(raw.trim())
+            .map_err(|_| invalid_ref(raw))?
+            .peel_to_commit()
+            .map_err(|_| invalid_ref(raw))?,
+        None => primary
+            .head()
+            .ok()
+            .and_then(|head| head.peel_to_commit().ok())
+            .ok_or_else(|| invalid_ref("HEAD"))?,
+    };
+    let from_commit = start_commit.id().to_string();
+    let resolved_from_ref = match from_ref {
+        Some(raw) => Some(raw.trim().to_owned()),
+        None => read_head(&primary).and_then(|head| head.name),
+    };
+
+    let branch = primary
+        .branch(name, &start_commit, false)
+        .map_err(|err| match err.code() {
+            ErrorCode::Exists => ScmError::worktree("worktree_branch_exists", serde_json::json!({ "branch": name })),
+            ErrorCode::InvalidSpec => ScmError::worktree("worktree_invalid_name", serde_json::json!({ "name": name })),
+            _ => engine_error("worktree_create", &err),
+        })?;
+    let branch_ref = branch.into_reference();
+
+    let mut opts = git2::WorktreeAddOptions::new();
+    opts.reference(Some(&branch_ref));
+    let created = primary.worktree(name, &target, Some(&opts));
+    let worktree = match created {
+        Ok(worktree) => worktree,
+        Err(err) => {
+            // Roll back the branch we just created so a failed create leaves no
+            // orphan ref; the target directory did not exist before this call.
+            if let Ok(mut orphan) = primary.find_branch(name, git2::BranchType::Local) {
+                let _ = orphan.delete();
+            }
+            let _ = std::fs::remove_dir_all(&target);
+            let reason = match err.code() {
+                ErrorCode::Exists => {
+                    return Err(ScmError::worktree(
+                        "worktree_exists",
+                        serde_json::json!({ "name": name, "path": target.to_string_lossy() }),
+                    ));
+                }
+                _ => engine_error("worktree_create", &err),
+            };
+            return Err(reason);
+        }
+    };
+    let _ = worktree;
+    if !canonical_key(&target).starts_with(&primary_key) {
+        if let Ok(mut orphan) = primary.find_branch(name, git2::BranchType::Local) {
+            let _ = orphan.delete();
+        }
+        let _ = std::fs::remove_dir_all(&target);
+        return Err(out_of_scope());
+    }
+    let git_dir = Repository::open(&target)
+        .map(|repo| repo.path().to_path_buf())
+        .map_err(|e| engine_error("worktree_create", &e))?;
+
+    Ok(ScmCreatedWorktree {
+        name: name.to_owned(),
+        branch: name.to_owned(),
+        from_ref: resolved_from_ref,
+        from_commit,
+        path: root_path_string(&target),
+        relative_path: format!(".worktrees/{name}"),
+        git_dir,
+    })
+}
+
+fn remove_worktree_blocking(workdir: &Path, repo_id: &str, force: bool) -> Result<ScmRemovedWorktree, ScmError> {
+    let repo = Repository::open(workdir).map_err(|err| {
+        if matches!(err.code(), ErrorCode::NotFound) {
+            ScmError::worktree("worktree_not_found", serde_json::json!({ "repository": repo_id }))
+        } else {
+            engine_error("worktree_remove", &err)
+        }
+    })?;
+    if !repo.is_worktree() {
+        return Err(ScmError::worktree(
+            "worktree_is_primary",
+            serde_json::json!({ "repo_id": repo_id }),
+        ));
+    }
+    let branch_kept = repo
+        .head()
+        .ok()
+        .and_then(|head| head.shorthand().ok().map(str::to_owned));
+    let worktree = git2::Worktree::open_from_repository(&repo).map_err(|err| {
+        if matches!(err.code(), ErrorCode::NotFound) {
+            ScmError::worktree("worktree_not_found", serde_json::json!({ "repository": repo_id }))
+        } else {
+            engine_error("worktree_remove", &err)
+        }
+    })?;
+    match worktree.is_locked() {
+        Ok(git2::WorktreeLockStatus::Unlocked) => {}
+        Ok(git2::WorktreeLockStatus::Locked(reason)) => {
+            let mut data = serde_json::Map::new();
+            data.insert("repo_id".to_owned(), serde_json::json!(repo_id));
+            if let Some(reason) = reason {
+                data.insert("reason".to_owned(), serde_json::json!(reason));
+            }
+            return Err(ScmError::worktree("worktree_locked", serde_json::Value::Object(data)));
+        }
+        Err(err) => return Err(engine_error("worktree_remove", &err)),
+    }
+    if !force {
+        let (modified, untracked, truncated) = worktree_dirty_counts(&repo)?;
+        if modified > 0 || untracked > 0 {
+            return Err(ScmError::worktree(
+                "worktree_dirty",
+                serde_json::json!({
+                    "modified": modified,
+                    "untracked": untracked,
+                    "truncated": truncated,
+                }),
+            ));
+        }
+    }
+    let mut opts = git2::WorktreePruneOptions::new();
+    opts.valid(true).working_tree(true).locked(false);
+    worktree
+        .prune(Some(&mut opts))
+        .map_err(|err| engine_error("worktree_remove", &err))?;
+    if workdir.exists() {
+        return Err(ScmError::OperationFailed {
+            context: "worktree_remove",
+            message: "worktree directory still exists after prune".to_owned(),
+        });
+    }
+    Ok(ScmRemovedWorktree {
+        removed: true,
+        branch_kept,
+    })
+}
+
+#[async_trait]
+impl IScmWorktree for GitScmProvider {
+    async fn create_worktree(
+        &self,
+        primary: &RepoRef,
+        name: &str,
+        from_ref: Option<&str>,
+    ) -> Result<ScmCreatedWorktree, ScmError> {
+        let entry = self.entry(primary).map_err(|_| {
+            ScmError::worktree(
+                "worktree_not_found",
+                serde_json::json!({ "repository": primary.repo_id }),
+            )
+        })?;
+        if entry.is_worktree {
+            return Err(ScmError::worktree(
+                "worktree_is_worktree_target",
+                serde_json::json!({ "repo_id": primary.repo_id }),
+            ));
+        }
+        let workdir = entry.workdir;
+        let pe_id = entry.pe_id;
+        let name = name.to_owned();
+        let from_ref = from_ref.map(str::to_owned);
+        tokio::task::spawn_blocking(move || create_worktree_blocking(&workdir, &pe_id, &name, from_ref.as_deref()))
+            .await
+            .map_err(|err| ScmError::OperationFailed {
+                context: "worktree_create",
+                message: format!("blocking task failed: {err}"),
+            })?
+    }
+
+    async fn remove_worktree(
+        &self,
+        repo: &RepoRef,
+        force: bool,
+        used_by: &[String],
+    ) -> Result<ScmRemovedWorktree, ScmError> {
+        if !used_by.is_empty() {
+            return Err(ScmError::worktree(
+                "worktree_in_use",
+                serde_json::json!({ "conversation_ids": used_by }),
+            ));
+        }
+        let entry = self
+            .entry(repo)
+            .map_err(|_| ScmError::worktree("worktree_not_found", serde_json::json!({ "repository": repo.repo_id })))?;
+        if !entry.is_worktree {
+            return Err(ScmError::worktree(
+                "worktree_is_primary",
+                serde_json::json!({ "repo_id": repo.repo_id }),
+            ));
+        }
+        let workdir = entry.workdir;
+        let repo_id = repo.repo_id.clone();
+        tokio::task::spawn_blocking(move || remove_worktree_blocking(&workdir, &repo_id, force))
+            .await
+            .map_err(|err| ScmError::OperationFailed {
+                context: "worktree_remove",
+                message: format!("blocking task failed: {err}"),
+            })?
+    }
+
+    async fn worktree_status(&self, repo: &RepoRef) -> Result<ScmWorktreeStatusReport, ScmError> {
+        let entry = self
+            .entry(repo)
+            .map_err(|_| ScmError::worktree("worktree_not_found", serde_json::json!({ "repository": repo.repo_id })))?;
+        let workdir = entry.workdir;
+        tokio::task::spawn_blocking(move || -> Result<ScmWorktreeStatusReport, ScmError> {
+            let repo = Repository::open(&workdir).map_err(|err| engine_error("worktree_status", &err))?;
+            let (modified, untracked, truncated) = worktree_dirty_counts(&repo)?;
+            Ok(ScmWorktreeStatusReport {
+                status: ScmWorktreeStatus {
+                    modified: Some(modified),
+                    untracked: Some(untracked),
+                    dirty: Some(modified > 0 || untracked > 0),
+                },
+                truncated,
+            })
+        })
+        .await
+        .map_err(|err| ScmError::OperationFailed {
+            context: "worktree_status",
+            message: format!("blocking task failed: {err}"),
+        })?
     }
 }
 

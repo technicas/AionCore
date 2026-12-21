@@ -70,10 +70,14 @@ impl ScmWirePush for WsManagerPush {
 pub fn spawn_scm_monitor(
     project: Arc<ProjectService>,
     manager: Arc<WebSocketManager>,
+    conversation_repo: Arc<dyn aionui_db::IConversationRepository>,
 ) -> Option<Arc<dyn MessageRouter>> {
     let push: Arc<dyn ScmWirePush> = Arc::new(WsManagerPush { manager });
     let (inbound, inbound_rx) = tokio::sync::mpsc::unbounded_channel();
-    match ScmActor::new(Arc::clone(&project), push) {
+    // REQ-053: worktree occupancy is resolved from non-archived conversation
+    // workspaces; wired through the same repository the conversation service uses.
+    let usage = Arc::new(aionui_project::scm::RepoWorktreeUsageLookup::new(conversation_repo));
+    match ScmActor::new_with_worktree_usage(Arc::clone(&project), push, usage) {
         Ok(actor) => {
             // Direct wiring (乙), not an event bus (甲): source control is the only
             // subscriber to project-explorer root changes, so feeding the service's

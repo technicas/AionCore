@@ -94,6 +94,15 @@ impl From<ConversationError> for ApiError {
             ConversationError::Unprocessable { reason } => ApiError::UnprocessableEntity(reason),
             ConversationError::Internal { reason } => ApiError::Internal(reason),
             ConversationError::WorkspacePathUnavailable { path } => ApiError::WorkspacePathUnavailable(path),
+            ConversationError::WorkspaceOutsideProject { project_id, workspace } => ApiError::coded(
+                StatusCode::BAD_REQUEST,
+                "workspace_outside_project",
+                format!("workspace is outside project {project_id}"),
+                Some(serde_json::json!({
+                    "project_id": project_id,
+                    "workspace": workspace,
+                })),
+            ),
             ConversationError::WorkspacePathRuntimeUnavailable { path } => {
                 ApiError::WorkspacePathRuntimeUnavailable(path)
             }

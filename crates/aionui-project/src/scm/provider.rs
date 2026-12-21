@@ -86,6 +86,11 @@ pub trait IScmProvider: Send + Sync {
     fn history(&self) -> Option<&dyn IScmHistory> {
         None
     }
+
+    /// Worktree management operations, or `None` when unsupported (REQ-053).
+    fn worktree(&self) -> Option<&dyn IScmWorktree> {
+        None
+    }
 }
 
 /// Staging-area operations, available only from providers that declare
@@ -106,3 +111,29 @@ pub trait IScmStaging: Send + Sync {
 /// Commit-graph / history reads. Stage 2 — declared here so adding it later is
 /// an added capability rather than a change to the core contract.
 pub trait IScmHistory: Send + Sync {}
+
+/// Worktree management (REQ-053 / P5-1084 §2), available only from providers
+/// that declare [`ScmCapabilities::worktree`].
+#[async_trait]
+pub trait IScmWorktree: Send + Sync {
+    /// Create a linked worktree at `<primary workdir>/.worktrees/<name>` on a
+    /// new branch `<name>` from `from_ref` (default: primary HEAD).
+    async fn create_worktree(
+        &self,
+        primary: &RepoRef,
+        name: &str,
+        from_ref: Option<&str>,
+    ) -> Result<super::types::ScmCreatedWorktree, ScmError>;
+
+    /// Remove a linked worktree. `force` skips only the dirty refusal; in-use,
+    /// primary, locked and scope refusals are enforced regardless.
+    async fn remove_worktree(
+        &self,
+        repo: &RepoRef,
+        force: bool,
+        used_by: &[String],
+    ) -> Result<super::types::ScmRemovedWorktree, ScmError>;
+
+    /// Dirty summary for a repository/worktree.
+    async fn worktree_status(&self, repo: &RepoRef) -> Result<super::types::ScmWorktreeStatusReport, ScmError>;
+}

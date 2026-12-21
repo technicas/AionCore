@@ -611,6 +611,7 @@ impl JobExecutor {
             source: None,
             channel_chat_id: None,
             extra,
+            project_id: None,
         };
 
         let response = self

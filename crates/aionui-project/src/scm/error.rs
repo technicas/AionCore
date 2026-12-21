@@ -54,6 +54,15 @@ pub enum ScmError {
     /// Local IO failed outside the engine (e.g. moving a file to the trash).
     #[error("io error on {path}: {message}")]
     Io { path: String, message: String },
+
+    /// REQ-053 worktree refusal: a stable machine `reason` (the wire mirrors
+    /// it into `data.reason`) plus structured context. The JSON-RPC code is
+    /// chosen per reason in `wire::map_error`.
+    #[error("worktree error: {reason}")]
+    Worktree {
+        reason: &'static str,
+        data: serde_json::Value,
+    },
 }
 
 impl ScmError {
@@ -61,5 +70,10 @@ impl ScmError {
     /// against a provider that has no staging area.
     pub(super) fn unsupported_staged_anchor() -> Self {
         Self::CapabilityUnsupported { capability: "staging" }
+    }
+
+    /// Build a worktree refusal with its stable reason and context payload.
+    pub(super) fn worktree(reason: &'static str, data: serde_json::Value) -> Self {
+        Self::Worktree { reason, data }
     }
 }

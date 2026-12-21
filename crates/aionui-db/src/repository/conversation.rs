@@ -14,6 +14,13 @@ use crate::models::{
 /// delete, search).
 ///
 /// Object-safe via `async_trait` to support `Arc<dyn IConversationRepository>`.
+/// One non-archived conversation's workspace path (REQ-053 worktree occupancy).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationWorkspaceRef {
+    pub conversation_id: String,
+    pub workspace: String,
+}
+
 /// Child-row counts captured before a hard conversation delete.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ConversationChildCounts {
@@ -121,6 +128,15 @@ pub trait IConversationRepository: Send + Sync {
     /// Lists conversations sharing the same `extra.workspace` value.
     /// The conversation identified by `conversation_id` is excluded.
     async fn list_associated(&self, user_id: &str, conversation_id: &str) -> Result<Vec<ConversationRow>, DbError>;
+
+    /// REQ-053: every non-archived conversation of `user_id` that carries a
+    /// non-empty `extra.workspace`, as `(conversation_id, workspace)` pairs.
+    /// Callers compare workspace paths after canonical normalization (and
+    /// decide archival inclusion); the default is empty so lightweight test
+    /// repositories keep compiling.
+    async fn list_active_workspace_paths(&self, _user_id: &str) -> Result<Vec<ConversationWorkspaceRef>, DbError> {
+        Ok(Vec::new())
+    }
 
     /// Every live `(user_id, id)` pair, across all users.
     ///

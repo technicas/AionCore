@@ -658,6 +658,35 @@ impl IConversationRepository for SqliteConversationRepository {
         Ok(rows)
     }
 
+    async fn list_active_workspace_paths(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<crate::repository::ConversationWorkspaceRef>, DbError> {
+        // Archived conversations are excluded: an archived session no longer
+        // uses the workspace (REQ-053 occupancy). Team / sub-agent sessions are
+        // ordinary conversation rows and therefore included.
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id, json_extract(extra, '$.workspace') \
+             FROM conversations \
+             WHERE user_id = ? \
+               AND archived_at IS NULL \
+               AND json_extract(extra, '$.workspace') IS NOT NULL \
+               AND json_extract(extra, '$.workspace') != ''",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(conversation_id, workspace)| crate::repository::ConversationWorkspaceRef {
+                    conversation_id,
+                    workspace,
+                },
+            )
+            .collect())
+    }
+
     async fn list_associated(&self, user_id: &str, conversation_id: &str) -> Result<Vec<ConversationRow>, DbError> {
         // First get the target conversation's workspace
         let target = sqlx::query_as::<_, ConversationRow>("SELECT * FROM conversations WHERE id = ? AND user_id = ?")

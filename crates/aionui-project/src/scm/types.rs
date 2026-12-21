@@ -94,6 +94,11 @@ pub struct ScmCapabilities {
     pub history_graph: bool,
     /// Remote operations: push / pull / fetch (stage 2).
     pub remote_ops: bool,
+    /// Worktree management (REQ-053): create/remove linked worktrees via
+    /// [`super::provider::IScmWorktree`]. Additive and `#[serde(default)]` so
+    /// older providers/clients decode as `false`.
+    #[serde(default)]
+    pub worktree: bool,
 }
 
 /// Head position of a repository, as far as the neutral model cares.
@@ -105,6 +110,47 @@ pub struct ScmHead {
     /// Whether head points directly at a revision rather than a branch.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detached: Option<bool>,
+}
+
+/// Dirty summary for a linked worktree (REQ-053 / P5-1084 §2.4, optional).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScmWorktreeStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untracked: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dirty: Option<bool>,
+}
+
+/// Result payload for `scm/createWorktree` (also carried as provider data).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScmCreatedWorktree {
+    pub name: String,
+    pub branch: String,
+    pub from_ref: Option<String>,
+    pub from_commit: String,
+    /// Real-case absolute path of the new worktree.
+    pub path: String,
+    /// Path relative to the pe root (e.g. `.worktrees/<name>`).
+    pub relative_path: String,
+    /// The new worktree's real git directory (registry/watch handle; not wire).
+    pub git_dir: std::path::PathBuf,
+}
+
+/// Result payload for `scm/removeWorktree`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScmRemovedWorktree {
+    pub removed: bool,
+    /// Branch name that was kept after removing the worktree.
+    pub branch_kept: Option<String>,
+}
+
+/// Result payload for `scm/worktreeStatus`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScmWorktreeStatusReport {
+    pub status: ScmWorktreeStatus,
+    pub truncated: bool,
 }
 
 /// Lifecycle state of a repository as surfaced to the UI.
@@ -150,6 +196,17 @@ pub struct ScmRepository {
     /// text.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree_of: Option<String>,
+    /// Real-case absolute path of the repository/worktree working directory.
+    /// Display/occupancy only — never an identity (REQ-053 / P5-1084 §2.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_path: Option<String>,
+    /// Conversation ids (same user, non-archived) whose workspace is this
+    /// worktree. Attached by the orchestration layer for linked worktrees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_used_by: Option<Vec<String>>,
+    /// Optional dirty summary for a linked worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_status: Option<ScmWorktreeStatus>,
     pub capabilities: ScmCapabilities,
     pub state: ScmRepositoryState,
 }

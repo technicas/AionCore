@@ -10,8 +10,8 @@ use crate::canonical::{self, Canonical};
 use crate::containment;
 use crate::scm::ScmInbound;
 use crate::types::{
-    AttachInput, FolderDto, ProjectDetail, ProjectError, ProjectExplorerEntry, ProjectExplorerView, ReferenceInput,
-    ResolveOutput, ResolvedResource, RuntimeStatus,
+    AttachInput, FileOp, FolderDto, ProjectDetail, ProjectError, ProjectExplorerEntry, ProjectExplorerView,
+    ReferenceInput, ResolveOutput, ResolvedResource, RuntimeStatus,
 };
 
 /// Orchestrates the three project-bind tables through an injected
@@ -325,6 +325,45 @@ impl ProjectService {
             created_at: project.created_at,
             updated_at: project.updated_at,
         })
+    }
+
+    /// REQ-053: find the explorer entry of `project_id` whose root contains
+    /// `workspace_path` (the root itself or a descendant), returning
+    /// `(pe_id, folder_id)` for the deepest matching entry. Ownership-checked
+    /// via [`Self::get_project`]; `None` when the workspace is outside every
+    /// entry (callers reject rather than falling back to a new project).
+    pub async fn match_workspace_in_project(
+        &self,
+        user_id: &str,
+        project_id: &str,
+        workspace_path: &str,
+    ) -> Result<Option<(String, String)>, ProjectError> {
+        let project = self.get_project(user_id, project_id).await?;
+        let ws_uri = canonical::to_file_uri(Path::new(workspace_path))?;
+        let ws_canonical = canonical::canonicalize(&ws_uri)?;
+        let ws_path = canonical::fs_path(&ws_canonical)?;
+        let mut best: Option<(usize, String, String)> = None;
+        for entry in project.explorer.entries {
+            let resolved = self
+                .resolve_reference(
+                    user_id,
+                    ReferenceInput {
+                        pe_id: entry.pe_id.clone(),
+                        relative_path: String::new(),
+                        op: FileOp::Browse,
+                    },
+                )
+                .await?;
+            let root_canonical = canonical::canonicalize(&resolved.root_resource_canonical)?;
+            let root_path = canonical::fs_path(&root_canonical)?;
+            if ws_path.starts_with(&root_path) {
+                let depth = root_path.components().count();
+                if best.as_ref().is_none_or(|(best_depth, _, _)| depth > *best_depth) {
+                    best = Some((depth, entry.pe_id, entry.folder_id));
+                }
+            }
+        }
+        Ok(best.map(|(_, pe_id, folder_id)| (pe_id, folder_id)))
     }
 
     // ── resource resolution (identity + containment, no IO) ─────────────

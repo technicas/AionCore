@@ -2058,6 +2058,122 @@ async fn create_side_branch_backfills_project_binding_when_injected() {
     assert_eq!(resp.extra["workspace"], ws.path().to_string_lossy().as_ref());
 }
 
+// ── REQ-053: explicit project_id binding for worktree sessions ─────
+
+#[tokio::test]
+async fn create_with_project_id_binds_worktree_workspace_to_existing_project() {
+    let work_root = tempfile::tempdir().unwrap();
+    let (svc, _bc, repo, _task_mgr) = make_service_with_workspace_root(work_root.path().to_path_buf());
+    let project_service = make_injected_project_service(work_root.path()).await;
+    svc.with_project_service(project_service.clone());
+
+    // The repository's primary workspace is a registered project.
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo_uri = aionui_project::canonical::to_file_uri(repo_dir.path()).unwrap();
+    let created = project_service
+        .create_standard("user_1", repo_uri)
+        .await
+        .expect("create project");
+    let project_id = created.project.project_id.clone();
+    let folder_id = created.project_explorer.folder_id.clone();
+
+    // A worktree path under that repository — normally it would not resolve to
+    // the existing project (folder-exact resolution), so the binding must come
+    // from the explicit project_id.
+    let worktree = repo_dir.path().join(".worktrees").join("fix-login");
+    std::fs::create_dir_all(&worktree).unwrap();
+    let worktree_meta = json!({
+        "name": "fix-login",
+        "branch": "fix-login",
+        "repo_name": "repo",
+        "project_id": project_id,
+        "repository": "scm:pe-1",
+        "from_ref": "main",
+        "path": worktree.to_string_lossy(),
+    });
+    let mut req = make_create_req();
+    req.project_id = Some(project_id.clone());
+    req.extra = json!({
+        "workspace": worktree.to_string_lossy(),
+        "custom_workspace": true,
+        "worktree": worktree_meta.clone(),
+        "backend": "claude"
+    });
+
+    let resp = svc.create("user_1", req).await.expect("create with project_id");
+    let row = repo.get("user_1", &resp.id).await.unwrap().unwrap();
+    assert_eq!(row.project_id.as_deref(), Some(project_id.as_str()));
+    assert_eq!(row.folder_id.as_deref(), Some(folder_id.as_str()));
+    let persisted_extra: serde_json::Value = serde_json::from_str(&row.extra).unwrap();
+    assert_eq!(
+        persisted_extra["worktree"], worktree_meta,
+        "extra.worktree metadata is persisted verbatim"
+    );
+    assert!(
+        persisted_extra.get("custom_workspace").is_none(),
+        "custom_workspace stays request-only"
+    );
+}
+
+#[tokio::test]
+async fn create_with_project_id_rejects_workspace_outside_project() {
+    let work_root = tempfile::tempdir().unwrap();
+    let (svc, _bc, _repo, _task_mgr) = make_service_with_workspace_root(work_root.path().to_path_buf());
+    let project_service = make_injected_project_service(work_root.path()).await;
+    svc.with_project_service(project_service.clone());
+
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo_uri = aionui_project::canonical::to_file_uri(repo_dir.path()).unwrap();
+    let created = project_service
+        .create_standard("user_1", repo_uri)
+        .await
+        .expect("create project");
+    let project_id = created.project.project_id.clone();
+
+    let outside = tempfile::tempdir().unwrap();
+    let mut req = make_create_req();
+    req.project_id = Some(project_id.clone());
+    req.extra = json!({
+        "workspace": outside.path().to_string_lossy(),
+        "custom_workspace": true,
+        "backend": "claude"
+    });
+    let err = svc
+        .create("user_1", req)
+        .await
+        .expect_err("outside workspace must be rejected");
+    assert!(
+        matches!(err, ConversationError::WorkspaceOutsideProject { project_id: ref pid, .. } if pid == &project_id),
+        "expected WorkspaceOutsideProject, got {err:?}"
+    );
+    // Rejected before the insert: no conversation row exists.
+    let listed = svc.list("user_1", ListConversationsQuery::default()).await.unwrap();
+    assert!(listed.items.is_empty(), "rejected create must not leave a row");
+}
+
+#[tokio::test]
+async fn create_with_unknown_project_id_is_not_found_and_creates_nothing() {
+    let work_root = tempfile::tempdir().unwrap();
+    let (svc, _bc, _repo, _task_mgr) = make_service_with_workspace_root(work_root.path().to_path_buf());
+    svc.with_project_service(make_injected_project_service(work_root.path()).await);
+
+    let ws = tempfile::tempdir().unwrap();
+    let mut req = make_create_req();
+    req.project_id = Some("missing-project".into());
+    req.extra = json!({
+        "workspace": ws.path().to_string_lossy(),
+        "custom_workspace": true,
+        "backend": "claude"
+    });
+    let err = svc.create("user_1", req).await.expect_err("unknown project must fail");
+    assert!(
+        matches!(err, ConversationError::NotFoundReason { .. }),
+        "unknown project maps to not found, got {err:?}"
+    );
+    let listed = svc.list("user_1", ListConversationsQuery::default()).await.unwrap();
+    assert!(listed.items.is_empty(), "rejected create must not leave a row");
+}
+
 #[tokio::test]
 async fn create_without_project_service_leaves_binding_null() {
     // Best-effort contract: no ProjectService injected → binding stays NULL and

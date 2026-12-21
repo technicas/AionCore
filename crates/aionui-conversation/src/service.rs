@@ -1245,6 +1245,8 @@ impl ConversationService {
         let id = generate_short_id();
         let now = now_ms();
         let source = req.source.unwrap_or(ConversationSource::Aionui);
+        // REQ-053: explicit project binding requested by worktree sessions.
+        let requested_project_id = req.project_id.clone();
 
         let mut extra = req.extra;
         strip_request_owner_user_id(&mut extra);
@@ -1369,6 +1371,52 @@ impl ConversationService {
         if let Some(obj) = extra.as_object_mut() {
             obj.remove("custom_workspace");
         }
+
+        // REQ-053: an explicit `project_id` must contain `extra.workspace`
+        // inside one of its explorer roots; otherwise reject (never silently
+        // fall back to provisioning/creating a new project). Validated before
+        // the row insert so a rejected create leaves no orphan conversation.
+        let explicit_project_binding: Option<(String, String)> = match requested_project_id.as_deref() {
+            Some(project_id) => {
+                let project_service = self
+                    .project_service
+                    .read()
+                    .ok()
+                    .and_then(|guard| guard.clone())
+                    .ok_or_else(|| ConversationError::internal("project service unavailable"))?;
+                let workspace = extra
+                    .get("workspace")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                match project_service
+                    .match_workspace_in_project(user_id, project_id, &workspace)
+                    .await
+                {
+                    Ok(Some((_pe_id, folder_id))) => Some((project_id.to_owned(), folder_id)),
+                    Ok(None) => {
+                        return Err(ConversationError::WorkspaceOutsideProject {
+                            project_id: project_id.to_owned(),
+                            workspace,
+                        });
+                    }
+                    Err(aionui_project::ProjectError::ProjectNotFound { project_id }) => {
+                        return Err(ConversationError::NotFoundReason {
+                            reason: format!("project {project_id} not found"),
+                        });
+                    }
+                    Err(aionui_project::ProjectError::Database(err)) => {
+                        return Err(ConversationError::internal(format!("project lookup failed: {err}")));
+                    }
+                    Err(err) => {
+                        return Err(ConversationError::BadRequest {
+                            reason: err.to_string(),
+                        });
+                    }
+                }
+            }
+            None => None,
+        };
 
         if let Some(snapshot) = assistant_snapshot.as_ref()
             && let Some(obj) = extra.as_object_mut()
@@ -1655,8 +1703,12 @@ impl ConversationService {
             pinned_at: None,
             created_at: now,
             updated_at: now,
-            project_id: None,
-            folder_id: None,
+            project_id: explicit_project_binding
+                .as_ref()
+                .map(|(project_id, _)| project_id.clone()),
+            folder_id: explicit_project_binding
+                .as_ref()
+                .map(|(_, folder_id)| folder_id.clone()),
             // Create never claims name ownership: even a request-supplied name
             // is the frontend's first-message placeholder, so agents may
             // replace it later (spec 2026-08-04).
@@ -1666,11 +1718,14 @@ impl ConversationService {
         self.conversation_repo.create(&row).await?;
 
         // Project-bind side branch (best-effort; never affects creation).
-        // Uses the workspace the existing flow already decided + created.
-        if let Some(workspace) = extra
-            .get("workspace")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
+        // Skipped when an explicit `project_id` was validated above — a second
+        // best-effort resolve would re-resolve by workspace and create a new
+        // project for a worktree path.
+        if explicit_project_binding.is_none()
+            && let Some(workspace) = extra
+                .get("workspace")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
         {
             self.bind_project_best_effort(user_id, &id, workspace).await;
         }

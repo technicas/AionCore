@@ -208,7 +208,11 @@ pub async fn create_router_with_runtime(services: &AppServices) -> Result<(Route
     let fs_router = spawn_fs_monitor(Arc::new(services.project_service.clone()), services.ws_manager.clone());
     // Source control shares the connection but owns its own envelope name, so the
     // two inbound routers are composed behind the realtime layer's single slot.
-    let scm_router = spawn_scm_monitor(Arc::new(services.project_service.clone()), services.ws_manager.clone());
+    let scm_router = spawn_scm_monitor(
+        Arc::new(services.project_service.clone()),
+        services.ws_manager.clone(),
+        services.conversation_repo.clone(),
+    );
     let inbound_router: Arc<dyn aionui_realtime::MessageRouter> = match scm_router {
         Some(scm) => Arc::new(CompositeMessageRouter::new(vec![fs_router, scm])),
         None => fs_router,

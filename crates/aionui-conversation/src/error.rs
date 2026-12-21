@@ -80,6 +80,11 @@ pub enum ConversationError {
     #[error("Workspace path is unavailable: {path}")]
     WorkspacePathUnavailable { path: String },
 
+    /// REQ-053: an explicit `project_id` was given on conversation create but
+    /// the workspace lies outside every explorer root of that project.
+    #[error("workspace is outside project {project_id}: {workspace}")]
+    WorkspaceOutsideProject { project_id: String, workspace: String },
+
     #[error("Workspace path is unavailable during execution: {path}")]
     WorkspacePathRuntimeUnavailable { path: String },
 
@@ -131,6 +136,9 @@ impl ConversationError {
             Self::WorkspacePathUnavailable { path } => {
                 AgentError::bad_request(format!("Workspace path is unavailable: {path}"))
             }
+            Self::WorkspaceOutsideProject { project_id, workspace } => {
+                AgentError::bad_request(format!("workspace is outside project {project_id}: {workspace}"))
+            }
             Self::WorkspacePathRuntimeUnavailable { path } => {
                 AgentError::workspace_path_runtime_unavailable(path.clone())
             }
@@ -161,6 +169,7 @@ impl ConversationError {
             Self::Unprocessable { .. } => "UNPROCESSABLE_ENTITY",
             Self::Archived { .. } => "CONVERSATION_ARCHIVED",
             Self::WorkspacePathUnavailable { .. } => "WORKSPACE_PATH_UNAVAILABLE",
+            Self::WorkspaceOutsideProject { .. } => "workspace_outside_project",
             Self::WorkspacePathRuntimeUnavailable { .. } => "WORKSPACE_PATH_RUNTIME_UNAVAILABLE",
             Self::OpenClawGatewayUnreachable { .. } => "USER_AGENT_OPENCLAW_GATEWAY_UNREACHABLE",
         }

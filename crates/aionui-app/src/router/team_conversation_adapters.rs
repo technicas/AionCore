@@ -522,6 +522,7 @@ impl TeamConversationProvisioningPort for TeamConversationAdapters {
                     source: None,
                     channel_chat_id: None,
                     extra: request.extra,
+                    project_id: None,
                 },
             )
             .await

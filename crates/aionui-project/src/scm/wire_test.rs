@@ -25,11 +25,15 @@ fn repository(is_worktree: bool, worktree_of: Option<&str>) -> ScmRepository {
         head: None,
         is_worktree,
         worktree_of: worktree_of.map(str::to_owned),
+        root_path: None,
+        worktree_used_by: None,
+        worktree_status: None,
         capabilities: ScmCapabilities {
             staging: true,
             local_branches: true,
             history_graph: false,
             remote_ops: false,
+            worktree: true,
         },
         state: ScmRepositoryState::Idle,
     }

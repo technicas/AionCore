@@ -2671,10 +2671,9 @@ mod tests {
         let mut servers = HashMap::new();
         servers.insert("docs".to_owned(), cua_server(None));
         apply_aionrs_cua_consent(&mut servers, "conv-5");
-        assert_eq!(
-            servers["docs"].env.as_ref().unwrap().get("DSH_CUA_CONSENT"),
-            None,
-            "no CUA server means no change"
+        assert!(
+            servers["docs"].env.is_none(),
+            "no CUA server means no change (env left untouched)"
         );
     }
 }

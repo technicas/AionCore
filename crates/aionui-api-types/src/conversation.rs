@@ -85,6 +85,13 @@ pub struct CreateConversationRequest {
     pub source: Option<ConversationSource>,
     pub channel_chat_id: Option<String>,
     pub extra: serde_json::Value,
+    /// Optional project to bind the new conversation to (REQ-053 worktree
+    /// sessions). When present, `extra.workspace` must lie inside one of the
+    /// project's explorer roots — otherwise the create is rejected with
+    /// `workspace_outside_project` (never a silent fallback). Absent keeps the
+    /// existing best-effort `bind_project_best_effort` behaviour.
+    #[serde(default)]
+    pub project_id: Option<String>,
 }
 
 /// Body for `POST /api/conversations/{id}/fork`.

@@ -257,6 +257,7 @@ impl ConversationService {
             source: Some(ConversationSource::Aionui),
             channel_chat_id: None,
             extra: Value::Object(extra),
+            project_id: None,
         };
 
         let created = self

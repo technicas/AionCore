@@ -23,16 +23,80 @@
 //! layer's job, so a provider can never invent identity.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use tokio::sync::{Mutex, RwLock};
+
+use aionui_db::IConversationRepository;
 
 use super::error::ScmError;
 use super::git_provider::GitScmProvider;
 use super::provider::IScmProvider;
 use super::types::{FileRef, RepoRef, ResolvedRoot, ScmRepository, ScmStatus};
 use super::watch::GitWatcher;
+
+/// REQ-053: which conversations use a worktree workspace.
+///
+/// Kept as a narrow port so the SCM runtime stays independent of the
+/// conversation service; the app wires [`RepoWorktreeUsageLookup`] over the
+/// conversation repository.
+#[async_trait]
+pub trait WorktreeUsageLookup: Send + Sync {
+    /// Conversation ids of `user_id` (non-archived) whose `extra.workspace`
+    /// canonicalizes to `workspace_path`. Errors must fail closed at callers.
+    async fn worktree_used_by(&self, user_id: &str, workspace_path: &str) -> Result<Vec<String>, ScmError>;
+}
+
+/// Canonical comparison key for a workspace path: real path when it exists,
+/// `/` separators, no trailing slash, case-folded where the platform folds
+/// path casing (Windows/macOS). Used for occupancy equality only — never for
+/// identity.
+fn workspace_key(raw: &str) -> String {
+    let path = Path::new(raw);
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut key = resolved.to_string_lossy().replace('\\', "/");
+    while key.ends_with('/') && key.len() > 1 {
+        key.pop();
+    }
+    if cfg!(any(target_os = "windows", target_os = "macos")) {
+        key.to_ascii_lowercase()
+    } else {
+        key
+    }
+}
+
+/// Production [`WorktreeUsageLookup`] over the conversation repository.
+pub struct RepoWorktreeUsageLookup {
+    repo: Arc<dyn IConversationRepository>,
+}
+
+impl RepoWorktreeUsageLookup {
+    pub fn new(repo: Arc<dyn IConversationRepository>) -> Self {
+        Self { repo }
+    }
+}
+
+#[async_trait]
+impl WorktreeUsageLookup for RepoWorktreeUsageLookup {
+    async fn worktree_used_by(&self, user_id: &str, workspace_path: &str) -> Result<Vec<String>, ScmError> {
+        let rows = self
+            .repo
+            .list_active_workspace_paths(user_id)
+            .await
+            .map_err(|err| ScmError::OperationFailed {
+                context: "worktree_usage",
+                message: err.to_string(),
+            })?;
+        let target = workspace_key(workspace_path);
+        Ok(rows
+            .into_iter()
+            .filter(|row| workspace_key(&row.workspace) == target)
+            .map(|row| row.conversation_id)
+            .collect())
+    }
+}
 
 /// Per-repository state. Thin by design (see module docs).
 struct RepoState {
@@ -54,7 +118,7 @@ struct RepoState {
 /// A separate lock per repository: work on unrelated repositories proceeds
 /// concurrently, while everything touching one repository — actions and refreshes
 /// alike — is serialized so sequence numbers and statuses stay in agreement.
-type RepoLock = Arc<Mutex<()>>;
+pub(super) type RepoLock = Arc<Mutex<()>>;
 
 /// Orchestration layer for source control.
 pub struct ScmRuntime {
@@ -73,6 +137,8 @@ pub struct ScmRuntime {
     /// when it unsubscribes from a repository, so a client that navigates away and
     /// back keeps receiving changes without re-registering.
     project_interest: RwLock<HashMap<String, HashSet<String>>>,
+    /// REQ-053: optional conversation-occupancy lookup for worktree repos.
+    worktree_usage: Option<Arc<dyn WorktreeUsageLookup>>,
 }
 
 impl ScmRuntime {
@@ -88,9 +154,37 @@ impl ScmRuntime {
                 locks: RwLock::new(HashMap::new()),
                 project_repos: RwLock::new(HashMap::new()),
                 project_interest: RwLock::new(HashMap::new()),
+                worktree_usage: None,
             },
             dirty_rx,
         ))
+    }
+
+    /// Attach the worktree-occupancy lookup (REQ-053). Without it, occupancy
+    /// checks fail closed and `worktree_used_by` stays absent from listings.
+    pub(super) fn set_worktree_usage(&mut self, lookup: Arc<dyn WorktreeUsageLookup>) {
+        self.worktree_usage = Some(lookup);
+    }
+
+    /// Occupancy for a worktree path; `None` when no lookup is wired.
+    pub(super) async fn try_worktree_used_by(
+        &self,
+        user_id: &str,
+        workspace_path: &str,
+    ) -> Option<Result<Vec<String>, ScmError>> {
+        let lookup = self.worktree_usage.as_ref()?;
+        Some(lookup.worktree_used_by(user_id, workspace_path).await)
+    }
+
+    /// Occupancy for a worktree path; fails closed when no lookup is wired.
+    pub(super) async fn worktree_used_by(&self, user_id: &str, workspace_path: &str) -> Result<Vec<String>, ScmError> {
+        match self.worktree_usage.as_ref() {
+            Some(lookup) => lookup.worktree_used_by(user_id, workspace_path).await,
+            None => Err(ScmError::OperationFailed {
+                context: "worktree_usage",
+                message: "worktree occupancy lookup is not wired".to_owned(),
+            }),
+        }
     }
 
     /// Discover which of a set of roots are repositories.
@@ -144,11 +238,43 @@ impl ScmRuntime {
 
     /// Discover a project's repositories and record the result as the project's
     /// baseline, so a later roots recompute can diff against it.
+    ///
+    /// REQ-053: repositories that disappeared since the last discovery (e.g. a
+    /// worktree removed by hand or by `scm/removeWorktree`) are released here
+    /// too — otherwise their metadata watch and cached state would linger
+    /// forever. A repository still tracked by another project is kept.
     pub(super) async fn discover(&self, project_id: &str, roots: &[ResolvedRoot]) -> Vec<ScmRepository> {
         let found = self.discover_roots(roots).await;
-        let ids = found.iter().map(|r| r.repo_id.clone()).collect();
-        self.project_repos.write().await.insert(project_id.to_owned(), ids);
+        let now_ids: HashSet<String> = found.iter().map(|r| r.repo_id.clone()).collect();
+        let previous = self
+            .project_repos
+            .read()
+            .await
+            .get(project_id)
+            .cloned()
+            .unwrap_or_default();
+        self.project_repos
+            .write()
+            .await
+            .insert(project_id.to_owned(), now_ids.clone());
+        let removed: Vec<String> = previous.difference(&now_ids).cloned().collect();
+        for repo_id in &removed {
+            self.release_repo_if_unused(repo_id, project_id).await;
+        }
         found
+    }
+
+    /// Release `repo_id` only when no OTHER project still tracks it.
+    async fn release_repo_if_unused(&self, repo_id: &str, excluding_project: &str) {
+        let tracked_elsewhere = self
+            .project_repos
+            .read()
+            .await
+            .iter()
+            .any(|(project, ids)| project != excluding_project && ids.contains(repo_id));
+        if !tracked_elsewhere {
+            self.release_repo(repo_id).await;
+        }
     }
 
     /// Recompute a project's repositories after its attached-folder set changed,
@@ -184,9 +310,77 @@ impl ScmRuntime {
 
         self.project_repos.write().await.insert(project_id.to_owned(), now_ids);
         for repo_id in &removed {
-            self.release_repo(repo_id).await;
+            self.release_repo_if_unused(repo_id, project_id).await;
         }
         (added, removed)
+    }
+
+    /// Projects whose last discovered set contains `repo_id` (REQ-053: used to
+    /// address `repositoriesChanged` after create/remove).
+    pub(super) async fn projects_containing_repo(&self, repo_id: &str) -> Vec<String> {
+        self.project_repos
+            .read()
+            .await
+            .iter()
+            .filter(|(_, ids)| ids.contains(repo_id))
+            .map(|(project, _)| project.clone())
+            .collect()
+    }
+
+    /// Add a freshly created repository to the tracked set of `projects`.
+    pub(super) async fn add_repo_to_projects(&self, projects: &[String], repo_id: &str) {
+        let mut tracked = self.project_repos.write().await;
+        for project in projects {
+            tracked.entry(project.clone()).or_default().insert(repo_id.to_owned());
+        }
+    }
+
+    /// Drop a removed repository from every tracked project set, returning the
+    /// projects it was tracked by.
+    pub(super) async fn forget_repo_from_projects(&self, repo_id: &str) -> Vec<String> {
+        let mut tracked = self.project_repos.write().await;
+        let mut affected = Vec::new();
+        for (project, ids) in tracked.iter_mut() {
+            if ids.remove(repo_id) {
+                affected.push(project.clone());
+            }
+        }
+        affected
+    }
+
+    /// Release a repository that has left every project: drop its watch, its cached
+    /// state (and with it its subscriber list), and the provider's handle to it.
+    pub(super) async fn release_repo_public(&self, repo_id: &str) {
+        self.release_repo(repo_id).await;
+    }
+
+    /// Descriptor of a known repository.
+    pub(super) async fn repository_of(&self, repo_id: &str) -> Option<ScmRepository> {
+        self.repos
+            .read()
+            .await
+            .get(repo_id)
+            .map(|state| state.repository.clone())
+    }
+
+    /// Register a created worktree into the runtime state (REQ-053).
+    pub(super) async fn register_worktree(&self, descriptor: ScmRepository, git_dir: PathBuf) {
+        self.repos.write().await.insert(
+            descriptor.repo_id.clone(),
+            RepoState {
+                repository: descriptor,
+                git_dir,
+                last: None,
+                seq: 0,
+                subscribers: Vec::new(),
+            },
+        );
+    }
+
+    /// Per-repository critical section lock (REQ-053 create/remove serialize
+    /// with refreshes/actions on the same repository).
+    pub(super) async fn repo_lock(&self, repo_id: &str) -> RepoLock {
+        self.lock_for(repo_id).await
     }
 
     /// Release a repository that has left every project: drop its watch, its cached

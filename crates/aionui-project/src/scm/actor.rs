@@ -9,6 +9,7 @@
 //! [`ScmRuntime`]'s per-repository critical section; this loop's job is to decide
 //! *when* to refresh and *who* to tell.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -23,8 +24,8 @@ use crate::types::{FileOp, ProjectError, ReferenceInput};
 use super::debounce::{DirtyDebouncer, flush_interval};
 use super::error::ScmError;
 use super::provider::IScmProvider;
-use super::runtime::ScmRuntime;
-use super::types::{FileRef, RepoRef, ResolvedRoot};
+use super::runtime::{ScmRuntime, WorktreeUsageLookup};
+use super::types::{FileRef, RepoRef, ResolvedRoot, ScmHead, ScmRepository, ScmRepositoryState, ScmWorktreeStatus};
 use super::watch::ScmDirty;
 use super::wire;
 
@@ -76,7 +77,27 @@ impl ScmActor {
     /// The watch-signal channel stays internal: it is an implementation detail of
     /// how dirt reaches the loop, and the composition layer has no use for it.
     pub fn new(project: Arc<ProjectService>, push: Arc<dyn ScmWirePush>) -> Result<Self, ScmError> {
-        let (runtime, dirty_rx) = ScmRuntime::new()?;
+        Self::build(project, push, None)
+    }
+
+    /// Build the actor with the REQ-053 worktree-occupancy lookup attached.
+    pub fn new_with_worktree_usage(
+        project: Arc<ProjectService>,
+        push: Arc<dyn ScmWirePush>,
+        usage: Arc<dyn WorktreeUsageLookup>,
+    ) -> Result<Self, ScmError> {
+        Self::build(project, push, Some(usage))
+    }
+
+    fn build(
+        project: Arc<ProjectService>,
+        push: Arc<dyn ScmWirePush>,
+        usage: Option<Arc<dyn WorktreeUsageLookup>>,
+    ) -> Result<Self, ScmError> {
+        let (mut runtime, dirty_rx) = ScmRuntime::new()?;
+        if let Some(usage) = usage {
+            runtime.set_worktree_usage(usage);
+        }
         Ok(Self {
             project,
             runtime: Arc::new(runtime),
@@ -177,6 +198,9 @@ impl ScmActor {
             "scm/stage" => self.stage(user_id, params, true).await,
             "scm/unstage" => self.stage(user_id, params, false).await,
             "scm/discard" => self.discard(user_id, params).await,
+            "scm/createWorktree" => self.create_worktree(user_id, params).await,
+            "scm/removeWorktree" => self.remove_worktree(user_id, params).await,
+            "scm/worktreeStatus" => self.worktree_status(user_id, params).await,
             other => {
                 tracing::warn!(session, method = %other, "scm dispatch: unknown method");
                 self.push.push(
@@ -207,8 +231,45 @@ impl ScmActor {
         // closes the window where an attach lands between the two.
         self.runtime.register_interest(session, project_id).await;
         let roots = self.roots_of(user_id, project_id).await?;
-        let repositories = self.runtime.discover(project_id, &roots).await;
+        let mut repositories = self.runtime.discover(project_id, &roots).await;
+        self.enrich_worktree_repositories(user_id, &mut repositories).await;
         Ok(json!({ "repositories": repositories }))
+    }
+
+    /// REQ-053: attach `worktree_used_by` (conversation occupancy) and the
+    /// `worktree_status` dirty summary to linked-worktree descriptors before
+    /// they reach a client.
+    async fn enrich_worktree_repositories(&self, user_id: &str, repositories: &mut [ScmRepository]) {
+        for repository in repositories.iter_mut() {
+            if !repository.is_worktree {
+                continue;
+            }
+            let Some(root_path) = repository.root_path.clone() else {
+                continue;
+            };
+            match self.runtime.try_worktree_used_by(user_id, &root_path).await {
+                Some(Ok(ids)) => repository.worktree_used_by = Some(ids),
+                Some(Err(err)) => tracing::warn!(
+                    repo_id = %repository.repo_id,
+                    error = %err,
+                    "scm: worktree occupancy lookup failed"
+                ),
+                None => {}
+            }
+            if let Some(worktree) = self.runtime.provider().worktree() {
+                let repo = RepoRef {
+                    repo_id: repository.repo_id.clone(),
+                };
+                match worktree.worktree_status(&repo).await {
+                    Ok(report) => repository.worktree_status = Some(report.status),
+                    Err(err) => tracing::debug!(
+                        repo_id = %repository.repo_id,
+                        error = %err,
+                        "scm: worktree status enrichment failed"
+                    ),
+                }
+            }
+        }
     }
 
     /// Recompute a project's repositories after its attached folders changed, and
@@ -228,7 +289,8 @@ impl ScmActor {
                 return;
             }
         };
-        let (added, removed) = self.runtime.recompute_project(project_id, &roots).await;
+        let (mut added, removed) = self.runtime.recompute_project(project_id, &roots).await;
+        self.enrich_worktree_repositories(user_id, &mut added).await;
         // An empty delta is not a change — do not wake clients for nothing.
         if added.is_empty() && removed.is_empty() {
             return;
@@ -387,6 +449,201 @@ impl ScmActor {
         self.broadcast(&status).await;
         // Successful files are not listed; an absent `failed` means all of them.
         Ok(serde_json::to_value(&outcome).unwrap_or_else(|_| json!({})))
+    }
+
+    // ── worktree management (REQ-053) ────────────────────────────────────
+
+    fn worktree_not_found(repo_id: &str) -> ScmError {
+        ScmError::Worktree {
+            reason: "worktree_not_found",
+            data: json!({ "repository": repo_id }),
+        }
+    }
+
+    fn generated_repo_id(pe_id: &str, relative_path: &str) -> String {
+        if relative_path.is_empty() {
+            format!("scm:{pe_id}")
+        } else {
+            format!("scm:{pe_id}/{relative_path}")
+        }
+    }
+
+    async fn create_worktree(&self, user_id: &str, params: Value) -> Result<Value, ScmError> {
+        let repo = Self::repo_of(&params)?;
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or(ScmError::InvalidParams { what: "name" })?
+            .to_owned();
+        let from_ref = match params.get("from_ref") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(raw)) => Some(raw.clone()),
+            Some(_) => return Err(ScmError::InvalidParams { what: "from_ref" }),
+        };
+
+        let Some(primary) = self.runtime.repository_of(&repo.repo_id).await else {
+            return Err(Self::worktree_not_found(&repo.repo_id));
+        };
+        self.authorize(user_id, &repo, FileOp::Write).await?;
+        if primary.is_worktree {
+            return Err(ScmError::Worktree {
+                reason: "worktree_is_worktree_target",
+                data: json!({ "repo_id": repo.repo_id }),
+            });
+        }
+
+        let lock = self.runtime.repo_lock(&repo.repo_id).await;
+        let guard = lock.lock().await;
+        let provider = self.runtime.provider();
+        let worktree = provider.worktree().ok_or(ScmError::Worktree {
+            reason: "worktree_unsupported",
+            data: json!({ "capability": "worktree" }),
+        })?;
+        let created = worktree.create_worktree(&repo, &name, from_ref.as_deref()).await?;
+
+        let repo_id = Self::generated_repo_id(&primary.root.pe_id, &created.relative_path);
+        let capabilities = provider.capabilities();
+        let descriptor = ScmRepository {
+            repo_id: repo_id.clone(),
+            provider_id: provider.provider_id().to_owned(),
+            root: FileRef {
+                pe_id: primary.root.pe_id.clone(),
+                relative_path: created.relative_path.clone(),
+            },
+            label: created.relative_path.clone(),
+            pe_name: None,
+            head: Some(ScmHead {
+                name: Some(created.branch.clone()),
+                detached: None,
+            }),
+            is_worktree: true,
+            worktree_of: Some(primary.repo_id.clone()),
+            root_path: Some(created.path.clone()),
+            worktree_used_by: Some(Vec::new()),
+            worktree_status: Some(ScmWorktreeStatus {
+                modified: Some(0),
+                untracked: Some(0),
+                dirty: Some(false),
+            }),
+            capabilities,
+            state: ScmRepositoryState::Idle,
+        };
+        provider.register_worktree(
+            &repo_id,
+            PathBuf::from(&created.path),
+            created.git_dir.clone(),
+            &primary.root.pe_id,
+        );
+        self.runtime
+            .register_worktree(descriptor.clone(), created.git_dir.clone())
+            .await;
+        drop(guard);
+
+        let projects = self.runtime.projects_containing_repo(&primary.repo_id).await;
+        self.runtime.add_repo_to_projects(&projects, &repo_id).await;
+        for project_id in &projects {
+            let frame = wire::repositories_changed(project_id, std::slice::from_ref(&descriptor), &[]);
+            for session in self.runtime.project_subscribers_of(project_id).await {
+                self.push.push(&session, frame.clone());
+            }
+        }
+
+        let mut response = json!({
+            "worktree": descriptor,
+            "name": created.name,
+            "branch": created.branch,
+            "from_commit": created.from_commit,
+            "path": created.path,
+            "relative_path": created.relative_path,
+        });
+        if let Some(from_ref) = created.from_ref {
+            response["from_ref"] = json!(from_ref);
+        }
+        if let Some(project_id) = projects.first() {
+            response["project_id"] = json!(project_id);
+        }
+        Ok(response)
+    }
+
+    async fn remove_worktree(&self, user_id: &str, params: Value) -> Result<Value, ScmError> {
+        let repo = Self::repo_of(&params)?;
+        let force = match params.get("force") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(force)) => *force,
+            Some(_) => return Err(ScmError::InvalidParams { what: "force" }),
+        };
+        let Some(descriptor) = self.runtime.repository_of(&repo.repo_id).await else {
+            return Err(Self::worktree_not_found(&repo.repo_id));
+        };
+        if !descriptor.is_worktree {
+            return Err(ScmError::Worktree {
+                reason: "worktree_is_primary",
+                data: json!({ "repo_id": repo.repo_id }),
+            });
+        }
+        self.authorize(user_id, &repo, FileOp::Write).await?;
+        let root_path = descriptor.root_path.clone().ok_or_else(|| ScmError::OperationFailed {
+            context: "worktree_remove",
+            message: "worktree descriptor has no root_path".to_owned(),
+        })?;
+
+        let lock = self.runtime.repo_lock(&repo.repo_id).await;
+        let guard = lock.lock().await;
+        // Occupancy is checked under the repository lock, immediately before
+        // removal; `force` never bypasses it.
+        let used_by = self.runtime.worktree_used_by(user_id, &root_path).await?;
+        if !used_by.is_empty() {
+            return Err(ScmError::Worktree {
+                reason: "worktree_in_use",
+                data: json!({ "conversation_ids": used_by }),
+            });
+        }
+        let removed = {
+            let provider = self.runtime.provider();
+            let worktree = provider.worktree().ok_or(ScmError::Worktree {
+                reason: "worktree_unsupported",
+                data: json!({ "capability": "worktree" }),
+            })?;
+            worktree.remove_worktree(&repo, force, &used_by).await?
+        };
+        drop(guard);
+
+        let projects = self.runtime.forget_repo_from_projects(&repo.repo_id).await;
+        self.runtime.release_repo_public(&repo.repo_id).await;
+        for project_id in &projects {
+            let frame = wire::repositories_changed(project_id, &[], std::slice::from_ref(&repo.repo_id));
+            for session in self.runtime.project_subscribers_of(project_id).await {
+                self.push.push(&session, frame.clone());
+            }
+        }
+
+        let mut response = json!({
+            "removed": removed.removed,
+            "repository": repo.repo_id,
+        });
+        if let Some(branch) = removed.branch_kept {
+            response["branch_kept"] = json!(branch);
+        }
+        Ok(response)
+    }
+
+    async fn worktree_status(&self, user_id: &str, params: Value) -> Result<Value, ScmError> {
+        let repo = Self::repo_of(&params)?;
+        if self.runtime.repository_of(&repo.repo_id).await.is_none() {
+            return Err(Self::worktree_not_found(&repo.repo_id));
+        }
+        self.authorize(user_id, &repo, FileOp::Browse).await?;
+        let provider = self.runtime.provider();
+        let worktree = provider.worktree().ok_or(ScmError::Worktree {
+            reason: "worktree_unsupported",
+            data: json!({ "capability": "worktree" }),
+        })?;
+        let report = worktree.worktree_status(&repo).await?;
+        let mut value = serde_json::to_value(report.status).unwrap_or_else(|_| json!({}));
+        if report.truncated {
+            value["truncated"] = json!(true);
+        }
+        Ok(value)
     }
 
     /// Push a freshly computed status to everyone subscribed to its repository.

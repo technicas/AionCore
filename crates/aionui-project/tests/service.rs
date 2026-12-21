@@ -711,3 +711,49 @@ async fn a_case_variant_folder_resolves_to_one_repo_identity() {
         );
     }
 }
+
+// ── REQ-053: explicit project binding for worktree workspaces ────────────
+
+#[tokio::test]
+async fn match_workspace_in_project_finds_descendants_and_rejects_outside_paths() {
+    let (service, _db) = service().await;
+    let repo = tempfile::tempdir().unwrap();
+    let created = service
+        .create_standard("system_default_user", uri_of(repo.path()))
+        .await
+        .expect("create project");
+    let project_id = created.project.project_id.clone();
+    let pe_id = created.project_explorer.pe_id.clone();
+    let folder_id = created.project_explorer.folder_id.clone();
+
+    // A worktree-style descendant of the workspace root matches the entry.
+    let worktree = repo.path().join(".worktrees").join("fix-login");
+    std::fs::create_dir_all(&worktree).unwrap();
+    let matched = service
+        .match_workspace_in_project("system_default_user", &project_id, &worktree.to_string_lossy())
+        .await
+        .expect("match ok");
+    assert_eq!(matched, Some((pe_id.clone(), folder_id.clone())));
+
+    // The root itself also matches.
+    let matched = service
+        .match_workspace_in_project("system_default_user", &project_id, &repo.path().to_string_lossy())
+        .await
+        .expect("match ok");
+    assert_eq!(matched, Some((pe_id, folder_id)));
+
+    // A directory outside every explorer root yields None (caller rejects).
+    let outside = tempfile::tempdir().unwrap();
+    let matched = service
+        .match_workspace_in_project("system_default_user", &project_id, &outside.path().to_string_lossy())
+        .await
+        .expect("match ok");
+    assert!(matched.is_none(), "outside workspace must not match");
+
+    // Foreign owner / unknown project fails with project_not_found.
+    let err = service
+        .match_workspace_in_project("someone_else", &project_id, &worktree.to_string_lossy())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "project_not_found");
+}

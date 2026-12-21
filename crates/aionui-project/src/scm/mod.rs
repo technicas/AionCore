@@ -24,10 +24,12 @@ mod wire;
 
 pub use actor::{ScmActor, ScmInbound, ScmSessionId, ScmWirePush};
 pub use error::ScmError;
-pub use provider::{IScmHistory, IScmProvider, IScmStaging};
+pub use provider::{IScmHistory, IScmProvider, IScmStaging, IScmWorktree};
+pub use runtime::{RepoWorktreeUsageLookup, WorktreeUsageLookup};
 pub use types::{
     ContentRef, DiffContent, FileRef, RepoRef, ResolvedRoot, ScmActionFailure, ScmActionOutcome, ScmCapabilities,
-    ScmHead, ScmRepository, ScmRepositoryState, ScmResource, ScmResourceState, ScmStatus,
+    ScmCreatedWorktree, ScmHead, ScmRemovedWorktree, ScmRepository, ScmRepositoryState, ScmResource, ScmResourceState,
+    ScmStatus, ScmWorktreeStatus, ScmWorktreeStatusReport,
 };
 // The concrete git implementation stays module-private: callers will build it
 // through the stage-1 orchestration layer and consume only the trait objects it
