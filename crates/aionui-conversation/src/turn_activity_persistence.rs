@@ -13,9 +13,9 @@ use aionui_api_types::{
 };
 use aionui_common::ErrorChain;
 use aionui_db::{ITurnActivityRepository, TurnActivityRow};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
-use crate::turn_activity::is_structural_change;
+use crate::turn_activity::{is_structural_change, recount_snapshot_counts};
 
 /// Debounce window for content-only DB writes.
 pub(crate) const TURN_ACTIVITY_DB_DEBOUNCE_MS: i64 = 500;
@@ -316,6 +316,166 @@ impl TurnActivityDbWriter {
     }
 }
 
+/// Apply one out-of-turn card refresh to a stored snapshot (REQ-044 ③).
+///
+/// Only the blocks whose `id` is in `block_refs` (top-level or nested
+/// children) are touched: status and `ended_at_ms`. A running refresh never
+/// reopens a terminal block; a terminal refresh updates the status (and sets
+/// `ended_at_ms` when the block had none or moves to a different terminal
+/// status). Returns `true` when anything changed.
+pub(crate) fn apply_card_refresh_to_snapshot(
+    snapshot: &mut TurnActivity,
+    block_refs: &[String],
+    status: TurnActivityBlockStatus,
+    now_ms: i64,
+) -> bool {
+    if block_refs.is_empty() {
+        return false;
+    }
+    // Card refreshes carry only running or terminal tool states.
+    if !matches!(
+        status,
+        TurnActivityBlockStatus::Running
+            | TurnActivityBlockStatus::Done
+            | TurnActivityBlockStatus::Failed
+            | TurnActivityBlockStatus::Stopped
+    ) {
+        return false;
+    }
+    fn walk(
+        block: &mut TurnActivityBlock,
+        block_refs: &[String],
+        status: TurnActivityBlockStatus,
+        now_ms: i64,
+        changed: &mut bool,
+    ) {
+        if block_refs.iter().any(|block_ref| block_ref == &block.id) {
+            if status == TurnActivityBlockStatus::Running {
+                // A late running heartbeat never reopens a terminal block.
+                if !block.status.is_terminal_status()
+                    && (block.status != TurnActivityBlockStatus::Running || block.ended_at_ms.is_some())
+                {
+                    block.status = TurnActivityBlockStatus::Running;
+                    block.ended_at_ms = None;
+                    *changed = true;
+                }
+            } else if block.status != status || block.ended_at_ms.is_none() {
+                block.status = status;
+                block.ended_at_ms = Some(now_ms);
+                *changed = true;
+            }
+        }
+        for child in &mut block.children {
+            walk(child, block_refs, status, now_ms, changed);
+        }
+    }
+    let mut changed = false;
+    for block in &mut snapshot.blocks {
+        walk(block, block_refs, status, now_ms, &mut changed);
+    }
+    changed
+}
+
+/// Build the next snapshot for a stored row after a card refresh: returns
+/// `None` when the stored JSON is malformed or no matching block changed.
+/// The returned snapshot carries `revision = stored + 1` and recomputed
+/// header counts/step_count; callers upsert it through the strict-revision
+/// repository guard.
+pub(crate) fn card_refresh_row_update(
+    row: &TurnActivityRow,
+    block_refs: &[String],
+    status: TurnActivityBlockStatus,
+    now_ms: i64,
+) -> Option<TurnActivity> {
+    let mut snapshot = activity_from_row(row)?;
+    if !apply_card_refresh_to_snapshot(&mut snapshot, block_refs, status, now_ms) {
+        return None;
+    }
+    recount_snapshot_counts(&mut snapshot);
+    snapshot.revision = snapshot.revision.saturating_add(1);
+    Some(snapshot)
+}
+
+/// Locate the stored turn that owns one of `block_refs`, apply the card
+/// refresh to it and persist the result with `revision = stored + 1`.
+///
+/// Returns the persisted snapshot only when the repository accepted the write
+/// (`true` — a stale revision or owner mismatch returns `None`, so callers
+/// never broadcast a snapshot that lost the race). Lookup/persist failures are
+/// warn-logged and swallowed: a card refresh must never fail the stream.
+pub(crate) async fn write_back_card_refresh(
+    repo: &Arc<dyn ITurnActivityRepository>,
+    user_id: &str,
+    conversation_id: &str,
+    block_refs: &[String],
+    status: TurnActivityBlockStatus,
+    now_ms: i64,
+) -> Option<TurnActivity> {
+    for block_ref in block_refs {
+        let row = match repo.find_by_block_ref(user_id, conversation_id, block_ref).await {
+            Ok(Some(row)) => row,
+            Ok(None) => continue,
+            Err(error) => {
+                warn!(
+                    conversation_id = %conversation_id,
+                    block_ref = %block_ref,
+                    error = %ErrorChain(&error),
+                    "turn activity block ref lookup failed"
+                );
+                return None;
+            }
+        };
+        let snapshot = card_refresh_row_update(&row, block_refs, status, now_ms)?;
+        let updated_row = match row_from_activity(conversation_id, &row.turn_id, &snapshot, now_ms) {
+            Ok(updated_row) => updated_row,
+            Err(error) => {
+                warn!(
+                    conversation_id = %conversation_id,
+                    turn_id = %row.turn_id,
+                    revision = snapshot.revision,
+                    error = %ErrorChain(&error),
+                    "turn activity card refresh serialization failed"
+                );
+                return None;
+            }
+        };
+        match repo.upsert(user_id, &updated_row).await {
+            Ok(true) => {
+                info!(
+                    conversation_id = %conversation_id,
+                    turn_id = %row.turn_id,
+                    revision = snapshot.revision,
+                    block_ref = %block_ref,
+                    status = ?status,
+                    "turn activity updated from out-of-turn card refresh"
+                );
+                return Some(snapshot);
+            }
+            Ok(false) => {
+                debug!(
+                    conversation_id = %conversation_id,
+                    turn_id = %row.turn_id,
+                    revision = snapshot.revision,
+                    block_ref = %block_ref,
+                    "turn activity card refresh upsert skipped (stale revision or owner mismatch)"
+                );
+                return None;
+            }
+            Err(error) => {
+                warn!(
+                    conversation_id = %conversation_id,
+                    turn_id = %row.turn_id,
+                    revision = snapshot.revision,
+                    error = %ErrorChain(&error),
+                    "turn activity card refresh persist failed"
+                );
+                return None;
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -503,6 +663,14 @@ mod tests {
         async fn list_unfinished(&self) -> Result<Vec<aionui_db::UnfinishedTurnActivityRow>, aionui_db::DbError> {
             Ok(Vec::new())
         }
+        async fn find_by_block_ref(
+            &self,
+            _user_id: &str,
+            _conversation_id: &str,
+            _block_ref: &str,
+        ) -> Result<Option<TurnActivityRow>, aionui_db::DbError> {
+            Ok(None)
+        }
     }
 
     #[test]
@@ -623,5 +791,243 @@ mod tests {
                 .iter()
                 .all(|b| b.status != TurnActivityBlockStatus::Running && b.status != TurnActivityBlockStatus::Blocked)
         );
+    }
+
+    /// Snapshot with one background-task card block (id = call id, progress
+    /// BackgroundTask) plus an unrelated tool block, so count recomputation is
+    /// observable.
+    fn bg_snapshot(
+        revision: u64,
+        block_id: &str,
+        block_status: TurnActivityBlockStatus,
+        ended_at_ms: Option<i64>,
+    ) -> TurnActivity {
+        let mut snap = snapshot(revision, TurnActivityStatus::Done, Some("done"));
+        snap.blocks = vec![TurnActivityBlock {
+            id: block_id.into(),
+            seq: 1,
+            kind: TurnActivityBlockKind::ToolCall,
+            status: block_status,
+            started_at_ms: 1_000,
+            ended_at_ms,
+            parent_id: None,
+            title_kind: Some(HeaderTitleKind::ToolStep),
+            title_text: None,
+            label: None,
+            raw_name: Some("Bash".into()),
+            description: None,
+            detail_ref: None,
+            progress: None,
+            group_kind: None,
+            subagent: None,
+            children: Vec::new(),
+        }];
+        snap.header.counts = TurnActivityCounts::default();
+        snap.header.step_count = 1;
+        match block_status {
+            TurnActivityBlockStatus::Running | TurnActivityBlockStatus::Pending => snap.header.counts.running = 1,
+            TurnActivityBlockStatus::Done => snap.header.counts.done = 1,
+            TurnActivityBlockStatus::Failed => snap.header.counts.failed = 1,
+            TurnActivityBlockStatus::Denied => snap.header.counts.denied = 1,
+            TurnActivityBlockStatus::Blocked => snap.header.counts.blocked = 1,
+            TurnActivityBlockStatus::Stopped => snap.header.counts.stopped = 1,
+        }
+        snap
+    }
+
+    #[test]
+    fn card_refresh_marks_matching_block_completed_failed_and_cancelled() {
+        let refs = vec!["call-bg".to_string()];
+        for (target, done, failed, stopped) in [
+            (TurnActivityBlockStatus::Done, 1u32, 0u32, 0u32),
+            (TurnActivityBlockStatus::Failed, 0, 1, 0),
+            (TurnActivityBlockStatus::Stopped, 0, 0, 1),
+        ] {
+            let mut snap = bg_snapshot(3, "call-bg", TurnActivityBlockStatus::Running, None);
+            assert!(apply_card_refresh_to_snapshot(&mut snap, &refs, target, 9_000));
+            assert_eq!(snap.blocks[0].status, target);
+            assert_eq!(snap.blocks[0].ended_at_ms, Some(9_000));
+            assert_eq!(snap.blocks[0].id, "call-bg", "block identity untouched");
+            assert_eq!(snap.blocks[0].started_at_ms, 1_000, "start time untouched");
+
+            // card_refresh_row_update bumps the revision and recomputes counts.
+            let row = row_from_activity(
+                "conv-1",
+                "turn-1",
+                &bg_snapshot(3, "call-bg", TurnActivityBlockStatus::Running, None),
+                8_000,
+            )
+            .unwrap();
+            let updated = card_refresh_row_update(&row, &refs, target, 9_000).expect("matching block must change");
+            assert_eq!(updated.revision, 4, "revision = stored + 1");
+            assert_eq!(updated.blocks[0].status, target);
+            assert_eq!(updated.blocks[0].ended_at_ms, Some(9_000));
+            assert_eq!(updated.header.counts.running, 0);
+            assert_eq!(updated.header.counts.done, done);
+            assert_eq!(updated.header.counts.failed, failed);
+            assert_eq!(updated.header.counts.stopped, stopped);
+            assert_eq!(updated.header.step_count, 1);
+        }
+    }
+
+    #[test]
+    fn card_refresh_matches_nested_child_block_by_ref() {
+        let mut snap = bg_snapshot(2, "group-1", TurnActivityBlockStatus::Done, Some(1_500));
+        snap.blocks[0].children = vec![TurnActivityBlock {
+            id: "child-bg".into(),
+            seq: 2,
+            kind: TurnActivityBlockKind::ToolCall,
+            status: TurnActivityBlockStatus::Running,
+            started_at_ms: 1_000,
+            ended_at_ms: None,
+            parent_id: Some("group-1".into()),
+            title_kind: Some(HeaderTitleKind::ToolStep),
+            title_text: None,
+            label: None,
+            raw_name: Some("Bash".into()),
+            description: None,
+            detail_ref: None,
+            progress: None,
+            group_kind: None,
+            subagent: None,
+            children: Vec::new(),
+        }];
+        let refs = vec!["child-bg".to_string()];
+        assert!(apply_card_refresh_to_snapshot(
+            &mut snap,
+            &refs,
+            TurnActivityBlockStatus::Failed,
+            9_000
+        ));
+        assert_eq!(snap.blocks[0].status, TurnActivityBlockStatus::Done, "parent untouched");
+        assert_eq!(snap.blocks[0].children[0].status, TurnActivityBlockStatus::Failed);
+        assert_eq!(snap.blocks[0].children[0].ended_at_ms, Some(9_000));
+    }
+
+    #[test]
+    fn card_refresh_running_never_reopens_terminal_block_and_noops_when_unchanged() {
+        let refs = vec!["call-bg".to_string()];
+        // Terminal block stays terminal on a late running heartbeat.
+        let mut terminal = bg_snapshot(4, "call-bg", TurnActivityBlockStatus::Done, Some(5_000));
+        assert!(!apply_card_refresh_to_snapshot(
+            &mut terminal,
+            &refs,
+            TurnActivityBlockStatus::Running,
+            9_000
+        ));
+        assert_eq!(terminal.blocks[0].status, TurnActivityBlockStatus::Done);
+        assert_eq!(terminal.blocks[0].ended_at_ms, Some(5_000));
+
+        // Already running without ended_at: no-op.
+        let mut running = bg_snapshot(4, "call-bg", TurnActivityBlockStatus::Running, None);
+        assert!(!apply_card_refresh_to_snapshot(
+            &mut running,
+            &refs,
+            TurnActivityBlockStatus::Running,
+            9_000
+        ));
+
+        // Same terminal status with ended_at already set: no-op.
+        let mut done = bg_snapshot(4, "call-bg", TurnActivityBlockStatus::Done, Some(5_000));
+        assert!(!apply_card_refresh_to_snapshot(
+            &mut done,
+            &refs,
+            TurnActivityBlockStatus::Done,
+            9_000
+        ));
+
+        // Same terminal status but missing ended_at: fills ended_at (a change).
+        let mut open_done = bg_snapshot(4, "call-bg", TurnActivityBlockStatus::Done, None);
+        assert!(apply_card_refresh_to_snapshot(
+            &mut open_done,
+            &refs,
+            TurnActivityBlockStatus::Done,
+            9_000
+        ));
+        assert_eq!(open_done.blocks[0].ended_at_ms, Some(9_000));
+    }
+
+    #[test]
+    fn card_refresh_without_matching_block_changes_nothing() {
+        let refs = vec!["missing-call".to_string()];
+        let mut snap = bg_snapshot(2, "call-bg", TurnActivityBlockStatus::Running, None);
+        let before = snap.clone();
+        assert!(!apply_card_refresh_to_snapshot(
+            &mut snap,
+            &refs,
+            TurnActivityBlockStatus::Done,
+            9_000
+        ));
+        assert_eq!(snap, before);
+
+        let row = row_from_activity("conv-1", "turn-1", &snap, 8_000).unwrap();
+        assert!(card_refresh_row_update(&row, &refs, TurnActivityBlockStatus::Done, 9_000).is_none());
+    }
+
+    #[tokio::test]
+    async fn card_refresh_stale_revision_does_not_overwrite_newer_stored_snapshot() {
+        use aionui_db::models::ConversationRow;
+        use aionui_db::{
+            IConversationRepository, IUserRepository, SqliteConversationRepository, SqliteTurnActivityRepository,
+            SqliteUserRepository,
+        };
+        let db = aionui_db::init_database_memory().await.unwrap();
+        let user = SqliteUserRepository::new(db.pool().clone())
+            .create_user("user-1", "hash")
+            .await
+            .unwrap();
+        let user_id = user.id;
+        let conv_repo = SqliteConversationRepository::new(db.pool().clone());
+        conv_repo
+            .create(&ConversationRow {
+                id: "conv-1".into(),
+                user_id: user_id.clone(),
+                name: "test".into(),
+                r#type: "aionrs".into(),
+                extra: "{}".into(),
+                model: None,
+                status: Some("pending".into()),
+                source: Some("aionui".into()),
+                channel_chat_id: None,
+                pinned: false,
+                pinned_at: None,
+                created_at: 1_000,
+                updated_at: 1_000,
+                project_id: None,
+                folder_id: None,
+                name_source: None,
+            })
+            .await
+            .unwrap();
+        let repo: Arc<dyn ITurnActivityRepository> = Arc::new(SqliteTurnActivityRepository::new(db.pool().clone()));
+        let seed = bg_snapshot(1, "call-bg", TurnActivityBlockStatus::Running, None);
+        let seed_row = row_from_activity("conv-1", "turn-1", &seed, 1_000).unwrap();
+        assert!(repo.upsert(&user_id, &seed_row).await.unwrap());
+
+        // Writer A reads revision 1 and prepares revision 2.
+        let stale_row = repo.get(&user_id, "conv-1", "turn-1").await.unwrap().unwrap();
+        let stale_update = card_refresh_row_update(
+            &stale_row,
+            &["call-bg".to_string()],
+            TurnActivityBlockStatus::Failed,
+            5_000,
+        )
+        .expect("stale read still yields a candidate");
+        assert_eq!(stale_update.revision, 2);
+
+        // Writer B lands revision 5 (a newer writer) before A writes.
+        let mut newer = bg_snapshot(5, "call-bg", TurnActivityBlockStatus::Stopped, Some(4_000));
+        newer.revision = 5;
+        let newer_row = row_from_activity("conv-1", "turn-1", &newer, 4_000).unwrap();
+        assert!(repo.upsert(&user_id, &newer_row).await.unwrap());
+
+        // Writer A's stale revision 2 loses the strict guard.
+        let stale_candidate = row_from_activity("conv-1", "turn-1", &stale_update, 5_000).unwrap();
+        assert!(!repo.upsert(&user_id, &stale_candidate).await.unwrap());
+        let stored = repo.get(&user_id, "conv-1", "turn-1").await.unwrap().unwrap();
+        assert_eq!(stored.revision, 5);
+        let stored_snap = activity_from_row(&stored).unwrap();
+        assert_eq!(stored_snap.blocks[0].status, TurnActivityBlockStatus::Stopped);
+        assert_eq!(stored_snap.blocks[0].ended_at_ms, Some(4_000));
     }
 }

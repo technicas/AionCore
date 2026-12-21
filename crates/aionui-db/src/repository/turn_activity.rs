@@ -58,4 +58,15 @@ pub trait ITurnActivityRepository: Send + Sync {
     /// (with their owning user id) so the caller can normalize the snapshot
     /// header/blocks into stopped semantics and write them back via `upsert`.
     async fn list_unfinished(&self) -> Result<Vec<UnfinishedTurnActivityRow>, DbError>;
+
+    /// Find the newest snapshot in `conversation_id` that contains a block
+    /// whose `id` equals `block_ref` (nested child blocks included),
+    /// owner-scoped. Used by REQ-044 out-of-turn card-refresh writeback to
+    /// locate the turn that owns a background/subagent card block.
+    async fn find_by_block_ref(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        block_ref: &str,
+    ) -> Result<Option<TurnActivityRow>, DbError>;
 }

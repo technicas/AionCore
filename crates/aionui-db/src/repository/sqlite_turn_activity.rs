@@ -194,4 +194,37 @@ impl ITurnActivityRepository for SqliteTurnActivityRepository {
             })
             .collect())
     }
+
+    async fn find_by_block_ref(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        block_ref: &str,
+    ) -> Result<Option<TurnActivityRow>, DbError> {
+        // `blocks_json` is written by `serde_json::to_string` over the nested
+        // block tree, so a block id appears as the exact compact token
+        // `"id":"<json-escaped ref>"` (top-level or child). `instr` keeps the
+        // match literal — unlike LIKE it needs no wildcard escaping for refs
+        // containing `_` or `%`.
+        let encoded_ref = serde_json::to_string(block_ref)
+            .map_err(|error| DbError::Init(format!("turn activity block ref serialization failed: {error}")))?;
+        let needle = format!("\"id\":{encoded_ref}");
+        let row = sqlx::query_as::<_, TurnActivityRow>(
+            "SELECT ta.conversation_id, ta.turn_id, ta.assistant_msg_id, ta.schema_version, \
+                    ta.status, ta.started_at_ms, ta.ended_at_ms, ta.revision, \
+                    ta.header_json, ta.blocks_json, ta.truncated, \
+                    ta.created_at_ms, ta.updated_at_ms \
+             FROM turn_activities ta \
+             JOIN conversations c ON c.id = ta.conversation_id \
+             WHERE ta.conversation_id = ? AND c.user_id = ? AND instr(ta.blocks_json, ?) > 0 \
+             ORDER BY ta.started_at_ms DESC, ta.turn_id DESC \
+             LIMIT 1",
+        )
+        .bind(conversation_id)
+        .bind(user_id)
+        .bind(needle)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
 }

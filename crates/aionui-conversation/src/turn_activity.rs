@@ -1941,7 +1941,7 @@ fn enforce_activity_limit(snapshot: &mut TurnActivity) -> ActivityTrimStats {
 }
 
 /// Recompute header counts + step_count from the serialized (nested) blocks.
-fn recount_snapshot_counts(snapshot: &mut TurnActivity) {
+pub(crate) fn recount_snapshot_counts(snapshot: &mut TurnActivity) {
     fn walk(block: &TurnActivityBlock, counts: &mut TurnActivityCounts, step_count: &mut u32) {
         if block.kind == TurnActivityBlockKind::ToolCall {
             *step_count = step_count.saturating_add(1);
@@ -2093,7 +2093,7 @@ fn blocks_structurally_differ(a: &[TurnActivityBlock], b: &[TurnActivityBlock]) 
     })
 }
 
-fn map_tool_status(status: ToolCallStatus) -> TurnActivityBlockStatus {
+pub(crate) fn map_tool_status(status: ToolCallStatus) -> TurnActivityBlockStatus {
     match status {
         ToolCallStatus::Running => TurnActivityBlockStatus::Running,
         ToolCallStatus::Completed => TurnActivityBlockStatus::Done,

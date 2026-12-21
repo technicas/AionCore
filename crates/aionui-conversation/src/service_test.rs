@@ -7176,6 +7176,14 @@ impl aionui_db::ITurnActivityRepository for RecordingTurnActivityRepo {
     async fn list_unfinished(&self) -> Result<Vec<aionui_db::UnfinishedTurnActivityRow>, aionui_db::DbError> {
         Ok(self.unfinished.lock().unwrap().clone())
     }
+    async fn find_by_block_ref(
+        &self,
+        _user_id: &str,
+        _conversation_id: &str,
+        _block_ref: &str,
+    ) -> Result<Option<aionui_db::TurnActivityRow>, aionui_db::DbError> {
+        Ok(None)
+    }
 }
 
 #[tokio::test]

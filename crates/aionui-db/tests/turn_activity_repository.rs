@@ -269,3 +269,118 @@ async fn list_unfinished_returns_running_and_blocked_with_owner() {
     assert_eq!(rows[1].row.turn_id, "turn-run");
     assert_eq!(rows[2].row.turn_id, "turn-blocked");
 }
+
+async fn seed_user(db: &aionui_db::Database, id: &str, username: &str) {
+    sqlx::query(
+        "INSERT INTO users (id, username, password_hash, created_at, updated_at) VALUES (?, ?, 'hash', 1000, 1000)",
+    )
+    .bind(id)
+    .bind(username)
+    .execute(db.pool())
+    .await
+    .unwrap();
+}
+
+fn activity_with_blocks(conv: &str, turn: &str, started: i64, revision: i64, blocks_json: &str) -> TurnActivityRow {
+    let mut row = activity(conv, turn, started, "done", revision);
+    row.blocks_json = blocks_json.into();
+    row
+}
+
+#[tokio::test]
+async fn find_by_block_ref_locates_top_level_and_nested_blocks_owner_scoped() {
+    let (conv, repo, db) = setup().await;
+    seed_user(&db, OTHER_USER, "other").await;
+    conv.create(&conversation("conv-1", USER_ID)).await.unwrap();
+    conv.create(&conversation("conv-2", OTHER_USER)).await.unwrap();
+
+    let top = r#"[{"id":"call-bg","seq":1,"kind":"tool_call","status":"done","started_at_ms":100,"children":[]}]"#;
+    let nested = r#"[{"id":"group-1","seq":1,"kind":"tool_group","status":"done","started_at_ms":200,"children":[{"id":"child-bg","seq":2,"kind":"tool_call","status":"running","started_at_ms":200,"parent_id":"group-1","children":[]}]}]"#;
+    assert!(
+        repo.upsert(USER_ID, &activity_with_blocks("conv-1", "turn-top", 100, 1, top))
+            .await
+            .unwrap()
+    );
+    assert!(
+        repo.upsert(USER_ID, &activity_with_blocks("conv-1", "turn-nested", 200, 1, nested))
+            .await
+            .unwrap()
+    );
+    assert!(
+        repo.upsert(OTHER_USER, &activity_with_blocks("conv-2", "turn-other", 300, 1, top))
+            .await
+            .unwrap()
+    );
+
+    let found = repo
+        .find_by_block_ref(USER_ID, "conv-1", "call-bg")
+        .await
+        .unwrap()
+        .expect("top-level block ref must match");
+    assert_eq!(found.turn_id, "turn-top");
+
+    let nested_found = repo
+        .find_by_block_ref(USER_ID, "conv-1", "child-bg")
+        .await
+        .unwrap()
+        .expect("nested child block ref must match");
+    assert_eq!(nested_found.turn_id, "turn-nested");
+
+    // Exact id match only — no substring/wildcard hits.
+    assert!(
+        repo.find_by_block_ref(USER_ID, "conv-1", "call-b")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        repo.find_by_block_ref(USER_ID, "conv-1", "group")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(repo.find_by_block_ref(USER_ID, "conv-1", "%").await.unwrap().is_none());
+    // Absent ref, wrong owner, wrong conversation: all None.
+    assert!(
+        repo.find_by_block_ref(USER_ID, "conv-1", "nope")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        repo.find_by_block_ref(OTHER_USER, "conv-1", "call-bg")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        repo.find_by_block_ref(USER_ID, "conv-2", "call-bg")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn find_by_block_ref_returns_newest_turn_when_several_match() {
+    let (conv, repo, _db) = setup().await;
+    conv.create(&conversation("conv-1", USER_ID)).await.unwrap();
+    let blocks =
+        r#"[{"id":"shared-call","seq":1,"kind":"tool_call","status":"running","started_at_ms":100,"children":[]}]"#;
+    assert!(
+        repo.upsert(USER_ID, &activity_with_blocks("conv-1", "turn-old", 100, 1, blocks))
+            .await
+            .unwrap()
+    );
+    assert!(
+        repo.upsert(USER_ID, &activity_with_blocks("conv-1", "turn-new", 200, 1, blocks))
+            .await
+            .unwrap()
+    );
+    let found = repo
+        .find_by_block_ref(USER_ID, "conv-1", "shared-call")
+        .await
+        .unwrap()
+        .expect("must match");
+    assert_eq!(found.turn_id, "turn-new", "newest started_at_ms wins");
+}

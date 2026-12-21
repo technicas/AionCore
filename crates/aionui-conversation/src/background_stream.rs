@@ -26,7 +26,9 @@
 use std::sync::Arc;
 
 use aionui_ai_agent::protocol::events::MessageLifecyclePhase;
-use aionui_ai_agent::protocol::events::{AgentStreamEvent, TipsEventData, WorkflowProgressData};
+use aionui_ai_agent::protocol::events::tool_call::ToolProgress;
+use aionui_ai_agent::protocol::events::{AgentStreamEvent, TipsEventData, ToolCallEventData, WorkflowProgressData};
+use aionui_api_types::{TURN_ACTIVITY_WS_EVENT, TurnActivityStreamKind, TurnActivityStreamPayload, WebSocketMessage};
 use aionui_common::constants::CODE_COMPACTION_COMPLETED;
 use aionui_common::{ErrorChain, normalize_keys_to_snake_case};
 use aionui_db::IConversationRepository;
@@ -40,6 +42,7 @@ use crate::runtime_state::ConversationRuntimeStateService;
 use crate::service::ConversationService;
 use crate::stream_persistence::StreamPersistenceAdapter;
 use crate::stream_relay::StreamRelay;
+use crate::turn_delivery::SendOrigin;
 
 /// An orphan turn with NO frame for this long is presumed abandoned (a stray
 /// content frame with no terminal); the feeder closes and the relay finalizes
@@ -433,6 +436,7 @@ impl BackgroundStreamWatcher {
             );
             if adapter.settle_tool_call_if_present(&data.card).await {
                 self.forward_card_frames(data);
+                self.write_back_turn_activity_card_refresh(data).await;
             }
             return;
         }
@@ -448,6 +452,68 @@ impl BackgroundStreamWatcher {
         adapter.persist_tool_call(&data.card).await;
         if !data.agents.is_empty() {
             adapter.persist_tool_group(&data.agents).await;
+        }
+        self.write_back_turn_activity_card_refresh(data).await;
+    }
+
+    /// REQ-044 ③: reflect an out-of-turn card refresh into the persisted
+    /// TurnActivity snapshot of the turn that owns the card (the card's
+    /// `call_id` block, or its `bg:{task_id}` block for a background task).
+    ///
+    /// Only the matched block's status/ended_at change; header counts are
+    /// recomputed and the snapshot is upserted with `revision = stored + 1`
+    /// so the repository's strict revision guard rejects stale writers. This
+    /// path never touches a live tracker: the watcher only handles card frames
+    /// no per-turn relay owns, so the live turn and its tracker are untouched.
+    async fn write_back_turn_activity_card_refresh(&self, data: &WorkflowProgressData) {
+        if !aionui_common::feature_flags::turn_activity_enabled() {
+            return;
+        }
+        let Some(repo) = self.turn_activity_repo.as_ref() else {
+            return;
+        };
+        let block_refs = card_block_refs(&data.card);
+        if block_refs.is_empty() {
+            return;
+        }
+        let status = crate::turn_activity::map_tool_status(data.card.status);
+        let now = aionui_common::now_ms();
+        let Some(activity) = crate::turn_activity_persistence::write_back_card_refresh(
+            repo,
+            &self.user_id,
+            &self.conversation_id,
+            &block_refs,
+            status,
+            now,
+        )
+        .await
+        else {
+            return;
+        };
+        let payload = TurnActivityStreamPayload {
+            conversation_id: self.conversation_id.clone(),
+            turn_id: activity.turn_id.clone(),
+            msg_id: activity.assistant_msg_id.clone().unwrap_or_default(),
+            user_id: self.user_id.clone(),
+            // `origin` is not persisted in turn_activity rows; the frame only
+            // updates an existing turn summary (never a completion notice), so
+            // the default REST wire value is used.
+            origin: SendOrigin::Rest.as_wire_str().to_owned(),
+            // The fork anchor (`backend_turn_id`) is not persisted in
+            // turn_activity rows either; omitted from the payload.
+            backend_turn_id: None,
+            hidden: false,
+            kind: TurnActivityStreamKind::Snapshot,
+            activity,
+        };
+        match serde_json::to_value(&payload) {
+            Ok(value) => self
+                .broadcaster
+                .broadcast(WebSocketMessage::new(TURN_ACTIVITY_WS_EVENT, value)),
+            Err(error) => warn!(
+                error = %ErrorChain(&error),
+                "background stream: turn activity payload serialize failed"
+            ),
         }
     }
 
@@ -637,6 +703,27 @@ impl BackgroundStreamWatcher {
     }
 }
 
+/// Block refs an out-of-turn card refresh may match in a stored TurnActivity
+/// snapshot: the card's own `call_id` (the workflow/background card block id)
+/// and, for a `BackgroundTask` progress, the `bg:{task_id}` block id.
+fn card_block_refs(card: &ToolCallEventData) -> Vec<String> {
+    let mut refs = Vec::new();
+    let call_id = card.call_id.trim();
+    if !call_id.is_empty() {
+        refs.push(call_id.to_owned());
+    }
+    if let Some(ToolProgress::BackgroundTask { task_id, .. }) = &card.progress {
+        let task_id = task_id.trim();
+        if !task_id.is_empty() {
+            let id = format!("bg:{task_id}");
+            if !refs.contains(&id) {
+                refs.push(id);
+            }
+        }
+    }
+    refs
+}
+
 /// P5-125: an overwritten Started is a WARN only while a turn is still live.
 /// With no turn running, the previous turn already ended and the missing
 /// terminal echo is this CLI's observed behaviour — ordinary back-to-back turns
@@ -673,14 +760,15 @@ pub(crate) struct BackgroundWatcherHandle {
 mod tests {
     use super::*;
     use aionui_ai_agent::protocol::events::tool_call::{
-        ToolCallEventData, ToolCallStatus, ToolGroupEntry, ToolGroupStatus,
+        BackgroundTaskKind, ToolCallEventData, ToolCallStatus, ToolGroupEntry, ToolGroupStatus, ToolProgress,
     };
     use aionui_ai_agent::protocol::events::{FinishEventData, MessageLifecycleData, TextEventData, TipType};
+    use aionui_api_types::{TURN_ACTIVITY_WS_EVENT, TurnActivityBlockStatus};
     use aionui_common::now_ms;
     use aionui_db::models::ConversationRow;
     use aionui_db::{
-        IConversationRepository, IUserRepository, SqliteConversationRepository, SqliteUserRepository,
-        init_database_memory,
+        IConversationRepository, ITurnActivityRepository, IUserRepository, SqliteConversationRepository,
+        SqliteTurnActivityRepository, SqliteUserRepository, init_database_memory,
     };
 
     struct Rig {
@@ -689,6 +777,7 @@ mod tests {
         bus: Arc<aionui_realtime::BroadcastEventBus>,
         runtime_state: Arc<ConversationRuntimeStateService>,
         tx: broadcast::Sender<AgentStreamEvent>,
+        activity_repo: Option<Arc<SqliteTurnActivityRepository>>,
         _watcher: tokio::task::JoinHandle<()>,
     }
 
@@ -716,11 +805,25 @@ mod tests {
         rig_full(false, true, PENDING_STARTED_TTL, None).await
     }
 
+    async fn rig_with_activity() -> Rig {
+        rig_full_inner(false, false, PENDING_STARTED_TTL, None, true).await
+    }
+
     async fn rig_full(
         title_only: bool,
         card_refresh_only: bool,
         pending_started_ttl: std::time::Duration,
         turn_delivery: Option<Arc<dyn crate::turn_delivery::ExternalTurnDeliveryPort>>,
+    ) -> Rig {
+        rig_full_inner(title_only, card_refresh_only, pending_started_ttl, turn_delivery, false).await
+    }
+
+    async fn rig_full_inner(
+        title_only: bool,
+        card_refresh_only: bool,
+        pending_started_ttl: std::time::Duration,
+        turn_delivery: Option<Arc<dyn crate::turn_delivery::ExternalTurnDeliveryPort>>,
+        with_turn_activity: bool,
     ) -> Rig {
         let db = init_database_memory().await.unwrap();
         let user_repo = SqliteUserRepository::new(db.pool().clone());
@@ -749,6 +852,10 @@ mod tests {
         let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
         let runtime_state = Arc::new(ConversationRuntimeStateService::default());
         let (tx, _) = broadcast::channel(64);
+        let activity_repo = with_turn_activity.then(|| Arc::new(SqliteTurnActivityRepository::new(db.pool().clone())));
+        let turn_activity_repo: Option<Arc<dyn aionui_db::ITurnActivityRepository>> = activity_repo
+            .clone()
+            .map(|repo| repo as Arc<dyn aionui_db::ITurnActivityRepository>);
         let watcher = BackgroundStreamWatcher {
             conversation_id: "conv-1".into(),
             user_id: user.id.clone(),
@@ -760,7 +867,7 @@ mod tests {
             card_refresh_only,
             pending_started_ttl,
             turn_delivery,
-            turn_activity_repo: None,
+            turn_activity_repo,
         };
         let handle = tokio::spawn(watcher.run(tx.subscribe()));
         Rig {
@@ -769,6 +876,7 @@ mod tests {
             bus,
             runtime_state,
             tx,
+            activity_repo,
             _watcher: handle,
         }
     }
@@ -2269,5 +2377,423 @@ mod tests {
         .await
         .expect("card and tool_group frames must reach the live view");
         assert!(saw_card && saw_group);
+    }
+
+    // ── P5-1080 REQ-044 ③: out-of-turn card refresh → old turn activity ──
+
+    fn seed_activity_row(
+        turn_id: &str,
+        started_at_ms: i64,
+        revision: i64,
+        block_id: &str,
+        block_status: &str,
+    ) -> aionui_db::TurnActivityRow {
+        let counts = match block_status {
+            "done" => serde_json::json!({"running":0,"done":1,"failed":0,"denied":0,"blocked":0,"stopped":0}),
+            "failed" => serde_json::json!({"running":0,"done":0,"failed":1,"denied":0,"blocked":0,"stopped":0}),
+            "stopped" => serde_json::json!({"running":0,"done":0,"failed":0,"denied":0,"blocked":0,"stopped":1}),
+            _ => serde_json::json!({"running":1,"done":0,"failed":0,"denied":0,"blocked":0,"stopped":0}),
+        };
+        let header = serde_json::json!({
+            "title_kind": "WorkedFor",
+            "title_source": "Status",
+            "elapsed_ms": 10,
+            "step_count": 1,
+            "counts": counts,
+            "title_rev": 1
+        });
+        let blocks = serde_json::json!([{
+            "id": block_id,
+            "seq": 1,
+            "kind": "tool_call",
+            "status": block_status,
+            "started_at_ms": started_at_ms,
+            "children": []
+        }]);
+        aionui_db::TurnActivityRow {
+            conversation_id: "conv-1".into(),
+            turn_id: turn_id.into(),
+            assistant_msg_id: Some(format!("msg-{turn_id}")),
+            schema_version: 1,
+            status: "done".into(),
+            started_at_ms,
+            ended_at_ms: Some(started_at_ms + 10),
+            revision,
+            header_json: header.to_string(),
+            blocks_json: blocks.to_string(),
+            truncated: false,
+            created_at_ms: started_at_ms,
+            updated_at_ms: started_at_ms,
+        }
+    }
+
+    /// REQ-044 ③: a between-turns card settle that matches a block in an old
+    /// turn's persisted TurnActivity snapshot must update that block (status,
+    /// ended_at), recompute the header counts, bump the revision, persist it
+    /// and push the full snapshot as `message.turnActivity`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn card_refresh_updates_old_turn_activity_snapshot_and_broadcasts() {
+        let rig = rig_with_activity().await;
+        let repo = rig.activity_repo.as_ref().unwrap().clone();
+        repo.upsert(
+            &rig.user_id,
+            &seed_activity_row("turn-old", 1_000, 1, "toolu_bg", "running"),
+        )
+        .await
+        .unwrap();
+        let mut ws = rig.bus.subscribe();
+
+        rig.tx
+            .send(settled_card_with("toolu_bg", ToolCallStatus::Completed))
+            .unwrap();
+
+        let row = eventually(async || {
+            let row = repo.get(&rig.user_id, "conv-1", "turn-old").await.unwrap()?;
+            (row.revision == 2).then_some(row)
+        })
+        .await
+        .expect("old turn activity row must be updated to revision 2");
+        let snapshot = crate::turn_activity_persistence::activity_from_row(&row).expect("stored snapshot parses");
+        assert_eq!(snapshot.revision, 2, "revision = stored + 1");
+        assert_eq!(snapshot.blocks.len(), 1);
+        assert_eq!(snapshot.blocks[0].id, "toolu_bg");
+        assert_eq!(snapshot.blocks[0].status, TurnActivityBlockStatus::Done);
+        assert!(snapshot.blocks[0].ended_at_ms.is_some(), "terminal block gets ended_at");
+        assert_eq!(snapshot.header.counts.running, 0);
+        assert_eq!(snapshot.header.counts.done, 1);
+        assert_eq!(snapshot.header.step_count, 1);
+
+        let payload = eventually(async || {
+            while let Ok(evt) = ws.try_recv() {
+                if evt.name == TURN_ACTIVITY_WS_EVENT {
+                    return Some(evt);
+                }
+            }
+            None
+        })
+        .await
+        .expect("turnActivity snapshot must be broadcast");
+        assert_eq!(payload.data["conversation_id"], "conv-1");
+        assert_eq!(payload.data["turn_id"], "turn-old");
+        assert_eq!(payload.data["msg_id"], "msg-turn-old");
+        assert_eq!(payload.data["user_id"], rig.user_id);
+        assert_eq!(payload.data["origin"], "rest", "origin default for old rows");
+        assert_eq!(payload.data["hidden"], false);
+        assert_eq!(payload.data["kind"], "snapshot");
+        assert!(
+            payload.data.get("backend_turn_id").is_none(),
+            "backend turn anchor is not persisted; omitted"
+        );
+        assert_eq!(payload.data["activity"]["turn_id"], "turn-old");
+        assert_eq!(payload.data["activity"]["revision"], 2);
+        assert_eq!(payload.data["activity"]["blocks"][0]["status"], "done");
+        assert_eq!(payload.data["activity"]["header"]["counts"]["done"], 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn card_refresh_marks_old_turn_block_failed_and_cancelled() {
+        let rig = rig_with_activity().await;
+        let repo = rig.activity_repo.as_ref().unwrap().clone();
+        repo.upsert(
+            &rig.user_id,
+            &seed_activity_row("turn-fail", 1_000, 1, "toolu_fail", "running"),
+        )
+        .await
+        .unwrap();
+        repo.upsert(
+            &rig.user_id,
+            &seed_activity_row("turn-cancel", 2_000, 1, "toolu_cancel", "running"),
+        )
+        .await
+        .unwrap();
+
+        rig.tx
+            .send(settled_card_with("toolu_fail", ToolCallStatus::Error))
+            .unwrap();
+        rig.tx
+            .send(settled_card_with("toolu_cancel", ToolCallStatus::Canceled))
+            .unwrap();
+
+        let fail_row = eventually(async || {
+            let row = repo.get(&rig.user_id, "conv-1", "turn-fail").await.unwrap()?;
+            (row.revision == 2).then_some(row)
+        })
+        .await
+        .expect("failed settle must update the old turn");
+        let fail_snapshot = crate::turn_activity_persistence::activity_from_row(&fail_row).unwrap();
+        assert_eq!(fail_snapshot.blocks[0].status, TurnActivityBlockStatus::Failed);
+        assert!(fail_snapshot.blocks[0].ended_at_ms.is_some());
+        assert_eq!(fail_snapshot.header.counts.running, 0);
+        assert_eq!(fail_snapshot.header.counts.failed, 1);
+
+        let cancel_row = eventually(async || {
+            let row = repo.get(&rig.user_id, "conv-1", "turn-cancel").await.unwrap()?;
+            (row.revision == 2).then_some(row)
+        })
+        .await
+        .expect("cancelled settle must update the old turn");
+        let cancel_snapshot = crate::turn_activity_persistence::activity_from_row(&cancel_row).unwrap();
+        assert_eq!(cancel_snapshot.blocks[0].status, TurnActivityBlockStatus::Stopped);
+        assert!(cancel_snapshot.blocks[0].ended_at_ms.is_some());
+        assert_eq!(cancel_snapshot.header.counts.running, 0);
+        assert_eq!(cancel_snapshot.header.counts.stopped, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn card_refresh_matches_bg_task_block_ref_from_card_progress() {
+        let rig = rig_with_activity().await;
+        let repo = rig.activity_repo.as_ref().unwrap().clone();
+        repo.upsert(
+            &rig.user_id,
+            &seed_activity_row("turn-bg", 1_000, 1, "bg:task-9", "running"),
+        )
+        .await
+        .unwrap();
+        rig.tx
+            .send(AgentStreamEvent::WorkflowProgress(WorkflowProgressData {
+                card: ToolCallEventData {
+                    image: None,
+                    call_id: "toolu_launch".into(),
+                    name: "ExecCommand".into(),
+                    args: serde_json::Value::Null,
+                    status: ToolCallStatus::Error,
+                    input: None,
+                    output: None,
+                    description: Some("sleep 30 · bg task task-9 · 00:02".into()),
+                    parent_call_id: None,
+                    label: None,
+                    progress: Some(ToolProgress::BackgroundTask {
+                        task_kind: BackgroundTaskKind::BgTask,
+                        task_id: "task-9".into(),
+                        description: Some("sleep 30".into()),
+                        elapsed_ms: 900,
+                        subagent: None,
+                    }),
+                },
+                agents: vec![],
+                settle_only: false,
+            }))
+            .unwrap();
+
+        let row = eventually(async || {
+            let row = repo.get(&rig.user_id, "conv-1", "turn-bg").await.unwrap()?;
+            (row.revision == 2).then_some(row)
+        })
+        .await
+        .expect("the `bg:{task_id}` block ref must match the old turn snapshot");
+        let snapshot = crate::turn_activity_persistence::activity_from_row(&row).unwrap();
+        assert_eq!(snapshot.blocks[0].id, "bg:task-9");
+        assert_eq!(snapshot.blocks[0].status, TurnActivityBlockStatus::Failed);
+        assert_eq!(snapshot.header.counts.failed, 1);
+    }
+
+    /// No matching old turn (or no matching block) must never insert a new
+    /// TurnActivity row and must not broadcast a snapshot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn card_refresh_without_matching_block_does_not_create_turn_activity() {
+        let rig = rig_with_activity().await;
+        let repo = rig.activity_repo.as_ref().unwrap().clone();
+        repo.upsert(
+            &rig.user_id,
+            &seed_activity_row("turn-other", 1_000, 1, "call-other", "running"),
+        )
+        .await
+        .unwrap();
+        let mut ws = rig.bus.subscribe();
+        rig.tx
+            .send(settled_card_with("toolu_orphan", ToolCallStatus::Completed))
+            .unwrap();
+
+        // Wait until the card refresh itself was processed (its tool_call row
+        // is persisted before the writeback runs).
+        eventually(async || {
+            rows_of_type(&rig, "tool_call")
+                .await
+                .into_iter()
+                .find(|m| m.id == "toolu_orphan")
+        })
+        .await
+        .expect("card refresh must still persist the tool_call row");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        let page = repo
+            .list_page(
+                &rig.user_id,
+                "conv-1",
+                &aionui_db::TurnActivityPageParams {
+                    limit: 50,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 1, "no new turn activity row may be inserted");
+        assert_eq!(page.items[0].turn_id, "turn-other");
+        assert_eq!(page.items[0].revision, 1, "unrelated turn untouched");
+        assert!(page.items[0].blocks_json.contains("call-other"));
+        while let Ok(evt) = ws.try_recv() {
+            assert_ne!(
+                evt.name, TURN_ACTIVITY_WS_EVENT,
+                "no turnActivity snapshot for an unmatched card refresh"
+            );
+        }
+    }
+
+    /// The writeback touches ONLY the matched old turn's stored snapshot: a
+    /// different turn row stays byte-identical, no row is inserted, and no
+    /// orphan turn / relay is started for the card frame.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn card_refresh_writeback_leaves_other_turns_untouched() {
+        let rig = rig_with_activity().await;
+        let repo = rig.activity_repo.as_ref().unwrap().clone();
+        repo.upsert(
+            &rig.user_id,
+            &seed_activity_row("turn-old", 1_000, 1, "toolu_bg", "running"),
+        )
+        .await
+        .unwrap();
+        let live_seed = seed_activity_row("turn-live", 5_000, 1, "live-call", "running");
+        repo.upsert(&rig.user_id, &live_seed).await.unwrap();
+        let mut ws = rig.bus.subscribe();
+
+        rig.tx
+            .send(settled_card_with("toolu_bg", ToolCallStatus::Completed))
+            .unwrap();
+        eventually(async || {
+            let row = repo.get(&rig.user_id, "conv-1", "turn-old").await.unwrap()?;
+            (row.revision == 2).then_some(())
+        })
+        .await
+        .expect("old turn must update");
+
+        let live_row = repo
+            .get(&rig.user_id, "conv-1", "turn-live")
+            .await
+            .unwrap()
+            .expect("live turn row still present");
+        assert_eq!(live_row, live_seed, "the other/live turn row must stay untouched");
+        let page = repo
+            .list_page(
+                &rig.user_id,
+                "conv-1",
+                &aionui_db::TurnActivityPageParams {
+                    limit: 50,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 2, "no extra turn activity row");
+        assert!(
+            rows_of_type(&rig, "text").await.is_empty(),
+            "no orphan turn content may be fabricated"
+        );
+        let mut broadcast_turns = Vec::new();
+        while let Ok(evt) = ws.try_recv() {
+            if evt.name == TURN_ACTIVITY_WS_EVENT {
+                broadcast_turns.push(evt.data["turn_id"].as_str().unwrap_or("").to_owned());
+            }
+            assert_ne!(evt.name, "turn.completed", "a card refresh is not a turn");
+        }
+        assert_eq!(broadcast_turns, vec!["turn-old".to_string()]);
+    }
+
+    /// While a live turn owns the stream (claim held, not draining) the
+    /// watcher must leave the WorkflowProgress frame to the per-turn relay and
+    /// never double-write the old persisted snapshot; once the claim is gone
+    /// the same refresh writes back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn card_refresh_while_live_turn_active_is_not_written_back() {
+        let rig = rig_with_activity().await;
+        let repo = rig.activity_repo.as_ref().unwrap().clone();
+        repo.upsert(
+            &rig.user_id,
+            &seed_activity_row("turn-old", 1_000, 1, "toolu_bg", "running"),
+        )
+        .await
+        .unwrap();
+        let claim = rig.runtime_state.try_claim_turn("conv-1", "turn-live").expect("claim");
+        let mut ws = rig.bus.subscribe();
+
+        rig.tx
+            .send(settled_card_with("toolu_bg", ToolCallStatus::Completed))
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let untouched = repo.get(&rig.user_id, "conv-1", "turn-old").await.unwrap().unwrap();
+        assert_eq!(untouched.revision, 1, "live relay owns the frame; no watcher writeback");
+        assert!(untouched.blocks_json.contains("\"status\":\"running\""));
+        while let Ok(evt) = ws.try_recv() {
+            assert_ne!(
+                evt.name, TURN_ACTIVITY_WS_EVENT,
+                "no turnActivity writeback while the live turn owns the stream"
+            );
+        }
+
+        drop(claim);
+        rig.tx
+            .send(settled_card_with("toolu_bg", ToolCallStatus::Completed))
+            .unwrap();
+        let updated = eventually(async || {
+            let row = repo.get(&rig.user_id, "conv-1", "turn-old").await.unwrap()?;
+            (row.revision == 2).then_some(row)
+        })
+        .await
+        .expect("after the live turn ends the refresh writes back");
+        let snapshot = crate::turn_activity_persistence::activity_from_row(&updated).unwrap();
+        assert_eq!(snapshot.blocks[0].status, TurnActivityBlockStatus::Done);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn settle_only_card_refresh_updates_old_turn_activity() {
+        let rig = rig_with_activity().await;
+        let repo = rig.activity_repo.as_ref().unwrap().clone();
+        // Seed the stored tool_call row the settle-only frame requires.
+        rig.tx
+            .send(settled_card_with("toolu_seed", ToolCallStatus::Running))
+            .unwrap();
+        eventually(async || {
+            rows_of_type(&rig, "tool_call")
+                .await
+                .into_iter()
+                .find(|m| m.id == "toolu_seed")
+        })
+        .await
+        .expect("seed card row");
+        repo.upsert(
+            &rig.user_id,
+            &seed_activity_row("turn-old", 1_000, 1, "toolu_seed", "running"),
+        )
+        .await
+        .unwrap();
+
+        rig.tx
+            .send(AgentStreamEvent::WorkflowProgress(WorkflowProgressData {
+                card: ToolCallEventData {
+                    image: None,
+                    call_id: "toolu_seed".into(),
+                    name: String::new(),
+                    args: serde_json::Value::Null,
+                    status: ToolCallStatus::Canceled,
+                    input: None,
+                    output: None,
+                    description: None,
+                    parent_call_id: None,
+                    label: None,
+                    progress: None,
+                },
+                agents: vec![],
+                settle_only: true,
+            }))
+            .unwrap();
+
+        let row = eventually(async || {
+            let row = repo.get(&rig.user_id, "conv-1", "turn-old").await.unwrap()?;
+            (row.revision == 2).then_some(row)
+        })
+        .await
+        .expect("settle-only card refresh must also write back the old turn");
+        let snapshot = crate::turn_activity_persistence::activity_from_row(&row).unwrap();
+        assert_eq!(snapshot.blocks[0].status, TurnActivityBlockStatus::Stopped);
+        assert_eq!(snapshot.header.counts.stopped, 1);
     }
 }
