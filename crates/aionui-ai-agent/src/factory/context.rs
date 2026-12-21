@@ -31,6 +31,13 @@ impl FactoryContext {
             runtime_env: context.runtime_env.clone(),
         })
     }
+
+    /// Whether this conversation is an external IM channel session (any
+    /// channel source, or `source = "aionui"` with a non-empty
+    /// `channel_chat_id` such as Slack/Discord — BUG-178/BUG-180).
+    pub fn is_channel_session(&self) -> bool {
+        aionui_common::constants::is_channel_conversation(self.source.as_deref(), self.channel_chat_id.as_deref())
+    }
 }
 
 #[cfg(test)]
@@ -116,5 +123,24 @@ mod tests {
         let ctx = FactoryContext::resolve(&context).await.unwrap();
         assert_eq!(ctx.source.as_deref(), Some("lark"));
         assert!(!ctx.is_custom_workspace);
+        assert!(ctx.is_channel_session(), "a channel source is a channel session");
+    }
+
+    #[test]
+    fn is_channel_session_uses_both_source_and_chat_id() {
+        let ctx = |source: Option<&str>, chat: Option<&str>| FactoryContext {
+            conversation_id: "c".into(),
+            user_id: "u".into(),
+            workspace: "/tmp".into(),
+            is_custom_workspace: false,
+            source: source.map(str::to_owned),
+            channel_chat_id: chat.map(str::to_owned),
+            runtime_env: vec![],
+        };
+        assert!(ctx(Some("lark"), None).is_channel_session());
+        assert!(ctx(Some("aionui"), Some("chat:slack-1")).is_channel_session());
+        assert!(!ctx(Some("aionui"), None).is_channel_session());
+        assert!(!ctx(Some("aionui"), Some("   ")).is_channel_session());
+        assert!(!ctx(None, None).is_channel_session());
     }
 }

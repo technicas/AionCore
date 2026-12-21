@@ -14,6 +14,7 @@ use agent_client_protocol::schema::v1::{
 };
 use aionui_api_types::{AgentMetadata, SessionMcpServer, SessionMcpTransport, TEAM_MCP_SERVER_NAME};
 use aionui_common::CommandSpec;
+use aionui_common::constants::CUA_MCP_SERVER_NAME;
 use aionui_db::IMcpServerRepository;
 use aionui_db::models::McpServerRow;
 use aionui_mcp::{AcpMcpCapabilities, parse_acp_mcp_capabilities};
@@ -154,6 +155,7 @@ pub(super) async fn build(
                 // through an installed hook file.
                 permission_hook_body: None,
                 belongs_to_team: build_context.belongs_to_team,
+                exclude_cua: ctx.is_channel_session(),
                 team_context_reset_port: deps.team_context_reset_port.clone(),
             },
             deps.session_spawner.clone(),
@@ -228,6 +230,7 @@ pub(super) async fn build(
                 &ctx.user_id,
                 &ctx.conversation_id,
                 &mcp_capabilities,
+                ctx.is_channel_session(),
             )
             .await
         }
@@ -421,6 +424,7 @@ async fn load_user_mcp_servers(
     user_id: &str,
     conversation_id: &str,
     capabilities: &AcpMcpCapabilities,
+    exclude_cua: bool,
 ) -> Vec<McpServer> {
     let rows_result = match selected_ids {
         Some(ids) => repo.list_by_ids_any(user_id, ids).await,
@@ -445,8 +449,14 @@ async fn load_user_mcp_servers(
             .unwrap_or(row.enabled);
         // `aionui-team` is the reserved team coordination MCP name; a user row
         // that collides with it is never injected here (the team bridge is
-        // folded in separately and must win).
-        if !selected || row.builtin || row.name == TEAM_MCP_SERVER_NAME {
+        // folded in separately and must win). BUG-180: channel sessions must
+        // also skip the built-in CUA server by name even when a legacy
+        // `mcp_server_ids` snapshot still selects its row.
+        if !selected
+            || row.builtin
+            || row.name == TEAM_MCP_SERVER_NAME
+            || (exclude_cua && row.name == CUA_MCP_SERVER_NAME)
+        {
             continue;
         }
         if !row_supported_by_capabilities(&row, capabilities) {
@@ -1168,7 +1178,7 @@ mod tests {
             ],
             fail: false,
         });
-        let servers = load_user_mcp_servers(repo.as_ref(), None, TEST_USER_ID, "conv-1", &caps).await;
+        let servers = load_user_mcp_servers(repo.as_ref(), None, TEST_USER_ID, "conv-1", &caps, false).await;
         assert_eq!(servers.len(), 1);
         match &servers[0] {
             McpServer::Stdio(s) => assert_eq!(s.name, "user-enabled"),
@@ -1193,7 +1203,7 @@ mod tests {
             ],
             fail: false,
         });
-        let servers = load_user_mcp_servers(repo.as_ref(), None, TEST_USER_ID, "conv-1", &caps).await;
+        let servers = load_user_mcp_servers(repo.as_ref(), None, TEST_USER_ID, "conv-1", &caps, false).await;
         assert_eq!(servers.len(), 1);
         match &servers[0] {
             McpServer::Stdio(s) => assert_eq!(s.name, "user-enabled"),
@@ -1212,7 +1222,7 @@ mod tests {
             rows: vec![],
             fail: true,
         });
-        let servers = load_user_mcp_servers(repo.as_ref(), None, TEST_USER_ID, "conv-1", &caps).await;
+        let servers = load_user_mcp_servers(repo.as_ref(), None, TEST_USER_ID, "conv-1", &caps, false).await;
         assert!(servers.is_empty());
     }
 
@@ -1231,7 +1241,7 @@ mod tests {
             ],
             fail: false,
         });
-        let servers = load_user_mcp_servers(repo.as_ref(), None, TEST_USER_ID, "conv-1", &caps).await;
+        let servers = load_user_mcp_servers(repo.as_ref(), None, TEST_USER_ID, "conv-1", &caps, false).await;
         assert_eq!(servers.len(), 1);
         match &servers[0] {
             McpServer::Stdio(s) => assert_eq!(s.name, "good"),
@@ -1256,13 +1266,64 @@ mod tests {
         });
 
         let selected = vec!["mcp_disabled-picked".to_owned()];
-        let servers = load_user_mcp_servers(repo.as_ref(), Some(&selected), TEST_USER_ID, "conv-1", &caps).await;
+        let servers = load_user_mcp_servers(repo.as_ref(), Some(&selected), TEST_USER_ID, "conv-1", &caps, false).await;
 
         assert_eq!(servers.len(), 1);
         match &servers[0] {
             McpServer::Stdio(s) => assert_eq!(s.name, "disabled-picked"),
             _ => panic!("expected stdio"),
         }
+    }
+
+    // BUG-180: a legacy channel session's persisted mcp_server_ids may still
+    // list the aionui-cua row id; channel sessions must skip it by name even
+    // when the frozen snapshot selects it, while desktop sessions keep it.
+    #[tokio::test]
+    async fn load_user_mcp_servers_excludes_cua_for_channel_sessions() {
+        let stdio_config = stdio_config_for_existing_command();
+        let caps = AcpMcpCapabilities {
+            stdio: true,
+            http: true,
+            sse: true,
+        };
+        let repo: Arc<dyn IMcpServerRepository> = Arc::new(MockRepo {
+            rows: vec![
+                make_row("docs", "stdio", &stdio_config, true, false),
+                make_row(
+                    aionui_common::constants::CUA_MCP_SERVER_NAME,
+                    "stdio",
+                    &stdio_config,
+                    false,
+                    false,
+                ),
+            ],
+            fail: false,
+        });
+        let selected = vec!["mcp_aionui-cua".to_owned(), "mcp_docs".to_owned()];
+
+        let channel_servers =
+            load_user_mcp_servers(repo.as_ref(), Some(&selected), TEST_USER_ID, "conv-slack", &caps, true).await;
+        let channel_names: Vec<&str> = channel_servers
+            .iter()
+            .map(|server| match server {
+                McpServer::Stdio(s) => s.name.as_str(),
+                McpServer::Http(s) => s.name.as_str(),
+                McpServer::Sse(s) => s.name.as_str(),
+                _ => "<unsupported>",
+            })
+            .collect();
+        assert_eq!(channel_names, vec!["docs"]);
+
+        let desktop_servers = load_user_mcp_servers(
+            repo.as_ref(),
+            Some(&selected),
+            TEST_USER_ID,
+            "conv-desktop",
+            &caps,
+            false,
+        )
+        .await;
+        assert_eq!(desktop_servers.len(), 2, "desktop sessions keep the CUA row");
     }
 
     #[tokio::test]
@@ -1283,7 +1344,7 @@ mod tests {
             fail: false,
         });
 
-        let servers = load_user_mcp_servers(repo.as_ref(), None, TEST_USER_ID, "conv-1", &caps).await;
+        let servers = load_user_mcp_servers(repo.as_ref(), None, TEST_USER_ID, "conv-1", &caps, false).await;
         assert!(servers.is_empty());
     }
 

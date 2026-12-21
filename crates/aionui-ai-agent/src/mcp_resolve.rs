@@ -15,6 +15,7 @@
 use std::sync::Arc;
 
 use aionui_api_types::{SessionMcpServer, SessionMcpTransport, TEAM_MCP_SERVER_NAME};
+use aionui_common::constants::CUA_MCP_SERVER_NAME;
 use aionui_db::IMcpServerRepository;
 use aionui_db::models::McpServerRow;
 use aionui_realtime::EventBroadcaster;
@@ -39,6 +40,7 @@ pub async fn resolve_session_mcp_servers(
     selected_ids: Option<&[String]>,
     conversation_id: &str,
     _broadcaster: Arc<dyn EventBroadcaster>,
+    exclude_cua: bool,
 ) -> Vec<SessionMcpServer> {
     let rows_result = match selected_ids {
         Some(ids) => repo.list_by_ids_any(user_id, ids).await,
@@ -59,8 +61,14 @@ pub async fn resolve_session_mcp_servers(
             .unwrap_or(row.enabled);
         // `aionui-team` is a reserved wire-level name: the team coordination MCP
         // must win, so a user row that collides with it is skipped (never
-        // injected), regardless of selection state.
-        if !selected || row.builtin || row.name == TEAM_MCP_SERVER_NAME {
+        // injected), regardless of selection state. BUG-180: channel sessions
+        // must also skip the built-in CUA server by name even when a legacy
+        // `mcp_server_ids` snapshot still selects its row.
+        if !selected
+            || row.builtin
+            || row.name == TEAM_MCP_SERVER_NAME
+            || (exclude_cua && row.name == CUA_MCP_SERVER_NAME)
+        {
             continue;
         }
         match row_to_session_mcp_server(&row).await {
@@ -290,7 +298,7 @@ mod tests {
             rows: vec![make_row("docs", true), make_row(TEAM_MCP_SERVER_NAME, true)],
             fail: false,
         };
-        let servers = resolve_session_mcp_servers(&repo, TEST_USER_ID, None, "conv-1", test_broadcaster()).await;
+        let servers = resolve_session_mcp_servers(&repo, TEST_USER_ID, None, "conv-1", test_broadcaster(), false).await;
         assert_eq!(servers.len(), 1);
         assert_eq!(servers[0].name, "docs");
     }
@@ -321,8 +329,63 @@ mod tests {
             ],
             fail: false,
         };
-        let servers = resolve_session_mcp_servers(&repo, TEST_USER_ID, None, "conv-1", test_broadcaster()).await;
+        let servers = resolve_session_mcp_servers(&repo, TEST_USER_ID, None, "conv-1", test_broadcaster(), false).await;
         assert_eq!(servers.len(), 1);
         assert_eq!(servers[0].name, "docs");
+    }
+
+    // BUG-180: a legacy channel conversation's persisted mcp_server_ids can
+    // still name the aionui-cua row. Channel sessions must skip it by name even
+    // when the frozen snapshot selects it (and the row's enabled flag is off).
+    #[tokio::test]
+    async fn resolve_skips_cua_for_channel_sessions_even_when_selected() {
+        let repo = MockRepo {
+            rows: vec![
+                make_row("docs", true),
+                make_row(aionui_common::constants::CUA_MCP_SERVER_NAME, false),
+            ],
+            fail: false,
+        };
+        let selected = vec!["mcp_aionui-cua".to_owned(), "mcp_docs".to_owned()];
+
+        let servers = resolve_session_mcp_servers(
+            &repo,
+            TEST_USER_ID,
+            Some(&selected),
+            "conv-slack",
+            test_broadcaster(),
+            true,
+        )
+        .await;
+
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].name, "docs");
+    }
+
+    #[tokio::test]
+    async fn resolve_keeps_cua_for_desktop_sessions() {
+        let repo = MockRepo {
+            rows: vec![
+                make_row("docs", true),
+                make_row(aionui_common::constants::CUA_MCP_SERVER_NAME, true),
+            ],
+            fail: false,
+        };
+        let selected = vec!["mcp_aionui-cua".to_owned(), "mcp_docs".to_owned()];
+
+        let servers = resolve_session_mcp_servers(
+            &repo,
+            TEST_USER_ID,
+            Some(&selected),
+            "conv-desktop",
+            test_broadcaster(),
+            false,
+        )
+        .await;
+
+        let names: Vec<&str> = servers.iter().map(|server| server.name.as_str()).collect();
+        assert_eq!(names.len(), 2);
+        assert!(names.contains(&"aionui-cua"), "{names:?}");
+        assert!(names.contains(&"docs"), "{names:?}");
     }
 }

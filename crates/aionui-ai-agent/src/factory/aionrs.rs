@@ -11,6 +11,7 @@ use aionui_api_types::{
     SessionMcpTransport, TEAM_MCP_SERVER_NAME, TeamMcpStdioConfig,
 };
 use aionui_common::ProviderWithModel;
+use aionui_common::constants::CUA_MCP_SERVER_NAME;
 use aionui_db::IMcpServerRepository;
 use aionui_db::models::McpServerRow;
 use aionui_realtime::EventBroadcaster;
@@ -99,6 +100,7 @@ pub(super) async fn build(
             &ctx.user_id,
             &ctx.conversation_id,
             deps.broadcaster.clone(),
+            ctx.is_channel_session(),
         )
         .await
         {
@@ -578,6 +580,7 @@ async fn load_user_mcp_servers(
     user_id: &str,
     conversation_id: &str,
     broadcaster: Arc<dyn EventBroadcaster>,
+    exclude_cua: bool,
 ) -> HashMap<String, McpServerConfig> {
     let rows_result = match selected_ids {
         Some(ids) => repo.list_by_ids_any(user_id, ids).await,
@@ -602,8 +605,14 @@ async fn load_user_mcp_servers(
             .unwrap_or(row.enabled);
         // `aionui-team` is the reserved team coordination MCP name; a user row
         // that collides with it is never injected here (the team bridge is
-        // folded in separately and must win).
-        if !selected || row.builtin || row.name == TEAM_MCP_SERVER_NAME {
+        // folded in separately and must win). BUG-180: channel sessions must
+        // also skip the built-in CUA server by name even when a legacy
+        // `mcp_server_ids` snapshot still selects its row.
+        if !selected
+            || row.builtin
+            || row.name == TEAM_MCP_SERVER_NAME
+            || (exclude_cua && row.name == CUA_MCP_SERVER_NAME)
+        {
             continue;
         }
 
@@ -1132,11 +1141,58 @@ mod tests {
             TEST_USER_ID,
             "conv-frozen-mcp",
             test_broadcaster(),
+            false,
         )
         .await;
 
         assert!(extra_mcp_servers.contains_key("mcp-docs"));
         assert_eq!(extra_mcp_servers["mcp-docs"].transport, TransportType::StreamableHttp);
+    }
+
+    // BUG-180: channel sessions skip the aionui-cua row by name even when the
+    // frozen snapshot selects its id; desktop sessions keep it.
+    #[tokio::test]
+    async fn aionrs_load_user_mcp_servers_excludes_cua_for_channel_sessions() {
+        let repo = MockMcpRepo {
+            rows: vec![
+                make_row("docs", "http", r#"{"url":"http://127.0.0.1:9999/mcp"}"#, true, false),
+                make_row(
+                    aionui_common::constants::CUA_MCP_SERVER_NAME,
+                    "http",
+                    r#"{"url":"http://127.0.0.1:9998/mcp"}"#,
+                    false,
+                    false,
+                ),
+            ],
+        };
+        let selected = vec!["mcp_aionui-cua".to_owned(), "mcp_docs".to_owned()];
+
+        let channel_servers = load_user_mcp_servers(
+            &repo,
+            Some(&selected),
+            TEST_USER_ID,
+            "conv-slack",
+            test_broadcaster(),
+            true,
+        )
+        .await;
+        assert!(channel_servers.contains_key("docs"));
+        assert!(
+            !channel_servers.contains_key(aionui_common::constants::CUA_MCP_SERVER_NAME),
+            "channel session must not receive CUA: {:?}",
+            channel_servers.keys().collect::<Vec<_>>()
+        );
+
+        let desktop_servers = load_user_mcp_servers(
+            &repo,
+            Some(&selected),
+            TEST_USER_ID,
+            "conv-desktop",
+            test_broadcaster(),
+            false,
+        )
+        .await;
+        assert!(desktop_servers.contains_key(aionui_common::constants::CUA_MCP_SERVER_NAME));
     }
 
     #[cfg(unix)]
@@ -2087,7 +2143,7 @@ mod tests {
         };
         let mut assembled = resolve_mcp_servers(&overrides);
         for (name, config) in
-            load_user_mcp_servers(&repo, None, TEST_USER_ID, "conv-assembly", test_broadcaster()).await
+            load_user_mcp_servers(&repo, None, TEST_USER_ID, "conv-assembly", test_broadcaster(), false).await
         {
             assembled.entry(name).or_insert(config);
         }

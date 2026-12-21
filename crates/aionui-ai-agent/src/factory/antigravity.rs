@@ -163,6 +163,7 @@ pub(super) async fn build(
             prompt_dump_dir: None,
             permission_hook_body,
             belongs_to_team: build_context.belongs_to_team,
+            exclude_cua: ctx.is_channel_session(),
             // agy is non-ACP and never supports context reset (REQ-034).
             team_context_reset_port: None,
         },

@@ -2565,6 +2565,10 @@ pub struct SessionBuildInputs<'a> {
     /// REQ-034: whether this conversation is bound to a team (gates the
     /// context-clear offer; ordinary sessions keep the old prompt byte-for-byte).
     pub belongs_to_team: bool,
+    /// BUG-180: channel sessions must never receive the built-in CUA MCP
+    /// server, even when an old persisted `mcp_server_ids` snapshot still
+    /// lists its row id.
+    pub exclude_cua: bool,
     /// REQ-034: optional host port for the team context-clear offer/reset.
     pub team_context_reset_port: Option<Arc<dyn crate::team_context_reset::TeamContextResetPort>>,
 }
@@ -2773,6 +2777,7 @@ pub async fn build_antigravity_instance(
         // REQ-034: agy is non-ACP and never supports context reset; keep the
         // old prompt/behavior untouched.
         belongs_to_team: _,
+        exclude_cua,
         team_context_reset_port: _,
     } = inputs;
 
@@ -2789,12 +2794,16 @@ pub async fn build_antigravity_instance(
                 config.mcp_server_ids.as_deref(),
                 &conversation_id,
                 broadcaster.clone(),
+                exclude_cua,
             )
             .await
         }
         None => Vec::new(),
     };
     neutral.extend(config.session_mcp_servers.iter().cloned());
+    if exclude_cua {
+        neutral.retain(|server| server.name != aionui_common::constants::CUA_MCP_SERVER_NAME);
+    }
     let mut mcp_servers: Vec<McpServerSpec> = neutral.iter().map(session_server_to_spec).collect();
     if let Some(cfg) = config.team_mcp_stdio_config.as_ref() {
         let mut coordination = vec![team_mcp_server_spec(cfg)];
@@ -2902,6 +2911,7 @@ pub async fn build_session_instance(
         // claude/codex gate through CLI flags, not an installed hook file.
         permission_hook_body: _,
         belongs_to_team,
+        exclude_cua,
         team_context_reset_port,
     } = inputs;
 
@@ -2923,6 +2933,7 @@ pub async fn build_session_instance(
                 config.mcp_server_ids.as_deref(),
                 &conversation_id,
                 broadcaster.clone(),
+                exclude_cua,
             )
             .await
         }
@@ -2936,6 +2947,9 @@ pub async fn build_session_instance(
             .filter(|server| server.name != TEAM_MCP_SERVER_NAME)
             .cloned(),
     );
+    if exclude_cua {
+        neutral.retain(|server| server.name != aionui_common::constants::CUA_MCP_SERVER_NAME);
+    }
     let mut mcp_servers: Vec<McpServerSpec> = neutral.iter().map(session_server_to_spec).collect();
     if let Some(cfg) = config.team_mcp_stdio_config.as_ref() {
         // Team-MCP is PREPENDED before the user's servers (clean-slate + legacy
@@ -6713,6 +6727,7 @@ mod build_mapping_tests {
                 prompt_dump_dir: None,
                 permission_hook_body: None,
                 belongs_to_team: false,
+                exclude_cua: false,
                 team_context_reset_port: None,
             },
             spawner.clone(),
