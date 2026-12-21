@@ -782,11 +782,18 @@ impl ConversationService {
     /// settle after the parent turn's Finish (BUG-176), so they get a
     /// card-refresh-only watcher.
     pub(crate) fn ensure_background_watcher(&self, user_id: &str, conversation_id: &str, agent: &AgentInstance) {
-        let (instance_ptr, title_only, card_refresh_only) = match agent {
-            AgentInstance::Session(task) => (Arc::as_ptr(task) as usize, false, false),
-            AgentInstance::Acp(mgr) => (Arc::as_ptr(mgr) as usize, true, false),
-            AgentInstance::Aionrs(mgr) => (Arc::as_ptr(mgr) as usize, false, true),
-            _ => return,
+        // `AgentInstance::Mock` exists only under the dependency's `test-support`
+        // feature, so an exhaustive `match` either warns (unreachable `_`) in
+        // release builds or fails to compile in some test builds. An if-let
+        // chain handles both without a cfg-gated arm.
+        let (instance_ptr, title_only, card_refresh_only) = if let AgentInstance::Session(task) = agent {
+            (Arc::as_ptr(task) as usize, false, false)
+        } else if let AgentInstance::Acp(mgr) = agent {
+            (Arc::as_ptr(mgr) as usize, true, false)
+        } else if let AgentInstance::Aionrs(mgr) = agent {
+            (Arc::as_ptr(mgr) as usize, false, true)
+        } else {
+            return;
         };
         let mut map = match self.background_watchers.lock() {
             Ok(map) => map,
