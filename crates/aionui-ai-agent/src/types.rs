@@ -225,6 +225,12 @@ pub struct AionrsResolvedConfig {
     /// `weixin`, `telegram`, `dingtalk`). Channel sessions deny
     /// `AskUserQuestion` (REQ-045 decision 2).
     pub conversation_source: Option<String>,
+    /// Persisted per-chat channel binding (`conversations.channel_chat_id`).
+    ///
+    /// Slack/Discord channel conversations are stored with `source = "aionui"`,
+    /// so the channel deny paths must also treat a non-empty binding as a
+    /// channel session (REQ-045 channel deny boundary).
+    pub channel_chat_id: Option<String>,
 }
 
 #[cfg(test)]
@@ -253,6 +259,7 @@ mod tests {
                 user_id: "user-old".into(),
                 agent_type: AgentType::Acp,
                 source: None,
+                channel_chat_id: None,
             },
             workspace: WorkspaceContext {
                 path: "/tmp/workspace".into(),

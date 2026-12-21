@@ -25,6 +25,12 @@ pub struct ConversationContext {
     pub user_id: String,
     pub agent_type: AgentType,
     pub source: Option<String>,
+    /// Persisted per-chat channel binding (`conversations.channel_chat_id`).
+    ///
+    /// Slack/Discord channel conversations keep `source = "aionui"`, so this
+    /// is the only row signal that identifies them as channel sessions
+    /// (REQ-045 channel deny boundary).
+    pub channel_chat_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]

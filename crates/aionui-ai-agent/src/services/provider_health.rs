@@ -109,6 +109,7 @@ impl ProviderHealthCheckService {
             prompt_dump_dir: None,
             memory_dir: None,
             conversation_source: None,
+            channel_chat_id: None,
         })
     }
 }

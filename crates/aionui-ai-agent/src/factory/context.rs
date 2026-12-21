@@ -12,6 +12,10 @@ pub(super) struct FactoryContext {
     pub is_custom_workspace: bool,
     /// Conversation row source (`aionui`, `lark`, `weixin`, ...).
     pub source: Option<String>,
+    /// Persisted per-chat channel binding (`conversations.channel_chat_id`).
+    /// Non-empty for every channel-bound conversation, including Slack/Discord
+    /// whose `source` is `aionui`.
+    pub channel_chat_id: Option<String>,
     pub runtime_env: Vec<(String, String)>,
 }
 
@@ -23,6 +27,7 @@ impl FactoryContext {
             workspace: context.workspace.path.clone(),
             is_custom_workspace: context.workspace.is_custom,
             source: context.conversation.source.clone(),
+            channel_chat_id: context.conversation.channel_chat_id.clone(),
             runtime_env: context.runtime_env.clone(),
         })
     }
@@ -45,6 +50,7 @@ mod tests {
                 user_id: "user-1".into(),
                 agent_type: AgentType::Acp,
                 source: None,
+                channel_chat_id: None,
             },
             workspace: WorkspaceContext {
                 path: "/tmp/workspace".into(),
@@ -85,6 +91,7 @@ mod tests {
                 user_id: "user-1".into(),
                 agent_type: AgentType::Aionrs,
                 source: Some("lark".into()),
+                channel_chat_id: None,
             },
             workspace: WorkspaceContext {
                 path: "/tmp/workspace".into(),

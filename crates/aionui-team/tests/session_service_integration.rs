@@ -778,6 +778,7 @@ impl TeamConversationProvisioningPort for FakeConversationPorts {
                 user_id: row.user_id,
                 agent_type: AgentType::Acp,
                 source: row.source,
+                channel_chat_id: row.channel_chat_id,
             },
             workspace: WorkspaceContext {
                 path: workspace.clone(),
@@ -1603,6 +1604,7 @@ fn test_acp_build_options(conversation_id: String, workspace: String) -> BuildTa
             user_id: "user1".into(),
             agent_type: aionui_common::AgentType::Acp,
             source: None,
+            channel_chat_id: None,
         },
         workspace: WorkspaceContext {
             path: workspace.clone(),

@@ -698,6 +698,7 @@ mod aionrs_config_option_tests {
             prompt_dump_dir: None,
             memory_dir: None,
             conversation_source: None,
+            channel_chat_id: None,
         }
     }
 
@@ -864,6 +865,7 @@ mod aionrs_answer_ask_tests {
             prompt_dump_dir: None,
             memory_dir: None,
             conversation_source: None,
+            channel_chat_id: None,
         }
     }
 

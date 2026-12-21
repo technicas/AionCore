@@ -48,7 +48,7 @@ use crate::types::{AionrsResolvedConfig, SendMessageData};
 use crate::workflow_progress::CardStatus;
 
 use super::content::build_content_blocks;
-use super::embedded_tool_policy::aionrs_embedded_tool_policy_for_source;
+use super::embedded_tool_policy::aionrs_embedded_tool_policy_for_conversation;
 use super::error::{aionrs_engine_error_to_send_error, aionrs_runtime_error_summary};
 
 fn resolve_aionui_config(cli_args: &CliArgs) -> Result<Config, AgentError> {
@@ -318,7 +318,12 @@ impl AionrsAgentManager {
         // registered with an empty registry and fail every call).
         // REQ-045: IM channel sessions additionally deny AskUserQuestion
         // (no interactive question card there; the turn would wait forever).
-        let tool_policy = aionrs_embedded_tool_policy_for_source(config_extra.conversation_source.as_deref());
+        // Slack/Discord rows keep source=aionui, so the persisted channel chat
+        // binding is part of the decision (REQ-045 channel deny boundary).
+        let tool_policy = aionrs_embedded_tool_policy_for_conversation(
+            config_extra.conversation_source.as_deref(),
+            config_extra.channel_chat_id.as_deref(),
+        );
         let ask_tool_enabled = tool_policy.allows("AskUserQuestion");
         info!(
             conversation_id = %conversation_id,

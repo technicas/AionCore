@@ -110,6 +110,7 @@ fn make_aionrs_config() -> AionrsResolvedConfig {
         prompt_dump_dir: None,
         memory_dir: None,
         conversation_source: None,
+        channel_chat_id: None,
     }
 }
 
@@ -202,6 +203,7 @@ fn make_mock_opts(agent_type: AgentType, id: &str) -> BuildTaskOptions {
             user_id: "user-1".into(),
             agent_type,
             source: None,
+            channel_chat_id: None,
         },
         workspace: WorkspaceContext {
             path: "/tmp".into(),

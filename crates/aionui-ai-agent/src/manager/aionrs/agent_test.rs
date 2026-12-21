@@ -44,6 +44,7 @@ fn make_test_config() -> AionrsResolvedConfig {
         prompt_dump_dir: None,
         memory_dir: None,
         conversation_source: None,
+        channel_chat_id: None,
     }
 }
 
@@ -691,6 +692,40 @@ async fn aionrs_manager_denies_ask_user_question_for_channel_sources() {
         let names = engine.tool_names();
         assert!(names.iter().any(|name| name == "Read"), "other tools stay: {names:?}");
     }
+}
+
+#[tokio::test]
+async fn aionrs_manager_denies_ask_user_question_for_source_aionui_chat_bound_channels() {
+    // REQ-045 channel deny boundary: Slack/Discord channel rows persist
+    // source = "aionui" with a channel_chat_id; the manager must still apply
+    // the channel tool policy.
+    for chat_id in ["chat:1", "channel:42", "  user:123  "] {
+        let mut config = make_test_config();
+        config.conversation_source = Some("aionui".to_owned());
+        config.channel_chat_id = Some(chat_id.to_owned());
+        let agent = AionrsAgentManager::new(format!("conv-slack-{chat_id}"), "/project".into(), config, None)
+            .await
+            .unwrap();
+        assert!(
+            !agent.ask_tool_enabled(),
+            "source=aionui with channel_chat_id={chat_id:?} must deny AskUserQuestion"
+        );
+        let engine = agent.engine.lock().await;
+        let names = engine.tool_names();
+        assert!(names.iter().any(|name| name == "Read"), "other tools stay: {names:?}");
+    }
+
+    // A desktop conversation (source=aionui, no chat binding) keeps the tool.
+    let mut desktop = make_test_config();
+    desktop.conversation_source = Some("aionui".to_owned());
+    desktop.channel_chat_id = None;
+    let agent = AionrsAgentManager::new("conv-desktop".into(), "/project".into(), desktop, None)
+        .await
+        .unwrap();
+    assert!(
+        agent.ask_tool_enabled(),
+        "desktop aionui sessions keep AskUserQuestion in the tool policy"
+    );
 }
 
 #[tokio::test]

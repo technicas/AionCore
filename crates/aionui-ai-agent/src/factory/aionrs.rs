@@ -214,6 +214,7 @@ pub(super) async fn build(
         prompt_dump_dir: crate::dev_prompt_dump::dump_dir_for_data_dir(&deps.data_dir, deps.dump_prompts),
         memory_dir: Some(memory_dir),
         conversation_source: ctx.source,
+        channel_chat_id: ctx.channel_chat_id,
     };
 
     if let Some(system_prompt) = config.system_prompt.as_deref()

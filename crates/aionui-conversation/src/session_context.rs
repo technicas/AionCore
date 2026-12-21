@@ -111,6 +111,7 @@ impl<'a> SessionContextBuilder<'a> {
                 user_id: row.user_id.clone(),
                 agent_type,
                 source: row.source.clone(),
+                channel_chat_id: row.channel_chat_id.clone(),
             },
             workspace,
             model,

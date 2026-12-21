@@ -726,6 +726,7 @@ mod tests {
                 user_id: "user-1".into(),
                 agent_type: AgentType::Acp,
                 source: None,
+                channel_chat_id: None,
             },
             workspace: WorkspaceContext {
                 path: "/tmp/test".into(),

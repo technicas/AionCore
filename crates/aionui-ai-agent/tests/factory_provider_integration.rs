@@ -113,6 +113,7 @@ fn make_aionrs_options(
             user_id: "system_default_user".to_owned(),
             agent_type: AgentType::Aionrs,
             source: None,
+            channel_chat_id: None,
         },
         workspace: WorkspaceContext {
             path: workspace.to_owned(),

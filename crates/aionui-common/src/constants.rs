@@ -189,6 +189,19 @@ pub fn is_channel_conversation_source(source: Option<&str>) -> bool {
     source.is_some_and(|value| !value.eq_ignore_ascii_case("aionui"))
 }
 
+/// Whether a conversation is an external IM channel session (REQ-045).
+///
+/// Two independent signals, because the conversation `source` alone is not
+/// sufficient: Slack/Discord channel conversations are persisted with
+/// `source = "aionui"` (the enum has no variants for them; see
+/// `aionui-channel` `platform_to_source`) while still carrying the per-chat
+/// binding in `channel_chat_id`. A conversation is a channel session when its
+/// source names a channel platform OR it has a non-empty `channel_chat_id`.
+/// Desktop conversations have neither.
+pub fn is_channel_conversation(source: Option<&str>, channel_chat_id: Option<&str>) -> bool {
+    is_channel_conversation_source(source) || channel_chat_id.is_some_and(|value| !value.trim().is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,6 +302,33 @@ mod tests {
             Some("Lark"),
         ] {
             assert!(is_channel_conversation_source(source), "source={source:?}");
+        }
+    }
+
+    #[test]
+    fn channel_conversation_detection_also_catches_source_aionui_chat_bindings() {
+        // Slack/Discord channel rows: source=aionui + non-empty channel_chat_id.
+        for chat_id in [Some("chat:1"), Some("  chat:2  "), Some("channel-42")] {
+            assert!(
+                is_channel_conversation(Some("aionui"), chat_id),
+                "chat_id={chat_id:?} must classify as channel"
+            );
+        }
+        // Known channel sources stay channels even without a chat binding.
+        assert!(is_channel_conversation(Some("lark"), None));
+        assert!(is_channel_conversation(Some("weixin"), None));
+        // Desktop rows: aionui/absent source and no chat binding.
+        for (source, chat_id) in [
+            (None, None),
+            (Some(""), None),
+            (Some("aionui"), None),
+            (Some("AionUI"), Some("")),
+            (Some("aionui"), Some("   ")),
+        ] {
+            assert!(
+                !is_channel_conversation(source, chat_id),
+                "source={source:?} chat_id={chat_id:?} must stay desktop"
+            );
         }
     }
 }

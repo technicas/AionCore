@@ -9,22 +9,39 @@
 //! and dynamically registered MCP tool available.
 
 use aion_agent::tool_policy::ToolPolicy;
-use aionui_common::constants::{CUA_TOOL_NAMES, is_channel_conversation_source};
+use aionui_common::constants::{CUA_TOOL_NAMES, is_channel_conversation};
 
 /// Tool policy applied to every embedded aionrs bootstrap (session agent and
 /// provider health probe alike).
 pub(crate) fn aionrs_embedded_tool_policy() -> ToolPolicy {
-    aionrs_embedded_tool_policy_for_source(None)
+    aionrs_embedded_tool_policy_for_conversation(None, None)
+}
+
+/// Tool policy for one embedded aionrs session, given only the row `source`.
+///
+/// Kept for callers/tests that only know the source; production callers also
+/// pass the persisted `channel_chat_id` via
+/// [`aionrs_embedded_tool_policy_for_conversation`] because Slack/Discord
+/// channel rows have `source = "aionui"`.
+#[cfg(test)]
+pub(crate) fn aionrs_embedded_tool_policy_for_source(source: Option<&str>) -> ToolPolicy {
+    aionrs_embedded_tool_policy_for_conversation(source, None)
 }
 
 /// Tool policy for one embedded aionrs session.
 ///
 /// `source` is the conversation source stored on the conversation row
-/// (`aionui`, `telegram`, `lark`, `dingtalk`, `weixin`). IM channel sessions
-/// have no interactive question card, so `AskUserQuestion` is denied there
-/// (REQ-045 decision 2) to avoid a turn that waits forever.
-pub(crate) fn aionrs_embedded_tool_policy_for_source(source: Option<&str>) -> ToolPolicy {
-    if is_channel_conversation_source(source) {
+/// (`aionui`, `telegram`, `lark`, `dingtalk`, `weixin`) and `channel_chat_id`
+/// its persisted per-chat channel binding. A conversation is a channel session
+/// when either signal says so (REQ-045): Slack/Discord channel rows keep
+/// `source = "aionui"` and are only identifiable through `channel_chat_id`.
+/// IM channel sessions have no interactive question card, so `AskUserQuestion`
+/// is denied there (REQ-045 decision 2) to avoid a turn that waits forever.
+pub(crate) fn aionrs_embedded_tool_policy_for_conversation(
+    source: Option<&str>,
+    channel_chat_id: Option<&str>,
+) -> ToolPolicy {
+    if is_channel_conversation(source, channel_chat_id) {
         // REQ-048: IM channel sessions have no plan-approval card either;
         // denying Enter/ExitPlanMode avoids a turn that waits forever for a
         // decision nobody can give.
@@ -91,6 +108,33 @@ mod tests {
                 assert!(policy.allows(tool), "source={source:?} must allow {tool}");
             }
         }
+    }
+
+    #[test]
+    fn source_aionui_channel_chat_conversations_still_deny_ask_user_question() {
+        // REQ-045 channel deny boundary: Slack/Discord channel rows persist
+        // source = "aionui" together with a channel_chat_id. They are channel
+        // sessions and must hit the same deny as lark/weixin/telegram/dingtalk.
+        for chat_id in ["chat:1", "channel:42", "  user:123  "] {
+            let policy = aionrs_embedded_tool_policy_for_conversation(Some("aionui"), Some(chat_id));
+            assert!(!policy.allows("AskUserQuestion"), "chat_id={chat_id}");
+            assert!(!policy.allows("EnterPlanMode"), "chat_id={chat_id}");
+            assert!(!policy.allows("ExitPlanMode"), "chat_id={chat_id}");
+            for tool in CUA_TOOL_NAMES {
+                assert!(!policy.allows(tool), "chat_id={chat_id} must deny {tool}");
+            }
+            assert!(!policy.allows("Skill"), "chat_id={chat_id}");
+        }
+        // An empty/whitespace chat binding does not make a desktop row a channel.
+        for chat_id in [None, Some(""), Some("   ")] {
+            let policy = aionrs_embedded_tool_policy_for_conversation(Some("aionui"), chat_id);
+            assert!(policy.allows("AskUserQuestion"), "chat_id={chat_id:?}");
+            assert!(policy.allows("EnterPlanMode"), "chat_id={chat_id:?}");
+            assert!(policy.allows("ExitPlanMode"), "chat_id={chat_id:?}");
+        }
+        // Channel platforms still deny even when no chat binding is present.
+        let policy = aionrs_embedded_tool_policy_for_conversation(Some("lark"), None);
+        assert!(!policy.allows("AskUserQuestion"));
     }
 
     #[test]
