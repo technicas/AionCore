@@ -95,6 +95,7 @@ fn tool_call(call_id: &str) -> AgentStreamEvent {
         output: None,
         label: None,
         progress: None,
+        file_changes: None,
     })
 }
 

@@ -49,6 +49,7 @@ fn tool_event(call_id: &str, name: &str, status: ToolCallStatus) -> AgentStreamE
         image: None,
         label: None,
         progress: None,
+        file_changes: None,
     })
 }
 

@@ -703,6 +703,7 @@ mod tests {
             output: None,
             label: None,
             progress: None,
+            file_changes: None,
         });
         let action = ChannelMessageService::process_stream_event(&event);
         match action {

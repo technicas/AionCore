@@ -148,6 +148,7 @@ async fn weixin_flushes_pending_text_before_tool_call() {
             output: None,
             label: None,
             progress: None,
+            file_changes: None,
         }))
         .unwrap();
     event_tx
@@ -206,6 +207,7 @@ async fn telegram_does_not_flush_text_before_tool_call() {
             output: None,
             label: None,
             progress: None,
+            file_changes: None,
         }))
         .unwrap();
     event_tx
@@ -249,6 +251,7 @@ async fn weixin_skips_flush_when_buffer_is_empty() {
             output: None,
             label: None,
             progress: None,
+            file_changes: None,
         }))
         .unwrap();
     event_tx

@@ -3,6 +3,8 @@ use aionui_api_types::TurnActivitySubagent;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::file_changes::FileChangeSummary;
+
 pub use aionui_session::{ToolStepKind, ToolStepLabel};
 
 /// Data for the `ToolCall` event.
@@ -51,6 +53,11 @@ pub struct ToolCallEventData {
     /// null would DELETE the stored progress).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<ToolProgress>,
+    /// REQ-047 Phase 2: structured file-change summary for ApplyPatch/Write/
+    /// Edit results. Only the terminal result frame carries it; skipped when
+    /// `None` (merge-patch: a null would DELETE the stored summary).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_changes: Option<FileChangeSummary>,
 }
 
 /// Which kind of rosterless background task a card tracks (`task_started`'s
@@ -319,6 +326,10 @@ pub struct ToolGroupEntry {
     /// when `None` so old entries and non-workflow groups stay unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<ToolGroupEntryProgress>,
+    /// REQ-047 Phase 2: structured file-change summary for this item, when the
+    /// item represents a file-changing tool result. Skipped when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_changes: Option<FileChangeSummary>,
 }
 
 #[cfg(test)]
@@ -338,6 +349,7 @@ mod tests {
             image: None,
             label,
             progress: None,
+            file_changes: None,
         }
     }
 
@@ -472,6 +484,7 @@ mod tests {
             image: None,
             label: None,
             progress: None,
+            file_changes: None,
         };
         let v = serde_json::to_value(&terminal).unwrap();
         assert!(v.get("label").is_none(), "terminal frame must omit label: {v}");
@@ -662,6 +675,7 @@ mod tests {
             image: None,
             label: None,
             progress: None,
+            file_changes: None,
         };
         let text = serde_json::to_string(&terminal).unwrap();
         assert!(!text.contains("progress"), "terminal frame must omit progress: {text}");
@@ -692,6 +706,7 @@ mod tests {
                 phase_index: Some(1),
                 phase_title: Some("Run".into()),
             }),
+            file_changes: None,
         };
         let v = serde_json::to_value(&entry).unwrap();
         assert_eq!(v["progress"]["phase_index"], 1);
@@ -708,5 +723,94 @@ mod tests {
         let v = serde_json::to_value(&ToolGroupEntry { progress: None, ..old }).unwrap();
         assert!(v.get("progress").is_none(), "absent entry progress omitted: {v}");
         assert!(v.get("description").is_some(), "legacy description stays: {v}");
+    }
+
+    fn sample_file_summary() -> FileChangeSummary {
+        use super::super::file_changes::{
+            FileChangeEntry, FileChangeEntryStatus, FileChangeOp, FileChangeRollback, FileChangeSummaryResult,
+        };
+        FileChangeSummary::new(
+            FileChangeSummaryResult::RolledBack,
+            vec![FileChangeEntry {
+                path: "to.txt".into(),
+                old_path: Some("from.txt".into()),
+                op: FileChangeOp::Move,
+                status: FileChangeEntryStatus::RolledBack,
+                added: None,
+                removed: None,
+                binary: None,
+                diff: None,
+                error: None,
+            }],
+            Some(FileChangeRollback {
+                attempted: 1,
+                restored: 1,
+                failed: 0,
+            }),
+        )
+    }
+
+    #[test]
+    fn tool_call_event_file_changes_round_trips_and_omits_when_absent() {
+        let mut frame = running_frame(None);
+        frame.file_changes = Some(sample_file_summary());
+        let value = serde_json::to_value(&frame).unwrap();
+        assert_eq!(value["file_changes"]["result"], "rolled_back");
+        assert_eq!(value["file_changes"]["files"][0]["op"], "move");
+        assert_eq!(value["file_changes"]["files"][0]["old_path"], "from.txt");
+        assert_eq!(value["file_changes"]["rollback"]["restored"], 1);
+        assert!(!serde_json::to_string(&value).unwrap().contains("null"));
+        let back: ToolCallEventData = serde_json::from_value(value).unwrap();
+        assert_eq!(back.file_changes, Some(sample_file_summary()));
+
+        let absent = running_frame(None);
+        let value = serde_json::to_value(&absent).unwrap();
+        assert!(value.get("file_changes").is_none(), "absent field omitted: {value}");
+    }
+
+    #[test]
+    fn legacy_tool_call_json_without_file_changes_deserializes() {
+        let legacy = serde_json::json!({
+            "call_id": "c1",
+            "name": "Read",
+            "args": {"file_path": "a.rs"},
+            "status": "completed"
+        });
+        let frame: ToolCallEventData = serde_json::from_value(legacy).unwrap();
+        assert!(frame.file_changes.is_none());
+    }
+
+    #[test]
+    fn tool_group_entry_file_changes_round_trips_and_omits_when_absent() {
+        let entry = ToolGroupEntry {
+            call_id: "wf:1".into(),
+            name: "run:A".into(),
+            status: ToolGroupStatus::Success,
+            description: Some("1 file".into()),
+            progress: None,
+            file_changes: Some(sample_file_summary()),
+        };
+        let value = serde_json::to_value(&entry).unwrap();
+        assert_eq!(value["file_changes"]["result"], "rolled_back");
+        assert_eq!(value["file_changes"]["files"][0]["path"], "to.txt");
+        let back: ToolGroupEntry = serde_json::from_value(value).unwrap();
+        assert_eq!(back, entry);
+
+        let without = ToolGroupEntry {
+            file_changes: None,
+            ..entry
+        };
+        let value = serde_json::to_value(&without).unwrap();
+        assert!(
+            value.get("file_changes").is_none(),
+            "absent entry file_changes omitted: {value}"
+        );
+        let legacy: ToolGroupEntry = serde_json::from_value(serde_json::json!({
+            "call_id": "c1",
+            "name": "read",
+            "status": "Success"
+        }))
+        .unwrap();
+        assert!(legacy.file_changes.is_none());
     }
 }

@@ -6,6 +6,7 @@ use aion_protocol::events::BackgroundTaskStatus;
 use tokio::sync::broadcast;
 
 use crate::capability::background_task_bridge::BackgroundTaskBridge;
+use crate::capability::file_change_bridge::FileChangeTracker;
 use crate::capability::subagent_bridge::SubagentBridge;
 use crate::protocol::events::{
     AgentStreamEvent, ErrorEventData, FinishEventData, PlanEventData, StartEventData, TextEventData, ThinkingEventData,
@@ -26,6 +27,10 @@ pub struct BackendOutputSink {
     /// REQ-049: projects aionrs sub-agent lifecycle updates onto the existing
     /// subagent background-task card frames.
     subagent_bridge: Option<Arc<SubagentBridge>>,
+    /// REQ-047 Phase 2: pairs ApplyPatch/Write/Edit call inputs with their
+    /// results to attach a structured `file_changes` summary to the terminal
+    /// `tool_call` frame.
+    file_changes: FileChangeTracker,
 }
 
 impl BackendOutputSink {
@@ -38,6 +43,7 @@ impl BackendOutputSink {
             suppressed_tool_calls: Mutex::new(HashSet::new()),
             background_tasks: None,
             subagent_bridge: None,
+            file_changes: FileChangeTracker::new(),
         }
     }
 
@@ -53,6 +59,7 @@ impl BackendOutputSink {
             suppressed_tool_calls: Mutex::new(HashSet::new()),
             background_tasks: Some(background_tasks),
             subagent_bridge: None,
+            file_changes: FileChangeTracker::new(),
         }
     }
 
@@ -68,6 +75,7 @@ impl BackendOutputSink {
             suppressed_tool_calls: Mutex::new(HashSet::new()),
             background_tasks: Some(background_tasks),
             subagent_bridge: Some(subagent_bridge),
+            file_changes: FileChangeTracker::new(),
         }
     }
 
@@ -99,6 +107,9 @@ impl BackendOutputSink {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+        // Pending file-tool inputs belong to the current turn only; a stale
+        // one must never attach to a later result that reuses the call_id.
+        self.file_changes.begin_turn();
     }
 }
 
@@ -225,6 +236,7 @@ impl OutputSink for BackendOutputSink {
         if let Some(bridge) = &self.background_tasks {
             bridge.on_tool_call(&call_id, name, &parsed_input);
         }
+        self.file_changes.on_tool_call(&call_id, name, &parsed_input);
 
         tracing::debug!(
             tool_use_id = %tool_use_id,
@@ -253,6 +265,7 @@ impl OutputSink for BackendOutputSink {
             parent_call_id: None,
             label: None,
             progress: None,
+            file_changes: None,
         }));
     }
 
@@ -295,6 +308,7 @@ impl OutputSink for BackendOutputSink {
         } else {
             status
         };
+        let file_changes = self.file_changes.on_tool_result(&call_id, name, is_error, content);
 
         tracing::info!(
             tool_use_id = %tool_use_id,
@@ -320,6 +334,7 @@ impl OutputSink for BackendOutputSink {
             parent_call_id: None,
             label: None,
             progress: None,
+            file_changes,
         }));
         if let Some(outcome) = background_outcome {
             for data in outcome.frames {
@@ -1414,5 +1429,147 @@ mod tests {
         });
         assert!(drain_events(&mut rx).is_empty(), "unknown task id emits nothing");
         assert_eq!(bridge.live_count(), 1, "the real card stays live");
+    }
+
+    // ── REQ-047 Phase 2: file_changes on the terminal tool_call frame ──
+
+    fn apply_patch_call_input() -> &'static str {
+        r#"{"operations":[
+            {"op":"add","path":"notes/a.txt","content":"a\nb\n"},
+            {"op":"update","path":"src/lib.rs","edits":[{"old_string":"x","new_string":"y"}]},
+            {"op":"delete","path":"old.txt"},
+            {"op":"move","path":"from.txt","new_path":"to.txt"}
+        ]}"#
+    }
+
+    #[test]
+    fn apply_patch_result_attaches_file_changes_to_terminal_frame() {
+        let (sink, mut rx) = make_sink();
+        sink.emit_tool_call("toolu_patch", "ApplyPatch", apply_patch_call_input());
+        let running = rx.try_recv().unwrap();
+        let AgentStreamEvent::ToolCall(running_data) = running else {
+            panic!("expected running ToolCall");
+        };
+        assert!(running_data.file_changes.is_none(), "running frame carries no summary");
+
+        sink.emit_tool_result(
+            "toolu_patch",
+            "ApplyPatch",
+            false,
+            "Patch applied: 4 operation(s)\nadded notes/a.txt (+2 lines)\nupdated src/lib.rs (+3/-1 lines)\ndeleted old.txt (-4 lines)\nmoved from.txt -> to.txt",
+        );
+        let terminal = rx.try_recv().unwrap();
+        let AgentStreamEvent::ToolCall(data) = terminal else {
+            panic!("expected terminal ToolCall");
+        };
+        assert_eq!(data.status, ToolCallStatus::Completed);
+        // The wire/serde JSON carries the additive field and never null.
+        let value = serde_json::to_value(&data).unwrap();
+        assert_eq!(value["file_changes"]["result"], "applied");
+        assert_eq!(value["file_changes"]["files"][0]["op"], "add");
+        assert!(!serde_json::to_string(&value).unwrap().contains("null"));
+
+        let summary = data.file_changes.expect("terminal frame carries file_changes");
+        assert_eq!(
+            summary.result,
+            crate::protocol::events::FileChangeSummaryResult::Applied
+        );
+        assert_eq!(summary.files.len(), 4);
+        assert_eq!(summary.files[0].path, "notes/a.txt");
+        assert_eq!(summary.files[0].added, Some(2));
+        assert_eq!(summary.files[3].old_path.as_deref(), Some("from.txt"));
+        assert_eq!(summary.files[3].path, "to.txt");
+    }
+
+    #[test]
+    fn failed_apply_patch_terminal_frame_carries_failed_summary() {
+        let (sink, mut rx) = make_sink();
+        sink.emit_tool_call("toolu_bad", "ApplyPatch", apply_patch_call_input());
+        let _running = rx.try_recv().unwrap();
+        sink.emit_tool_result(
+            "toolu_bad",
+            "ApplyPatch",
+            true,
+            "ApplyPatch failed (no files were changed): operation[0] (add): target already exists",
+        );
+        let AgentStreamEvent::ToolCall(data) = rx.try_recv().unwrap() else {
+            panic!("expected ToolCall");
+        };
+        assert_eq!(data.status, ToolCallStatus::Error);
+        let summary = data.file_changes.expect("failed result still carries file_changes");
+        assert_eq!(summary.result, crate::protocol::events::FileChangeSummaryResult::Failed);
+        assert_eq!(
+            summary.files[0].status,
+            crate::protocol::events::FileChangeEntryStatus::Failed
+        );
+        assert_eq!(summary.files[0].error.as_deref(), Some("target already exists"));
+        assert_eq!(
+            summary.files[1].status,
+            crate::protocol::events::FileChangeEntryStatus::Skipped
+        );
+    }
+
+    #[test]
+    fn write_and_edit_results_attach_file_changes() {
+        let (sink, mut rx) = make_sink();
+        sink.emit_tool_call("toolu_w", "Write", r#"{"file_path":"src/new.rs","content":"a\nb\n"}"#);
+        let _ = rx.try_recv().unwrap();
+        sink.emit_tool_result("toolu_w", "Write", false, "Created src/new.rs (2 lines)");
+        let AgentStreamEvent::ToolCall(write) = rx.try_recv().unwrap() else {
+            panic!("expected Write ToolCall");
+        };
+        let summary = write.file_changes.expect("write summary");
+        assert_eq!(summary.files[0].path, "src/new.rs");
+        assert_eq!(summary.files[0].op, crate::protocol::events::FileChangeOp::Add);
+        assert_eq!(summary.files[0].added, Some(2));
+
+        sink.emit_tool_call(
+            "toolu_e",
+            "Edit",
+            r#"{"file_path":"src/lib.rs","old_string":"a\nb","new_string":"a\nc\nd"}"#,
+        );
+        let _ = rx.try_recv().unwrap();
+        sink.emit_tool_result("toolu_e", "Edit", false, "Edited src/lib.rs: replaced 1 occurrence(s)");
+        let AgentStreamEvent::ToolCall(edit) = rx.try_recv().unwrap() else {
+            panic!("expected Edit ToolCall");
+        };
+        let summary = edit.file_changes.expect("edit summary");
+        assert_eq!(summary.files[0].op, crate::protocol::events::FileChangeOp::Update);
+        assert_eq!(summary.files[0].added, Some(2));
+        assert_eq!(summary.files[0].removed, Some(1));
+    }
+
+    #[test]
+    fn non_file_tool_result_omits_file_changes() {
+        let (sink, mut rx) = make_sink();
+        sink.emit_tool_call("toolu_read", "Read", r#"{"file_path":"src/a.rs"}"#);
+        let _ = rx.try_recv().unwrap();
+        sink.emit_tool_result("toolu_read", "Read", false, "file body");
+        let AgentStreamEvent::ToolCall(data) = rx.try_recv().unwrap() else {
+            panic!("expected ToolCall");
+        };
+        assert!(data.file_changes.is_none());
+        let value = serde_json::to_value(&data).unwrap();
+        assert!(value.get("file_changes").is_none(), "absent field is omitted: {value}");
+    }
+
+    #[test]
+    fn stream_start_and_end_clear_pending_file_tool_inputs() {
+        let (sink, mut rx) = make_sink();
+        sink.emit_tool_call(
+            "toolu_abandoned",
+            "Write",
+            r#"{"file_path":"src/old.rs","content":"x"}"#,
+        );
+        let _ = rx.try_recv().unwrap();
+        sink.emit_stream_start("msg");
+        let _ = rx.try_recv().unwrap();
+        // A stale pending input from the previous turn must not leak into a
+        // result that arrives after the boundary.
+        sink.emit_tool_result("toolu_abandoned", "Write", false, "Created src/old.rs (1 lines)");
+        let AgentStreamEvent::ToolCall(data) = rx.try_recv().unwrap() else {
+            panic!("expected ToolCall");
+        };
+        assert!(data.file_changes.is_none(), "pending file inputs are per-turn");
     }
 }

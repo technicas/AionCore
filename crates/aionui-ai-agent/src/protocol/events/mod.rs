@@ -1,3 +1,4 @@
+pub mod file_changes;
 pub mod permission;
 pub mod session_updates;
 pub mod tool_call;
@@ -7,6 +8,10 @@ use serde::{Deserialize, Serialize};
 
 pub use aionui_api_types::AgentStreamErrorData as ErrorEventData;
 
+pub use file_changes::{
+    FileChangeEntry, FileChangeEntryStatus, FileChangeOp, FileChangeRollback, FileChangeSummary,
+    FileChangeSummaryResult,
+};
 pub use permission::{
     AcpPermissionEventData, AcpPermissionOptionData, AcpPermissionOptionKind, AcpPermissionRequestData,
     AcpPermissionToolCall,
@@ -360,6 +365,7 @@ mod tests {
             parent_call_id: None,
             label: None,
             progress: None,
+            file_changes: None,
         });
         let json = serde_json::to_value(&event).unwrap();
         assert_eq!(json["type"], "tool_call");
@@ -381,6 +387,7 @@ mod tests {
             parent_call_id: Some("toolu_task".into()),
             label: None,
             progress: None,
+            file_changes: None,
         });
         let json = serde_json::to_value(&event).unwrap();
         assert_eq!(json["type"], "tool_call");
@@ -404,6 +411,7 @@ mod tests {
             parent_call_id: None,
             label: None,
             progress: None,
+            file_changes: None,
         });
         let json = serde_json::to_value(&event).unwrap();
         assert!(json["data"].get("input").is_none());
@@ -449,6 +457,7 @@ mod tests {
                 status: ToolGroupStatus::Success,
                 description: Some("Read file".into()),
                 progress: None,
+                file_changes: None,
             },
             ToolGroupEntry {
                 call_id: "c2".into(),
@@ -456,6 +465,7 @@ mod tests {
                 status: ToolGroupStatus::Executing,
                 description: None,
                 progress: None,
+                file_changes: None,
             },
         ];
         let event = AgentStreamEvent::ToolGroup(entries);

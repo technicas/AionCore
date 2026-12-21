@@ -2357,6 +2357,7 @@ mod tests {
             image: None,
             label,
             progress: None,
+            file_changes: None,
         })
     }
 
@@ -2373,6 +2374,7 @@ mod tests {
             image: None,
             label: None,
             progress: None,
+            file_changes: None,
         })
     }
 
@@ -2650,6 +2652,7 @@ mod tests {
                     phase_title: None,
                 }],
             }),
+            file_changes: None,
         };
         let snap = observe_and_poll(
             &mut wf,
@@ -2715,6 +2718,7 @@ mod tests {
                 elapsed_ms,
                 subagent: Some(subagent),
             }),
+            file_changes: None,
         };
         let snap = observe_and_poll(
             &mut tracker,
@@ -3235,6 +3239,7 @@ mod tests {
                             status: ToolGroupStatus::Executing,
                             description: None,
                             progress: None,
+                            file_changes: None,
                         })
                         .collect(),
                 ));
@@ -3246,6 +3251,7 @@ mod tests {
                             status: ToolGroupStatus::Success,
                             description: None,
                             progress: None,
+                            file_changes: None,
                         })
                         .collect(),
                 ));
@@ -3411,6 +3417,7 @@ mod tests {
                     phases,
                     agents: vec![],
                 }),
+                file_changes: None,
             },
             agents: vec![],
             settle_only: false,
@@ -3483,6 +3490,7 @@ mod tests {
                 status: ToolGroupStatus::Executing,
                 description: Some("working".into()),
                 progress: None,
+                file_changes: None,
             }]),
         );
         let snap = tracker.snapshot();

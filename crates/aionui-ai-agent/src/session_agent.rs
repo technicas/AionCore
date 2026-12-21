@@ -4362,6 +4362,7 @@ fn spawn_event_pump(
                     parent_call_id: None,
                     label: None,
                     progress: None,
+                    file_changes: None,
                 }));
                 continue;
             }
@@ -4574,6 +4575,7 @@ fn spawn_event_pump(
                                     parent_call_id: None,
                                     label: None,
                                     progress: None,
+                                    file_changes: None,
                                 }));
                             }
                             tool_output.clear();
@@ -4717,6 +4719,7 @@ fn spawn_event_pump(
                                 parent_call_id: None,
                                 label: None,
                                 progress: None,
+                                file_changes: None,
                             }));
                         }
                     }
@@ -5748,6 +5751,7 @@ fn update_workflow_cards(
                                 parent_call_id: None,
                                 label: None,
                                 progress: None,
+                                file_changes: None,
                             },
                             agents: Vec::new(),
                             settle_only: true,
@@ -6041,6 +6045,7 @@ fn translate_event(
                 // REQ-035 Part 2: structured label rides the first (Running) frame only.
                 label,
                 progress: None,
+                file_changes: None,
             })]
         }
         SessionEvent::ToolResult {
@@ -6079,6 +6084,7 @@ fn translate_event(
                 parent_call_id: parent_tool_use_id,
                 label: None,
                 progress: None,
+                file_changes: None,
             })]
         }
         SessionEvent::TurnResult {
@@ -7493,6 +7499,7 @@ mod translate_tests {
             parent_call_id: None,
             label: None,
             progress: None,
+            file_changes: None,
         })
     }
 

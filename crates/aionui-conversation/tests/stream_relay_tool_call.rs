@@ -3,7 +3,10 @@ use std::sync::Arc;
 use aionui_ai_agent::{
     AgentError, AgentInstance, AgentStreamEvent, IWorkerTaskManager,
     agent_task::{IAgentTask, IMockAgent},
-    protocol::events::{FinishEventData, ToolCallEventData, ToolCallStatus},
+    protocol::events::{
+        FileChangeEntry, FileChangeEntryStatus, FileChangeOp, FileChangeSummary, FileChangeSummaryResult,
+        FinishEventData, ToolCallEventData, ToolCallStatus, ToolGroupEntry, ToolGroupStatus, WorkflowProgressData,
+    },
     types::{BuildTaskOptions, SendMessageData},
 };
 use aionui_api_types::AgentModeResponse;
@@ -90,6 +93,7 @@ async fn run_tool_call_with_empty_call_id_is_not_persisted() {
         parent_call_id: None,
         label: None,
         progress: None,
+        file_changes: None,
     }))
     .unwrap();
     tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
@@ -142,6 +146,7 @@ async fn run_tool_call_late_running_event_does_not_regress_completed_message() {
         parent_call_id: None,
         label: None,
         progress: None,
+        file_changes: None,
     }))
     .unwrap();
     tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
@@ -156,6 +161,7 @@ async fn run_tool_call_late_running_event_does_not_regress_completed_message() {
         parent_call_id: None,
         label: None,
         progress: None,
+        file_changes: None,
     }))
     .unwrap();
     tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
@@ -215,6 +221,7 @@ async fn run_tool_call_canceled_status_persists_as_terminal_finish() {
         parent_call_id: None,
         label: None,
         progress: None,
+        file_changes: None,
     }))
     .unwrap();
     // The turn was interrupted: the fold layer closes the still-open call as
@@ -231,6 +238,7 @@ async fn run_tool_call_canceled_status_persists_as_terminal_finish() {
         parent_call_id: None,
         label: None,
         progress: None,
+        file_changes: None,
     }))
     .unwrap();
     tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
@@ -315,6 +323,7 @@ impl IAgentTask for ToolCallAgent {
             parent_call_id: None,
             label: None,
             progress: None,
+            file_changes: None,
         }));
         let _ = self.event_tx.send(AgentStreamEvent::Finish(FinishEventData::default()));
         Ok(())
@@ -433,4 +442,290 @@ async fn run_agent_turn_with_empty_call_id_tool_call_is_not_persisted() {
         messages.items.iter().all(|row| row.r#type != "tool_call"),
         "empty call_id tool_call must not be persisted through run_agent_turn"
     );
+}
+
+fn sample_file_change_summary() -> FileChangeSummary {
+    FileChangeSummary {
+        result: FileChangeSummaryResult::Applied,
+        files: vec![FileChangeEntry {
+            path: "src/a.rs".into(),
+            old_path: None,
+            op: FileChangeOp::Add,
+            status: FileChangeEntryStatus::Applied,
+            added: Some(3),
+            removed: None,
+            binary: None,
+            diff: None,
+            error: None,
+        }],
+        rollback: None,
+    }
+}
+
+fn tool_call_frame(
+    call_id: &str,
+    status: ToolCallStatus,
+    file_changes: Option<FileChangeSummary>,
+) -> ToolCallEventData {
+    ToolCallEventData {
+        image: None,
+        call_id: call_id.into(),
+        name: "ApplyPatch".into(),
+        args: json!({"operations": [{"op": "add", "path": "src/a.rs"}]}),
+        status,
+        input: Some(json!({"operations": [{"op": "add", "path": "src/a.rs"}]})),
+        output: Some("Patch applied: 1 operation(s)\nadded src/a.rs (+3 lines)".into()),
+        description: None,
+        parent_call_id: None,
+        label: None,
+        progress: None,
+        file_changes,
+    }
+}
+
+/// REQ-047 Phase 2: `file_changes` on the terminal `tool_call` frame must ride
+/// the live WebSocket frame AND be persisted (replay source) with the exact
+/// snake_case contract, omitted on the running frame, never serialized null.
+#[tokio::test]
+async fn file_changes_survive_live_ws_and_persistence_for_tool_call() {
+    let (repo, _db) = setup_repo().await;
+    let bus = Arc::new(BroadcastEventBus::new(64));
+    let mut ws_rx = bus.subscribe();
+    let (tx, _) = broadcast::channel(64);
+    let relay = StreamRelay::new(
+        "conv-1".into(),
+        "asst-1".into(),
+        "turn-1".into(),
+        "system_default_user".into(),
+        repo.clone(),
+        bus,
+    );
+    let rx = tx.subscribe();
+    let summary = sample_file_change_summary();
+    tx.send(AgentStreamEvent::ToolCall(tool_call_frame(
+        "patch-1",
+        ToolCallStatus::Running,
+        None,
+    )))
+    .unwrap();
+    tx.send(AgentStreamEvent::ToolCall(tool_call_frame(
+        "patch-1",
+        ToolCallStatus::Completed,
+        Some(summary.clone()),
+    )))
+    .unwrap();
+    tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+
+    relay.consume(rx).await;
+
+    let messages = repo
+        .list_messages_page(
+            "system_default_user",
+            "conv-1",
+            &MessagePageParams {
+                limit: 100,
+                direction: MessagePageDirection::InitialLatest,
+            },
+        )
+        .await
+        .unwrap();
+    let row = messages
+        .items
+        .iter()
+        .find(|row| row.id == "patch-1" && row.r#type == "tool_call")
+        .expect("tool_call row persisted");
+    let content: serde_json::Value = serde_json::from_str(&row.content).unwrap();
+    assert_eq!(content["file_changes"]["result"], "applied");
+    assert_eq!(content["file_changes"]["files"][0]["path"], "src/a.rs");
+    assert_eq!(content["file_changes"]["files"][0]["op"], "add");
+    assert_eq!(content["file_changes"]["files"][0]["status"], "applied");
+    assert_eq!(content["file_changes"]["files"][0]["added"], 3);
+    assert!(content["file_changes"].get("rollback").is_none());
+    assert!(
+        content["file_changes"]["files"][0].get("removed").is_none(),
+        "absent counts omitted: {}",
+        content["file_changes"]
+    );
+    assert!(
+        !row.content.contains("null"),
+        "no null in persisted content: {}",
+        row.content
+    );
+    // Replay: the persisted JSON decodes back into the typed event.
+    let decoded: ToolCallEventData = serde_json::from_str(&row.content).unwrap();
+    assert_eq!(decoded.file_changes, Some(summary));
+
+    let mut frames = Vec::new();
+    while let Ok(evt) = ws_rx.try_recv() {
+        if evt.name == "message.stream" && evt.data["type"] == "tool_call" && evt.data["data"]["call_id"] == "patch-1" {
+            frames.push(evt.data["data"].clone());
+        }
+    }
+    assert!(frames.len() >= 2, "running + terminal frames expected: {frames:?}");
+    assert!(
+        frames[0].get("file_changes").is_none(),
+        "running frame carries no summary: {}",
+        frames[0]
+    );
+    let terminal = frames
+        .iter()
+        .rev()
+        .find(|frame| frame["status"] == "completed")
+        .expect("terminal frame");
+    assert_eq!(terminal["file_changes"]["result"], "applied");
+    assert_eq!(terminal["file_changes"]["files"][0]["op"], "add");
+    assert!(!serde_json::to_string(terminal).unwrap().contains("null"));
+}
+
+#[tokio::test]
+async fn tool_call_without_file_changes_omits_field_in_ws_and_persistence() {
+    let (repo, _db) = setup_repo().await;
+    let bus = Arc::new(BroadcastEventBus::new(64));
+    let mut ws_rx = bus.subscribe();
+    let (tx, _) = broadcast::channel(64);
+    let relay = StreamRelay::new(
+        "conv-1".into(),
+        "asst-1".into(),
+        "turn-1".into(),
+        "system_default_user".into(),
+        repo.clone(),
+        bus,
+    );
+    let rx = tx.subscribe();
+    let mut plain = tool_call_frame("glob-2", ToolCallStatus::Completed, None);
+    plain.name = "Glob".into();
+    plain.output = Some("src/main.rs".into());
+    tx.send(AgentStreamEvent::ToolCall(plain)).unwrap();
+    tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+    relay.consume(rx).await;
+
+    let messages = repo
+        .list_messages_page(
+            "system_default_user",
+            "conv-1",
+            &MessagePageParams {
+                limit: 100,
+                direction: MessagePageDirection::InitialLatest,
+            },
+        )
+        .await
+        .unwrap();
+    let row = messages.items.iter().find(|row| row.id == "glob-2").expect("row");
+    assert!(
+        !row.content.contains("file_changes"),
+        "absent file_changes stays out of stored content: {}",
+        row.content
+    );
+    while let Ok(evt) = ws_rx.try_recv() {
+        if evt.name == "message.stream" && evt.data["data"]["call_id"] == "glob-2" {
+            assert!(
+                evt.data["data"].get("file_changes").is_none(),
+                "absent file_changes omitted on the wire: {}",
+                evt.data
+            );
+        }
+    }
+}
+
+/// REQ-047 Phase 2 tool_group mount: an item carrying `file_changes` survives
+/// WS + persistence; sibling items without it omit the field.
+#[tokio::test]
+async fn file_changes_survive_live_ws_and_persistence_for_tool_group_item() {
+    let (repo, _db) = setup_repo().await;
+    let bus = Arc::new(BroadcastEventBus::new(64));
+    let mut ws_rx = bus.subscribe();
+    let (tx, _) = broadcast::channel(64);
+    let relay = StreamRelay::new(
+        "conv-1".into(),
+        "asst-1".into(),
+        "turn-1".into(),
+        "system_default_user".into(),
+        repo.clone(),
+        bus,
+    );
+    let rx = tx.subscribe();
+    let summary = sample_file_change_summary();
+    let card = ToolCallEventData {
+        image: None,
+        call_id: "wf-1".into(),
+        name: "Workflow".into(),
+        args: json!({"script": "phase('Run')"}),
+        status: ToolCallStatus::Running,
+        input: None,
+        output: None,
+        description: Some("Run [0/2] · 2 agents".into()),
+        parent_call_id: None,
+        label: None,
+        progress: None,
+        file_changes: None,
+    };
+    let agents = vec![
+        ToolGroupEntry {
+            call_id: "wf-1:1".into(),
+            name: "run:A".into(),
+            status: ToolGroupStatus::Success,
+            description: Some("1 file".into()),
+            progress: None,
+            file_changes: Some(summary.clone()),
+        },
+        ToolGroupEntry {
+            call_id: "wf-1:2".into(),
+            name: "run:B".into(),
+            status: ToolGroupStatus::Success,
+            description: Some("no files".into()),
+            progress: None,
+            file_changes: None,
+        },
+    ];
+    tx.send(AgentStreamEvent::WorkflowProgress(WorkflowProgressData {
+        card,
+        agents,
+        settle_only: false,
+    }))
+    .unwrap();
+    tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+    relay.consume(rx).await;
+
+    let messages = repo
+        .list_messages_page(
+            "system_default_user",
+            "conv-1",
+            &MessagePageParams {
+                limit: 100,
+                direction: MessagePageDirection::InitialLatest,
+            },
+        )
+        .await
+        .unwrap();
+    let group = messages
+        .items
+        .iter()
+        .find(|row| row.r#type == "tool_group")
+        .expect("tool_group row persisted");
+    let content: serde_json::Value = serde_json::from_str(&group.content).unwrap();
+    assert_eq!(content[0]["call_id"], "wf-1:1");
+    assert_eq!(content[0]["file_changes"]["result"], "applied");
+    assert_eq!(content[0]["file_changes"]["files"][0]["path"], "src/a.rs");
+    assert!(
+        content[1].get("file_changes").is_none(),
+        "item without file_changes omits the field: {}",
+        content[1]
+    );
+    assert!(
+        !group.content.contains("null"),
+        "no null in stored tool_group: {}",
+        group.content
+    );
+    let decoded: Vec<ToolGroupEntry> = serde_json::from_str(&group.content).unwrap();
+    assert_eq!(decoded[0].file_changes, Some(summary));
+
+    let mut group_frame: Option<serde_json::Value> = None;
+    while let Ok(evt) = ws_rx.try_recv() {
+        if evt.name == "message.stream" && evt.data["type"] == "tool_group" {
+            group_frame = Some(evt.data["data"].clone());
+        }
+    }
+    let frame = group_frame.expect("tool_group WS frame");
+    assert_eq!(frame[0]["file_changes"]["result"], "applied");
+    assert!(frame[1].get("file_changes").is_none());
 }

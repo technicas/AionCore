@@ -7525,6 +7525,7 @@ async fn send_message_does_not_auto_replay_after_tool_side_effect() {
                 parent_call_id: None,
                 label: None,
                 progress: None,
+                file_changes: None,
             }),
             AgentStreamEvent::Error(ErrorEventData {
                 message: "temporary provider failure".into(),

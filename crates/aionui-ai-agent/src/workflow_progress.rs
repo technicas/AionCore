@@ -428,6 +428,7 @@ impl WorkflowCard {
             parent_call_id: None,
             label: None,
             progress: rendered.progress.clone(),
+            file_changes: None,
         };
         let entries = rendered.entries.clone();
         self.last_render = Some(rendered);
@@ -704,6 +705,7 @@ impl WorkflowCard {
                     },
                     description: Some(bits.join(" · ")),
                     progress: Some(progress),
+                    file_changes: None,
                 }
             })
             .collect()

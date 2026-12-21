@@ -1385,6 +1385,7 @@ mod tests {
             parent_call_id: None,
             label: None,
             progress: None,
+            file_changes: None,
         }))
         .unwrap();
 

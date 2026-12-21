@@ -2180,6 +2180,7 @@ mod tests {
                     parent_call_id: None,
                     label: None,
                     progress: None,
+                    file_changes: None,
                 },
                 agents: vec![ToolGroupEntry {
                     call_id: "1".into(),
@@ -2187,6 +2188,7 @@ mod tests {
                     status: ToolGroupStatus::Executing,
                     description: Some("[P1 Run] · opus-4-8".into()),
                     progress: None,
+                    file_changes: None,
                 }],
                 settle_only: false,
             })
@@ -2237,6 +2239,7 @@ mod tests {
             parent_call_id: None,
             label: None,
             progress: None,
+            file_changes: None,
         }))
         .await;
         assert_eq!(
@@ -2323,6 +2326,7 @@ mod tests {
             output: None,
             label: None,
             progress: None,
+            file_changes: None,
         }))
         .unwrap();
         tx.send(AgentStreamEvent::Text(TextEventData { content: "Beta".into() }))
@@ -2683,6 +2687,7 @@ mod tests {
             parent_call_id: None,
             label: None,
             progress: None,
+            file_changes: None,
         }))
         .unwrap();
         tx.send(AgentStreamEvent::Error(ErrorEventData {
@@ -2947,6 +2952,7 @@ mod tests {
             output: None,
             label: None,
             progress: None,
+            file_changes: None,
         }))
         .unwrap();
         tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
@@ -3017,6 +3023,7 @@ mod tests {
             output: None,
             label: None,
             progress: None,
+            file_changes: None,
         }))
         .unwrap();
         tx.send(AgentStreamEvent::Thinking(ThinkingEventData {
@@ -3331,6 +3338,7 @@ mod tests {
             parent_call_id: None,
             label: None,
             progress: None,
+            file_changes: None,
         }))
         .unwrap();
         // Second event: Completed with output but no input
@@ -3346,6 +3354,7 @@ mod tests {
             parent_call_id: None,
             label: None,
             progress: None,
+            file_changes: None,
         }))
         .unwrap();
         tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
@@ -3586,6 +3595,7 @@ mod tests {
                 status: ToolGroupStatus::Success,
                 description: Some("Web search".into()),
                 progress: None,
+                file_changes: None,
             },
             ToolGroupEntry {
                 call_id: "tg-002".into(),
@@ -3593,6 +3603,7 @@ mod tests {
                 status: ToolGroupStatus::Success,
                 description: None,
                 progress: None,
+                file_changes: None,
             },
         ]))
         .unwrap();
@@ -4886,6 +4897,7 @@ mod tests {
             output: None,
             label: None,
             progress: None,
+            file_changes: None,
         })
     }
 
