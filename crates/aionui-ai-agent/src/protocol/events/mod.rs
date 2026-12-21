@@ -162,6 +162,20 @@ pub enum AgentStreamEvent {
     /// never forwarded to the WebSocket. Mirrors `SegmentBreak`'s "relay consumes
     /// internally, never forwards" contract.
     AcpDialectSignal(AcpDialectSignalData),
+    /// Internal-only (BUG-069 H2): the authoritative final answer text handed
+    /// over by an embedded manager right before `Finish` (aionrs
+    /// `AgentResult.text`, only when it is NOT a finalization fallback). The
+    /// relay reconciles it against the streamed text so a broadcast overflow
+    /// (`Lagged`) that dropped text frames cannot truncate the persisted or
+    /// live answer. Consumed internally; never forwarded to the WebSocket,
+    /// never persisted as an event, never counted as user-visible output.
+    FinalTextCandidate(FinalTextCandidateData),
+}
+
+/// Data for the [`AgentStreamEvent::FinalTextCandidate`] event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinalTextCandidateData {
+    pub text: String,
 }
 
 /// Data for the `Start` event.

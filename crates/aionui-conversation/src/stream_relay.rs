@@ -227,6 +227,9 @@ fn build_channel_segments(
 struct FinalizeChannelOutput<'a> {
     attachments: &'a [ChannelSendBlock],
     issues: &'a [ChannelSendIssue],
+    /// BUG-069 H2: a reconciled FinalTextCandidate replaced the streamed text,
+    /// so finalize must rewrite the message from the full authoritative buffer.
+    authoritative_result_text: bool,
 }
 
 /// Relays agent stream events to WebSocket and persists messages.
@@ -487,6 +490,11 @@ impl StreamRelay {
         );
 
         let mut full_text_buffer = String::new();
+        // BUG-069 H2: set once a FinalTextCandidate (the engine's authoritative
+        // final answer) differed from the streamed text and replaced the buffer.
+        // Forces finalize to rewrite the persisted/live message from the full
+        // authoritative text instead of the truncated stream.
+        let mut authoritative_result_text = false;
         let mut text_segments: Vec<PersistedTextSegment> = Vec::new();
         // REQ-028: text of each closed bubble, parallel to `text_segments`.
         // Only used to build channel delivery segments; never persisted.
@@ -582,6 +590,7 @@ impl StreamRelay {
                             | AgentStreamEvent::BackendTurnBound(_)
                             | AgentStreamEvent::Text(_)
                             | AgentStreamEvent::Thinking(_)
+                            | AgentStreamEvent::FinalTextCandidate(_)
                             | AgentStreamEvent::PermissionResolved(_)
                             | AgentStreamEvent::AskResolved(_)
                             | AgentStreamEvent::PlanApprovalResolved(_)
@@ -696,6 +705,36 @@ impl StreamRelay {
                             }
                             self.flush_turn_activity(&mut tracker, &mut activity_db).await;
                             self.forward_to_websocket_with_msg_id(&segment.id, &event);
+                        }
+                        AgentStreamEvent::FinalTextCandidate(data) => {
+                            // Internal-only (BUG-069 H2): the manager hands over
+                            // the engine's authoritative final answer right
+                            // before Finish. If a broadcast overflow (Lagged)
+                            // dropped text frames, the streamed buffer is short;
+                            // adopt the authoritative text so finalize rewrites
+                            // the persisted and live message in full. Never
+                            // forwarded to the WebSocket and never persisted as
+                            // an event of its own.
+                            if data.text == full_text_buffer {
+                                debug!(
+                                    conversation_id = %self.conversation_id,
+                                    bytes = data.text.len(),
+                                    "FinalTextCandidate matches the streamed text"
+                                );
+                            } else {
+                                warn!(
+                                    conversation_id = %self.conversation_id,
+                                    turn_id = %self.turn_id,
+                                    streamed_bytes = full_text_buffer.len(),
+                                    authoritative_bytes = data.text.len(),
+                                    lagged_events,
+                                    lagged_dropped_frames,
+                                    "FinalTextCandidate differs from streamed text; reconciling final text"
+                                );
+                                full_text_buffer = data.text.clone();
+                                authoritative_result_text = true;
+                                attempt.saw_visible_output = true;
+                            }
                         }
                         AgentStreamEvent::Text(data) => {
                             self.complete_active_thinking(&mut active_thinking).await;
@@ -826,7 +865,6 @@ impl StreamRelay {
                                 tracker.observe(&event);
                             }
                             self.flush_turn_activity(&mut tracker, &mut activity_db).await;
-                            self.forward_to_websocket(&event);
                             if let AgentStreamEvent::Error(data) = &event {
                                 attempt.terminal_error = Some(data.clone());
                             }
@@ -847,6 +885,7 @@ impl StreamRelay {
                                     FinalizeChannelOutput {
                                         attachments: &channel_send_blocks,
                                         issues: &channel_send_issues,
+                                        authoritative_result_text,
                                     },
                                     &event,
                                     terminal,
@@ -876,10 +915,18 @@ impl StreamRelay {
                                 text_len = full_text_buffer.len(),
                                 persisted_assistant_output = persisted,
                                 persisted_assistant_output_source = "write",
+                                reconciled = authoritative_result_text,
                                 lagged_events,
                                 lagged_dropped_frames,
                                 "feedback.runtime.turn_terminal_final"
                             );
+                            // BUG-069 H4: forward the terminal frame AFTER
+                            // finalize so any final-text replace override is
+                            // broadcast before Finish/Error. A replace frame
+                            // arriving after the terminal made the live UI
+                            // briefly show stale/truncated text before the
+                            // rewrite landed.
+                            self.forward_to_websocket(&event);
                             if self.complete_turn && !deleting {
                                 self.adapter
                                     .complete_conversation(
@@ -1151,6 +1198,7 @@ impl StreamRelay {
                             FinalizeChannelOutput {
                                 attachments: &channel_send_blocks,
                                 issues: &channel_send_issues,
+                                authoritative_result_text: false,
                             },
                             &AgentStreamEvent::Finish(aionui_ai_agent::protocol::events::FinishEventData::default()),
                             RelayTerminal::ChannelClosed,
@@ -1244,6 +1292,7 @@ impl StreamRelay {
             AgentStreamEvent::AcpDialectSignal(_) => "AcpDialectSignal",
             AgentStreamEvent::MessageLifecycle(_) => "MessageLifecycle",
             AgentStreamEvent::ReplySuggestion(_) => "ReplySuggestion",
+            AgentStreamEvent::FinalTextCandidate(_) => "FinalTextCandidate",
         }
     }
 
@@ -1453,6 +1502,7 @@ impl StreamRelay {
         event: &AgentStreamEvent,
         terminal: RelayTerminal,
     ) -> (RelayOutcome, bool) {
+        let authoritative_result_text = channel_output.authoritative_result_text;
         let mut outcome = RelayOutcome {
             system_responses: Vec::new(),
             terminal,
@@ -1471,7 +1521,30 @@ impl StreamRelay {
             final_text = processed.message.trim().to_owned();
             let hidden = final_text.is_empty();
 
-            rewrite_segments = processed.message != text || hidden;
+            // BUG-069 H3: `text_segments` only holds bubbles whose finalize
+            // write succeeded; `segment_texts` holds each bubble's raw buffer.
+            // When a segment write failed (or a final-text candidate replaced
+            // the turn text), the closed bubbles no longer concatenate to the
+            // full turn text. Force a rewrite from the full buffer so the
+            // persisted and live answer is complete instead of silently partial.
+            let segments_cover_text = if text_segments.is_empty() {
+                true
+            } else {
+                segment_texts.concat() == text
+            };
+            if !segments_cover_text {
+                warn!(
+                    conversation_id = %self.conversation_id,
+                    turn_id = %self.turn_id,
+                    text_len = text.len(),
+                    segment_count = text_segments.len(),
+                    segment_text_len = segment_texts.concat().len(),
+                    authoritative_result_text,
+                    "Finalized text segments do not cover the turn text; rewriting from the full buffer"
+                );
+            }
+
+            rewrite_segments = processed.message != text || hidden || authoritative_result_text || !segments_cover_text;
             let write = self
                 .adapter
                 .persist_final_text(text_segments, status, &final_text, hidden, rewrite_segments)
@@ -3740,6 +3813,7 @@ mod tests {
                 FinalizeChannelOutput {
                     attachments: &[],
                     issues: &[],
+                    authoritative_result_text: false,
                 },
                 &AgentStreamEvent::Finish(FinishEventData::default()),
                 RelayTerminal::Finish,
@@ -4553,6 +4627,12 @@ mod tests {
         conversation_updates: Mutex<Vec<(String, aionui_db::ConversationRowUpdate)>>,
         not_found: AtomicBool,
         foreign_key_failure: AtomicBool,
+        /// BUG-069 H3 failure injection: one-shot update_message failure.
+        fail_next_update_message: AtomicBool,
+        /// BUG-069 H3 failure injection: every update_message call fails.
+        fail_update_message: AtomicBool,
+        /// BUG-069 H3 failure injection: one-shot insert_message failure.
+        fail_next_insert_message: AtomicBool,
     }
 
     impl RecordingRepo {
@@ -4564,6 +4644,9 @@ mod tests {
                 conversation_updates: Mutex::new(vec![]),
                 not_found: AtomicBool::new(false),
                 foreign_key_failure: AtomicBool::new(false),
+                fail_next_update_message: AtomicBool::new(false),
+                fail_update_message: AtomicBool::new(false),
+                fail_next_insert_message: AtomicBool::new(false),
             }
         }
 
@@ -4573,6 +4656,18 @@ mod tests {
 
         fn set_foreign_key_failure(&self, value: bool) {
             self.foreign_key_failure.store(value, Ordering::Release);
+        }
+
+        fn set_fail_next_update_message(&self, value: bool) {
+            self.fail_next_update_message.store(value, Ordering::Release);
+        }
+
+        fn set_fail_update_message(&self, value: bool) {
+            self.fail_update_message.store(value, Ordering::Release);
+        }
+
+        fn set_fail_next_insert_message(&self, value: bool) {
+            self.fail_next_insert_message.store(value, Ordering::Release);
         }
 
         fn take_inserts(&self) -> Vec<MessageRow> {
@@ -4736,6 +4831,9 @@ mod tests {
             if self.foreign_key_failure.load(Ordering::Acquire) {
                 return Err(DbError::Init("FOREIGN KEY constraint failed".into()));
             }
+            if self.fail_next_insert_message.swap(false, Ordering::AcqRel) {
+                return Err(DbError::Init("simulated insert_message failure".into()));
+            }
             self.inserts.lock().unwrap().push(row.clone());
             Ok(())
         }
@@ -4772,6 +4870,11 @@ mod tests {
         ) -> Result<(), DbError> {
             if self.not_found.load(Ordering::Acquire) {
                 return Err(DbError::NotFound(format!("Message '{id}' not found")));
+            }
+            if self.fail_update_message.load(Ordering::Acquire)
+                || self.fail_next_update_message.swap(false, Ordering::AcqRel)
+            {
+                return Err(DbError::Init(format!("simulated update_message failure for '{id}'")));
             }
             self.updates.lock().unwrap().push((id.to_owned(), updates.clone()));
             Ok(())
@@ -5289,5 +5392,427 @@ b9"
         for row in repo.take_inserts() {
             assert!(!row.content.contains("AIONUI_CHANNEL_SEND"), "{}", row.content);
         }
+    }
+
+    // ── BUG-069 H1–H4: final-text reconciliation, write retry, terminal order ──
+
+    #[tokio::test]
+    async fn final_text_candidate_reconciles_lagged_stream_text_and_precedes_terminal() {
+        use aionui_ai_agent::protocol::events::FinalTextCandidateData;
+
+        let repo = Arc::new(RecordingRepo::new());
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
+        let mut ws_rx = bus.subscribe();
+        let (tx, _) = broadcast::channel(64);
+        let relay = StreamRelay::new(
+            "conv-1".into(),
+            "asst-1".into(),
+            "turn-1".into(),
+            "user-1".into(),
+            repo.clone(),
+            bus.clone(),
+        );
+        let rx = tx.subscribe();
+
+        tx.send(text_event("partial streamed ")).unwrap();
+        tx.send(AgentStreamEvent::FinalTextCandidate(FinalTextCandidateData {
+            text: "partial streamed answer".into(),
+        }))
+        .unwrap();
+        tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+
+        let outcome = relay.consume(rx).await;
+        assert_eq!(outcome.terminal, RelayTerminal::Finish);
+        assert!(
+            outcome.attempt.saw_visible_output,
+            "authoritative final text counts as visible output"
+        );
+        assert!(outcome.attempt.persisted_assistant_output);
+
+        let inserts = repo.take_inserts();
+        assert_eq!(inserts.len(), 1, "only the primary segment row is inserted");
+        assert_eq!(inserts[0].id, "asst-1");
+        let content: serde_json::Value = serde_json::from_str(&inserts[0].content).unwrap();
+        assert_eq!(
+            content["content"], "partial streamed answer",
+            "the persisted row must carry the reconciled complete text"
+        );
+        let updates = repo.take_updates();
+        assert!(
+            updates.iter().any(|(id, update)| {
+                id == "asst-1"
+                    && update
+                        .content
+                        .as_deref()
+                        .is_some_and(|content| content.contains("partial streamed answer"))
+            }),
+            "the primary segment must be rewritten with the authoritative text: {updates:?}"
+        );
+
+        let mut frames: Vec<serde_json::Value> = Vec::new();
+        while let Ok(evt) = ws_rx.try_recv() {
+            if evt.name == "message.stream" {
+                frames.push(evt.data.clone());
+            }
+        }
+        let override_pos = frames
+            .iter()
+            .position(|frame| {
+                frame["type"] == "content"
+                    && frame["replace"] == true
+                    && frame["data"]["content"] == "partial streamed answer"
+            })
+            .expect("reconciled final-text replace override must be broadcast");
+        let finish_pos = frames
+            .iter()
+            .position(|frame| frame["type"] == "finish")
+            .expect("finish frame must be forwarded");
+        assert!(
+            override_pos < finish_pos,
+            "final-text override must precede Finish (H4); frames: {frames:?}"
+        );
+        assert!(
+            !frames.iter().any(|frame| frame["type"] == "final_text_candidate"),
+            "the internal candidate event must never reach the WebSocket"
+        );
+    }
+
+    #[tokio::test]
+    async fn final_text_candidate_matching_stream_text_does_not_override() {
+        use aionui_ai_agent::protocol::events::FinalTextCandidateData;
+
+        let repo = Arc::new(RecordingRepo::new());
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
+        let mut ws_rx = bus.subscribe();
+        let (tx, _) = broadcast::channel(64);
+        let relay = StreamRelay::new(
+            "conv-1".into(),
+            "asst-1".into(),
+            "turn-1".into(),
+            "user-1".into(),
+            repo.clone(),
+            bus.clone(),
+        );
+        let rx = tx.subscribe();
+
+        tx.send(text_event("Hello World")).unwrap();
+        tx.send(AgentStreamEvent::FinalTextCandidate(FinalTextCandidateData {
+            text: "Hello World".into(),
+        }))
+        .unwrap();
+        tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+
+        let outcome = relay.consume(rx).await;
+        assert_eq!(outcome.terminal, RelayTerminal::Finish);
+        assert!(outcome.attempt.persisted_assistant_output);
+
+        let inserts = repo.take_inserts();
+        assert_eq!(inserts.len(), 1);
+        let content: serde_json::Value = serde_json::from_str(&inserts[0].content).unwrap();
+        assert_eq!(content["content"], "Hello World");
+
+        let mut saw_override = false;
+        while let Ok(evt) = ws_rx.try_recv() {
+            if evt.name == "message.stream" && evt.data["replace"] == true {
+                saw_override = true;
+            }
+        }
+        assert!(
+            !saw_override,
+            "matching stream text must not trigger a rewrite override"
+        );
+    }
+
+    #[tokio::test]
+    async fn final_text_candidate_without_streamed_text_inserts_and_overrides() {
+        use aionui_ai_agent::protocol::events::FinalTextCandidateData;
+
+        let repo = Arc::new(RecordingRepo::new());
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
+        let mut ws_rx = bus.subscribe();
+        let (tx, _) = broadcast::channel(64);
+        let relay = StreamRelay::new(
+            "conv-1".into(),
+            "asst-1".into(),
+            "turn-1".into(),
+            "user-1".into(),
+            repo.clone(),
+            bus.clone(),
+        );
+        let rx = tx.subscribe();
+
+        tx.send(AgentStreamEvent::FinalTextCandidate(FinalTextCandidateData {
+            text: "answer from engine".into(),
+        }))
+        .unwrap();
+        tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+
+        let outcome = relay.consume(rx).await;
+        assert_eq!(outcome.terminal, RelayTerminal::Finish);
+        assert!(outcome.attempt.saw_visible_output);
+        assert!(outcome.attempt.persisted_assistant_output);
+
+        let inserts = repo.take_inserts();
+        assert_eq!(inserts.len(), 1);
+        assert_eq!(inserts[0].id, "asst-1");
+        let content: serde_json::Value = serde_json::from_str(&inserts[0].content).unwrap();
+        assert_eq!(content["content"], "answer from engine");
+
+        let mut frames: Vec<serde_json::Value> = Vec::new();
+        while let Ok(evt) = ws_rx.try_recv() {
+            if evt.name == "message.stream" {
+                frames.push(evt.data.clone());
+            }
+        }
+        let override_pos = frames
+            .iter()
+            .position(|frame| {
+                frame["type"] == "content"
+                    && frame["replace"] == true
+                    && frame["msg_id"] == "asst-1"
+                    && frame["data"]["content"] == "answer from engine"
+            })
+            .expect("live UI must receive an override with the inserted answer");
+        let finish_pos = frames
+            .iter()
+            .position(|frame| frame["type"] == "finish")
+            .expect("finish frame must be forwarded");
+        assert!(override_pos < finish_pos, "override must precede Finish");
+    }
+
+    #[tokio::test]
+    async fn final_text_candidate_insert_retries_once_when_first_insert_fails() {
+        use aionui_ai_agent::protocol::events::FinalTextCandidateData;
+
+        let repo = Arc::new(RecordingRepo::new());
+        repo.set_fail_next_insert_message(true);
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
+        let mut ws_rx = bus.subscribe();
+        let (tx, _) = broadcast::channel(64);
+        let relay = StreamRelay::new(
+            "conv-1".into(),
+            "asst-1".into(),
+            "turn-1".into(),
+            "user-1".into(),
+            repo.clone(),
+            bus.clone(),
+        );
+        let rx = tx.subscribe();
+
+        tx.send(AgentStreamEvent::FinalTextCandidate(FinalTextCandidateData {
+            text: "answer after retry".into(),
+        }))
+        .unwrap();
+        tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+
+        let outcome = relay.consume(rx).await;
+        assert_eq!(outcome.terminal, RelayTerminal::Finish);
+        assert!(
+            outcome.attempt.persisted_assistant_output,
+            "the retry must persist the answer"
+        );
+
+        let inserts = repo.take_inserts();
+        assert_eq!(inserts.len(), 1);
+        let retried_id = inserts[0].id.clone();
+        assert_ne!(retried_id, "asst-1", "retry inserts under a fresh message id");
+        let content: serde_json::Value = serde_json::from_str(&inserts[0].content).unwrap();
+        assert_eq!(content["content"], "answer after retry");
+
+        let mut saw_override = false;
+        while let Ok(evt) = ws_rx.try_recv() {
+            if evt.name == "message.stream"
+                && evt.data["replace"] == true
+                && evt.data["msg_id"] == retried_id
+                && evt.data["data"]["content"] == "answer after retry"
+            {
+                saw_override = true;
+            }
+        }
+        assert!(
+            saw_override,
+            "override must point at the row that was actually inserted"
+        );
+    }
+
+    #[tokio::test]
+    async fn final_text_candidate_rewrite_retries_once_on_transient_update_failure() {
+        use aionui_ai_agent::protocol::events::FinalTextCandidateData;
+
+        let repo = Arc::new(RecordingRepo::new());
+        repo.set_fail_next_update_message(true);
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
+        let (tx, _) = broadcast::channel(64);
+        let relay = StreamRelay::new(
+            "conv-1".into(),
+            "asst-1".into(),
+            "turn-1".into(),
+            "user-1".into(),
+            repo.clone(),
+            bus.clone(),
+        );
+        let rx = tx.subscribe();
+
+        tx.send(text_event("partial")).unwrap();
+        tx.send(AgentStreamEvent::FinalTextCandidate(FinalTextCandidateData {
+            text: "partial complete".into(),
+        }))
+        .unwrap();
+        tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+
+        let outcome = relay.consume(rx).await;
+        assert_eq!(outcome.terminal, RelayTerminal::Finish);
+        assert!(outcome.attempt.persisted_assistant_output);
+
+        let inserts = repo.take_inserts();
+        assert_eq!(inserts.len(), 1, "no fallback row when the retry succeeds");
+        let updates = repo.take_updates();
+        assert_eq!(updates.len(), 1, "one successful update after the failed attempt");
+        assert_eq!(updates[0].0, "asst-1");
+        let update = &updates[0].1;
+        assert!(
+            update
+                .content
+                .as_deref()
+                .is_some_and(|content| content.contains("partial complete"))
+        );
+    }
+
+    #[tokio::test]
+    async fn final_text_candidate_rewrite_falls_back_to_insert_when_updates_fail() {
+        use aionui_ai_agent::protocol::events::FinalTextCandidateData;
+
+        let repo = Arc::new(RecordingRepo::new());
+        repo.set_fail_update_message(true);
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
+        let mut ws_rx = bus.subscribe();
+        let (tx, _) = broadcast::channel(64);
+        let relay = StreamRelay::new(
+            "conv-1".into(),
+            "asst-1".into(),
+            "turn-1".into(),
+            "user-1".into(),
+            repo.clone(),
+            bus.clone(),
+        );
+        let rx = tx.subscribe();
+
+        tx.send(text_event("partial")).unwrap();
+        tx.send(AgentStreamEvent::FinalTextCandidate(FinalTextCandidateData {
+            text: "partial complete".into(),
+        }))
+        .unwrap();
+        tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+
+        let outcome = relay.consume(rx).await;
+        assert_eq!(outcome.terminal, RelayTerminal::Finish);
+        assert!(
+            outcome.attempt.persisted_assistant_output,
+            "fallback insert still persists the complete answer"
+        );
+
+        let inserts = repo.take_inserts();
+        assert_eq!(inserts.len(), 2, "segment row plus fallback row");
+        let fallback = &inserts[1];
+        assert_ne!(fallback.id, "asst-1");
+        let content: serde_json::Value = serde_json::from_str(&fallback.content).unwrap();
+        assert_eq!(content["content"], "partial complete");
+
+        let mut saw_override = false;
+        while let Ok(evt) = ws_rx.try_recv() {
+            if evt.name == "message.stream"
+                && evt.data["replace"] == true
+                && evt.data["msg_id"] == fallback.id
+                && evt.data["data"]["content"] == "partial complete"
+            {
+                saw_override = true;
+            }
+        }
+        assert!(
+            saw_override,
+            "override must target the fallback row carrying the complete text"
+        );
+    }
+
+    #[tokio::test]
+    async fn segment_finalize_failure_still_persists_and_overrides_final_text() {
+        let repo = Arc::new(RecordingRepo::new());
+        // The active segment's finalize insert fails once → no persisted
+        // segment → finalize inserts the full text as the final message.
+        repo.set_fail_next_insert_message(true);
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
+        let mut ws_rx = bus.subscribe();
+        let (tx, _) = broadcast::channel(64);
+        let relay = StreamRelay::new(
+            "conv-1".into(),
+            "asst-1".into(),
+            "turn-1".into(),
+            "user-1".into(),
+            repo.clone(),
+            bus.clone(),
+        );
+        let rx = tx.subscribe();
+
+        tx.send(text_event("answer body")).unwrap();
+        tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+
+        let outcome = relay.consume(rx).await;
+        assert_eq!(outcome.terminal, RelayTerminal::Finish);
+        assert!(outcome.attempt.persisted_assistant_output);
+
+        let inserts = repo.take_inserts();
+        assert_eq!(inserts.len(), 1);
+        assert_eq!(inserts[0].id, "asst-1");
+        let content: serde_json::Value = serde_json::from_str(&inserts[0].content).unwrap();
+        assert_eq!(content["content"], "answer body");
+
+        let mut saw_override = false;
+        while let Ok(evt) = ws_rx.try_recv() {
+            if evt.name == "message.stream"
+                && evt.data["replace"] == true
+                && evt.data["data"]["content"] == "answer body"
+            {
+                saw_override = true;
+            }
+        }
+        assert!(
+            saw_override,
+            "the final answer inserted without a streamed segment must also reach the live UI"
+        );
+    }
+
+    #[tokio::test]
+    async fn warning_tip_does_not_mark_visible_output() {
+        use aionui_ai_agent::protocol::events::{TipType, TipsEventData};
+
+        let repo = Arc::new(RecordingRepo::new());
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
+        let (tx, _) = broadcast::channel(64);
+        let relay = StreamRelay::new(
+            "conv-1".into(),
+            "asst-1".into(),
+            "turn-1".into(),
+            "user-1".into(),
+            repo.clone(),
+            bus.clone(),
+        );
+        let rx = tx.subscribe();
+
+        tx.send(AgentStreamEvent::Tips(TipsEventData {
+            content: "Cache full miss: TtlExpiry".into(),
+            tip_type: TipType::Warning,
+            code: None,
+            params: None,
+            supersedes_key: None,
+        }))
+        .unwrap();
+        tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+
+        let outcome = relay.consume(rx).await;
+        assert_eq!(outcome.terminal, RelayTerminal::Finish);
+        assert!(
+            !outcome.attempt.saw_visible_output,
+            "a Warning-level engine diagnostic must not count as visible output"
+        );
     }
 }

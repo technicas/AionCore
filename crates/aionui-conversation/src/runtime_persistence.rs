@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::runtime_state::{ConversationRuntimeStateService, RuntimeLifecycleState};
 
@@ -60,11 +60,30 @@ impl RuntimePersistenceCoordinator {
                     | RuntimeWriteKind::TerminalFinalize
                     | RuntimeWriteKind::ConversationFinished
             ),
-            RuntimeLifecycleState::ShuttingDown => matches!(kind, RuntimeWriteKind::UserMessage),
+            // BUG-069 H3: an in-flight turn may still be finishing its final
+            // answer while the process is shutting down; a terminal-finalize
+            // write must not be silently dropped (losing the answer the user
+            // already saw streaming). New turns cannot start once shutting
+            // down (turn claims are rejected), so only in-flight finalization
+            // is let through.
+            RuntimeLifecycleState::ShuttingDown => {
+                matches!(kind, RuntimeWriteKind::UserMessage | RuntimeWriteKind::TerminalFinalize)
+            }
         };
 
         if allow {
             RuntimeWriteDecision::Allow
+        } else if lifecycle == RuntimeLifecycleState::ShuttingDown {
+            // BUG-069 H3: a skipped finalization write during shutdown is a
+            // potential answer loss; keep it visible at warn (not debug) with
+            // the conversation and write kind.
+            warn!(
+                conversation_id,
+                write_kind = ?kind,
+                lifecycle_state = ?lifecycle,
+                "runtime persistence write skipped during shutdown"
+            );
+            RuntimeWriteDecision::Skip(lifecycle)
         } else {
             debug!(
                 conversation_id,
@@ -146,5 +165,19 @@ mod tests {
         assert!(!coordinator.allows("conv-1", RuntimeWriteKind::ConversationFinished));
         assert!(!coordinator.allows("conv-1", RuntimeWriteKind::SendFailureTip));
         assert!(!coordinator.allows("conv-1", RuntimeWriteKind::AcpRecoveryCleanup));
+    }
+
+    #[test]
+    fn shutting_down_allows_terminal_finalize_for_inflight_turn() {
+        // BUG-069 H3: an in-flight turn's final answer must not be dropped just
+        // because shutdown started; other post-finalization writes stay skipped.
+        let state = Arc::new(ConversationRuntimeStateService::default());
+        state.mark_shutting_down();
+        let coordinator = RuntimePersistenceCoordinator::new(state);
+
+        assert!(coordinator.allows("conv-1", RuntimeWriteKind::UserMessage));
+        assert!(coordinator.allows("conv-1", RuntimeWriteKind::TerminalFinalize));
+        assert!(!coordinator.allows("conv-1", RuntimeWriteKind::AssistantTextFinalize));
+        assert!(!coordinator.allows("conv-1", RuntimeWriteKind::ConversationFinished));
     }
 }

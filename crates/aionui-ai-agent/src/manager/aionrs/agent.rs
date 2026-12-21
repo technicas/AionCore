@@ -9,7 +9,7 @@ use std::time::Duration;
 use aion_agent::bootstrap::AgentBootstrap;
 use aion_agent::context_usage::ContextUsageSource;
 use aion_agent::elicitation::EmitterElicitationHandler;
-use aion_agent::engine::AgentEngine;
+use aion_agent::engine::{AgentEngine, AgentResult};
 use aion_agent::output::OutputSink;
 use aion_agent::session::Session;
 use aion_agent::subagent::SubagentManager;
@@ -48,7 +48,7 @@ use crate::capability::subagent_bridge::SubagentBridge;
 use crate::compact_policy::UsageLatch;
 use crate::dev_prompt_dump::{AgentFinalInputDump, dump_agent_final_input};
 use crate::error::AgentError;
-use crate::protocol::events::{AgentStreamEvent, AskResolvedEventData};
+use crate::protocol::events::{AgentStreamEvent, AskResolvedEventData, FinalTextCandidateData};
 use crate::protocol::send_error::AgentSendError;
 use crate::types::{AionrsResolvedConfig, SendMessageData};
 use crate::workflow_progress::CardStatus;
@@ -246,7 +246,11 @@ impl AionrsAgentManager {
         resume_session: Option<Session>,
         hooks_override: Option<HooksConfig>,
     ) -> Result<Self, AgentError> {
-        let runtime = AgentRuntime::new(conversation_id.clone(), workspace.clone(), 128);
+        // BUG-069 H2: 256 (the runtime's recommended default) lowers the odds
+        // of a fast stream overflowing the broadcast buffer. This is only
+        // mitigation; the authoritative FinalTextCandidate reconciliation in
+        // the relay closes the truncation gap regardless of capacity.
+        let runtime = AgentRuntime::new(conversation_id.clone(), workspace.clone(), 256);
         let background_tasks = Arc::new(BackgroundTaskBridge::new());
         let subagent_bridge = Arc::new(SubagentBridge::new());
         let sink: Arc<dyn OutputSink> = Arc::new(BackendOutputSink::with_bridges(
@@ -837,6 +841,7 @@ impl IAgentTask for AionrsAgentManager {
                 ) {
                     self.runtime.emit(frame);
                 }
+                let is_fallback = result.finalization_fallback.is_some();
                 info!(
                     conversation_id = %self.runtime.conversation_id(),
                     elapsed_ms,
@@ -852,8 +857,31 @@ impl IAgentTask for AionrsAgentManager {
                     text_bytes = result.text.len(),
                     stop_reason = ?result.stop_reason,
                     turns = result.turns,
+                    // BUG-069 H1: a synthetic finalization fallback is not a model
+                    // answer. Only a non-fallback result may seed reconciliation.
+                    is_fallback,
+                    finalization_fallback = ?result.finalization_fallback,
                     "Aionrs engine.run() completed, emitting Finish"
                 );
+                // BUG-069 H1/H2: hand the authoritative answer to the relay just
+                // before Finish so dropped text frames (broadcast Lagged) can be
+                // reconciled. A finalization fallback is deliberately skipped:
+                // the engine already emitted an error tip for it, and treating
+                // that synthetic text as the answer is exactly the bug.
+                if let Some(candidate) = final_text_candidate_for(&result) {
+                    debug!(
+                        conversation_id = %self.runtime.conversation_id(),
+                        bytes = candidate.text.len(),
+                        "Emitting authoritative final text candidate"
+                    );
+                    self.runtime.emit(AgentStreamEvent::FinalTextCandidate(candidate));
+                } else if is_fallback {
+                    info!(
+                        conversation_id = %self.runtime.conversation_id(),
+                        finalization_fallback = ?result.finalization_fallback,
+                        "Finalization fallback text is not emitted as an answer"
+                    );
+                }
                 self.runtime.emit_finish(None);
                 Ok(())
             }
@@ -1363,6 +1391,19 @@ fn latch_terminal_context_usage(
         recorded = update.accepted,
         "Aionrs context usage latched"
     );
+}
+
+/// BUG-069 H1/H2: Build the authoritative final-text candidate handed to the
+/// relay right before Finish. A finalization fallback is synthetic engine text,
+/// not a model answer, so it never becomes a candidate; an empty text has
+/// nothing to reconcile either.
+fn final_text_candidate_for(result: &AgentResult) -> Option<FinalTextCandidateData> {
+    if result.finalization_fallback.is_some() || result.text.is_empty() {
+        return None;
+    }
+    Some(FinalTextCandidateData {
+        text: result.text.clone(),
+    })
 }
 
 fn parse_session_mode(s: &str) -> SessionMode {

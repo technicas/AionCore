@@ -351,6 +351,9 @@ impl ChannelMessageService {
             // Internal-only correlation frame for mid-turn interjection; never
             // user-facing (consumed by the conversation layer's watcher).
             | AgentStreamEvent::MessageLifecycle(_)
+            // BUG-069 internal-only final-text reconciliation candidate; never
+            // user-facing (consumed by the conversation relay).
+            | AgentStreamEvent::FinalTextCandidate(_)
             // REQ-009 next-prompt hint: a composer affordance in the desktop UI;
             // IM platforms have no input box to hint at.
             | AgentStreamEvent::ReplySuggestion(_)

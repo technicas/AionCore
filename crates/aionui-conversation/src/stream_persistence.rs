@@ -284,27 +284,46 @@ impl StreamPersistenceAdapter {
 
         if let Some(primary_segment) = text_segments.first() {
             if rewrite_segments {
-                let content = json!({ "content": final_text }).to_string();
-                let update = MessageRowUpdate {
-                    content: Some(content),
-                    status: Some(Some(status.to_owned())),
-                    hidden: Some(hidden),
-                };
                 match self
-                    .repo
-                    .update_message(&self.user_id, &self.conversation_id, &primary_segment.id, &update)
+                    .update_final_text_with_retry(&primary_segment.id, status, final_text, hidden)
                     .await
                 {
                     // A hidden rewrite persisted an empty body, which is not
                     // assistant output.
-                    Ok(()) => result.wrote_primary = !hidden,
-                    Err(e) => log_persist_error(&e, "Failed to rewrite finalized text segment"),
+                    Ok(()) => {
+                        result.wrote_primary = !hidden;
+                        result.overrides.push(FinalTextOverride {
+                            msg_id: primary_segment.id.clone(),
+                            text: final_text.to_owned(),
+                            hidden,
+                        });
+                    }
+                    Err(e) => {
+                        log_persist_error(&e, "Failed to rewrite finalized text segment");
+                        // BUG-069 H3: the primary rewrite failed even after a
+                        // retry. Degrade to inserting the complete text as a
+                        // fresh message so the answer still reaches the DB and
+                        // the live UI (override below points at the new row).
+                        if !hidden {
+                            if let Some(fallback_override) = self.insert_final_text_fallback(status, final_text).await {
+                                result.wrote_primary = true;
+                                result.overrides.push(fallback_override);
+                            } else {
+                                result.overrides.push(FinalTextOverride {
+                                    msg_id: primary_segment.id.clone(),
+                                    text: final_text.to_owned(),
+                                    hidden,
+                                });
+                            }
+                        } else {
+                            result.overrides.push(FinalTextOverride {
+                                msg_id: primary_segment.id.clone(),
+                                text: final_text.to_owned(),
+                                hidden,
+                            });
+                        }
+                    }
                 }
-                result.overrides.push(FinalTextOverride {
-                    msg_id: primary_segment.id.clone(),
-                    text: final_text.to_owned(),
-                    hidden,
-                });
 
                 for segment in text_segments.iter().skip(1) {
                     let hide_update = MessageRowUpdate {
@@ -347,25 +366,114 @@ impl StreamPersistenceAdapter {
                 result.wrote_primary = true;
             }
         } else if !hidden {
-            let row = MessageRow {
-                id: self.msg_id.clone(),
-                conversation_id: self.conversation_id.clone(),
-                msg_id: Some(self.msg_id.clone()),
-                r#type: "text".into(),
-                content: json!({ "content": final_text }).to_string(),
-                position: Some("left".into()),
-                status: Some(status.to_owned()),
-                hidden: false,
-                created_at: now_ms(),
-                backend_turn_id: self.current_backend_turn_id(),
-            };
-            match self.repo.insert_message(&self.user_id, &row).await {
-                Ok(()) => result.wrote_primary = true,
-                Err(e) => log_persist_error(&e, "Failed to create final fallback message"),
+            let mut inserted_override: Option<FinalTextOverride> = None;
+            for attempt in 0..2 {
+                let row_id = if attempt == 0 {
+                    self.msg_id.clone()
+                } else {
+                    ConversationService::mint_msg_id()
+                };
+                let row = MessageRow {
+                    id: row_id.clone(),
+                    conversation_id: self.conversation_id.clone(),
+                    msg_id: Some(row_id.clone()),
+                    r#type: "text".into(),
+                    content: json!({ "content": final_text }).to_string(),
+                    position: Some("left".into()),
+                    status: Some(status.to_owned()),
+                    hidden: false,
+                    created_at: now_ms(),
+                    backend_turn_id: self.current_backend_turn_id(),
+                };
+                match self.repo.insert_message(&self.user_id, &row).await {
+                    Ok(()) => {
+                        inserted_override = Some(FinalTextOverride {
+                            msg_id: row_id,
+                            text: final_text.to_owned(),
+                            hidden: false,
+                        });
+                        break;
+                    }
+                    Err(e) => log_persist_error(
+                        &e,
+                        if attempt == 0 {
+                            "Failed to create final fallback message; retrying once"
+                        } else {
+                            "Failed to create final fallback message"
+                        },
+                    ),
+                }
+            }
+            if let Some(override_event) = inserted_override {
+                result.wrote_primary = true;
+                // BUG-069 H2: when no streamed text segment existed (every
+                // delta was dropped or never streamed), the live UI saw
+                // nothing; publish the inserted answer so it appears without a
+                // reload.
+                result.overrides.push(override_event);
             }
         }
 
         result
+    }
+
+    /// Update the primary text segment with the final body, retrying once on a
+    /// transient failure (BUG-069 H3).
+    async fn update_final_text_with_retry(
+        &self,
+        segment_id: &str,
+        status: &str,
+        final_text: &str,
+        hidden: bool,
+    ) -> Result<(), DbError> {
+        let content = json!({ "content": final_text }).to_string();
+        let update = MessageRowUpdate {
+            content: Some(content),
+            status: Some(Some(status.to_owned())),
+            hidden: Some(hidden),
+        };
+        match self
+            .repo
+            .update_message(&self.user_id, &self.conversation_id, segment_id, &update)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(first_error) => {
+                log_persist_error(&first_error, "Failed to rewrite finalized text segment; retrying once");
+                self.repo
+                    .update_message(&self.user_id, &self.conversation_id, segment_id, &update)
+                    .await
+            }
+        }
+    }
+
+    /// Last-resort insert of the complete final text under a fresh message id
+    /// when the primary segment rewrite keeps failing (BUG-069 H3).
+    async fn insert_final_text_fallback(&self, status: &str, final_text: &str) -> Option<FinalTextOverride> {
+        let row_id = ConversationService::mint_msg_id();
+        let row = MessageRow {
+            id: row_id.clone(),
+            conversation_id: self.conversation_id.clone(),
+            msg_id: Some(row_id.clone()),
+            r#type: "text".into(),
+            content: json!({ "content": final_text }).to_string(),
+            position: Some("left".into()),
+            status: Some(status.to_owned()),
+            hidden: false,
+            created_at: now_ms(),
+            backend_turn_id: self.current_backend_turn_id(),
+        };
+        match self.repo.insert_message(&self.user_id, &row).await {
+            Ok(()) => Some(FinalTextOverride {
+                msg_id: row_id,
+                text: final_text.to_owned(),
+                hidden: false,
+            }),
+            Err(e) => {
+                log_persist_error(&e, "Failed to insert fallback final text message");
+                None
+            }
+        }
     }
 
     #[tracing::instrument(skip_all)]

@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-use aion_agent::output::{BackgroundTaskUpdateEvent, OutputSink, SubagentUpdateEvent};
+use aion_agent::output::{BackgroundTaskUpdateEvent, InfoLevel, OutputSink, SubagentUpdateEvent};
 use aion_protocol::events::BackgroundTaskStatus;
 use tokio::sync::broadcast;
 
@@ -110,6 +110,16 @@ impl BackendOutputSink {
         // Pending file-tool inputs belong to the current turn only; a stale
         // one must never attach to a later result that reuses the call_id.
         self.file_changes.begin_turn();
+    }
+
+    fn emit_tip(&self, tip_type: TipType, msg: &str) {
+        let _ = self.event_tx.send(AgentStreamEvent::Tips(TipsEventData {
+            content: msg.to_owned(),
+            tip_type,
+            code: None,
+            params: None,
+            supersedes_key: None,
+        }));
     }
 }
 
@@ -389,13 +399,21 @@ impl OutputSink for BackendOutputSink {
     }
 
     fn emit_info(&self, msg: &str) {
-        let _ = self.event_tx.send(AgentStreamEvent::Tips(TipsEventData {
-            content: msg.to_owned(),
-            tip_type: TipType::Success,
-            code: None,
-            params: None,
-            supersedes_key: None,
-        }));
+        self.emit_tip(TipType::Success, msg);
+    }
+
+    /// BUG-069 C-A: map aionrs's explicit informational severity onto the tip
+    /// categories the frontend already renders. Legacy `emit_info` callers keep
+    /// mapping to `Success` (unchanged); the engine's severity-aware
+    /// `emit_info_level` path (e.g. Cache full miss → Warning) stops painting
+    /// diagnostics as completed work product.
+    fn emit_info_level(&self, level: InfoLevel, msg: &str) {
+        let tip_type = match level {
+            InfoLevel::Success => TipType::Success,
+            InfoLevel::Info => TipType::Info,
+            InfoLevel::Warning => TipType::Warning,
+        };
+        self.emit_tip(tip_type, msg);
     }
 
     fn emit_subagent_update(&self, event: &SubagentUpdateEvent) {
@@ -691,6 +709,47 @@ mod tests {
             AgentStreamEvent::Tips(data) => {
                 assert_eq!(data.content, "operation completed");
                 assert_eq!(data.tip_type, TipType::Success);
+            }
+            other => panic!("Expected Tips, got {:?}", other),
+        }
+    }
+
+    // BUG-069 C-A: severity-aware info callbacks map onto distinct tip types
+    // instead of painting every engine diagnostic as Success.
+    #[test]
+    fn emit_info_level_maps_success_to_success_tip() {
+        let (sink, mut rx) = make_sink();
+        sink.emit_info_level(InfoLevel::Success, "done");
+        match rx.try_recv().unwrap() {
+            AgentStreamEvent::Tips(data) => {
+                assert_eq!(data.content, "done");
+                assert_eq!(data.tip_type, TipType::Success);
+            }
+            other => panic!("Expected Tips, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn emit_info_level_maps_info_to_info_tip() {
+        let (sink, mut rx) = make_sink();
+        sink.emit_info_level(InfoLevel::Info, "Cache: 80% hit rate");
+        match rx.try_recv().unwrap() {
+            AgentStreamEvent::Tips(data) => {
+                assert_eq!(data.content, "Cache: 80% hit rate");
+                assert_eq!(data.tip_type, TipType::Info);
+            }
+            other => panic!("Expected Tips, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn emit_info_level_maps_warning_to_warning_tip() {
+        let (sink, mut rx) = make_sink();
+        sink.emit_info_level(InfoLevel::Warning, "Cache full miss: TtlExpiry");
+        match rx.try_recv().unwrap() {
+            AgentStreamEvent::Tips(data) => {
+                assert_eq!(data.content, "Cache full miss: TtlExpiry");
+                assert_eq!(data.tip_type, TipType::Warning);
             }
             other => panic!("Expected Tips, got {:?}", other),
         }

@@ -211,6 +211,7 @@ fn event_type_name(event: &AgentStreamEvent) -> &'static str {
         AgentStreamEvent::AcpDialectSignal(_) => "AcpDialectSignal",
         AgentStreamEvent::MessageLifecycle(_) => "MessageLifecycle",
         AgentStreamEvent::ReplySuggestion(_) => "ReplySuggestion",
+        AgentStreamEvent::FinalTextCandidate(_) => "FinalTextCandidate",
     }
 }
 

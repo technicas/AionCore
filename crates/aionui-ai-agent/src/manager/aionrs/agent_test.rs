@@ -1637,3 +1637,46 @@ async fn aionrs_agent_kill_is_idempotent_for_mcp_shutdown_guard() {
     agent.kill_and_wait(None).await;
     assert!(agent.mcp_shutdown_done.load(Ordering::Acquire));
 }
+
+// ── BUG-069 H1: finalization fallback is not an answer ─────────────────────
+
+fn test_agent_result(
+    text: &str,
+    finalization_fallback: Option<aion_agent::engine::FinalizationFallback>,
+) -> AgentResult {
+    AgentResult {
+        text: text.to_owned(),
+        stop_reason: aion_types::message::StopReason::EndTurn,
+        usage: aion_types::message::TokenUsage::default(),
+        turns: 1,
+        finalization_fallback,
+    }
+}
+
+#[test]
+fn final_text_candidate_uses_non_fallback_answer_text() {
+    let result = test_agent_result("final answer", None);
+    let candidate = final_text_candidate_for(&result).expect("non-fallback text should seed reconciliation");
+    assert_eq!(candidate.text, "final answer");
+}
+
+#[test]
+fn final_text_candidate_skips_finalization_fallback() {
+    for fallback in [
+        aion_agent::engine::FinalizationFallback::TurnBudget,
+        aion_agent::engine::FinalizationFallback::ToolFailure,
+        aion_agent::engine::FinalizationFallback::MaxTokens,
+        aion_agent::engine::FinalizationFallback::EmptyFinal,
+    ] {
+        let result = test_agent_result("synthetic fallback text", Some(fallback));
+        assert!(
+            final_text_candidate_for(&result).is_none(),
+            "fallback {fallback:?} must not be emitted as an answer"
+        );
+    }
+}
+
+#[test]
+fn final_text_candidate_skips_empty_text() {
+    assert!(final_text_candidate_for(&test_agent_result("", None)).is_none());
+}
