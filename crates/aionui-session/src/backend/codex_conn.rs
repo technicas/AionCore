@@ -466,16 +466,25 @@ const ELICIT_PREFIX: &str = "elicit:";
 /// asynchronous `serverRequest/resolved` (P5-818 L2: bounded cleanup).
 const MAX_PENDING_PERMISSION_DECISIONS: usize = 64;
 
+/// Upper bound on evicted request ids remembered so a late
+/// `serverRequest/resolved` for an evicted decision still resolves to its
+/// surfaced id (`elicit:{id}`) instead of the raw wire id (REQ-037 L9).
+const MAX_EVICTED_PERMISSION_DECISIONS: usize = 256;
+
 /// Bounded request_id → explicit decision map.
 #[derive(Default)]
 struct PendingPermissionDecisions {
     entries: HashMap<String, crate::event::ResolutionDecision>,
     order: std::collections::VecDeque<String>,
+    /// Ids dropped by the MAX cap, oldest first. Only the identity is kept —
+    /// the explicit decision is gone, so resolution falls back to `Unknown`.
+    evicted: std::collections::VecDeque<String>,
 }
 
 impl PendingPermissionDecisions {
     fn record(&mut self, request_id: String, decision: crate::event::ResolutionDecision) {
         if !self.entries.contains_key(&request_id) {
+            self.evicted.retain(|id| id != &request_id);
             self.order.push_back(request_id.clone());
         }
         self.entries.insert(request_id, decision);
@@ -483,23 +492,52 @@ impl PendingPermissionDecisions {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
-            self.entries.remove(&oldest);
+            if self.entries.remove(&oldest).is_some() {
+                self.remember_evicted(oldest);
+            }
         }
+    }
+
+    fn remember_evicted(&mut self, request_id: String) {
+        self.evicted.retain(|id| id != &request_id);
+        self.evicted.push_back(request_id);
+        while self.evicted.len() > MAX_EVICTED_PERMISSION_DECISIONS {
+            self.evicted.pop_front();
+        }
+    }
+
+    fn remove_from_order(&mut self, request_id: &str) {
+        self.order.retain(|id| id != request_id);
     }
 
     fn remove(&mut self, request_id: &str) {
         self.entries.remove(request_id);
+        self.remove_from_order(request_id);
+        self.evicted.retain(|id| id != request_id);
     }
 
     /// Look up by the surfaced id or the raw id. Elicitation surfaces
     /// `elicit:{id}` while `serverRequest/resolved` carries the raw `id`.
     fn take_resolved(&mut self, raw_id: &str, prefixed_id: &str) -> Option<(String, crate::event::ResolutionDecision)> {
         if let Some(decision) = self.entries.remove(prefixed_id) {
+            self.remove_from_order(prefixed_id);
             return Some((prefixed_id.to_owned(), decision));
         }
-        self.entries
-            .remove(raw_id)
-            .map(|decision| (raw_id.to_owned(), decision))
+        if let Some(decision) = self.entries.remove(raw_id) {
+            self.remove_from_order(raw_id);
+            return Some((raw_id.to_owned(), decision));
+        }
+        // REQ-037 L9: the decision may have been evicted by the MAX cap. Prefer
+        // the surfaced id (e.g. `elicit:{id}`) so the late resolution still
+        // targets the surfaced `perm:{request_id}` block; the decision itself
+        // is unrecoverable and falls back to Unknown.
+        for candidate in [prefixed_id, raw_id] {
+            if let Some(position) = self.evicted.iter().position(|id| id == candidate) {
+                self.evicted.remove(position);
+                return Some((candidate.to_owned(), crate::event::ResolutionDecision::Unknown));
+            }
+        }
+        None
     }
 }
 
@@ -8293,6 +8331,84 @@ mod tests {
             Some(("r10".into(), crate::event::ResolutionDecision::Allow))
         );
         assert!(!map.entries.contains_key("r10"));
+        assert_eq!(map.order.len(), map.entries.len(), "order must track live entries");
+    }
+
+    #[test]
+    fn pending_permission_decisions_cleans_order_on_remove_and_take_resolved() {
+        let mut map = PendingPermissionDecisions::default();
+        map.record("r1".into(), crate::event::ResolutionDecision::Allow);
+        map.record("r2".into(), crate::event::ResolutionDecision::Deny);
+
+        map.remove("r1");
+        assert_eq!(map.order.iter().map(String::as_str).collect::<Vec<_>>(), vec!["r2"]);
+        assert_eq!(map.entries.len(), map.order.len());
+
+        assert_eq!(
+            map.take_resolved("r2", "elicit:r2"),
+            Some(("r2".into(), crate::event::ResolutionDecision::Deny))
+        );
+        assert!(map.order.is_empty(), "take_resolved must drop the order entry");
+        assert!(map.entries.is_empty());
+    }
+
+    #[test]
+    fn pending_permission_decisions_rerecorded_id_is_not_evicted_as_stale_duplicate() {
+        let mut map = PendingPermissionDecisions::default();
+        for i in 0..MAX_PENDING_PERMISSION_DECISIONS {
+            map.record(format!("r{i}"), crate::event::ResolutionDecision::Allow);
+        }
+        // Remove + re-record r0: the stale order entry must be gone so the new
+        // r0 is not misread as the oldest entry and evicted early.
+        map.remove("r0");
+        map.record("r0".into(), crate::event::ResolutionDecision::Deny);
+        map.record("r64".into(), crate::event::ResolutionDecision::Allow);
+
+        assert_eq!(map.entries.len(), MAX_PENDING_PERMISSION_DECISIONS);
+        assert_eq!(map.order.len(), map.entries.len());
+        assert_eq!(
+            map.entries.get("r0"),
+            Some(&crate::event::ResolutionDecision::Deny),
+            "re-recorded r0 must survive eviction"
+        );
+        assert!(!map.entries.contains_key("r1"), "oldest live entry is evicted instead");
+    }
+
+    #[test]
+    fn pending_permission_decisions_evicted_elicitation_resolves_to_prefixed_unknown() {
+        let mut map = PendingPermissionDecisions::default();
+        map.record("elicit:5".into(), crate::event::ResolutionDecision::Allow);
+        for i in 0..MAX_PENDING_PERMISSION_DECISIONS {
+            map.record(format!("r{i}"), crate::event::ResolutionDecision::Allow);
+        }
+        assert!(!map.entries.contains_key("elicit:5"), "oldest elicitation evicted");
+        assert!(!map.order.contains(&"elicit:5".to_string()));
+        assert_eq!(map.order.len(), map.entries.len());
+
+        assert_eq!(
+            map.take_resolved("5", "elicit:5"),
+            Some(("elicit:5".into(), crate::event::ResolutionDecision::Unknown)),
+            "evicted elicitation must resolve to its surfaced prefixed id"
+        );
+        assert!(map.evicted.is_empty(), "evicted id consumed on resolution");
+        assert!(
+            map.take_resolved("5", "elicit:5").is_none(),
+            "second resolve is not found"
+        );
+    }
+
+    #[test]
+    fn pending_permission_decisions_evicted_raw_id_resolves_to_raw_unknown() {
+        let mut map = PendingPermissionDecisions::default();
+        map.record("old-approval".into(), crate::event::ResolutionDecision::Deny);
+        for i in 0..MAX_PENDING_PERMISSION_DECISIONS {
+            map.record(format!("r{i}"), crate::event::ResolutionDecision::Allow);
+        }
+
+        assert_eq!(
+            map.take_resolved("old-approval", "elicit:old-approval"),
+            Some(("old-approval".into(), crate::event::ResolutionDecision::Unknown))
+        );
     }
 
     #[tokio::test]

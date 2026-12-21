@@ -8,14 +8,14 @@
 use std::sync::Arc;
 
 use aionui_api_types::{
-    HeaderTitleKind, TitleSource, TurnActivity, TurnActivityBlock, TurnActivityBlockKind, TurnActivityBlockStatus,
-    TurnActivityCounts, TurnActivityHeader, TurnActivityStatus,
+    HeaderTitleKind, TitleSource, TurnActivity, TurnActivityBlock, TurnActivityBlockStatus, TurnActivityHeader,
+    TurnActivityStatus,
 };
 use aionui_common::ErrorChain;
 use aionui_db::{ITurnActivityRepository, TurnActivityRow};
 use tracing::{debug, info, warn};
 
-use crate::turn_activity::{is_structural_change, recount_snapshot_counts};
+use crate::turn_activity::{count_activity_blocks, is_structural_change, recount_snapshot_counts};
 
 /// Debounce window for content-only DB writes.
 pub(crate) const TURN_ACTIVITY_DB_DEBOUNCE_MS: i64 = 500;
@@ -103,7 +103,7 @@ pub(crate) fn normalize_stopped_snapshot(snapshot: &mut TurnActivity, now_ms: i6
     for block in &mut snapshot.blocks {
         close_block_for_stopped(block, ended_at);
     }
-    let (counts, step_count) = count_stopped_blocks(&snapshot.blocks);
+    let (counts, step_count) = count_activity_blocks(&snapshot.blocks);
     let header = &mut snapshot.header;
     let title_changed = header.title_kind != HeaderTitleKind::Stopped
         || header.title_source != TitleSource::Status
@@ -136,39 +136,6 @@ fn close_block_for_stopped(block: &mut TurnActivityBlock, ended_at: i64) {
     for child in &mut block.children {
         close_block_for_stopped(child, ended_at);
     }
-}
-
-fn count_stopped_blocks(blocks: &[TurnActivityBlock]) -> (TurnActivityCounts, u32) {
-    fn walk(block: &TurnActivityBlock, counts: &mut TurnActivityCounts, step_count: &mut u32) {
-        if block.kind == TurnActivityBlockKind::ToolCall {
-            *step_count = step_count.saturating_add(1);
-        }
-        if !matches!(
-            block.kind,
-            TurnActivityBlockKind::Thinking
-                | TurnActivityBlockKind::TextNote
-                | TurnActivityBlockKind::Status
-                | TurnActivityBlockKind::ToolGroup
-        ) {
-            match block.status {
-                TurnActivityBlockStatus::Pending | TurnActivityBlockStatus::Running => counts.running += 1,
-                TurnActivityBlockStatus::Done => counts.done += 1,
-                TurnActivityBlockStatus::Failed => counts.failed += 1,
-                TurnActivityBlockStatus::Denied => counts.denied += 1,
-                TurnActivityBlockStatus::Blocked => counts.blocked += 1,
-                TurnActivityBlockStatus::Stopped => counts.stopped += 1,
-            }
-        }
-        for child in &block.children {
-            walk(child, counts, step_count);
-        }
-    }
-    let mut counts = TurnActivityCounts::default();
-    let mut step_count = 0u32;
-    for block in blocks {
-        walk(block, &mut counts, &mut step_count);
-    }
-    (counts, step_count)
 }
 
 /// Debounced DB writer for one turn's activity snapshots.
@@ -902,6 +869,54 @@ mod tests {
         assert_eq!(snap.blocks[0].status, TurnActivityBlockStatus::Done, "parent untouched");
         assert_eq!(snap.blocks[0].children[0].status, TurnActivityBlockStatus::Failed);
         assert_eq!(snap.blocks[0].children[0].ended_at_ms, Some(9_000));
+    }
+
+    /// REQ-037 L7: a persisted legacy snapshot can hold the same BackgroundTask
+    /// block top-level and nested under its parent ToolCall. Card-refresh
+    /// recomputation (P5-1080 `card_refresh_row_update`) must count it once.
+    #[test]
+    fn card_refresh_counts_duplicate_nested_block_copy_once() {
+        let mut snap = bg_snapshot(2, "call-1", TurnActivityBlockStatus::Running, None);
+        let mut child = snap.blocks[0].clone();
+        child.id = "bg:task-1".into();
+        child.kind = TurnActivityBlockKind::BackgroundTask;
+        child.status = TurnActivityBlockStatus::Running;
+        child.parent_id = Some("call-1".into());
+        child.seq = 2;
+        snap.blocks[0].children = vec![child.clone()];
+        snap.blocks.push(child);
+        snap.header.counts = TurnActivityCounts::default();
+        snap.header.counts.running = 2;
+        snap.header.step_count = 1;
+        let row = row_from_activity("conv-1", "turn-1", &snap, 8_000).unwrap();
+
+        let updated = card_refresh_row_update(&row, &["call-1".to_string()], TurnActivityBlockStatus::Done, 9_000)
+            .expect("matching block must change");
+
+        assert_eq!(updated.header.counts.done, 1);
+        assert_eq!(updated.header.counts.running, 1, "bg:task-1 counted once");
+        assert_eq!(updated.header.step_count, 1);
+        assert_eq!(updated.blocks[0].children.len(), 1);
+    }
+
+    /// REQ-037 L7: stopped read-path normalization uses the same unique-id
+    /// counting rule for legacy duplicated child copies.
+    #[test]
+    fn normalize_stopped_counts_duplicate_nested_block_copy_once() {
+        let mut snap = bg_snapshot(2, "call-1", TurnActivityBlockStatus::Running, None);
+        let mut child = snap.blocks[0].clone();
+        child.id = "bg:task-1".into();
+        child.kind = TurnActivityBlockKind::BackgroundTask;
+        child.status = TurnActivityBlockStatus::Running;
+        child.parent_id = Some("call-1".into());
+        child.seq = 2;
+        snap.blocks[0].children = vec![child.clone()];
+        snap.blocks.push(child);
+
+        normalize_stopped_snapshot(&mut snap, 9_000);
+
+        assert_eq!(snap.header.counts.stopped, 2, "call-1 + bg:task-1 once");
+        assert_eq!(snap.header.step_count, 1);
     }
 
     #[test]

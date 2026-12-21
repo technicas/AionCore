@@ -9,6 +9,7 @@
 //! `tool_use_summary` / `thinking_summary_delta` / `tool_progress` (P5-798
 //! captured 0 occurrences from Claude CLI 2.1.347).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use aionui_ai_agent::AgentStreamEvent;
@@ -1960,7 +1961,31 @@ fn enforce_activity_limit(snapshot: &mut TurnActivity) -> ActivityTrimStats {
 
 /// Recompute header counts + step_count from the serialized (nested) blocks.
 pub(crate) fn recount_snapshot_counts(snapshot: &mut TurnActivity) {
-    fn walk(block: &TurnActivityBlock, counts: &mut TurnActivityCounts, step_count: &mut u32) {
+    let (counts, step_count) = count_activity_blocks(&snapshot.blocks);
+    snapshot.header.counts = counts;
+    snapshot.header.step_count = step_count;
+}
+
+/// Count blocks present in a serialized snapshot with the same rule as the live
+/// tracker (`compute_counts` + the flat `step_count`): every non-{Thinking,
+/// TextNote, Status, ToolGroup} block counts once and every ToolCall counts as
+/// one step.
+///
+/// Children are walked recursively so nested `tool_group` / workflow blocks
+/// are counted, but each block `id` is counted at most once (REQ-037 L7): a
+/// legacy snapshot can serialize the same block both at top level and as a
+/// child (e.g. a `BackgroundTask` parented to a `ToolCall`), and recursive
+/// counting without de-duplication inflated the restored header counts.
+pub(crate) fn count_activity_blocks(blocks: &[TurnActivityBlock]) -> (TurnActivityCounts, u32) {
+    fn walk<'a>(
+        block: &'a TurnActivityBlock,
+        seen: &mut HashSet<&'a str>,
+        counts: &mut TurnActivityCounts,
+        step_count: &mut u32,
+    ) {
+        if !seen.insert(block.id.as_str()) {
+            return;
+        }
         if block.kind == TurnActivityBlockKind::ToolCall {
             *step_count = step_count.saturating_add(1);
         }
@@ -1982,16 +2007,16 @@ pub(crate) fn recount_snapshot_counts(snapshot: &mut TurnActivity) {
             *slot = slot.saturating_add(1);
         }
         for child in &block.children {
-            walk(child, counts, step_count);
+            walk(child, seen, counts, step_count);
         }
     }
+    let mut seen = HashSet::new();
     let mut counts = TurnActivityCounts::default();
     let mut step_count = 0u32;
-    for block in &snapshot.blocks {
-        walk(block, &mut counts, &mut step_count);
+    for block in blocks {
+        walk(block, &mut seen, &mut counts, &mut step_count);
     }
-    snapshot.header.counts = counts;
-    snapshot.header.step_count = step_count;
+    (counts, step_count)
 }
 
 fn clip_block_identifiers(block: &mut TurnActivityBlock) {
@@ -3314,6 +3339,67 @@ mod tests {
         seqs.sort_unstable();
         assert_eq!(seqs, (1..=201).collect::<Vec<u64>>());
         assert!(serde_json::to_string(&snap).unwrap().len() <= MAX_ACTIVITY_JSON_BYTES);
+    }
+
+    /// REQ-037 L7: a BackgroundTask block is serialized both top-level and as a
+    /// child of its parent ToolCall; normalization must count it once so the
+    /// restored header matches the live tracker counts.
+    #[test]
+    fn recount_counts_duplicate_nested_background_task_once() {
+        let mut tracker = new_tracker();
+        let mut event = tool_running("c1", "Bash", None);
+        if let AgentStreamEvent::ToolCall(data) = &mut event {
+            data.progress = Some(ToolProgress::BackgroundTask {
+                task_kind: SourceBgKind::BgTask,
+                task_id: "task-9".into(),
+                description: Some("Sleep 15".into()),
+                elapsed_ms: 900,
+                subagent: None,
+            });
+        }
+        let snapshot = observe_and_poll(&mut tracker, event).unwrap();
+        let top_level_bg = snapshot.blocks.iter().filter(|b| b.id == "bg:task-9").count();
+        let nested_bg = snapshot
+            .blocks
+            .iter()
+            .flat_map(|block| &block.children)
+            .filter(|child| child.id == "bg:task-9")
+            .count();
+        assert_eq!(top_level_bg, 1, "legacy snapshot keeps the top-level copy");
+        assert_eq!(nested_bg, 1, "legacy snapshot keeps the nested copy");
+        assert_eq!(snapshot.header.counts.running, 2, "c1 + bg:task-9 once");
+        assert_eq!(snapshot.header.step_count, 1);
+
+        let mut normalized = snapshot.clone();
+        normalized.header.counts = TurnActivityCounts::default();
+        normalized.header.step_count = 0;
+        recount_snapshot_counts(&mut normalized);
+
+        assert_eq!(normalized.header.counts, snapshot.header.counts);
+        assert_eq!(normalized.header.step_count, snapshot.header.step_count);
+    }
+
+    /// REQ-037 L7: nested child blocks (e.g. parallel group tool calls) are
+    /// still counted once each after normalization — de-duplication must not
+    /// drop legitimate children.
+    #[test]
+    fn recount_counts_nested_group_children_once() {
+        let mut tracker = new_tracker();
+        observe_and_poll(&mut tracker, tool_running("c1", "Read", None));
+        let snapshot = observe_and_poll(&mut tracker, tool_running("c2", "Bash", None)).unwrap();
+        assert_eq!(snapshot.blocks.len(), 1, "two running tools nest in one group");
+        assert_eq!(snapshot.blocks[0].children.len(), 2);
+        assert_eq!(snapshot.header.counts.running, 2);
+        assert_eq!(snapshot.header.step_count, 2);
+
+        let mut normalized = snapshot.clone();
+        normalized.header.counts = TurnActivityCounts::default();
+        normalized.header.step_count = 0;
+        recount_snapshot_counts(&mut normalized);
+
+        assert_eq!(normalized.header.counts.running, 2);
+        assert_eq!(normalized.header.step_count, 2);
+        assert_eq!(normalized.header.counts, snapshot.header.counts);
     }
 
     /// Several hundred ordinary steps (thinking + tool call) stay well under
