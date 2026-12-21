@@ -1,4 +1,5 @@
 use agent_client_protocol::schema::v1::Meta as SdkMeta;
+use aionui_api_types::TurnActivitySubagent;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -115,6 +116,11 @@ pub enum ToolProgress {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         description: Option<String>,
         elapsed_ms: u64,
+        /// REQ-049 2a: structured sub-agent metadata for `task_kind=subagent`
+        /// cards (turns/tokens/status/elapsed). Additive; absent for ordinary
+        /// background shell tasks and old clients ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent: Option<TurnActivitySubagent>,
     },
     /// A multi-agent workflow container with its full roster.
     Workflow {
@@ -547,6 +553,7 @@ mod tests {
             task_id: "bdyspm202".into(),
             description: Some("Sleep 15 seconds".into()),
             elapsed_ms: 9_000,
+            subagent: None,
         };
         assert_eq!(
             serde_json::to_value(&bg).unwrap(),
@@ -563,6 +570,7 @@ mod tests {
             task_id: "abc".into(),
             description: None,
             elapsed_ms: 0,
+            subagent: None,
         };
         let v = serde_json::to_value(&sub).unwrap();
         assert_eq!(

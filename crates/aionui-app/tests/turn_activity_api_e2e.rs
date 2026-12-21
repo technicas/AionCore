@@ -53,6 +53,7 @@ fn snapshot(conversation_id: &str, turn_id: &str, started_at_ms: i64, status: Tu
             detail_ref: None,
             progress: None,
             group_kind: None,
+            subagent: None,
             children: Vec::new(),
         }],
         truncated: false,
@@ -287,6 +288,7 @@ async fn startup_recovery_rewrites_stopped_header_blocks_and_is_idempotent() {
             }),
             progress: None,
             group_kind: None,
+            subagent: None,
             children: Vec::new(),
         },
         TurnActivityBlock {
@@ -304,6 +306,7 @@ async fn startup_recovery_rewrites_stopped_header_blocks_and_is_idempotent() {
             description: None,
             detail_ref: None,
             progress: None,
+            subagent: None,
             group_kind: Some(ToolGroupKind::ParallelTasks),
             children: vec![TurnActivityBlock {
                 id: "call-1".into(),
@@ -321,6 +324,7 @@ async fn startup_recovery_rewrites_stopped_header_blocks_and_is_idempotent() {
                 detail_ref: None,
                 progress: None,
                 group_kind: None,
+                subagent: None,
                 children: Vec::new(),
             }],
         },

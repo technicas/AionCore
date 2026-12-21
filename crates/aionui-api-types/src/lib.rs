@@ -236,11 +236,13 @@ pub use team_tools::{
 };
 pub use turn_activity::{
     ActivityDetailRef, ActivityProgress, ActivityToolProgress, BackgroundTaskKind, HeaderTitleKind,
-    TURN_ACTIVITY_SCHEMA_VERSION, TURN_ACTIVITY_WS_EVENT, ThinkingSummaryEventData, TitleSource, ToolGroupKind,
-    ToolProgressEventData, ToolStepKind, ToolUseSummaryEventData, TurnActivity, TurnActivityBlock,
-    TurnActivityBlockKind, TurnActivityBlockStatus, TurnActivityCounts, TurnActivityHeader, TurnActivityListQuery,
-    TurnActivityListResponse, TurnActivityStatus, TurnActivityStreamKind, TurnActivityStreamPayload,
-    TurnActivityToolLabel, WorkflowAgentProgress, WorkflowPhaseProgress, WorkflowToolSummary,
+    SUBAGENT_EXCERPT_MAX_CHARS, TURN_ACTIVITY_SCHEMA_VERSION, TURN_ACTIVITY_WS_EVENT, ThinkingSummaryEventData,
+    TitleSource, ToolGroupKind, ToolProgressEventData, ToolStepKind, ToolUseSummaryEventData, TurnActivity,
+    TurnActivityBlock, TurnActivityBlockKind, TurnActivityBlockStatus, TurnActivityCounts, TurnActivityHeader,
+    TurnActivityListQuery, TurnActivityListResponse, TurnActivityStatus, TurnActivityStreamKind,
+    TurnActivityStreamPayload, TurnActivitySubagent, TurnActivitySubagentStatus, TurnActivityToolLabel,
+    WorkflowAgentProgress, WorkflowPhaseProgress, WorkflowToolSummary, normalize_subagent_excerpt,
+    truncate_subagent_excerpt,
 };
 pub use websocket::WebSocketMessage;
 

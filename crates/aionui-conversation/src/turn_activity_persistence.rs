@@ -362,6 +362,7 @@ mod tests {
                 detail_ref: None,
                 progress: None,
                 group_kind: None,
+                subagent: None,
                 children: Vec::new(),
             }],
             truncated: false,
@@ -531,6 +532,7 @@ mod tests {
                 }),
                 progress: None,
                 group_kind: None,
+                subagent: None,
                 children: Vec::new(),
             },
             TurnActivityBlock {
@@ -549,6 +551,7 @@ mod tests {
                 detail_ref: None,
                 progress: None,
                 group_kind: Some(aionui_api_types::ToolGroupKind::ParallelTasks),
+                subagent: None,
                 children: vec![TurnActivityBlock {
                     id: "call-1".into(),
                     seq: 3,
@@ -565,6 +568,7 @@ mod tests {
                     detail_ref: None,
                     progress: None,
                     group_kind: None,
+                    subagent: None,
                     children: Vec::new(),
                 }],
             },

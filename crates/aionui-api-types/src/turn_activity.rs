@@ -133,10 +133,90 @@ pub struct TurnActivityBlock {
     pub detail_ref: Option<ActivityDetailRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<ActivityProgress>,
+    /// Sub-agent metadata (REQ-049 2a). Additive and optional: absent on
+    /// non-subagent blocks and on legacy subagent blocks (never `null`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<TurnActivitySubagent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_kind: Option<ToolGroupKind>,
     #[serde(default)]
     pub children: Vec<TurnActivityBlock>,
+}
+
+/// Maximum length (in Unicode scalar values) of a sub-agent result/error
+/// excerpt. Longer text is truncated to `999 chars + '…'` (1000 total).
+pub const SUBAGENT_EXCERPT_MAX_CHARS: usize = 1000;
+
+/// Raw lifecycle status of an aionrs sub-agent (REQ-049 2a).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnActivitySubagentStatus {
+    Running,
+    Completed,
+    Failed,
+    Interrupted,
+    Closed,
+}
+
+/// Structured sub-agent metadata carried on a [`TurnActivityBlock`] (REQ-049
+/// 2a). Plain text only: excerpts are already bounded by
+/// [`truncate_subagent_excerpt`] and must never carry tool arguments or full
+/// tool output bodies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnActivitySubagent {
+    pub status: TurnActivitySubagentStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_in: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_out: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    /// Result summary for a completed sub-agent (plain text, ≤ 1000 chars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_excerpt: Option<String>,
+    /// Error summary for a failed sub-agent (plain text, ≤ 1000 chars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_excerpt: Option<String>,
+    /// Total tool steps executed by the sub-agent (2b step lists may truncate
+    /// `children` to a cap and use this for the hidden remainder).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_call_id: Option<String>,
+}
+
+impl TurnActivitySubagent {
+    /// Enforce the excerpt bounds and drop empty excerpts. Call on every value
+    /// before it enters a snapshot (defensive even if the producer forgot).
+    pub fn normalized(mut self) -> Self {
+        self.result_excerpt = self.result_excerpt.as_deref().and_then(normalize_subagent_excerpt);
+        self.error_excerpt = self.error_excerpt.as_deref().and_then(normalize_subagent_excerpt);
+        self
+    }
+}
+
+/// Bound one plain-text excerpt to [`SUBAGENT_EXCERPT_MAX_CHARS`] characters.
+/// The ellipsis is included in the 1000-character limit.
+pub fn truncate_subagent_excerpt(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    if chars.len() <= SUBAGENT_EXCERPT_MAX_CHARS {
+        return raw.to_owned();
+    }
+    let mut out: String = chars[..SUBAGENT_EXCERPT_MAX_CHARS - 1].iter().collect();
+    out.push('…');
+    out
+}
+
+/// `None` when the excerpt is empty/whitespace-only, otherwise the bounded
+/// plain text.
+pub fn normalize_subagent_excerpt(raw: &str) -> Option<String> {
+    if raw.trim().is_empty() {
+        None
+    } else {
+        Some(truncate_subagent_excerpt(raw))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -467,6 +547,7 @@ mod tests {
                 description: None,
                 detail_ref: None,
                 progress: None,
+                subagent: None,
                 group_kind: None,
                 children: Vec::new(),
             }],
@@ -558,5 +639,98 @@ mod tests {
         assert_eq!(value["elapsed_time_seconds"], 1.5);
         assert!(value.get("parent_tool_use_id").is_none());
         assert!(!serde_json::to_string(&progress).unwrap().contains(":null"));
+    }
+
+    // REQ-049 2a: subagent metadata is snake_case, optional, and excerpts are
+    // plain text bounded to 1000 chars (ellipsis included).
+    #[test]
+    fn subagent_excerpt_truncation_is_char_bounded_and_plain_text() {
+        let short = "完成：<b>结果原样保留</b> & 不转义";
+        assert_eq!(truncate_subagent_excerpt(short), short);
+
+        let long = "字".repeat(1200);
+        let bounded = truncate_subagent_excerpt(&long);
+        assert_eq!(bounded.chars().count(), SUBAGENT_EXCERPT_MAX_CHARS);
+        assert!(bounded.ends_with('…'));
+        assert!(normalize_subagent_excerpt("   \n\t").is_none());
+
+        let meta = TurnActivitySubagent {
+            status: TurnActivitySubagentStatus::Failed,
+            turns: Some(2),
+            tokens_in: Some(120),
+            tokens_out: Some(48),
+            elapsed_ms: Some(1500),
+            result_excerpt: Some(long.clone()),
+            error_excerpt: Some("  ".into()),
+            steps_total: Some(7),
+            parent_call_id: Some("call_spawn".into()),
+        }
+        .normalized();
+        let value = serde_json::to_value(&meta).unwrap();
+        assert_eq!(value["status"], "failed");
+        assert_eq!(value["turns"], 2);
+        assert_eq!(value["tokens_in"], 120);
+        assert_eq!(value["tokens_out"], 48);
+        assert_eq!(value["elapsed_ms"], 1500);
+        assert_eq!(value["steps_total"], 7);
+        assert_eq!(value["parent_call_id"], "call_spawn");
+        assert_eq!(
+            value["result_excerpt"].as_str().unwrap().chars().count(),
+            SUBAGENT_EXCERPT_MAX_CHARS
+        );
+        assert!(value.get("error_excerpt").is_none(), "blank excerpt is dropped");
+        assert!(value.get("notified_parent").is_none(), "2a never emits notified_parent");
+    }
+
+    #[test]
+    fn turn_activity_block_subagent_is_optional_and_backward_compatible() {
+        let mut block = TurnActivityBlock {
+            id: "sa_1".into(),
+            seq: 1,
+            kind: TurnActivityBlockKind::Subagent,
+            status: TurnActivityBlockStatus::Done,
+            started_at_ms: 1_000,
+            ended_at_ms: Some(2_500),
+            parent_id: Some("wf-1".into()),
+            title_kind: None,
+            title_text: Some("worker".into()),
+            label: None,
+            raw_name: None,
+            description: None,
+            detail_ref: None,
+            progress: None,
+            subagent: None,
+            group_kind: None,
+            children: Vec::new(),
+        };
+        let old = serde_json::to_value(&block).unwrap();
+        assert!(old.get("subagent").is_none(), "legacy block omits subagent");
+        let from_old: TurnActivityBlock = serde_json::from_value(old).unwrap();
+        assert_eq!(from_old.subagent, None);
+
+        block.subagent = Some(TurnActivitySubagent {
+            status: TurnActivitySubagentStatus::Completed,
+            turns: Some(3),
+            tokens_in: Some(1000),
+            tokens_out: Some(400),
+            elapsed_ms: Some(12_300),
+            result_excerpt: Some("done".into()),
+            error_excerpt: None,
+            steps_total: None,
+            parent_call_id: Some("call_spawn".into()),
+        });
+        let value = serde_json::to_value(&block).unwrap();
+        assert_eq!(value["subagent"]["status"], "completed");
+        assert_eq!(value["subagent"]["turns"], 3);
+        assert_eq!(value["subagent"]["tokens_in"], 1000);
+        assert_eq!(value["subagent"]["tokens_out"], 400);
+        assert_eq!(value["subagent"]["elapsed_ms"], 12_300);
+        assert_eq!(value["subagent"]["result_excerpt"], "done");
+        assert_eq!(value["subagent"]["parent_call_id"], "call_spawn");
+        assert!(value["subagent"].get("error_excerpt").is_none());
+        assert!(value["subagent"].get("steps_total").is_none());
+        assert!(value["subagent"].get("notified_parent").is_none());
+        let round_trip: TurnActivityBlock = serde_json::from_value(value).unwrap();
+        assert_eq!(round_trip, block);
     }
 }

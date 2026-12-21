@@ -41,11 +41,19 @@ fn running_update_opens_subagent_card() {
             task_id,
             description: task_description,
             elapsed_ms,
+            subagent,
         }) => {
             assert_eq!(*task_kind, BackgroundTaskKind::Subagent);
             assert_eq!(task_id, "sa_1");
             assert_eq!(task_description.as_deref(), Some("summarize src/a"));
             assert_eq!(*elapsed_ms, 0);
+            let meta = subagent.as_ref().expect("subagent metadata");
+            assert_eq!(meta.status, aionui_api_types::TurnActivitySubagentStatus::Running);
+            assert_eq!(meta.turns, Some(2));
+            assert_eq!(meta.tokens_in, Some(20));
+            assert_eq!(meta.tokens_out, Some(8));
+            assert_eq!(meta.elapsed_ms, Some(1_500));
+            assert_eq!(meta.parent_call_id.as_deref(), Some("call_spawn"));
         }
         other => panic!("expected BackgroundTask progress, got {other:?}"),
     }
@@ -156,4 +164,47 @@ fn subagent_live_count_within_ttl_expires_and_running_refreshes() {
     let frames = bridge.on_update(&update(SubagentStatus::Completed), 6_000);
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0].card.status, ToolCallStatus::Completed);
+}
+
+#[test]
+fn terminal_updates_carry_mapped_subagent_metadata() {
+    use aionui_api_types::TurnActivitySubagentStatus;
+    for (input, expected) in [
+        (SubagentStatus::Completed, TurnActivitySubagentStatus::Completed),
+        (SubagentStatus::Failed, TurnActivitySubagentStatus::Failed),
+        (SubagentStatus::Interrupted, TurnActivitySubagentStatus::Interrupted),
+        (SubagentStatus::Closed, TurnActivitySubagentStatus::Closed),
+    ] {
+        let bridge = SubagentBridge::new();
+        bridge.on_update(&update(SubagentStatus::Running), 1_000);
+        let frames = bridge.on_update(&update(input), 2_000);
+        assert_eq!(frames.len(), 1, "{input:?}");
+        let Some(ToolProgress::BackgroundTask { subagent, .. }) = frames[0].card.progress.as_ref() else {
+            panic!("expected BackgroundTask progress");
+        };
+        let meta = subagent.as_ref().expect("terminal frame carries subagent metadata");
+        assert_eq!(meta.status, expected, "{input:?}");
+        assert_eq!(meta.turns, Some(2));
+        assert_eq!(meta.tokens_in, Some(20));
+        assert_eq!(meta.tokens_out, Some(8));
+        assert_eq!(meta.elapsed_ms, Some(1_500));
+        assert_eq!(meta.parent_call_id.as_deref(), Some("call_spawn"));
+        assert!(meta.result_excerpt.is_none(), "Source event carries no result body");
+        assert!(meta.error_excerpt.is_none(), "Source event carries no error body");
+        assert!(meta.steps_total.is_none(), "Pinned event carries no steps_total");
+    }
+}
+
+#[test]
+fn unknown_terminal_settle_only_frame_also_carries_metadata() {
+    let bridge = SubagentBridge::new();
+    let frames = bridge.on_update(&update(SubagentStatus::Failed), 2_000);
+    assert_eq!(frames.len(), 1);
+    assert!(frames[0].settle_only);
+    let Some(ToolProgress::BackgroundTask { subagent, .. }) = frames[0].card.progress.as_ref() else {
+        panic!("expected BackgroundTask progress");
+    };
+    let meta = subagent.as_ref().expect("settle-only carries metadata");
+    assert_eq!(meta.status, aionui_api_types::TurnActivitySubagentStatus::Failed);
+    assert_eq!(meta.turns, Some(2));
 }

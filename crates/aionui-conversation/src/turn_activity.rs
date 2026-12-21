@@ -25,8 +25,8 @@ use aionui_api_types::{
     ActivityDetailRef, ActivityProgress, ActivityToolProgress, BackgroundTaskKind, HeaderTitleKind,
     TURN_ACTIVITY_SCHEMA_VERSION, TitleSource, ToolGroupKind, ToolStepKind, TurnActivity, TurnActivityBlock,
     TurnActivityBlockKind, TurnActivityBlockStatus, TurnActivityCounts, TurnActivityHeader, TurnActivityStatus,
-    TurnActivityToolLabel, WorkflowAgentProgress as WireAgent, WorkflowPhaseProgress as WirePhase,
-    WorkflowToolSummary as WireSummary,
+    TurnActivitySubagent, TurnActivityToolLabel, WorkflowAgentProgress as WireAgent,
+    WorkflowPhaseProgress as WirePhase, WorkflowToolSummary as WireSummary,
 };
 use tracing::warn;
 
@@ -468,6 +468,7 @@ impl TurnActivityTracker {
                     }),
                     progress: None,
                     group_kind: None,
+                    subagent: None,
                     children: Vec::new(),
                 },
                 now,
@@ -520,6 +521,7 @@ impl TurnActivityTracker {
                     }),
                     progress: None,
                     group_kind: None,
+                    subagent: None,
                     children: Vec::new(),
                 },
                 now,
@@ -582,6 +584,7 @@ impl TurnActivityTracker {
                     }),
                     progress: data.progress.as_ref().map(convert_progress),
                     group_kind: None,
+                    subagent: None,
                     children: Vec::new(),
                 };
                 if self.push_block(block, now).is_none() {
@@ -653,6 +656,7 @@ impl TurnActivityTracker {
                 }),
                 progress: None,
                 group_kind: None,
+                subagent: None,
                 children: Vec::new(),
             };
             if self.push_block(block, now).is_none() {
@@ -724,6 +728,7 @@ impl TurnActivityTracker {
                     }),
                     progress: None,
                     group_kind: None,
+                    subagent: None,
                     children: Vec::new(),
                 };
                 if self.push_block(block, now).is_none() {
@@ -789,6 +794,7 @@ impl TurnActivityTracker {
                     }),
                     progress: None,
                     group_kind: None,
+                    subagent: None,
                     children: Vec::new(),
                 };
                 if self.push_block(block, now).is_none() {
@@ -830,6 +836,7 @@ impl TurnActivityTracker {
             }),
             progress: None,
             group_kind: None,
+            subagent: None,
             children: Vec::new(),
         };
         let _ = self.push_block(block, now);
@@ -942,6 +949,7 @@ impl TurnActivityTracker {
                 }),
                 progress: None,
                 group_kind: None,
+                subagent: None,
                 children: Vec::new(),
             },
             now,
@@ -975,6 +983,7 @@ impl TurnActivityTracker {
                 }),
                 progress: None,
                 group_kind: None,
+                subagent: None,
                 children: Vec::new(),
             },
             now,
@@ -1011,6 +1020,7 @@ impl TurnActivityTracker {
                 }),
                 progress: None,
                 group_kind: None,
+                subagent: None,
                 children: Vec::new(),
             },
             now,
@@ -1062,6 +1072,7 @@ impl TurnActivityTracker {
                 }),
                 progress: None,
                 group_kind: None,
+                subagent: None,
                 children: Vec::new(),
             },
             now,
@@ -1074,10 +1085,15 @@ impl TurnActivityTracker {
             task_id,
             description,
             elapsed_ms,
+            subagent,
         }) = &data.progress
         else {
             return;
         };
+        let subagent = (*task_kind == SourceBgKind::Subagent)
+            .then(|| subagent.clone())
+            .flatten()
+            .map(TurnActivitySubagent::normalized);
         let call_id = data.call_id.as_str();
         let description = description.as_deref();
         let elapsed_ms = *elapsed_ms;
@@ -1095,6 +1111,9 @@ impl TurnActivityTracker {
             let block = &mut self.blocks[index].block;
             block.status = status;
             block.progress = Some(progress);
+            if subagent.is_some() {
+                block.subagent = subagent;
+            }
             if status.is_terminal_status() && block.ended_at_ms.is_none() {
                 block.ended_at_ms = Some(now);
             }
@@ -1120,6 +1139,7 @@ impl TurnActivityTracker {
                     source: Some("background_task".into()),
                 }),
                 progress: Some(progress),
+                subagent,
                 group_kind: None,
                 children: Vec::new(),
             },
@@ -1136,6 +1156,17 @@ impl TurnActivityTracker {
         let raw_name = (!card.name.trim().is_empty()).then(|| truncate_chars(card.name.trim(), 120));
         let description = card.description.as_deref().map(|d| truncate_chars(d, MAX_DESCRIPTION));
         let progress = card.progress.as_ref().map(convert_progress);
+        // REQ-049 2a: an aionrs sub-agent card rides a WorkflowProgress with a
+        // BackgroundTask(subagent) progress; surface its metadata on the block
+        // (frontend falls back to the subagent card layout when present).
+        let subagent = match card.progress.as_ref() {
+            Some(ToolProgress::BackgroundTask {
+                task_kind: SourceBgKind::Subagent,
+                subagent,
+                ..
+            }) => subagent.clone().map(TurnActivitySubagent::normalized),
+            _ => None,
+        };
         if let Some(index) = self.find_block_index(&id) {
             let block = &mut self.blocks[index].block;
             block.status = status;
@@ -1150,6 +1181,9 @@ impl TurnActivityTracker {
             }
             if progress.is_some() {
                 block.progress = progress;
+            }
+            if subagent.is_some() {
+                block.subagent = subagent;
             }
             if status.is_terminal_status() && block.ended_at_ms.is_none() {
                 block.ended_at_ms = Some(now);
@@ -1176,6 +1210,7 @@ impl TurnActivityTracker {
                     source: Some("workflow".into()),
                 }),
                 progress,
+                subagent,
                 group_kind: Some(ToolGroupKind::Workflow),
                 children: Vec::new(),
             },
@@ -1237,6 +1272,7 @@ impl TurnActivityTracker {
                         }),
                         progress: None,
                         group_kind: None,
+                        subagent: None,
                         children: Vec::new(),
                     },
                     now,
@@ -1294,6 +1330,7 @@ impl TurnActivityTracker {
             detail_ref: None,
             progress: None,
             group_kind: Some(ToolGroupKind::ParallelTasks),
+            subagent: None,
             children: Vec::new(),
         };
         let _ = self.push_block(group, now);
@@ -1332,6 +1369,7 @@ impl TurnActivityTracker {
                 detail_ref: None,
                 progress: None,
                 group_kind: Some(ToolGroupKind::ParallelTasks),
+                subagent: None,
                 children: Vec::new(),
             },
             now,
@@ -2143,6 +2181,7 @@ fn convert_progress(progress: &ToolProgress) -> ActivityProgress {
             task_id,
             description,
             elapsed_ms,
+            ..
         } => ActivityProgress::Tool(ActivityToolProgress::BackgroundTask {
             task_kind: match task_kind {
                 SourceBgKind::BgTask => BackgroundTaskKind::BgTask,
@@ -2208,6 +2247,7 @@ fn make_subagent_block(
         }),
         progress: None,
         group_kind: None,
+        subagent: None,
         children: Vec::new(),
     }
 }
@@ -2552,6 +2592,7 @@ mod tests {
                 task_id: "task-9".into(),
                 description: Some("Sleep 15".into()),
                 elapsed_ms: 900,
+                subagent: None,
             });
         }
         let snap = observe_and_poll(&mut bg, event).unwrap();
@@ -2629,6 +2670,150 @@ mod tests {
         assert_eq!(child.id, "subagent:wf-1:0");
         assert_eq!(child.title_text.as_deref(), Some("run:A"));
         assert_eq!(child.status, TurnActivityBlockStatus::Running);
+        assert!(
+            child.subagent.is_none(),
+            "legacy workflow-roster subagent blocks stay without metadata"
+        );
+        assert!(
+            bg_block.subagent.is_none(),
+            "ordinary background tasks never carry subagent metadata"
+        );
+    }
+
+    // REQ-049 2a: aionrs sub-agent metadata riding WorkflowProgress.card's
+    // BackgroundTask progress lands on TurnActivityBlock.subagent, updates on
+    // the terminal frame, and bounds excerpts to 1000 plain-text chars.
+    #[test]
+    fn subagent_progress_metadata_flows_to_turn_activity_block() {
+        let mut tracker = new_tracker();
+        let running_meta = TurnActivitySubagent {
+            status: aionui_api_types::TurnActivitySubagentStatus::Running,
+            turns: Some(1),
+            tokens_in: Some(50),
+            tokens_out: Some(10),
+            elapsed_ms: Some(900),
+            result_excerpt: None,
+            error_excerpt: None,
+            steps_total: None,
+            parent_call_id: Some("call_spawn".into()),
+        };
+        let card = |status: ToolCallStatus, elapsed_ms: u64, subagent: TurnActivitySubagent| ToolCallEventData {
+            call_id: "sa_1".into(),
+            name: "Spawn".into(),
+            args: serde_json::json!({"name": "worker", "description": "summarize"}),
+            status,
+            input: None,
+            output: None,
+            description: Some("worker · subagent sa_1".into()),
+            parent_call_id: None,
+            image: None,
+            label: None,
+            progress: Some(ToolProgress::BackgroundTask {
+                task_kind: SourceBgKind::Subagent,
+                task_id: "sa_1".into(),
+                description: Some("worker".into()),
+                elapsed_ms,
+                subagent: Some(subagent),
+            }),
+        };
+        let snap = observe_and_poll(
+            &mut tracker,
+            AgentStreamEvent::WorkflowProgress(WorkflowProgressData {
+                card: card(ToolCallStatus::Running, 900, running_meta.clone()),
+                agents: Vec::new(),
+                settle_only: false,
+            }),
+        )
+        .unwrap();
+        let block = snap
+            .blocks
+            .iter()
+            .find(|b| b.id == "sa_1")
+            .expect("subagent card block");
+        let meta = block.subagent.as_ref().expect("running metadata attached");
+        assert_eq!(meta.status, aionui_api_types::TurnActivitySubagentStatus::Running);
+        assert_eq!(meta.turns, Some(1));
+        assert_eq!(meta.tokens_in, Some(50));
+        assert_eq!(meta.tokens_out, Some(10));
+        assert_eq!(meta.elapsed_ms, Some(900));
+        assert_eq!(meta.parent_call_id.as_deref(), Some("call_spawn"));
+
+        let long_error = "错".repeat(1_500);
+        let terminal_meta = TurnActivitySubagent {
+            status: aionui_api_types::TurnActivitySubagentStatus::Failed,
+            turns: Some(2),
+            tokens_in: Some(120),
+            tokens_out: Some(48),
+            elapsed_ms: Some(2_500),
+            result_excerpt: None,
+            error_excerpt: Some(long_error.clone()),
+            steps_total: Some(7),
+            parent_call_id: Some("call_spawn".into()),
+        };
+        let snap = observe_and_poll(
+            &mut tracker,
+            AgentStreamEvent::WorkflowProgress(WorkflowProgressData {
+                card: card(ToolCallStatus::Error, 2_500, terminal_meta),
+                agents: Vec::new(),
+                settle_only: false,
+            }),
+        )
+        .unwrap();
+        let block = snap
+            .blocks
+            .iter()
+            .find(|b| b.id == "sa_1")
+            .expect("subagent card block");
+        assert_eq!(block.status, TurnActivityBlockStatus::Failed);
+        assert!(block.ended_at_ms.is_some());
+        let meta = block.subagent.as_ref().expect("terminal metadata attached");
+        assert_eq!(meta.status, aionui_api_types::TurnActivitySubagentStatus::Failed);
+        assert_eq!(meta.turns, Some(2));
+        assert_eq!(meta.tokens_in, Some(120));
+        assert_eq!(meta.tokens_out, Some(48));
+        assert_eq!(meta.elapsed_ms, Some(2_500));
+        assert_eq!(meta.steps_total, Some(7));
+        let excerpt = meta.error_excerpt.as_deref().expect("error excerpt");
+        assert_eq!(excerpt.chars().count(), aionui_api_types::SUBAGENT_EXCERPT_MAX_CHARS);
+        assert!(excerpt.ends_with('…'));
+        assert!(meta.result_excerpt.is_none());
+    }
+
+    #[test]
+    fn background_task_subagent_metadata_via_tool_call_path() {
+        let mut tracker = new_tracker();
+        let mut event = tool_running("spawn-call", "Spawn", None);
+        if let AgentStreamEvent::ToolCall(data) = &mut event {
+            data.progress = Some(ToolProgress::BackgroundTask {
+                task_kind: SourceBgKind::Subagent,
+                task_id: "sa_bg".into(),
+                description: Some("worker".into()),
+                elapsed_ms: 300,
+                subagent: Some(TurnActivitySubagent {
+                    status: aionui_api_types::TurnActivitySubagentStatus::Completed,
+                    turns: Some(1),
+                    tokens_in: Some(5),
+                    tokens_out: Some(2),
+                    elapsed_ms: Some(300),
+                    result_excerpt: Some("done".into()),
+                    error_excerpt: None,
+                    steps_total: None,
+                    parent_call_id: Some("spawn-call".into()),
+                }),
+            });
+        }
+        let snap = observe_and_poll(&mut tracker, event).unwrap();
+        let block = snap
+            .blocks
+            .iter()
+            .find(|b| b.id == "bg:sa_bg")
+            .expect("background task block");
+        let meta = block
+            .subagent
+            .as_ref()
+            .expect("metadata attached via background task path");
+        assert_eq!(meta.status, aionui_api_types::TurnActivitySubagentStatus::Completed);
+        assert_eq!(meta.result_excerpt.as_deref(), Some("done"));
     }
 
     #[test]

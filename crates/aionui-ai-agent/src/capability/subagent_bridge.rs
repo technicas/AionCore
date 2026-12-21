@@ -13,9 +13,39 @@ use std::sync::Mutex;
 
 use aion_agent::output::SubagentUpdateEvent;
 use aion_protocol::events::SubagentStatus;
+use aionui_api_types::{TurnActivitySubagent, TurnActivitySubagentStatus};
 
 use crate::protocol::events::WorkflowProgressData;
 use crate::workflow_progress::{CardStatus, WorkflowCard};
+
+/// REQ-049 2a: project one aionrs sub-agent lifecycle update onto the wire
+/// metadata embedded in the card's `ToolProgress::BackgroundTask`.
+///
+/// The pinned aionrs `SubagentUpdateEvent` carries no result/error body and no
+/// `steps_total` (and `description` is the prompt preview — input, never
+/// exposed as an excerpt), so those optional fields stay `None` until the
+/// upstream event grows them.
+fn subagent_meta(event: &SubagentUpdateEvent) -> TurnActivitySubagent {
+    let status = match event.status {
+        SubagentStatus::Running => TurnActivitySubagentStatus::Running,
+        SubagentStatus::Completed => TurnActivitySubagentStatus::Completed,
+        SubagentStatus::Failed => TurnActivitySubagentStatus::Failed,
+        SubagentStatus::Interrupted => TurnActivitySubagentStatus::Interrupted,
+        SubagentStatus::Closed => TurnActivitySubagentStatus::Closed,
+    };
+    TurnActivitySubagent {
+        status,
+        turns: event.turns.map(|turns| turns as u64),
+        tokens_in: event.tokens_in,
+        tokens_out: event.tokens_out,
+        elapsed_ms: event.elapsed_ms,
+        result_excerpt: None,
+        error_excerpt: None,
+        steps_total: None,
+        parent_call_id: event.parent_call_id.clone(),
+    }
+    .normalized()
+}
 
 #[derive(Debug)]
 struct ActiveSubagent {
@@ -89,9 +119,11 @@ impl SubagentBridge {
     }
 
     fn emit_running(&self, event: &SubagentUpdateEvent, now_ms: i64) -> Vec<WorkflowProgressData> {
+        let meta = subagent_meta(event);
         let mut state = self.state();
         if let Some(active) = state.cards.get_mut(&event.subagent_id) {
             active.last_activity_ms = now_ms;
+            active.card.set_subagent_meta(Some(meta));
             return active
                 .card
                 .take_emission(now_ms, true)
@@ -105,6 +137,7 @@ impl SubagentBridge {
                 .unwrap_or_default();
         }
         let mut card = new_subagent_card(event, now_ms);
+        card.set_subagent_meta(Some(meta));
         let Some((frame_card, agents)) = card.take_emission(now_ms, true) else {
             return Vec::new();
         };
@@ -131,8 +164,10 @@ impl SubagentBridge {
 
     fn emit_terminal(&self, event: &SubagentUpdateEvent, now_ms: i64) -> Vec<WorkflowProgressData> {
         let status = terminal_card_status(event.status);
+        let meta = subagent_meta(event);
         let mut state = self.state();
         if let Some(mut active) = state.cards.remove(&event.subagent_id) {
+            active.card.set_subagent_meta(Some(meta));
             active.card.settle(status);
             let frames = active
                 .card
@@ -159,6 +194,7 @@ impl SubagentBridge {
         // resumed session after an idle rebuild): emit a settle-only frame so
         // an existing stored row closes, and never insert a fresh card.
         let mut card = new_subagent_card(event, now_ms);
+        card.set_subagent_meta(Some(meta));
         card.settle(status);
         let Some((frame_card, agents)) = card.take_emission(now_ms, true) else {
             return Vec::new();

@@ -198,6 +198,9 @@ pub(crate) struct WorkflowCard {
     /// "exit code 2" / "killed") appended to the rendered description when the
     /// card settles from an aionrs `background_task_update` event.
     bg_terminal_note: Option<String>,
+    /// REQ-049 2a: structured sub-agent metadata for `new_subagent` cards,
+    /// copied into the emitted `ToolProgress::BackgroundTask`.
+    subagent_meta: Option<aionui_api_types::TurnActivitySubagent>,
 }
 
 impl WorkflowCard {
@@ -219,7 +222,13 @@ impl WorkflowCard {
             last_render: None,
             last_emit_ms: None,
             bg_terminal_note: None,
+            subagent_meta: None,
         }
+    }
+
+    /// REQ-049 2a: attach/refresh the latest sub-agent metadata snapshot.
+    pub fn set_subagent_meta(&mut self, meta: Option<aionui_api_types::TurnActivitySubagent>) {
+        self.subagent_meta = meta.map(aionui_api_types::TurnActivitySubagent::normalized);
     }
 
     /// A rosterless background task (`local_bash`). `desc` is the launching
@@ -449,6 +458,10 @@ impl WorkflowCard {
                     task_id: self.bg_task_id.clone().unwrap_or_default(),
                     description: self.bg_description.clone(),
                     elapsed_ms,
+                    subagent: self
+                        .subagent_meta
+                        .clone()
+                        .map(aionui_api_types::TurnActivitySubagent::normalized),
                 }),
             };
         }

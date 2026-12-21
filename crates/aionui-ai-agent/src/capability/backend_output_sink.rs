@@ -1112,6 +1112,17 @@ mod tests {
             AgentStreamEvent::WorkflowProgress(data) => {
                 assert_eq!(data.card.status, ToolCallStatus::Completed);
                 assert!(!data.settle_only);
+                match data.card.progress {
+                    Some(crate::protocol::events::tool_call::ToolProgress::BackgroundTask { subagent, .. }) => {
+                        let meta = subagent.expect("completed frame carries subagent metadata");
+                        assert_eq!(meta.status, aionui_api_types::TurnActivitySubagentStatus::Completed);
+                        assert_eq!(meta.turns, Some(1));
+                        assert_eq!(meta.tokens_in, Some(10));
+                        assert_eq!(meta.tokens_out, Some(5));
+                        assert_eq!(meta.elapsed_ms, Some(250));
+                    }
+                    other => panic!("expected BackgroundTask progress, got {other:?}"),
+                }
             }
             other => panic!("expected WorkflowProgress, got {other:?}"),
         }
