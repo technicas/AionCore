@@ -10,8 +10,21 @@ impl TeammateManager {
         owner: Option<&str>,
         blocked_by: &[String],
     ) -> Result<crate::types::TeamTask, TeamError> {
+        self.create_task_with_metadata(subject, description, owner, blocked_by, None)
+            .await
+    }
+
+    /// REQ-036: create a task carrying optional metadata (e.g. `skills`).
+    pub async fn create_task_with_metadata(
+        &self,
+        subject: &str,
+        description: Option<&str>,
+        owner: Option<&str>,
+        blocked_by: &[String],
+        metadata: Option<serde_json::Value>,
+    ) -> Result<crate::types::TeamTask, TeamError> {
         self.task_board
-            .create_task(&self.team_id, subject, description, owner, blocked_by)
+            .create_task_with_metadata(&self.team_id, subject, description, owner, blocked_by, metadata)
             .await
     }
 
@@ -23,6 +36,21 @@ impl TeammateManager {
         owner: Option<String>,
         blocked_by: Option<Vec<String>>,
     ) -> Result<crate::types::TeamTask, TeamError> {
+        self.update_task_with_metadata(task_id, status, description, owner, blocked_by, None)
+            .await
+    }
+
+    /// REQ-036: update a task and optionally replace its metadata (used for
+    /// task `skills`). Existing metadata keys must be merged by the caller.
+    pub async fn update_task_with_metadata(
+        &self,
+        task_id: &str,
+        status: Option<&str>,
+        description: Option<String>,
+        owner: Option<String>,
+        blocked_by: Option<Vec<String>>,
+        metadata: Option<serde_json::Value>,
+    ) -> Result<crate::types::TeamTask, TeamError> {
         use crate::task_board::TaskUpdate;
         use crate::types::TaskStatus;
 
@@ -31,7 +59,7 @@ impl TeammateManager {
             description,
             owner,
             blocked_by,
-            ..Default::default()
+            metadata,
         };
         self.task_board.update_task(&self.team_id, task_id, &update).await
     }

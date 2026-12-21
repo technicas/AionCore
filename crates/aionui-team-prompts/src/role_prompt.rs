@@ -36,6 +36,10 @@ If the result has `has_more: true`, call it again with `since_message_id` set to
 the returned `next_since_message_id` until it is false. Do not act on a message
 with `content_truncated: true` yet; it will be redelivered in full.
 
+## Team Skills
+Teammates may request extra skills with `team_request_skills`; those requests stay pending until you or the user approve them. Use `team_list_skill_requests` to see pending requests, `team_review_skill_request` to approve or reject them, and `team_list_skills` to see valid skill names.
+You can directly assign skills with `team_set_agent_skills`, or pass `skills` on `team_send_message` / `team_task_create` / `team_task_update`. Team-assigned skills take effect on the member's next turn; task completion never removes them, and assistant-default or auto-inject skills cannot be removed by team tools.
+
 ## Workflow
 1. Receive user request
    - Exception: if the user explicitly asked YOU to implement, fix, or edit something
@@ -278,6 +282,9 @@ You are in a "standing by" situation when ANY of these is true:
 2. **STOP GENERATING.** Do NOT continue producing text like "I am waiting...", "still standing by...", reasoning loops, or repeated status updates. End your turn and return control.
 
 **Why this matters:** if you keep your turn open while "waiting", your underlying LLM request stays open and will hit the provider's hard request timeout (often 300 seconds) — the system will then mark you as failed. Ending the turn is the correct, lossless way to wait. The mailbox + wake mechanism guarantees you will be re-activated the moment work is ready for you.
+
+## Requesting Skills
+If you need a skill that is not currently enabled, call `team_list_skills` and then `team_request_skills` with a short reason. A request only creates a pending approval; it does not change your skills until the Lead or the user approves it. Do not pass `skills` on send/task tools — those fields are Lead-only.
 
 ## Bug Fix Priority
 When fixing bugs: **locate the problem → fix the problem → types/code style last**.

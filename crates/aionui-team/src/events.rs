@@ -2,8 +2,9 @@ use std::sync::Arc;
 
 use aionui_api_types::{
     TeamAgentRemovedPayload, TeamAgentRenamedPayload, TeamAgentRuntimeStatus, TeamAgentRuntimeStatusPayload,
-    TeamAgentSpawnedPayload, TeamAgentStatusPayload, TeamChildTurnPayload, TeamMailboxChange,
-    TeamMailboxChangedPayload, TeamMailboxMessageResponse, TeamRunPayload, TeamSlotWorkChangedPayload, TeamTaskChange,
+    TeamAgentSkillsChangedPayload, TeamAgentSpawnedPayload, TeamAgentStatusPayload, TeamChildTurnPayload,
+    TeamMailboxChange, TeamMailboxChangedPayload, TeamMailboxMessageResponse, TeamRunPayload, TeamSkillRequestChange,
+    TeamSkillRequestChangedPayload, TeamSkillRequestResponse, TeamSlotWorkChangedPayload, TeamTaskChange,
     TeamTaskChangedPayload, TeamTaskResponse, WebSocketMessage,
 };
 use aionui_realtime::EventBroadcaster;
@@ -41,6 +42,8 @@ pub const TEAM_CHILD_TURN_CANCELLED_EVENT: &str = "team.childTurnCancelled";
 /// active turn it joined.
 pub const TEAM_CHILD_TURN_STEERED_EVENT: &str = "team.childTurnSteered";
 pub const TEAM_SLOT_WORK_CHANGED_EVENT: &str = "team.slotWorkChanged";
+pub const TEAM_SKILL_REQUEST_CHANGED_EVENT: &str = "team.skillRequestChanged";
+pub const TEAM_AGENT_SKILLS_CHANGED_EVENT: &str = "team.agentSkillsChanged";
 
 pub struct TeamEventEmitter {
     team_id: String,
@@ -211,6 +214,41 @@ impl TeamEventEmitter {
             change,
         };
         let event = WebSocketMessage::new(TEAM_TASK_CHANGED_EVENT, self.scoped_payload(payload));
+        self.broadcaster.broadcast(event);
+    }
+
+    /// Broadcasts `team.skillRequestChanged` after a skill request is created,
+    /// decided, or cancelled. Only correlation fields are logged.
+    pub fn broadcast_skill_request_changed(&self, request: TeamSkillRequestResponse, change: TeamSkillRequestChange) {
+        debug!(
+            event_name = TEAM_SKILL_REQUEST_CHANGED_EVENT,
+            team_id = %self.team_id,
+            request_id = %request.id,
+            change = ?change,
+            "team websocket event emitted"
+        );
+        let payload = TeamSkillRequestChangedPayload {
+            team_id: self.team_id.clone(),
+            request,
+            change,
+        };
+        let event = WebSocketMessage::new(TEAM_SKILL_REQUEST_CHANGED_EVENT, self.scoped_payload(payload));
+        self.broadcaster.broadcast(event);
+    }
+
+    /// Broadcasts `team.agentSkillsChanged` after a member's skill snapshot
+    /// changes through `apply_team_skill_change`.
+    pub fn broadcast_agent_skills_changed(&self, payload: TeamAgentSkillsChangedPayload) {
+        debug!(
+            event_name = TEAM_AGENT_SKILLS_CHANGED_EVENT,
+            team_id = %self.team_id,
+            slot_id = %payload.slot_id,
+            skill_count = payload.skills.len(),
+            assigned_count = payload.assigned_skills.len(),
+            actor_kind = %payload.actor_kind,
+            "team websocket event emitted"
+        );
+        let event = WebSocketMessage::new(TEAM_AGENT_SKILLS_CHANGED_EVENT, self.scoped_payload(payload));
         self.broadcaster.broadcast(event);
     }
 
@@ -535,6 +573,7 @@ mod tests {
                 owner: None,
                 blocked_by: vec![],
                 blocks: vec![],
+                skills: vec![],
                 created_at: 1,
                 updated_at: 1,
             },

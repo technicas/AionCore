@@ -141,6 +141,9 @@ struct SendMessageParams {
     /// Absolute attachment paths to forward to the target agent.
     #[serde(default)]
     files: Vec<String>,
+    /// Lead only: team-assign these skill names to each target before delivery.
+    #[serde(default)]
+    skills: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -181,6 +184,9 @@ struct TaskCreateParams {
     /// Task IDs this task depends on.
     #[serde(default)]
     blocked_by: Option<Vec<String>>,
+    /// Lead only: skills required by this task.
+    #[serde(default)]
+    skills: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -199,6 +205,55 @@ struct TaskUpdateParams {
     /// New dependency list.
     #[serde(default)]
     blocked_by: Option<Vec<String>>,
+    /// Lead only: replace the task's skill list (`[]` clears it).
+    #[serde(default)]
+    skills: Option<Vec<String>>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SetAgentSkillsParams {
+    /// Target teammate slot_id.
+    slot_id: String,
+    /// Skill names to add.
+    #[serde(default)]
+    add: Option<Vec<String>>,
+    /// Previously team-assigned skill names to remove.
+    #[serde(default)]
+    remove: Option<Vec<String>>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RequestSkillsParams {
+    /// Skill names to request.
+    skills: Vec<String>,
+    /// Optional reason for the request.
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ReviewSkillRequestParams {
+    /// Skill request id.
+    request_id: String,
+    /// Decision: approve or reject.
+    decision: String,
+    /// Optional decision reason.
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ListSkillRequestsParams {
+    /// Filter by status: pending, approved, rejected, cancelled, all.
+    #[serde(default)]
+    status: Option<String>,
+    /// Maximum number of requests.
+    #[serde(default)]
+    limit: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -303,15 +358,18 @@ impl TeamStdioServer {
         description = "Send a message to a teammate or broadcast to all (to=\"*\"). When delegating work that depends on user attachments, forward their absolute paths in files. Optionally bind the message to a team task and wait (bounded) until the target starts working on it."
     )]
     async fn send_message(&self, Parameters(params): Parameters<SendMessageParams>) -> CallToolResult {
-        self.forward_to_tcp(
-            "team_send_message",
-            &serde_json::json!({
-                "to": params.to,
-                "message": params.message,
-                "files": params.files,
-            }),
-        )
-        .await
+        let mut arguments = serde_json::json!({
+            "to": params.to,
+            "message": params.message,
+            "files": params.files,
+        });
+        if let Some(skills) = params.skills {
+            arguments
+                .as_object_mut()
+                .expect("send message params must serialize to object")
+                .insert("skills".into(), serde_json::json!(skills));
+        }
+        self.forward_to_tcp("team_send_message", &arguments).await
     }
 
     #[tool(
@@ -348,16 +406,19 @@ impl TeamStdioServer {
 
     #[tool(name = "team_task_create", description = "Create a new task on the team task board.")]
     async fn task_create(&self, Parameters(params): Parameters<TaskCreateParams>) -> CallToolResult {
-        self.forward_to_tcp(
-            "team_task_create",
-            &serde_json::json!({
-                "subject": params.subject,
-                "description": params.description,
-                "owner": params.owner,
-                "blocked_by": params.blocked_by,
-            }),
-        )
-        .await
+        let mut arguments = serde_json::json!({
+            "subject": params.subject,
+            "description": params.description,
+            "owner": params.owner,
+            "blocked_by": params.blocked_by,
+        });
+        if let Some(skills) = params.skills {
+            arguments
+                .as_object_mut()
+                .expect("task create params must serialize to object")
+                .insert("skills".into(), serde_json::json!(skills));
+        }
+        self.forward_to_tcp("team_task_create", &arguments).await
     }
 
     #[tool(
@@ -365,17 +426,20 @@ impl TeamStdioServer {
         description = "Update an existing task on the team task board."
     )]
     async fn task_update(&self, Parameters(params): Parameters<TaskUpdateParams>) -> CallToolResult {
-        self.forward_to_tcp(
-            "team_task_update",
-            &serde_json::json!({
-                "task_id": params.task_id,
-                "status": params.status,
-                "description": params.description,
-                "owner": params.owner,
-                "blocked_by": params.blocked_by,
-            }),
-        )
-        .await
+        let mut arguments = serde_json::json!({
+            "task_id": params.task_id,
+            "status": params.status,
+            "description": params.description,
+            "owner": params.owner,
+            "blocked_by": params.blocked_by,
+        });
+        if let Some(skills) = params.skills {
+            arguments
+                .as_object_mut()
+                .expect("task update params must serialize to object")
+                .insert("skills".into(), serde_json::json!(skills));
+        }
+        self.forward_to_tcp("team_task_update", &arguments).await
     }
 
     #[tool(
@@ -444,6 +508,72 @@ impl TeamStdioServer {
         self.forward_to_tcp(
             "team_describe_assistant",
             &serde_json::json!({ "assistant_id": params.assistant_id, "locale": params.locale }),
+        )
+        .await
+    }
+
+    #[tool(
+        name = "team_set_agent_skills",
+        description = "Lead only. Assign or remove team-managed skills for a teammate. Added skills are persisted on the member's conversation and take effect on that member's next turn; removed skills can only be team-assigned ones (assistant-default and auto-inject skills are never removed). Use team_list_skills to discover valid skill names."
+    )]
+    async fn set_agent_skills(&self, Parameters(params): Parameters<SetAgentSkillsParams>) -> CallToolResult {
+        let mut arguments = serde_json::json!({ "slot_id": params.slot_id });
+        let object = arguments
+            .as_object_mut()
+            .expect("set agent skills params must serialize to object");
+        if let Some(add) = params.add {
+            object.insert("add".into(), serde_json::json!(add));
+        }
+        if let Some(remove) = params.remove {
+            object.insert("remove".into(), serde_json::json!(remove));
+        }
+        self.forward_to_tcp("team_set_agent_skills", &arguments).await
+    }
+
+    #[tool(
+        name = "team_list_skills",
+        description = "List the user's available skills (name, description, source, auto_inject) that can be assigned to team members or requested. Read-only."
+    )]
+    async fn list_skills(&self) -> CallToolResult {
+        self.forward_to_tcp("team_list_skills", &serde_json::json!({})).await
+    }
+
+    #[tool(
+        name = "team_request_skills",
+        description = "Request additional skills for yourself. This only creates a pending request for the user or the Lead to approve or reject; it never changes your skills directly. Use team_list_skills to see valid skill names. Accepts 1-20 skill names and an optional reason (max 500 characters)."
+    )]
+    async fn request_skills(&self, Parameters(params): Parameters<RequestSkillsParams>) -> CallToolResult {
+        self.forward_to_tcp(
+            "team_request_skills",
+            &serde_json::json!({ "skills": params.skills, "reason": params.reason }),
+        )
+        .await
+    }
+
+    #[tool(
+        name = "team_review_skill_request",
+        description = "Lead only. Approve or reject a pending teammate skill request. Approving applies the requested skills to the requester's conversation (effective on their next turn); rejecting only records the decision and optional reason."
+    )]
+    async fn review_skill_request(&self, Parameters(params): Parameters<ReviewSkillRequestParams>) -> CallToolResult {
+        self.forward_to_tcp(
+            "team_review_skill_request",
+            &serde_json::json!({
+                "request_id": params.request_id,
+                "decision": params.decision,
+                "reason": params.reason,
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        name = "team_list_skill_requests",
+        description = "Lead only. List teammate skill requests for this team. Defaults to pending requests; pass status for approved/rejected/cancelled/all and limit (1-200)."
+    )]
+    async fn list_skill_requests(&self, Parameters(params): Parameters<ListSkillRequestsParams>) -> CallToolResult {
+        self.forward_to_tcp(
+            "team_list_skill_requests",
+            &serde_json::json!({ "status": params.status, "limit": params.limit }),
         )
         .await
     }
@@ -871,7 +1001,7 @@ mod tests {
     fn team_stdio_descriptions_match_prompt_registry() {
         let router = TeamStdioServer::tool_router();
         let tools = router.list_all();
-        assert_eq!(tools.len(), 13, "stdio must expose the complete shared registry");
+        assert_eq!(tools.len(), 18, "stdio must expose the complete shared registry");
         let mut actual_names: Vec<_> = tools.iter().map(|tool| tool.name.as_ref()).collect();
         actual_names.sort_unstable();
         let mut expected_names: Vec<_> = aionui_team_prompts::tools::team_tool_specs()

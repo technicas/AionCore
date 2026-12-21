@@ -68,6 +68,30 @@ pub struct TeamTaskRow {
     pub updated_at: TimestampMs,
 }
 
+/// Row mapping for the `team_skill_requests` table (REQ-036).
+///
+/// `skills`, `applied_skills` and `already_present_skills` are JSON arrays of
+/// normalized bare skill names; `status` is one of
+/// `pending` / `approved` / `rejected` / `cancelled`.
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct TeamSkillRequestRow {
+    pub id: String,
+    pub team_id: String,
+    pub requester_slot_id: String,
+    pub requester_conversation_id: String,
+    pub skills: String,
+    pub reason: Option<String>,
+    pub status: String,
+    pub decided_by_kind: Option<String>,
+    pub decided_by_slot_id: Option<String>,
+    pub decision_reason: Option<String>,
+    pub applied_skills: Option<String>,
+    pub already_present_skills: Option<String>,
+    pub created_at: TimestampMs,
+    pub updated_at: TimestampMs,
+    pub decided_at: Option<TimestampMs>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

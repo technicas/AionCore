@@ -930,6 +930,19 @@ pub(crate) mod workspace_harness {
     struct FakeConversationPorts {
         repo: Arc<MockConversationRepo>,
         workspace_root: std::path::PathBuf,
+        skill_catalog: Mutex<Vec<aionui_api_types::TeamSkillCatalogEntry>>,
+    }
+
+    fn default_fake_skill_catalog() -> Vec<aionui_api_types::TeamSkillCatalogEntry> {
+        ["again", "cron", "officecli", "pdf"]
+            .into_iter()
+            .map(|name| aionui_api_types::TeamSkillCatalogEntry {
+                name: name.to_owned(),
+                description: format!("{name} skill"),
+                source: "builtin".to_owned(),
+                auto_inject: false,
+            })
+            .collect()
     }
 
     impl FakeConversationPorts {
@@ -940,12 +953,210 @@ pub(crate) mod workspace_harness {
                     "aionui-team-workspace-harness-{}",
                     aionui_common::generate_id()
                 )),
+                skill_catalog: Mutex::new(default_fake_skill_catalog()),
             }
         }
     }
 
     #[async_trait]
     impl TeamConversationProvisioningPort for FakeConversationPorts {
+        async fn list_team_skill_catalog(
+            &self,
+            _user_id: &str,
+        ) -> Result<Vec<aionui_api_types::TeamSkillCatalogEntry>, TeamError> {
+            Ok(self.skill_catalog.lock().unwrap().clone())
+        }
+
+        async fn normalize_team_skill_names(&self, _user_id: &str, names: &[String]) -> Result<Vec<String>, TeamError> {
+            let catalog: Vec<String> = self
+                .skill_catalog
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|item| item.name.clone())
+                .collect();
+            let mut normalized = Vec::new();
+            let mut unknown = Vec::new();
+            for raw in names {
+                let trimmed = raw.trim();
+                let matched = if catalog.iter().any(|name| name == trimmed) {
+                    Some(trimmed.to_owned())
+                } else if trimmed.matches(':').count() == 1 {
+                    let (_, suffix) = trimmed.split_once(':').unwrap_or(("", ""));
+                    catalog.iter().find(|name| name.as_str() == suffix).cloned()
+                } else {
+                    None
+                };
+                match matched {
+                    Some(name) => {
+                        if !normalized.iter().any(|existing| existing == &name) {
+                            normalized.push(name);
+                        }
+                    }
+                    None => unknown.push(trimmed.to_owned()),
+                }
+            }
+            if !unknown.is_empty() {
+                return Err(TeamError::SkillUnknown {
+                    unknown,
+                    available: catalog,
+                });
+            }
+            Ok(normalized)
+        }
+
+        async fn apply_team_skill_change(
+            &self,
+            input: crate::provisioning::TeamSkillChangeInput,
+        ) -> Result<crate::provisioning::TeamSkillChangeOutput, TeamError> {
+            let row = self
+                .repo
+                .get(&input.user_id, &input.conversation_id)
+                .await?
+                .ok_or_else(|| {
+                    TeamError::SkillUnsupported(format!("conversation {} not found", input.conversation_id))
+                })?;
+            let mut extra: serde_json::Value =
+                serde_json::from_str(&row.extra).unwrap_or_else(|_| serde_json::json!({}));
+            let mut skills: Vec<String> = extra
+                .get("skills")
+                .and_then(serde_json::Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut assigned: Vec<serde_json::Value> = extra
+                .get("team_assigned_skills")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let assigned_name = |entry: &serde_json::Value| -> Option<String> {
+                match entry {
+                    serde_json::Value::String(name) => Some(name.clone()),
+                    serde_json::Value::Object(obj) => obj
+                        .get("skill")
+                        .or_else(|| obj.get("name"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                    _ => None,
+                }
+            };
+            let add = self.normalize_team_skill_names(&input.user_id, &input.add).await?;
+            let remove = self.normalize_team_skill_names(&input.user_id, &input.remove).await?;
+            let mut not_removable = Vec::new();
+            for name in &remove {
+                if !assigned
+                    .iter()
+                    .any(|entry| assigned_name(entry).as_deref() == Some(name.as_str()))
+                {
+                    not_removable.push(name.clone());
+                }
+            }
+            if !not_removable.is_empty() {
+                return Err(TeamError::SkillNotRemovable { skills: not_removable });
+            }
+            let mut added = Vec::new();
+            let mut already_present = Vec::new();
+            for name in &add {
+                if skills.iter().any(|existing| existing == name) {
+                    already_present.push(name.clone());
+                } else {
+                    skills.push(name.clone());
+                    added.push(name.clone());
+                    assigned.push(serde_json::json!({
+                        "skill": name,
+                        "by_kind": input.actor_kind,
+                        "source": input.source,
+                    }));
+                }
+            }
+            let mut removed = Vec::new();
+            for name in &remove {
+                skills.retain(|existing| existing != name);
+                assigned.retain(|entry| assigned_name(entry).as_deref() != Some(name.as_str()));
+                removed.push(name.clone());
+            }
+            let changed = !added.is_empty() || !removed.is_empty();
+            if changed {
+                if let Some(obj) = extra.as_object_mut() {
+                    obj.insert("skills".into(), serde_json::json!(skills));
+                    obj.insert(
+                        "team_assigned_skills".into(),
+                        serde_json::Value::Array(assigned.clone()),
+                    );
+                    let revision = obj
+                        .get("skills_revision")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0)
+                        + 1;
+                    obj.insert("skills_revision".into(), serde_json::json!(revision));
+                }
+                self.repo
+                    .update(
+                        &input.user_id,
+                        &input.conversation_id,
+                        &aionui_db::ConversationRowUpdate {
+                            extra: Some(serde_json::to_string(&extra).unwrap_or_else(|_| "{}".to_owned())),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+            }
+            let assigned_skills: Vec<String> = assigned.iter().filter_map(assigned_name).collect();
+            Ok(crate::provisioning::TeamSkillChangeOutput {
+                skills,
+                assigned_skills,
+                added,
+                already_present,
+                removed,
+                changed,
+            })
+        }
+
+        async fn conversation_team_skills(
+            &self,
+            user_id: &str,
+            conversation_id: &str,
+        ) -> Result<Option<crate::provisioning::TeamConversationSkills>, TeamError> {
+            let Some(row) = self.repo.get(user_id, conversation_id).await? else {
+                return Ok(None);
+            };
+            let extra: serde_json::Value = serde_json::from_str(&row.extra).unwrap_or(serde_json::Value::Null);
+            let Some(items) = extra.get("skills").and_then(serde_json::Value::as_array) else {
+                return Ok(None);
+            };
+            let skills: Vec<String> = items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            let assigned_skills: Vec<String> = extra
+                .get("team_assigned_skills")
+                .and_then(serde_json::Value::as_array)
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .filter_map(|entry| match entry {
+                            serde_json::Value::String(name) => Some(name.clone()),
+                            serde_json::Value::Object(obj) => obj
+                                .get("skill")
+                                .or_else(|| obj.get("name"))
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(Some(crate::provisioning::TeamConversationSkills {
+                skills,
+                assigned_skills,
+            }))
+        }
         async fn create_team_conversation(
             &self,
             request: TeamConversationCreateRequest,

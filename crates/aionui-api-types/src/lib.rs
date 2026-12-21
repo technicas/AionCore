@@ -214,10 +214,11 @@ pub use system::{
 };
 pub use team::{
     AddAgentRequest, AssistantRulesMemberStatus, CancelTeamChildTurnRequest, CancelTeamRunRequest, CreateTeamRequest,
-    InterruptTeamAgentRequest, PauseTeamSlotRequest, RenameAgentRequest, RenameTeamRequest, SendAgentMessageRequest,
-    SendTeamMessageRequest, SetAgentRoleRequest, TEAM_ASSISTANT_RULES_UPDATED_EVENT, TeamActivityCursor,
-    TeamActivityItemResponse, TeamActivityKind, TeamActivityPageResponse, TeamAgentInput, TeamAgentRemovedPayload,
-    TeamAgentRenamedPayload, TeamAgentResponse, TeamAgentRuntimeStatus, TeamAgentRuntimeStatusPayload,
+    InterruptTeamAgentRequest, PauseTeamSlotRequest, RemoveTaskSkillRequest, RenameAgentRequest, RenameTeamRequest,
+    SendAgentMessageRequest, SendTeamMessageRequest, SetAgentRoleRequest, SetAgentSkillsRequest,
+    SetAgentSkillsResponse, TEAM_ASSISTANT_RULES_UPDATED_EVENT, TeamActivityCursor, TeamActivityItemResponse,
+    TeamActivityKind, TeamActivityPageResponse, TeamAgentInput, TeamAgentRemovedPayload, TeamAgentRenamedPayload,
+    TeamAgentResponse, TeamAgentRuntimeStatus, TeamAgentRuntimeStatusPayload, TeamAgentSkillsChangedPayload,
     TeamAgentSpawnedPayload, TeamAgentStatusPayload, TeamAssistantRulesUpdatedPayload, TeamChildTurnPayload,
     TeamContextResetAvailability, TeamContextResetCapability, TeamContextResetNotice, TeamContextResetResponse,
     TeamContextResetRuntimeStatus, TeamContextResetStatus, TeamInterruptAgentResponse, TeamInterruptOutcome,
@@ -225,6 +226,9 @@ pub use team::{
     TeamMcpSelection, TeamMessageEnqueueStatus, TeamQueuedPolicy, TeamResponse, TeamRunAckResponse, TeamRunPayload,
     TeamRunSource, TeamRunStateResponse, TeamRunStatus, TeamRunTargetRole, TeamRuntimeSeed,
     TeamSendMessageQueuedResponse, TeamSessionBinding, TeamSessionPhase, TeamSessionStatus, TeamSessionStatusPayload,
+    TeamSkillAppliedSummary, TeamSkillCatalogEntry, TeamSkillCatalogResponse, TeamSkillRequestChange,
+    TeamSkillRequestChangedPayload, TeamSkillRequestCreatedResponse, TeamSkillRequestDecisionRequest,
+    TeamSkillRequestDecisionResponse, TeamSkillRequestListResponse, TeamSkillRequestResponse, TeamSkillRequestStatus,
     TeamSlotBlockedReason, TeamSlotWorkChangedPayload, TeamSlotWorkPayload, TeamSlotWorkState, TeamTaskChange,
     TeamTaskChangedPayload, TeamTaskResponse, TeammateMessagePayload, assistant_mcp_binding_fingerprint,
 };

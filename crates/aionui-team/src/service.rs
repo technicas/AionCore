@@ -1,6 +1,7 @@
 mod describe_support;
 mod response_builder;
 pub(crate) mod spawn_support;
+mod team_skills;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -21,8 +22,8 @@ use aionui_common::{AgentKillReason, ConversationStatus, TimestampMs, generate_i
 use aionui_db::models::TeamRow;
 use aionui_db::{
     ActivityCursor, IAgentMetadataRepository, IAssistantDefinitionRepository, IAssistantOverlayRepository,
-    IProviderRepository, ITeamRepository, IUserOrderStore, OrderItemRef, OrderItemType, PageDirection,
-    UpdateTeamParams,
+    IProviderRepository, ITeamRepository, ITeamSkillRequestRepository, IUserOrderStore, OrderItemRef, OrderItemType,
+    PageDirection, UpdateTeamParams,
 };
 use aionui_project::{ProjectService, canonical};
 use aionui_realtime::EventBroadcaster;
@@ -188,6 +189,10 @@ pub struct TeamSessionService {
     /// team's `user_order` rows (design §4.3, path 2). `None` → no-op, so team
     /// deletion behaves exactly as before.
     user_order: Arc<RwLock<Option<Arc<dyn IUserOrderStore>>>>,
+    /// REQ-036 team skill request store (optional). `None` → request tools
+    /// report the store as unavailable; production wires
+    /// `SqliteTeamSkillRequestRepository` in `build_team_state`.
+    skill_request_repo: Arc<RwLock<Option<Arc<dyn ITeamSkillRequestRepository>>>>,
     /// Back-pointer used by [`TeamSession::spawn_agent`] to reach DB-facing
     /// orchestration without threading the service through every session method.
     /// Stored as `Weak` so the session map does not create a strong cycle with
@@ -313,6 +318,7 @@ impl TeamSessionService {
             ensure_session_locks: Arc::new(DashMap::new()),
             project_service: Arc::new(RwLock::new(None)),
             user_order: Arc::new(RwLock::new(None)),
+            skill_request_repo: Arc::new(RwLock::new(None)),
             self_ref: weak.clone(),
         })
     }
@@ -447,6 +453,14 @@ impl TeamSessionService {
     pub fn with_user_order_store(&self, user_order: Arc<dyn IUserOrderStore>) {
         if let Ok(mut guard) = self.user_order.write() {
             *guard = Some(user_order);
+        }
+    }
+
+    /// Inject the REQ-036 team skill request store. When unset, request tools
+    /// report the store as unavailable.
+    pub fn with_skill_request_repo(&self, repo: Arc<dyn ITeamSkillRequestRepository>) {
+        if let Ok(mut guard) = self.skill_request_repo.write() {
+            *guard = Some(repo);
         }
     }
 
@@ -949,6 +963,7 @@ impl TeamSessionService {
 
         self.repo.delete_mailbox_by_team(user_id, team_id).await?;
         self.repo.delete_tasks_by_team(user_id, team_id).await?;
+        self.delete_skill_requests_for_team(team_id).await?;
         self.repo.delete_team(user_id, team_id).await?;
 
         // Cascade the team's sidebar ordering row (design §4.3, path 2). Members'
@@ -1211,6 +1226,10 @@ impl TeamSessionService {
         } else {
             None
         };
+
+        // REQ-036: a removed requester's pending skill requests are cancelled
+        // and broadcast so they leave every approval queue.
+        self.cancel_skill_requests_for_removed_member(team_id, slot_id).await;
 
         if let Err(error) = self
             .conversation_port
@@ -3791,6 +3810,8 @@ mod tests {
     use crate::work_coordinator::{CausalBinding, EnqueueRequest, ReconcileDecision, RuntimeConstraint};
     use crate::work_source::WorkSource;
     use crate::{TeamError, TeamSession};
+
+    mod team_skills_test;
 
     struct ModeSettingAgent {
         conversation_id: String,

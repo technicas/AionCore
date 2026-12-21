@@ -206,18 +206,21 @@ impl WorkerTaskManagerImpl {
             .push((AIONUI_RUNTIME_TOKEN_ENV.to_owned(), issue.token));
     }
 
-    /// REQ-025: build-first replacement for an assistant-rules revision change.
+    /// REQ-025 / REQ-036: build-first replacement for a runtime-config revision
+    /// change (assistant rules and/or team skill snapshot).
     ///
-    /// The new agent is built with the edited rules while the old instance keeps
-    /// serving; only a successful build swaps them. Failure keeps the old
-    /// runtime, logs the correlation fields, and reports through the port — the
-    /// turn proceeds on the previous rules (no silent skip of the user's turn).
+    /// The new agent is built with the edited rules/skills while the old
+    /// instance keeps serving; only a successful build swaps them. Failure
+    /// keeps the old runtime, logs the correlation fields, and (when assistant
+    /// rules changed) reports through the port — the turn proceeds on the
+    /// previous runtime (no silent skip of the user's turn).
     async fn rebuild_with_assistant_rules(
         &self,
         conversation_id: &str,
         options: BuildTaskOptions,
         existing: ManagedAgentTask,
-        revision: u64,
+        rules_revision: Option<u64>,
+        skills_revision: Option<u64>,
     ) -> Result<AgentInstance, AgentError> {
         let factory = self.factory.clone();
         let user_id = options.context.conversation.user_id.clone();
@@ -243,28 +246,34 @@ impl WorkerTaskManagerImpl {
                 );
                 info!(
                     conversation_id,
-                    revision,
+                    rules_revision = ?rules_revision,
+                    skills_revision = ?skills_revision,
                     elapsed_ms = started_at.elapsed().as_millis() as u64,
-                    "assistant rules rebuild: new runtime installed (build-first swap)"
+                    "runtime config rebuild: new runtime installed (build-first swap)"
                 );
-                self.report_rules_rebuild(&user_id, conversation_id, revision, None)
-                    .await;
+                if let Some(revision) = rules_revision {
+                    self.report_rules_rebuild(&user_id, conversation_id, revision, None)
+                        .await;
+                }
                 Ok(new_agent)
             }
             Err(error) => {
                 warn!(
                     conversation_id,
-                    revision,
+                    rules_revision = ?rules_revision,
+                    skills_revision = ?skills_revision,
                     phase = "build",
                     error = %error,
-                    "assistant rules rebuild failed; keeping the previous runtime and rules"
+                    "runtime config rebuild failed; keeping the previous runtime"
                 );
-                self.report_rules_rebuild(&user_id, conversation_id, revision, Some(error.to_string()))
-                    .await;
+                if let Some(revision) = rules_revision {
+                    self.report_rules_rebuild(&user_id, conversation_id, revision, Some(error.to_string()))
+                        .await;
+                }
                 // Keep serving the old instance instead of failing the turn.
                 let _ = existing;
                 self.initialised_instance(conversation_id)
-                    .ok_or_else(|| AgentError::internal("previous agent runtime disappeared during rules rebuild"))
+                    .ok_or_else(|| AgentError::internal("previous agent runtime disappeared during config rebuild"))
             }
         }
     }
@@ -302,15 +311,19 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
                 .runtime_capabilities
                 .differs_only_in_assistant_rules(&options.runtime_capabilities)
             {
-                // REQ-025: build first, swap on success, keep the old runtime
-                // (and old rules) on failure. Never kill the serving instance
-                // before its replacement exists.
-                let revision = options
-                    .runtime_capabilities
-                    .assistant_rules_revision
-                    .unwrap_or_default();
+                // REQ-025 / REQ-036: build first, swap on success, keep the old
+                // runtime on failure. Never kill the serving instance before
+                // its replacement exists.
+                let existing_caps = &existing.runtime_capabilities;
+                let requested_caps = &options.runtime_capabilities;
+                let rules_revision = (requested_caps.assistant_rules_revision.is_some()
+                    && existing_caps.assistant_rules_revision != requested_caps.assistant_rules_revision)
+                    .then_some(requested_caps.assistant_rules_revision.unwrap_or_default());
+                let skills_revision = (requested_caps.skills_revision.is_some()
+                    && existing_caps.skills_revision != requested_caps.skills_revision)
+                    .then_some(requested_caps.skills_revision.unwrap_or_default());
                 return self
-                    .rebuild_with_assistant_rules(conversation_id, options, existing, revision)
+                    .rebuild_with_assistant_rules(conversation_id, options, existing, rules_revision, skills_revision)
                     .await;
             }
             info!(
@@ -1469,6 +1482,48 @@ mod tests {
         assert!(outcomes[0].success);
         assert_eq!(outcomes[0].revision, 2);
         assert_eq!(outcomes[0].conversation_id, "conv-rules");
+    }
+
+    // REQ-036: a skills revision change uses the same build-first swap and keeps
+    // the old runtime on failure, without reporting an assistant-rules outcome.
+    #[tokio::test]
+    async fn skills_revision_change_rebuilds_build_first_without_rules_outcome() {
+        let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let kills = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let builds_for_factory = Arc::clone(&builds);
+        let kills_for_factory = Arc::clone(&kills);
+        let factory: AgentFactory = Arc::new(move |opts: BuildTaskOptions| {
+            let builds = Arc::clone(&builds_for_factory);
+            let kills = Arc::clone(&kills_for_factory);
+            async move {
+                builds.fetch_add(1, Ordering::SeqCst);
+                Ok(mock_instance(
+                    MockAgent::new(opts.conversation_id(), None).with_kill_counter(kills),
+                ))
+            }
+            .boxed()
+        });
+        let port = Arc::new(RecordingRulesPort::default());
+        let manager = WorkerTaskManagerImpl::new(factory).with_rules_rebuild_port(port.clone());
+
+        manager
+            .get_or_build_task("conv-skills", make_options("conv-skills"))
+            .await
+            .unwrap();
+        let mut options = make_options("conv-skills");
+        options.runtime_capabilities.skills_revision = Some(1);
+        manager.get_or_build_task("conv-skills", options).await.unwrap();
+
+        assert_eq!(builds.load(Ordering::SeqCst), 2, "skills revision must rebuild once");
+        assert_eq!(
+            kills.load(Ordering::SeqCst),
+            1,
+            "the old runtime is killed only after the new build succeeds"
+        );
+        assert!(
+            port.outcomes.lock().unwrap().is_empty(),
+            "a skills-only rebuild must not report an assistant-rules outcome"
+        );
     }
 
     // REQ-030: a failed rules rebuild keeps the serving runtime and reports the

@@ -60,6 +60,11 @@ async fn run_team_inner(args: TeamArgs) -> Result<(), ExitCode> {
         TeamCommand::RenameAgent => call_tool(vec!["rename-agent"]).await,
         TeamCommand::ClearAgentContext => call_tool(vec!["clear-agent-context"]).await,
         TeamCommand::ShutdownAgent => call_tool(vec!["shutdown-agent"]).await,
+        TeamCommand::SetAgentSkills => call_tool(vec!["set-agent-skills"]).await,
+        TeamCommand::ListSkills => call_tool(vec!["list-skills"]).await,
+        TeamCommand::RequestSkills => call_tool(vec!["request-skills"]).await,
+        TeamCommand::ReviewSkillRequest => call_tool(vec!["review-skill-request"]).await,
+        TeamCommand::ListSkillRequests => call_tool(vec!["list-skill-requests"]).await,
         TeamCommand::Unknown(path) => Err(unknown_command("team", path, "unknown team command")),
     }
 }

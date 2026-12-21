@@ -1,7 +1,9 @@
 use std::net::SocketAddr;
 use std::sync::{Arc, Weak};
 
-use aionui_api_types::{TeamSendMessageQueuedResponse, TeamSlotWorkPayload, TeamSlotWorkState};
+use aionui_api_types::{
+    TeamSendMessageQueuedResponse, TeamSkillAppliedSummary, TeamSlotWorkPayload, TeamSlotWorkState,
+};
 use aionui_realtime::EventBroadcaster;
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
@@ -13,6 +15,7 @@ use crate::prompt_dump::{TeamPromptDumpConfig, TeamToolsListDump, dump_team_tool
 use crate::scheduler::TeammateManager;
 use crate::service::TeamSessionService;
 use crate::session::{AgentMessageQueueResult, SpawnAgentRequest};
+use crate::task_board::{metadata_for_task_skills, metadata_with_skills};
 use crate::tool_executor::{TeamToolContext, TeamToolExecutor, team_tool_call_from_name};
 use crate::types::{MailboxMessage, TaskStatus, TeamAgent, TeamTask, TeammateRole, TeammateStatus};
 use crate::work_source::WorkSource;
@@ -22,7 +25,8 @@ use super::protocol::{
     read_request, write_response,
 };
 use super::tools::{
-    ClearAgentContextInput, InterruptAgentInput, ReadMessagesInput, RenameAgentInput, SendMessageInput,
+    ClearAgentContextInput, InterruptAgentInput, ListSkillRequestsInput, ListSkillsInput, ReadMessagesInput,
+    RenameAgentInput, RequestSkillsInput, ReviewSkillRequestInput, SendMessageInput, SetAgentSkillsInput,
     ShutdownAgentInput, SpawnAgentInput, TaskCreateInput, TaskListInput, TaskListStatusInput, TaskUpdateInput,
 };
 
@@ -503,6 +507,58 @@ impl ToolCallError {
             details: classified.and_then(|value| value.details),
         }
     }
+
+    fn from_team_error(error: TeamError) -> Self {
+        let message = error.to_string();
+        let (domain_code, details) = match &error {
+            TeamError::InvalidRequest(reason) => {
+                return Self::from_message(format!("Invalid params: {reason}"));
+            }
+            TeamError::Forbidden(reason) | TeamError::LeaderOnly(reason) => {
+                let text = if reason.starts_with("Only Lead") {
+                    reason.clone()
+                } else {
+                    format!("Only Lead: {reason}")
+                };
+                return Self::from_message(text);
+            }
+            TeamError::AgentNotFound(slot_id) => {
+                return Self::from_message(format!("Invalid agent target '{slot_id}'"));
+            }
+            TeamError::SkillUnknown { unknown, available } => (
+                Some("TEAM_SKILL_UNKNOWN"),
+                Some(json!({
+                    "unknown_skills": unknown,
+                    "available_skills": available,
+                })),
+            ),
+            TeamError::SkillNotRemovable { skills } => {
+                (Some("TEAM_SKILL_NOT_REMOVABLE"), Some(json!({ "skills": skills })))
+            }
+            TeamError::SkillRequestNotFound(request_id) => (
+                Some("TEAM_SKILL_REQUEST_NOT_FOUND"),
+                Some(json!({ "request_id": request_id })),
+            ),
+            TeamError::SkillRequestAlreadyDecided(request_id) => (
+                Some("TEAM_SKILL_REQUEST_ALREADY_DECIDED"),
+                Some(json!({ "request_id": request_id })),
+            ),
+            TeamError::SkillRequestExpired(request_id) => (
+                Some("TEAM_SKILL_REQUEST_EXPIRED"),
+                Some(json!({ "request_id": request_id })),
+            ),
+            TeamError::SkillRequestLimit(reason) => {
+                (Some("TEAM_SKILL_REQUEST_LIMIT"), Some(json!({ "reason": reason })))
+            }
+            TeamError::SkillUnsupported(reason) => (Some("TEAM_SKILL_UNSUPPORTED"), Some(json!({ "reason": reason }))),
+            _ => (None, None),
+        };
+        Self {
+            message,
+            domain_code,
+            details,
+        }
+    }
 }
 
 impl std::fmt::Display for ToolCallError {
@@ -524,13 +580,19 @@ pub(crate) async fn dispatch_tool(
 
     match tool_name {
         "team_read_messages" => exec_read_messages(arguments, service, team_id, caller_slot_id).await,
-        "team_send_message" => exec_send_message(arguments, scheduler, service, team_id, caller_slot_id).await,
+        "team_send_message" => {
+            exec_send_message(arguments, scheduler, service, team_id, caller_slot_id, caller_role).await
+        }
         "team_interrupt_agent" => {
             exec_interrupt_agent(arguments, scheduler, service, team_id, caller_slot_id, caller_role).await
         }
         "team_spawn_agent" => exec_spawn_agent(arguments, service, team_id, caller_slot_id, caller_role).await,
-        "team_task_create" => exec_task_create(arguments, scheduler, service, team_id, caller_slot_id).await,
-        "team_task_update" => exec_task_update(arguments, scheduler, service, team_id, caller_slot_id).await,
+        "team_task_create" => {
+            exec_task_create(arguments, scheduler, service, team_id, caller_slot_id, caller_role).await
+        }
+        "team_task_update" => {
+            exec_task_update(arguments, scheduler, service, team_id, caller_slot_id, caller_role).await
+        }
         "team_task_list" => exec_task_list(arguments, scheduler).await,
         "team_members" => exec_members(scheduler).await,
         "team_rename_agent" => exec_rename_agent(arguments, scheduler, service, team_id).await,
@@ -540,6 +602,17 @@ pub(crate) async fn dispatch_tool(
         }
         "team_list_assistants" => exec_list_assistants(arguments, service, team_id).await,
         "team_describe_assistant" => exec_describe_assistant(arguments, service, team_id).await,
+        "team_set_agent_skills" => {
+            exec_set_agent_skills(arguments, service, team_id, caller_slot_id, caller_role).await
+        }
+        "team_list_skills" => exec_list_skills(arguments, service, team_id, caller_slot_id).await,
+        "team_request_skills" => exec_request_skills(arguments, service, team_id, caller_slot_id).await,
+        "team_review_skill_request" => {
+            exec_review_skill_request(arguments, service, team_id, caller_slot_id, caller_role).await
+        }
+        "team_list_skill_requests" => {
+            exec_list_skill_requests(arguments, service, team_id, caller_slot_id, caller_role).await
+        }
         _ => Err(ToolCallError::from_message(format!("Unknown tool: {tool_name}"))),
     }
 }
@@ -776,9 +849,15 @@ async fn exec_send_message(
     service: &Weak<TeamSessionService>,
     team_id: &str,
     caller_slot_id: &str,
+    caller_role: TeammateRole,
 ) -> Result<String, ToolCallError> {
     let input: SendMessageInput = serde_json::from_value(args.clone())
         .map_err(|e| ToolCallError::from_message(format!("Invalid params: {e}")))?;
+    if input.skills.is_some() && caller_role != TeammateRole::Lead {
+        return Err(ToolCallError::from_team_error(TeamError::Forbidden(
+            "Only Lead can pass skills to team_send_message".into(),
+        )));
+    }
 
     let trimmed = input.message.trim();
     if trimmed == "shutdown_approved" {
@@ -855,6 +934,41 @@ async fn exec_send_message(
     } else {
         vec![resolved_to.clone()]
     };
+    let mut skills_summary: Option<TeamSkillAppliedSummary> = None;
+    if let Some(skills) = input.skills.as_ref().filter(|skills| !skills.is_empty()) {
+        // Fail-closed: validate and apply skills BEFORE any message is queued
+        // so an unknown skill never leaves a message delivered without skills.
+        let normalized = service
+            .normalize_skills_from_agent(team_id, caller_slot_id, caller_role, skills)
+            .await
+            .map_err(ToolCallError::from_team_error)?;
+        let mut summary = TeamSkillAppliedSummary::default();
+        for target in &targets {
+            let outcome = service
+                .assign_skills_from_agent(
+                    team_id,
+                    caller_slot_id,
+                    caller_role,
+                    target,
+                    normalized.clone(),
+                    "team_send_message",
+                )
+                .await
+                .map_err(ToolCallError::from_team_error)?;
+            for skill in outcome.added {
+                if !summary.added.iter().any(|existing| existing == &skill) {
+                    summary.added.push(skill);
+                }
+            }
+            for skill in outcome.already_present {
+                if !summary.already_present.iter().any(|existing| existing == &skill) {
+                    summary.already_present.push(skill);
+                }
+            }
+        }
+        skills_summary = Some(summary);
+    }
+
     let mut target_results = Vec::with_capacity(targets.len());
     for target in &targets {
         let result = service
@@ -873,6 +987,7 @@ async fn exec_send_message(
 
     let mut response = build_send_message_queued_response(target_results, input.task_id.as_deref())
         .map_err(ToolCallError::from_message)?;
+    response.skills_applied = skills_summary;
 
     // Bounded wait for the target to actually enter Running. Broadcast keeps the
     // delivery snapshot (the response reports one target only); a timeout is a
@@ -951,6 +1066,7 @@ fn build_send_message_queued_response(
         started: None,
         active_turn_id: first.active_turn_id.clone(),
         started_at_ms: None,
+        skills_applied: None,
     })
 }
 
@@ -1018,6 +1134,7 @@ fn task_json(task: &TeamTask) -> Result<Value, ToolCallError> {
         ] {
             object.remove(key);
         }
+        object.insert("skills".into(), json!(task.skills()));
     }
     Ok(value)
 }
@@ -1035,6 +1152,7 @@ fn task_list_item(task: &TeamTask) -> Result<Value, ToolCallError> {
         for key in ["team_id", "metadata", "created_at", "updated_at"] {
             object.remove(key);
         }
+        object.insert("skills".into(), json!(task.skills()));
     }
     Ok(value)
 }
@@ -1248,25 +1366,105 @@ async fn maybe_notify_task_owner(
     }
 }
 
+/// REQ-036: activate a task's skill list on its owner. Skips non-member owners
+/// (`user`, `*`) and logs (never propagates) activation failures because the
+/// task write has already committed and skill names were validated up front.
+async fn activate_task_skills(
+    service: &Weak<TeamSessionService>,
+    team_id: &str,
+    caller_slot_id: &str,
+    caller_role: TeammateRole,
+    task: &TeamTask,
+    skills: Vec<String>,
+) {
+    let Some(owner) = task.owner.as_deref().filter(|owner| *owner != "user" && *owner != "*") else {
+        return;
+    };
+    let Some(service) = service.upgrade() else {
+        warn!(
+            team_id,
+            task_id = %task.id,
+            owner_slot = owner,
+            "task skill activation skipped: team service not available"
+        );
+        return;
+    };
+    if let Err(error) = service
+        .assign_skills_from_agent(
+            team_id,
+            caller_slot_id,
+            caller_role,
+            owner,
+            skills,
+            &format!("team_task:{}", task.id),
+        )
+        .await
+    {
+        warn!(
+            team_id,
+            task_id = %task.id,
+            owner_slot = owner,
+            error = %error,
+            "task skill activation failed; task saved without activation"
+        );
+    }
+}
+
 async fn exec_task_create(
     args: &Value,
     scheduler: &TeammateManager,
     service: &Weak<TeamSessionService>,
     team_id: &str,
     caller_slot_id: &str,
+    caller_role: TeammateRole,
 ) -> Result<String, ToolCallError> {
     let input: TaskCreateInput = serde_json::from_value(args.clone())
         .map_err(|e| ToolCallError::from_message(format!("Invalid params: {e}")))?;
+    if input.skills.is_some() && caller_role != TeammateRole::Lead {
+        return Err(ToolCallError::from_team_error(TeamError::Forbidden(
+            "Only Lead can pass skills to team_task_create".into(),
+        )));
+    }
 
+    // Validate skill names BEFORE writing the task so an unknown skill never
+    // leaves a partially-created task.
+    let normalized_skills: Vec<String> = match input.skills.as_ref() {
+        Some(skills) if !skills.is_empty() => {
+            let service = service
+                .upgrade()
+                .ok_or_else(|| ToolCallError::from_message("Team service not available"))?;
+            service
+                .normalize_skills_from_agent(team_id, caller_slot_id, caller_role, skills)
+                .await
+                .map_err(ToolCallError::from_team_error)?
+        }
+        _ => Vec::new(),
+    };
+    let metadata = metadata_for_task_skills(&normalized_skills);
     let task = scheduler
-        .create_task(
+        .create_task_with_metadata(
             &input.subject,
             input.description.as_deref(),
             input.owner.as_deref(),
             &input.blocked_by.unwrap_or_default(),
+            metadata,
         )
         .await
         .map_err(|e| ToolCallError::from_message(e.to_string()))?;
+
+    // Activate the task skills on the owner (best-effort after validation: a
+    // persistent activation failure is logged, the task stays saved).
+    if !normalized_skills.is_empty() && caller_role == TeammateRole::Lead {
+        activate_task_skills(
+            service,
+            team_id,
+            caller_slot_id,
+            caller_role,
+            &task,
+            normalized_skills.clone(),
+        )
+        .await;
+    }
 
     // Assigning a task to a teammate notifies and wakes it (gated: skips blocked
     // tasks, which wake later via the upstream-completion unblock path).
@@ -1281,23 +1479,68 @@ async fn exec_task_update(
     service: &Weak<TeamSessionService>,
     team_id: &str,
     caller_slot_id: &str,
+    caller_role: TeammateRole,
 ) -> Result<String, ToolCallError> {
     let input: TaskUpdateInput = serde_json::from_value(args.clone())
         .map_err(|e| ToolCallError::from_message(format!("Invalid params: {e}")))?;
+    if input.skills.is_some() && caller_role != TeammateRole::Lead {
+        return Err(ToolCallError::from_team_error(TeamError::Forbidden(
+            "Only Lead can pass skills to team_task_update".into(),
+        )));
+    }
 
     let reassigned = input.owner.is_some();
     let completed = input.status.as_deref() == Some("completed");
+    let skills_provided = input.skills.is_some();
+    let normalized_skills: Option<Vec<String>> = match input.skills.as_ref() {
+        Some(skills) if skills.is_empty() => Some(Vec::new()),
+        Some(skills) => {
+            let service = service
+                .upgrade()
+                .ok_or_else(|| ToolCallError::from_message("Team service not available"))?;
+            Some(
+                service
+                    .normalize_skills_from_agent(team_id, caller_slot_id, caller_role, skills)
+                    .await
+                    .map_err(ToolCallError::from_team_error)?,
+            )
+        }
+        None => None,
+    };
+    let metadata = match normalized_skills.as_deref() {
+        Some(skills) => {
+            let existing = scheduler
+                .list_tasks()
+                .await
+                .map_err(|e| ToolCallError::from_message(e.to_string()))?
+                .into_iter()
+                .find(|task| task.id == input.task_id);
+            let existing_metadata = existing.as_ref().and_then(|task| task.metadata.as_ref());
+            Some(metadata_with_skills(existing_metadata, skills).unwrap_or_else(|| json!({})))
+        }
+        None => None,
+    };
 
     let task = scheduler
-        .update_task(
+        .update_task_with_metadata(
             &input.task_id,
             input.status.as_deref(),
             input.description,
             input.owner,
             input.blocked_by,
+            metadata,
         )
         .await
         .map_err(|e| ToolCallError::from_message(e.to_string()))?;
+
+    // A task skill list change or (re)assignment activates the task's skills on
+    // the (new) owner. Clearing the task list never removes member skills.
+    if caller_role == TeammateRole::Lead && (reassigned || skills_provided) {
+        let task_skills = task.skills();
+        if !task_skills.is_empty() {
+            activate_task_skills(service, team_id, caller_slot_id, caller_role, &task, task_skills).await;
+        }
+    }
 
     // A (re)assignment to a teammate notifies the new owner.
     if reassigned {
@@ -1343,6 +1586,123 @@ async fn exec_task_list(args: &Value, scheduler: &TeammateManager) -> Result<Str
         output.truncate(limit);
     }
     serde_json::to_string_pretty(&output).map_err(|e| ToolCallError::from_message(format!("Serialization error: {e}")))
+}
+
+async fn exec_set_agent_skills(
+    args: &Value,
+    service: &Weak<TeamSessionService>,
+    team_id: &str,
+    caller_slot_id: &str,
+    caller_role: TeammateRole,
+) -> Result<String, ToolCallError> {
+    let input: SetAgentSkillsInput = serde_json::from_value(args.clone())
+        .map_err(|e| ToolCallError::from_message(format!("Invalid params: {e}")))?;
+    let service = service
+        .upgrade()
+        .ok_or_else(|| ToolCallError::from_message("Team service not available"))?;
+    let response = service
+        .set_agent_skills_from_agent(
+            team_id,
+            caller_slot_id,
+            caller_role,
+            &input.slot_id,
+            input.add.unwrap_or_default(),
+            input.remove.unwrap_or_default(),
+        )
+        .await
+        .map_err(ToolCallError::from_team_error)?;
+    let value = serde_json::to_value(&response)
+        .map_err(|e| ToolCallError::from_message(format!("Serialization error: {e}")))?;
+    json_text(&value)
+}
+
+async fn exec_list_skills(
+    args: &Value,
+    service: &Weak<TeamSessionService>,
+    team_id: &str,
+    caller_slot_id: &str,
+) -> Result<String, ToolCallError> {
+    let _input: ListSkillsInput = serde_json::from_value(args.clone())
+        .map_err(|e| ToolCallError::from_message(format!("Invalid params: {e}")))?;
+    let service = service
+        .upgrade()
+        .ok_or_else(|| ToolCallError::from_message("Team service not available"))?;
+    let response = service
+        .list_team_skills_from_agent(team_id, caller_slot_id)
+        .await
+        .map_err(ToolCallError::from_team_error)?;
+    let value = serde_json::to_value(&response)
+        .map_err(|e| ToolCallError::from_message(format!("Serialization error: {e}")))?;
+    json_text(&value)
+}
+
+async fn exec_request_skills(
+    args: &Value,
+    service: &Weak<TeamSessionService>,
+    team_id: &str,
+    caller_slot_id: &str,
+) -> Result<String, ToolCallError> {
+    let input: RequestSkillsInput = serde_json::from_value(args.clone())
+        .map_err(|e| ToolCallError::from_message(format!("Invalid params: {e}")))?;
+    let service = service
+        .upgrade()
+        .ok_or_else(|| ToolCallError::from_message("Team service not available"))?;
+    let response = service
+        .request_skills_from_agent(team_id, caller_slot_id, input.skills, input.reason)
+        .await
+        .map_err(ToolCallError::from_team_error)?;
+    let value = serde_json::to_value(&response)
+        .map_err(|e| ToolCallError::from_message(format!("Serialization error: {e}")))?;
+    json_text(&value)
+}
+
+async fn exec_review_skill_request(
+    args: &Value,
+    service: &Weak<TeamSessionService>,
+    team_id: &str,
+    caller_slot_id: &str,
+    caller_role: TeammateRole,
+) -> Result<String, ToolCallError> {
+    let input: ReviewSkillRequestInput = serde_json::from_value(args.clone())
+        .map_err(|e| ToolCallError::from_message(format!("Invalid params: {e}")))?;
+    let service = service
+        .upgrade()
+        .ok_or_else(|| ToolCallError::from_message("Team service not available"))?;
+    let response = service
+        .review_skill_request_from_agent(
+            team_id,
+            caller_slot_id,
+            caller_role,
+            &input.request_id,
+            &input.decision,
+            input.reason,
+        )
+        .await
+        .map_err(ToolCallError::from_team_error)?;
+    let value = serde_json::to_value(&response)
+        .map_err(|e| ToolCallError::from_message(format!("Serialization error: {e}")))?;
+    json_text(&value)
+}
+
+async fn exec_list_skill_requests(
+    args: &Value,
+    service: &Weak<TeamSessionService>,
+    team_id: &str,
+    caller_slot_id: &str,
+    caller_role: TeammateRole,
+) -> Result<String, ToolCallError> {
+    let input: ListSkillRequestsInput = serde_json::from_value(args.clone())
+        .map_err(|e| ToolCallError::from_message(format!("Invalid params: {e}")))?;
+    let service = service
+        .upgrade()
+        .ok_or_else(|| ToolCallError::from_message("Team service not available"))?;
+    let response = service
+        .list_skill_requests_from_agent(team_id, caller_slot_id, caller_role, input.status, input.limit)
+        .await
+        .map_err(ToolCallError::from_team_error)?;
+    let value = serde_json::to_value(&response)
+        .map_err(|e| ToolCallError::from_message(format!("Serialization error: {e}")))?;
+    json_text(&value)
 }
 
 async fn exec_members(scheduler: &TeammateManager) -> Result<String, ToolCallError> {

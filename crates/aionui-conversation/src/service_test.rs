@@ -75,6 +75,7 @@ struct RecordedViewSync {
 
 struct RecordingSkillResolver {
     names: Vec<String>,
+    catalog: Vec<crate::skill_resolver::SkillCatalogItem>,
     views: Arc<Mutex<Vec<RecordedViewSync>>>,
     view_removals: Arc<Mutex<Vec<(String, String)>>>,
 }
@@ -126,14 +127,24 @@ impl RecordingSkillResolver {
     fn new(names: Vec<String>) -> Self {
         Self {
             names,
+            catalog: Vec::new(),
             views: Arc::new(Mutex::new(Vec::new())),
             view_removals: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    fn with_catalog(mut self, catalog: Vec<crate::skill_resolver::SkillCatalogItem>) -> Self {
+        self.catalog = catalog;
+        self
     }
 }
 
 #[async_trait::async_trait]
 impl SkillResolver for RecordingSkillResolver {
+    async fn list_skills_for_user(&self, _user_id: &str) -> Vec<crate::skill_resolver::SkillCatalogItem> {
+        self.catalog.clone()
+    }
+
     async fn auto_inject_names(&self) -> Vec<String> {
         self.names.clone()
     }
@@ -11328,4 +11339,208 @@ async fn antigravity_clean_finish_leaves_session_id_alone() {
 
     assert!(!evicted, "a clean finish must not evict");
     assert_eq!(acp_repo.session_id.lock().unwrap().as_deref(), Some("live-session"));
+}
+
+// ---------------------------------------------------------------------------
+// REQ-036 team skill change primitive
+// ---------------------------------------------------------------------------
+
+fn team_skill_catalog() -> Vec<crate::skill_resolver::SkillCatalogItem> {
+    vec![
+        crate::skill_resolver::SkillCatalogItem {
+            name: "again".into(),
+            description: "Retry skill".into(),
+            source: "builtin".into(),
+            auto_inject: false,
+        },
+        crate::skill_resolver::SkillCatalogItem {
+            name: "cron".into(),
+            description: "Schedule skill".into(),
+            source: "builtin".into(),
+            auto_inject: true,
+        },
+        crate::skill_resolver::SkillCatalogItem {
+            name: "pdf".into(),
+            description: "PDF skill".into(),
+            source: "user".into(),
+            auto_inject: false,
+        },
+    ]
+}
+
+#[tokio::test]
+async fn team_skill_change_adds_removes_provenance_revision_view_and_broadcast() {
+    use crate::team_skills::{TeamSkillActorKind, TeamSkillChangeError, TeamSkillChangeRequest};
+
+    let resolver = Arc::new(RecordingSkillResolver::new(Vec::new()).with_catalog(team_skill_catalog()));
+    let views = resolver.views.clone();
+    let removals = resolver.view_removals.clone();
+    let (svc, broadcaster, repo, _task_mgr) = make_service_with_resolver(resolver);
+    let req: CreateConversationRequest = serde_json::from_value(json!({ "type": "aionrs", "extra": {} })).unwrap();
+    let created = svc.create("user-1", req).await.unwrap();
+    let id = created.id.clone();
+    broadcaster.take_events();
+
+    let outcome = svc
+        .apply_team_skill_change(TeamSkillChangeRequest {
+            user_id: "user-1".into(),
+            conversation_id: id.clone(),
+            add: vec!["pdf".into(), "aionui:again".into(), "pdf".into()],
+            remove: vec![],
+            actor_kind: TeamSkillActorKind::Lead,
+            actor_slot_id: Some("lead-1".into()),
+            request_id: None,
+            source: "team_set_agent_skills".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome.skills, vec!["pdf", "again"]);
+    assert_eq!(outcome.added, vec!["pdf", "again"]);
+    assert_eq!(outcome.assigned_skills, vec!["pdf", "again"]);
+    assert!(outcome.changed);
+
+    let row = repo.get("user-1", &id).await.unwrap().unwrap();
+    let extra: serde_json::Value = serde_json::from_str(&row.extra).unwrap();
+    assert_eq!(extra["skills"], json!(["pdf", "again"]));
+    assert_eq!(extra["skills_revision"], json!(1));
+    assert_eq!(extra["team_assigned_skills"][0]["skill"], json!("pdf"));
+    assert_eq!(extra["team_assigned_skills"][0]["by_kind"], json!("lead"));
+    assert_eq!(extra["team_assigned_skills"][0]["by_slot_id"], json!("lead-1"));
+    assert_eq!(extra["team_skill_assignments"].as_array().unwrap().len(), 2);
+
+    let last_view = views.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(last_view.skill_names, vec!["pdf", "again"]);
+    let events = broadcaster.take_events();
+    assert!(events.iter().any(|event| event.name == "conversation.listChanged"
+        && event.data["conversation_id"] == json!(id)
+        && event.data["action"] == json!("updated")));
+
+    // Already-present skill is reported but does not bump the revision.
+    let already = svc
+        .apply_team_skill_change(TeamSkillChangeRequest {
+            user_id: "user-1".into(),
+            conversation_id: id.clone(),
+            add: vec!["pdf".into()],
+            remove: vec![],
+            actor_kind: TeamSkillActorKind::Lead,
+            actor_slot_id: Some("lead-1".into()),
+            request_id: None,
+            source: "team_set_agent_skills".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(already.already_present, vec!["pdf"]);
+    assert!(already.added.is_empty());
+    assert!(!already.changed);
+    let row = repo.get("user-1", &id).await.unwrap().unwrap();
+    let extra: serde_json::Value = serde_json::from_str(&row.extra).unwrap();
+    assert_eq!(extra["skills_revision"], json!(1));
+
+    // Removing a team-assigned skill drops it from the snapshot and provenance.
+    let removed = svc
+        .apply_team_skill_change(TeamSkillChangeRequest {
+            user_id: "user-1".into(),
+            conversation_id: id.clone(),
+            add: vec![],
+            remove: vec!["pdf".into()],
+            actor_kind: TeamSkillActorKind::User,
+            actor_slot_id: None,
+            request_id: None,
+            source: "http_agent_skills".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(removed.removed, vec!["pdf"]);
+    assert_eq!(removed.skills, vec!["again"]);
+    assert_eq!(removed.assigned_skills, vec!["again"]);
+    let row = repo.get("user-1", &id).await.unwrap().unwrap();
+    let extra: serde_json::Value = serde_json::from_str(&row.extra).unwrap();
+    assert_eq!(extra["skills_revision"], json!(2));
+    assert_eq!(extra["team_skill_assignments"].as_array().unwrap().len(), 3);
+
+    // §9.4: never-assigned / assistant baseline skills are never removable.
+    let baseline_err = svc
+        .apply_team_skill_change(TeamSkillChangeRequest {
+            user_id: "user-1".into(),
+            conversation_id: id.clone(),
+            add: vec![],
+            remove: vec!["cron".into()],
+            actor_kind: TeamSkillActorKind::Lead,
+            actor_slot_id: Some("lead-1".into()),
+            request_id: None,
+            source: "team_set_agent_skills".into(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(baseline_err, TeamSkillChangeError::NotRemovable { .. }));
+
+    // Unknown names fail closed with the available catalog echoed.
+    let unknown_err = svc
+        .apply_team_skill_change(TeamSkillChangeRequest {
+            user_id: "user-1".into(),
+            conversation_id: id.clone(),
+            add: vec!["does-not-exist".into()],
+            remove: vec![],
+            actor_kind: TeamSkillActorKind::Lead,
+            actor_slot_id: Some("lead-1".into()),
+            request_id: None,
+            source: "team_set_agent_skills".into(),
+        })
+        .await
+        .unwrap_err();
+    match unknown_err {
+        TeamSkillChangeError::UnknownSkills { unknown, available } => {
+            assert_eq!(unknown, vec!["does-not-exist"]);
+            assert_eq!(available, vec!["again", "cron", "pdf"]);
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    // Removing the last skill clears the snapshot and drops the view directory.
+    let empty = svc
+        .apply_team_skill_change(TeamSkillChangeRequest {
+            user_id: "user-1".into(),
+            conversation_id: id.clone(),
+            add: vec![],
+            remove: vec!["again".into()],
+            actor_kind: TeamSkillActorKind::Lead,
+            actor_slot_id: Some("lead-1".into()),
+            request_id: None,
+            source: "team_set_agent_skills".into(),
+        })
+        .await
+        .unwrap();
+    assert!(empty.skills.is_empty());
+    assert!(
+        removals
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(user, conversation)| user == "user-1" && conversation == &id)
+    );
+}
+
+#[tokio::test]
+async fn team_skill_names_reject_invalid_shapes_and_prefix_strip_single_colon() {
+    use crate::team_skills::TeamSkillChangeError;
+
+    let resolver = Arc::new(RecordingSkillResolver::new(vec![]).with_catalog(team_skill_catalog()));
+    let (svc, _broadcaster, _repo, _task_mgr) = make_service_with_resolver(resolver);
+
+    let normalized = svc
+        .normalize_team_skill_names("user-1", &[" aionui:pdf ".into(), "again".into(), "again".into()])
+        .await
+        .unwrap();
+    assert_eq!(normalized, vec!["pdf", "again"]);
+
+    for bad in ["", "../etc", "a/b", "a\\b", &"x".repeat(129)] {
+        let err = svc
+            .normalize_team_skill_names("user-1", &[bad.to_owned()])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TeamSkillChangeError::InvalidRequest(_)),
+            "expected invalid request for {bad:?}, got {err:?}"
+        );
+    }
 }

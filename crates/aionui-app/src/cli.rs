@@ -214,6 +214,11 @@ pub(crate) enum TeamCommand {
     RenameAgent,
     ClearAgentContext,
     ShutdownAgent,
+    SetAgentSkills,
+    ListSkills,
+    RequestSkills,
+    ReviewSkillRequest,
+    ListSkillRequests,
     #[command(external_subcommand)]
     Unknown(Vec<OsString>),
 }

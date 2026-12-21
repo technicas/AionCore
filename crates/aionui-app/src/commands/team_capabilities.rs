@@ -43,7 +43,13 @@ pub(crate) fn data() -> Value {
             "not_in_team",
             "transport_unavailable",
             "runtime_context_missing",
-            "runtime_auth_failed"
+            "runtime_auth_failed",
+            "skill_unknown",
+            "skill_not_removable",
+            "skill_request_not_found",
+            "skill_request_conflict",
+            "skill_request_limit",
+            "skill_unsupported"
         ]
     })
 }

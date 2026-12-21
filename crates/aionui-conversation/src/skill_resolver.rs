@@ -27,11 +27,31 @@ pub struct LoadedAgentSkill {
     pub source_path: std::path::PathBuf,
 }
 
+/// One entry of the user's available skill catalog, as exposed to the team
+/// skill tools/UI (REQ-036). `source` is the user-facing catalog label
+/// (`builtin` / `user` / `cron` / `extension`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillCatalogItem {
+    pub name: String,
+    pub description: String,
+    pub source: String,
+    pub auto_inject: bool,
+}
+
 #[async_trait]
 pub trait SkillResolver: Send + Sync {
     /// Returns the sorted list of auto-inject builtin skill names currently
     /// available on this installation.
     async fn auto_inject_names(&self) -> Vec<String>;
+
+    /// Returns the full skill catalog visible to a user (built-in + user /
+    /// imported / cron skills), for team skill assignment and request
+    /// validation. The default is empty so test stubs do not each need a body;
+    /// production uses [`ExtensionSkillResolver`] which reads the same catalog
+    /// as the skills API.
+    async fn list_skills_for_user(&self, _user_id: &str) -> Vec<SkillCatalogItem> {
+        Vec::new()
+    }
 
     /// Resolve each skill name to its on-disk source directory, using the
     /// same search order as `materialize_skills_for_agent`.
@@ -114,6 +134,43 @@ async fn load_resolved_skill_bodies(skills: &[ResolvedAgentSkill]) -> Vec<Loaded
 
 #[async_trait]
 impl SkillResolver for ExtensionSkillResolver {
+    async fn list_skills_for_user(&self, user_id: &str) -> Vec<SkillCatalogItem> {
+        match aionui_extension::list_available_skills_with_repo_for_user(&self.paths, self.skill_repo.as_ref(), user_id)
+            .await
+        {
+            Ok(items) => items
+                .into_iter()
+                .map(|item| {
+                    let auto_inject = item.source == aionui_extension::SkillSource::Builtin
+                        && item
+                            .relative_location
+                            .as_deref()
+                            .is_some_and(|location| location.starts_with("auto-inject/"));
+                    let source = match item.source {
+                        aionui_extension::SkillSource::Builtin => "builtin",
+                        aionui_extension::SkillSource::Custom => "user",
+                        aionui_extension::SkillSource::Cron => "cron",
+                        aionui_extension::SkillSource::Extension => "extension",
+                    };
+                    SkillCatalogItem {
+                        name: item.name,
+                        description: item.description,
+                        source: source.to_owned(),
+                        auto_inject,
+                    }
+                })
+                .collect(),
+            Err(e) => {
+                tracing::warn!(
+                    user_id = %user_id,
+                    error = %e,
+                    "list_skills_for_user: skill catalog lookup failed, falling back to empty"
+                );
+                Vec::new()
+            }
+        }
+    }
+
     async fn auto_inject_names(&self) -> Vec<String> {
         match aionui_extension::list_available_skills_with_repo(&self.paths, self.skill_repo.as_ref()).await {
             Ok(items) => {

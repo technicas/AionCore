@@ -132,6 +132,12 @@ pub struct RuntimeCapabilities {
     /// into this runtime. A build request with a newer revision forces a
     /// build-first swap at the next turn boundary.
     pub assistant_rules_revision: Option<u64>,
+    /// REQ-036: monotonically increasing revision of the conversation's frozen
+    /// skill snapshot (`conversation.extra.skills_revision`). A build request
+    /// with a newer revision forces the same build-first swap so the new skill
+    /// index / view is rebuilt at the next turn boundary without killing a
+    /// serving runtime when the rebuild fails.
+    pub skills_revision: Option<u64>,
 }
 
 impl RuntimeCapabilities {
@@ -145,16 +151,23 @@ impl RuntimeCapabilities {
         if !context_ok {
             return false;
         }
-        match requested.assistant_rules_revision {
+        let rules_ok = match requested.assistant_rules_revision {
             Some(revision) => self.assistant_rules_revision.is_some_and(|actual| actual >= revision),
+            None => true,
+        };
+        if !rules_ok {
+            return false;
+        }
+        match requested.skills_revision {
+            Some(revision) => self.skills_revision.is_some_and(|actual| actual >= revision),
             None => true,
         }
     }
 
-    /// Whether the only unsatisfied requirement is a newer assistant-rules
-    /// revision (REQ-025). That path rebuilds build-first and keeps the old
-    /// runtime if the new build fails; other capability changes keep the
-    /// legacy kill-first semantics.
+    /// Whether the only unsatisfied requirements are runtime-config revisions
+    /// (REQ-025 assistant rules and/or REQ-036 team skill snapshot). That path
+    /// rebuilds build-first and keeps the old runtime if the new build fails;
+    /// other capability changes keep the legacy kill-first semantics.
     pub fn differs_only_in_assistant_rules(&self, requested: &Self) -> bool {
         let context_ok = match requested.conversation_runtime_context_version {
             Some(version) => self
@@ -162,9 +175,13 @@ impl RuntimeCapabilities {
                 .is_some_and(|actual| actual >= version),
             None => true,
         };
-        context_ok
-            && requested.assistant_rules_revision.is_some()
-            && self.assistant_rules_revision != requested.assistant_rules_revision
+        if !context_ok {
+            return false;
+        }
+        let rules_diff = requested.assistant_rules_revision.is_some()
+            && self.assistant_rules_revision != requested.assistant_rules_revision;
+        let skills_diff = requested.skills_revision.is_some() && self.skills_revision != requested.skills_revision;
+        rules_diff || skills_diff
     }
 }
 
@@ -501,11 +518,13 @@ mod tests {
         let current = RuntimeCapabilities {
             conversation_runtime_context_version: Some(2),
             assistant_rules_revision: Some(3),
+            skills_revision: None,
         };
 
         let newer_rules = RuntimeCapabilities {
             conversation_runtime_context_version: Some(2),
             assistant_rules_revision: Some(4),
+            skills_revision: None,
         };
         assert!(!current.satisfies(&newer_rules));
         assert!(current.differs_only_in_assistant_rules(&newer_rules));
@@ -513,6 +532,7 @@ mod tests {
         let newer_context = RuntimeCapabilities {
             conversation_runtime_context_version: Some(3),
             assistant_rules_revision: Some(4),
+            skills_revision: None,
         };
         assert!(
             !current.differs_only_in_assistant_rules(&newer_context),
@@ -522,6 +542,7 @@ mod tests {
         let same = RuntimeCapabilities {
             conversation_runtime_context_version: Some(2),
             assistant_rules_revision: Some(3),
+            skills_revision: None,
         };
         assert!(current.satisfies(&same));
         assert!(!current.differs_only_in_assistant_rules(&same));
@@ -529,11 +550,53 @@ mod tests {
         let no_revision = RuntimeCapabilities {
             conversation_runtime_context_version: Some(2),
             assistant_rules_revision: None,
+            skills_revision: None,
         };
         assert!(
             current.satisfies(&no_revision),
             "no rules requirement is always satisfied"
         );
+    }
+
+    #[test]
+    fn skills_revision_uses_build_first_swap_path() {
+        let current = RuntimeCapabilities {
+            conversation_runtime_context_version: Some(2),
+            assistant_rules_revision: Some(1),
+            skills_revision: Some(1),
+        };
+        let newer_skills = RuntimeCapabilities {
+            conversation_runtime_context_version: Some(2),
+            assistant_rules_revision: Some(1),
+            skills_revision: Some(2),
+        };
+        assert!(!current.satisfies(&newer_skills));
+        assert!(
+            current.differs_only_in_assistant_rules(&newer_skills),
+            "a skills revision change must rebuild build-first"
+        );
+
+        let older_skills = RuntimeCapabilities {
+            conversation_runtime_context_version: Some(2),
+            assistant_rules_revision: Some(1),
+            skills_revision: Some(0),
+        };
+        assert!(current.satisfies(&older_skills));
+        assert!(!current.differs_only_in_assistant_rules(&older_skills));
+
+        let missing_skills = RuntimeCapabilities {
+            conversation_runtime_context_version: Some(2),
+            assistant_rules_revision: Some(1),
+            skills_revision: None,
+        };
+        assert!(current.satisfies(&missing_skills));
+
+        let context_and_skills = RuntimeCapabilities {
+            conversation_runtime_context_version: Some(3),
+            assistant_rules_revision: Some(1),
+            skills_revision: Some(2),
+        };
+        assert!(!current.differs_only_in_assistant_rules(&context_and_skills));
     }
 
     // P5-268 (BUG-065/#4267): only the five runtime variables reach a terminal.

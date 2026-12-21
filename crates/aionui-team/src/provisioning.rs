@@ -115,12 +115,74 @@ pub struct TeamConversationModelFacts {
     pub runtime_seed_model_id: Option<String>,
 }
 
+/// Input for [`TeamConversationProvisioningPort::apply_team_skill_change`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamSkillChangeInput {
+    pub user_id: String,
+    pub conversation_id: String,
+    pub add: Vec<String>,
+    pub remove: Vec<String>,
+    /// `lead` / `user` / `member_request`.
+    pub actor_kind: String,
+    pub actor_slot_id: Option<String>,
+    pub request_id: Option<String>,
+    pub source: String,
+}
+
+/// Outcome returned by [`TeamConversationProvisioningPort::apply_team_skill_change`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TeamSkillChangeOutput {
+    pub skills: Vec<String>,
+    pub assigned_skills: Vec<String>,
+    pub added: Vec<String>,
+    pub already_present: Vec<String>,
+    pub removed: Vec<String>,
+    pub changed: bool,
+}
+
+/// Snapshot of a team member conversation's skill fields (REQ-036).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TeamConversationSkills {
+    pub skills: Vec<String>,
+    pub assigned_skills: Vec<String>,
+}
+
 #[async_trait]
 pub trait TeamConversationProvisioningPort: Send + Sync {
     async fn create_team_conversation(
         &self,
         request: TeamConversationCreateRequest,
     ) -> Result<TeamConversationCreateResult, TeamError>;
+
+    /// Lists the user's available skills for team assignment / requests.
+    /// Defaults to an empty catalog so legacy test doubles keep compiling; the
+    /// production adapter forwards to `ConversationService::list_team_skill_catalog`.
+    async fn list_team_skill_catalog(
+        &self,
+        _user_id: &str,
+    ) -> Result<Vec<aionui_api_types::TeamSkillCatalogEntry>, TeamError> {
+        Ok(Vec::new())
+    }
+
+    /// Normalizes and validates skill names against the user's catalog.
+    async fn normalize_team_skill_names(&self, _user_id: &str, _names: &[String]) -> Result<Vec<String>, TeamError> {
+        Err(TeamError::SkillUnsupported("team skill catalog is unavailable".into()))
+    }
+
+    /// Applies an add/remove change to a member conversation's skill snapshot.
+    async fn apply_team_skill_change(&self, _input: TeamSkillChangeInput) -> Result<TeamSkillChangeOutput, TeamError> {
+        Err(TeamError::SkillUnsupported("team skill changes are unavailable".into()))
+    }
+
+    /// Reads a member conversation's skill snapshot (`None` when the row has
+    /// no `extra.skills` key).
+    async fn conversation_team_skills(
+        &self,
+        _user_id: &str,
+        _conversation_id: &str,
+    ) -> Result<Option<TeamConversationSkills>, TeamError> {
+        Ok(None)
+    }
 
     async fn conversation_workspace(&self, conversation_id: &str) -> Result<Option<String>, TeamError>;
 

@@ -97,6 +97,37 @@ pub enum TeamError {
     #[error("Workspace path is unavailable during execution: {0}")]
     WorkspacePathRuntimeUnavailable(String),
 
+    /// REQ-036: one or more requested skill names are not in the user's skill
+    /// catalog.
+    #[error("Unknown skills: {}", unknown.join(", "))]
+    SkillUnknown {
+        unknown: Vec<String>,
+        available: Vec<String>,
+    },
+
+    /// REQ-036: removal targets that are not team-assigned (assistant defaults,
+    /// auto-inject skills, or never-assigned names).
+    #[error("Skills are not removable: {}", skills.join(", "))]
+    SkillNotRemovable { skills: Vec<String> },
+
+    #[error("Skill request not found: {0}")]
+    SkillRequestNotFound(String),
+
+    #[error("Skill request already decided: {0}")]
+    SkillRequestAlreadyDecided(String),
+
+    #[error("Skill request expired: {0}")]
+    SkillRequestExpired(String),
+
+    #[error("Skill request limit exceeded: {0}")]
+    SkillRequestLimit(String),
+
+    #[error("Team skill operation is unsupported: {0}")]
+    SkillUnsupported(String),
+
+    #[error("Internal error: {0}")]
+    Internal(String),
+
     #[error("{0}")]
     Database(#[from] aionui_db::DbError),
 

@@ -3,12 +3,13 @@ use std::sync::Arc;
 use aionui_ai_agent::{AcpError, IWorkerTaskManager};
 use aionui_api_types::{
     AssistantConversationRequest, CreateConversationRequest, GetConfigOptionsResponse, McpRuntimeSnapshot,
-    SetConfigOptionRequest, SetConfigOptionResponse, TeamMcpSelection, TeamRunTargetRole,
+    SetConfigOptionRequest, SetConfigOptionResponse, TeamMcpSelection, TeamRunTargetRole, TeamSkillCatalogEntry,
 };
 use aionui_common::AgentType;
 use aionui_conversation::{
     ConversationAgentTurnRequest, ConversationAgentTurnStarted, ConversationAgentTurnStatus, ConversationError,
-    ConversationService, ConversationSteerOutcome, SendOrigin, SteerAckKind,
+    ConversationService, ConversationSteerOutcome, SendOrigin, SteerAckKind, TeamSkillActorKind, TeamSkillChangeError,
+    TeamSkillChangeRequest,
 };
 use aionui_db::models::{AgentMetadataRow, MessageRow};
 use aionui_db::{IAgentMetadataRepository, IConversationRepository};
@@ -17,7 +18,8 @@ use aionui_team::{
     AgentTurnSource, AgentTurnStarted, AgentTurnStatus, NativeSlashCommandPort, SlashCatalogSource,
     SlashCommandRecognition, SteerAck, SteerTurnOutcome, TeamConversationBindingLookup, TeamConversationCreateRequest,
     TeamConversationCreateResult, TeamConversationLookupPort, TeamConversationModelFacts,
-    TeamConversationProvisioningPort, TeamError, TeamMcpSnapshotResolution, TeamProjectionMessageStore,
+    TeamConversationProvisioningPort, TeamConversationSkills, TeamError, TeamMcpSnapshotResolution,
+    TeamProjectionMessageStore, TeamSkillChangeInput, TeamSkillChangeOutput,
 };
 use async_trait::async_trait;
 use tracing::{debug, info, warn};
@@ -502,6 +504,83 @@ impl TeamProjectionMessageStore for TeamConversationAdapters {
 
 #[async_trait]
 impl TeamConversationProvisioningPort for TeamConversationAdapters {
+    async fn list_team_skill_catalog(&self, user_id: &str) -> Result<Vec<TeamSkillCatalogEntry>, TeamError> {
+        Ok(self
+            .conversation_service
+            .list_team_skill_catalog(user_id)
+            .await
+            .into_iter()
+            .map(|item| TeamSkillCatalogEntry {
+                name: item.name,
+                description: item.description,
+                source: item.source,
+                auto_inject: item.auto_inject,
+            })
+            .collect())
+    }
+
+    async fn normalize_team_skill_names(&self, user_id: &str, names: &[String]) -> Result<Vec<String>, TeamError> {
+        self.conversation_service
+            .normalize_team_skill_names(user_id, names)
+            .await
+            .map_err(map_team_skill_change_error)
+    }
+
+    async fn apply_team_skill_change(&self, input: TeamSkillChangeInput) -> Result<TeamSkillChangeOutput, TeamError> {
+        let actor_kind = match input.actor_kind.as_str() {
+            "lead" => TeamSkillActorKind::Lead,
+            "user" => TeamSkillActorKind::User,
+            "member_request" => TeamSkillActorKind::MemberRequest,
+            other => {
+                return Err(TeamError::InvalidRequest(format!(
+                    "unsupported team skill actor kind: {other}"
+                )));
+            }
+        };
+        let outcome = self
+            .conversation_service
+            .apply_team_skill_change(TeamSkillChangeRequest {
+                user_id: input.user_id,
+                conversation_id: input.conversation_id,
+                add: input.add,
+                remove: input.remove,
+                actor_kind,
+                actor_slot_id: input.actor_slot_id,
+                request_id: input.request_id,
+                source: input.source,
+            })
+            .await
+            .map_err(map_team_skill_change_error)?;
+        Ok(TeamSkillChangeOutput {
+            skills: outcome.skills,
+            assigned_skills: outcome.assigned_skills,
+            added: outcome.added,
+            already_present: outcome.already_present,
+            removed: outcome.removed,
+            changed: outcome.changed,
+        })
+    }
+
+    async fn conversation_team_skills(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+    ) -> Result<Option<TeamConversationSkills>, TeamError> {
+        match self
+            .conversation_service
+            .conversation_team_skill_snapshot(user_id, conversation_id)
+            .await
+        {
+            Ok(Some(snapshot)) => Ok(Some(TeamConversationSkills {
+                skills: snapshot.skills,
+                assigned_skills: snapshot.assigned_skills,
+            })),
+            Ok(None) => Ok(None),
+            Err(ConversationError::NotFound { .. }) => Ok(None),
+            Err(error) => Err(map_conversation_update_error(error)),
+        }
+    }
+
     async fn create_team_conversation(
         &self,
         request: TeamConversationCreateRequest,
@@ -835,6 +914,18 @@ fn map_conversation_create_error(error: ConversationError) -> TeamError {
         ConversationError::WorkspacePathUnavailable { path } => TeamError::WorkspacePathUnavailable(path),
         ConversationError::WorkspacePathRuntimeUnavailable { path } => TeamError::WorkspacePathRuntimeUnavailable(path),
         other => TeamError::InvalidRequest(format!("failed to create conversation: {other}")),
+    }
+}
+
+fn map_team_skill_change_error(error: TeamSkillChangeError) -> TeamError {
+    match error {
+        TeamSkillChangeError::ConversationNotFound { conversation_id } => {
+            TeamError::SkillUnsupported(format!("conversation {conversation_id} not found"))
+        }
+        TeamSkillChangeError::UnknownSkills { unknown, available } => TeamError::SkillUnknown { unknown, available },
+        TeamSkillChangeError::NotRemovable { skills } => TeamError::SkillNotRemovable { skills },
+        TeamSkillChangeError::InvalidRequest(reason) => TeamError::InvalidRequest(reason),
+        TeamSkillChangeError::Internal(reason) => TeamError::Internal(reason),
     }
 }
 

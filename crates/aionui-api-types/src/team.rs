@@ -520,7 +520,17 @@ pub struct TeamInterruptAgentResponse {
     pub target: TeamSlotWorkPayload,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// Per-target skill application summary returned by `team_send_message` when
+/// the Lead passed `skills`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamSkillAppliedSummary {
+    #[serde(default)]
+    pub added: Vec<String>,
+    #[serde(default)]
+    pub already_present: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TeamSendMessageQueuedResponse {
     pub team_run_id: Option<String>,
     pub target: TeamSlotWorkPayload,
@@ -542,6 +552,10 @@ pub struct TeamSendMessageQueuedResponse {
     pub active_turn_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at_ms: Option<TimestampMs>,
+    /// REQ-036: present only when the Lead passed `skills` to the message;
+    /// reports which skills were applied to (or already present on) the target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills_applied: Option<TeamSkillAppliedSummary>,
 }
 
 /// Per-slot work-state broadcast, emitted whenever a single slot's work state
@@ -826,6 +840,10 @@ pub struct TeamTaskResponse {
     pub owner: Option<String>,
     pub blocked_by: Vec<String>,
     pub blocks: Vec<String>,
+    /// REQ-036: skills required by this task, derived from
+    /// `metadata.skills`. Missing/empty means the task carries no skill list.
+    #[serde(default)]
+    pub skills: Vec<String>,
     pub created_at: TimestampMs,
     pub updated_at: TimestampMs,
 }
@@ -896,6 +914,196 @@ pub struct TeamTaskChangedPayload {
     pub team_id: String,
     pub task: TeamTaskResponse,
     pub change: TeamTaskChange,
+}
+
+// ---------------------------------------------------------------------------
+// G2. Team skills (REQ-036) — catalog, membership skills, requests
+// ---------------------------------------------------------------------------
+
+/// Lifecycle status of a team skill request (`team_skill_requests.status`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamSkillRequestStatus {
+    Pending,
+    Approved,
+    Rejected,
+    Cancelled,
+    Expired,
+}
+
+impl TeamSkillRequestStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Rejected => "rejected",
+            Self::Cancelled => "cancelled",
+            Self::Expired => "expired",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "pending" => Self::Pending,
+            "approved" => Self::Approved,
+            "rejected" => Self::Rejected,
+            "cancelled" => Self::Cancelled,
+            "expired" => Self::Expired,
+            _ => return None,
+        })
+    }
+}
+
+/// One member skill request (P5-1064 §9.5 `TeamSkillRequestResponse`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TeamSkillRequestResponse {
+    pub id: String,
+    pub team_id: String,
+    pub requester_slot_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester_name: Option<String>,
+    /// Normalized bare skill names, sorted and deduplicated.
+    pub skills: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub status: TeamSkillRequestStatus,
+    pub created_at: TimestampMs,
+    pub updated_at: TimestampMs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<TimestampMs>,
+    /// `"user"` or `"lead"` when decided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_by_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_by_slot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_by_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_skills: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub already_present_skills: Option<Vec<String>>,
+}
+
+/// Response returned by the `team_request_skills` MCP tool.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TeamSkillRequestCreatedResponse {
+    pub request_id: String,
+    pub status: TeamSkillRequestStatus,
+    pub skills: Vec<String>,
+    pub created_at: TimestampMs,
+}
+
+/// Response of `GET /api/teams/{id}/skill-requests` and
+/// `team_list_skill_requests`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TeamSkillRequestListResponse {
+    pub requests: Vec<TeamSkillRequestResponse>,
+    pub pending_count: usize,
+}
+
+/// Body of `POST /api/teams/{id}/skill-requests/{request_id}/decision`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TeamSkillRequestDecisionRequest {
+    /// `"approve"` or `"reject"`.
+    pub decision: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Response of `POST /api/teams/{id}/skill-requests/{request_id}/decision`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TeamSkillRequestDecisionResponse {
+    pub request: TeamSkillRequestResponse,
+    #[serde(default)]
+    pub applied: Vec<String>,
+    #[serde(default)]
+    pub already_present: Vec<String>,
+    #[serde(default)]
+    pub member_skills: Vec<String>,
+    #[serde(default)]
+    pub assigned_skills: Vec<String>,
+}
+
+/// Kind of change carried by `team.skillRequestChanged`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamSkillRequestChange {
+    Created,
+    Decided,
+    Cancelled,
+}
+
+/// Payload for the `team.skillRequestChanged` WebSocket event.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TeamSkillRequestChangedPayload {
+    pub team_id: String,
+    pub request: TeamSkillRequestResponse,
+    pub change: TeamSkillRequestChange,
+}
+
+/// Payload for the `team.agentSkillsChanged` WebSocket event.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TeamAgentSkillsChangedPayload {
+    pub team_id: String,
+    pub slot_id: String,
+    pub conversation_id: String,
+    pub skills: Vec<String>,
+    pub assigned_skills: Vec<String>,
+    /// `"lead"`, `"user"` or `"member_request"`.
+    pub actor_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_slot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+/// One entry of the user's skill catalog exposed to the team UI/tools.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamSkillCatalogEntry {
+    pub name: String,
+    pub description: String,
+    pub source: String,
+    pub auto_inject: bool,
+}
+
+/// Response of `GET /api/teams/{id}/skills` (optional skill catalog).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamSkillCatalogResponse {
+    pub skills: Vec<TeamSkillCatalogEntry>,
+}
+
+/// Body of `POST /api/teams/{id}/agent-skills`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SetAgentSkillsRequest {
+    pub slot_id: String,
+    #[serde(default)]
+    pub add: Option<Vec<String>>,
+    #[serde(default)]
+    pub remove: Option<Vec<String>>,
+}
+
+/// Response of `POST /api/teams/{id}/agent-skills`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetAgentSkillsResponse {
+    pub team_id: String,
+    pub slot_id: String,
+    pub conversation_id: String,
+    pub skills: Vec<String>,
+    pub assigned_skills: Vec<String>,
+    #[serde(default)]
+    pub added: Vec<String>,
+    #[serde(default)]
+    pub already_present: Vec<String>,
+    #[serde(default)]
+    pub removed: Vec<String>,
+}
+
+/// Body of `POST /api/teams/{id}/tasks/{task_id}/skills/remove`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RemoveTaskSkillRequest {
+    pub skill: String,
 }
 
 /// Payload for the `team.mailboxChanged` WebSocket event.
@@ -1887,6 +2095,7 @@ mod tests {
             started: None,
             active_turn_id: None,
             started_at_ms: None,
+            skills_applied: None,
             team_run_id: Some("run-1".into()),
             message_id: None,
             task_id: None,
@@ -2022,6 +2231,7 @@ mod tests {
             owner: Some("a1".into()),
             blocked_by: vec!["tk0".into()],
             blocks: vec!["tk2".into()],
+            skills: vec!["cron".into()],
             created_at: 1,
             updated_at: 2,
         };
@@ -2029,6 +2239,7 @@ mod tests {
         assert_eq!(value["status"], json!("in_progress"));
         assert_eq!(value["blocked_by"], json!(["tk0"]));
         assert_eq!(value["blocks"], json!(["tk2"]));
+        assert_eq!(value["skills"], json!(["cron"]));
         assert!(value.get("metadata").is_none(), "metadata must not be exposed");
         let restored: TeamTaskResponse = serde_json::from_value(value).unwrap();
         assert_eq!(restored, resp);
@@ -2066,6 +2277,7 @@ mod tests {
                 owner: None,
                 blocked_by: vec![],
                 blocks: vec![],
+                skills: vec![],
                 created_at: 1,
                 updated_at: 1,
             },
@@ -2077,6 +2289,81 @@ mod tests {
         assert_eq!(value["task"]["id"], json!("tk1"));
         let restored: TeamTaskChangedPayload = serde_json::from_value(value).unwrap();
         assert_eq!(restored, payload);
+    }
+
+    #[test]
+    fn team_skill_request_response_serializes_snake_case_and_omits_empty_fields() {
+        let resp = TeamSkillRequestResponse {
+            id: "req-1".into(),
+            team_id: "t1".into(),
+            requester_slot_id: "worker-1".into(),
+            requester_name: Some("Worker".into()),
+            skills: vec!["cron".into(), "pdf".into()],
+            reason: None,
+            status: TeamSkillRequestStatus::Pending,
+            created_at: 100,
+            updated_at: 100,
+            decided_at: None,
+            decided_by_kind: None,
+            decided_by_slot_id: None,
+            decided_by_name: None,
+            decision_reason: None,
+            applied_skills: None,
+            already_present_skills: None,
+        };
+        let value = serde_json::to_value(&resp).unwrap();
+        assert_eq!(value["status"], json!("pending"));
+        assert_eq!(value["skills"], json!(["cron", "pdf"]));
+        assert!(value.get("reason").is_none());
+        assert!(value.get("decided_at").is_none());
+        let restored: TeamSkillRequestResponse = serde_json::from_value(value).unwrap();
+        assert_eq!(restored, resp);
+
+        assert_eq!(
+            serde_json::to_value(TeamSkillRequestChange::Cancelled).unwrap(),
+            json!("cancelled")
+        );
+        let changed = TeamSkillRequestChangedPayload {
+            team_id: "t1".into(),
+            request: resp,
+            change: TeamSkillRequestChange::Decided,
+        };
+        let value = serde_json::to_value(&changed).unwrap();
+        assert_eq!(value["change"], json!("decided"));
+        assert_eq!(value["request"]["id"], json!("req-1"));
+    }
+
+    #[test]
+    fn team_skill_request_status_roundtrip() {
+        for status in [
+            TeamSkillRequestStatus::Pending,
+            TeamSkillRequestStatus::Approved,
+            TeamSkillRequestStatus::Rejected,
+            TeamSkillRequestStatus::Cancelled,
+            TeamSkillRequestStatus::Expired,
+        ] {
+            assert_eq!(TeamSkillRequestStatus::parse(status.as_str()), Some(status));
+        }
+        assert_eq!(TeamSkillRequestStatus::parse("unknown"), None);
+    }
+
+    #[test]
+    fn team_agent_skills_changed_payload_shape() {
+        let payload = TeamAgentSkillsChangedPayload {
+            team_id: "t1".into(),
+            slot_id: "worker-1".into(),
+            conversation_id: "conv-1".into(),
+            skills: vec!["cron".into()],
+            assigned_skills: vec!["cron".into()],
+            actor_kind: "lead".into(),
+            actor_slot_id: Some("lead-1".into()),
+            request_id: None,
+        };
+        let value = serde_json::to_value(&payload).unwrap();
+        assert_eq!(value["team_id"], json!("t1"));
+        assert_eq!(value["actor_kind"], json!("lead"));
+        assert_eq!(value["actor_slot_id"], json!("lead-1"));
+        assert!(value.get("request_id").is_none());
     }
 
     #[test]

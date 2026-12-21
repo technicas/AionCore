@@ -11,11 +11,13 @@ use axum::routing::{get, patch, post, put};
 use aionui_ai_agent::ActiveLeaseRegistry;
 use aionui_api_types::{
     AddAgentRequest, ApiResponse, CancelTeamChildTurnRequest, CancelTeamRunRequest, CreateTeamRequest,
-    GetConfigOptionsResponse, InterruptTeamAgentRequest, PauseTeamSlotRequest, RenameAgentRequest, RenameTeamRequest,
-    SendAgentMessageRequest, SendTeamMessageRequest, SetAgentRoleRequest, SetConfigOptionRequest,
-    SetConfigOptionResponse, SetModeRequest, SetModelRequest, TeamActivityPageResponse, TeamAgentResponse,
-    TeamContextResetAvailability, TeamContextResetResponse, TeamInterruptAgentResponse, TeamListResponse,
-    TeamMailboxMessageResponse, TeamResponse, TeamRunAckResponse, TeamRunStateResponse, TeamTaskResponse,
+    GetConfigOptionsResponse, InterruptTeamAgentRequest, PauseTeamSlotRequest, RemoveTaskSkillRequest,
+    RenameAgentRequest, RenameTeamRequest, SendAgentMessageRequest, SendTeamMessageRequest, SetAgentRoleRequest,
+    SetAgentSkillsRequest, SetConfigOptionRequest, SetConfigOptionResponse, SetModeRequest, SetModelRequest,
+    TeamActivityPageResponse, TeamAgentResponse, TeamContextResetAvailability, TeamContextResetResponse,
+    TeamInterruptAgentResponse, TeamListResponse, TeamMailboxMessageResponse, TeamResponse, TeamRunAckResponse,
+    TeamRunStateResponse, TeamSkillCatalogResponse, TeamSkillRequestDecisionRequest, TeamSkillRequestDecisionResponse,
+    TeamSkillRequestListResponse, TeamTaskResponse,
 };
 use aionui_auth::CurrentUser;
 use aionui_common::ApiError;
@@ -182,6 +184,52 @@ impl From<TeamError> for ApiError {
                 "Team member is being removed",
                 Some(serde_json::json!({ "slot_id": slot_id })),
             ),
+            TeamError::SkillUnknown { unknown, available } => ApiError::coded(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "TEAM_SKILL_UNKNOWN",
+                "Unknown skill name",
+                Some(serde_json::json!({
+                    "unknown_skills": unknown,
+                    "available_skills": available,
+                })),
+            ),
+            TeamError::SkillNotRemovable { skills } => ApiError::coded(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "TEAM_SKILL_NOT_REMOVABLE",
+                "Skills are not team-assigned and cannot be removed",
+                Some(serde_json::json!({ "skills": skills })),
+            ),
+            TeamError::SkillRequestNotFound(request_id) => ApiError::coded(
+                StatusCode::NOT_FOUND,
+                "TEAM_SKILL_REQUEST_NOT_FOUND",
+                "Skill request not found",
+                Some(serde_json::json!({ "request_id": request_id })),
+            ),
+            TeamError::SkillRequestAlreadyDecided(request_id) => ApiError::coded(
+                StatusCode::CONFLICT,
+                "TEAM_SKILL_REQUEST_ALREADY_DECIDED",
+                "Skill request has already been decided",
+                Some(serde_json::json!({ "request_id": request_id })),
+            ),
+            TeamError::SkillRequestExpired(request_id) => ApiError::coded(
+                StatusCode::GONE,
+                "TEAM_SKILL_REQUEST_EXPIRED",
+                "Skill request has expired",
+                Some(serde_json::json!({ "request_id": request_id })),
+            ),
+            TeamError::SkillRequestLimit(reason) => ApiError::coded(
+                StatusCode::TOO_MANY_REQUESTS,
+                "TEAM_SKILL_REQUEST_LIMIT",
+                format!("Skill request limit exceeded: {reason}"),
+                Some(serde_json::json!({ "reason": reason })),
+            ),
+            TeamError::SkillUnsupported(reason) => ApiError::coded(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "TEAM_SKILL_UNSUPPORTED",
+                format!("Team skill operation is unsupported: {reason}"),
+                Some(serde_json::json!({ "reason": reason })),
+            ),
+            TeamError::Internal(reason) => ApiError::Internal(reason),
             TeamError::Database(db_err) => db_error_to_api_error(db_err),
             TeamError::Json(e) => ApiError::Internal(format!("JSON error: {e}")),
         }
@@ -196,6 +244,14 @@ pub fn team_routes(state: TeamRouterState) -> Router {
         .route("/api/teams/{id}/mailbox", get(list_mailbox))
         .route("/api/teams/{id}/tasks", get(list_tasks))
         .route("/api/teams/{id}/activity", get(list_activity))
+        .route("/api/teams/{id}/skills", get(list_team_skills))
+        .route("/api/teams/{id}/agent-skills", post(set_agent_skills))
+        .route("/api/teams/{id}/skill-requests", get(list_skill_requests))
+        .route(
+            "/api/teams/{id}/skill-requests/{request_id}/decision",
+            post(decide_skill_request),
+        )
+        .route("/api/teams/{id}/tasks/{task_id}/skills/remove", post(remove_task_skill))
         .route("/api/teams/{id}/name", axum::routing::patch(rename_team))
         .route("/api/teams/{id}/agents", post(add_agent))
         .route("/api/teams/{id}/agents/{slot_id}", axum::routing::delete(remove_agent))
@@ -393,6 +449,87 @@ async fn list_activity(
         .list_team_activity(&user.id, &id, cursor, direction, kind, limit)
         .await?;
     Ok(Json(ApiResponse::ok(page)))
+}
+
+#[derive(serde::Deserialize)]
+struct SkillRequestQuery {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+#[derive(serde::Deserialize)]
+struct SkillRequestPathParams {
+    id: String,
+    request_id: String,
+}
+
+#[derive(serde::Deserialize)]
+struct TaskSkillPathParams {
+    id: String,
+    task_id: String,
+}
+
+async fn list_team_skills(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+) -> Result<Json<ApiResponse<TeamSkillCatalogResponse>>, ApiError> {
+    let catalog = state.service.list_team_skills(&user.id, &id).await?;
+    Ok(Json(ApiResponse::ok(catalog)))
+}
+
+async fn set_agent_skills(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+    body: Result<Json<SetAgentSkillsRequest>, JsonRejection>,
+) -> Result<Json<ApiResponse<aionui_api_types::SetAgentSkillsResponse>>, ApiError> {
+    let Json(req) = body.map_err(ApiError::from)?;
+    let response = state.service.set_agent_skills_http(&user.id, &id, req).await?;
+    Ok(Json(ApiResponse::ok(response)))
+}
+
+async fn list_skill_requests(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+    Query(query): Query<SkillRequestQuery>,
+) -> Result<Json<ApiResponse<TeamSkillRequestListResponse>>, ApiError> {
+    let response = state
+        .service
+        .list_skill_requests(&user.id, &id, query.status.as_deref(), query.limit)
+        .await?;
+    Ok(Json(ApiResponse::ok(response)))
+}
+
+async fn decide_skill_request(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(params): Path<SkillRequestPathParams>,
+    body: Result<Json<TeamSkillRequestDecisionRequest>, JsonRejection>,
+) -> Result<Json<ApiResponse<TeamSkillRequestDecisionResponse>>, ApiError> {
+    let Json(req) = body.map_err(ApiError::from)?;
+    let response = state
+        .service
+        .decide_skill_request(&user.id, &params.id, &params.request_id, req)
+        .await?;
+    Ok(Json(ApiResponse::ok(response)))
+}
+
+async fn remove_task_skill(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(params): Path<TaskSkillPathParams>,
+    body: Result<Json<RemoveTaskSkillRequest>, JsonRejection>,
+) -> Result<Json<ApiResponse<TeamTaskResponse>>, ApiError> {
+    let Json(req) = body.map_err(ApiError::from)?;
+    let response = state
+        .service
+        .remove_task_skill(&user.id, &params.id, &params.task_id, req)
+        .await?;
+    Ok(Json(ApiResponse::ok(response)))
 }
 
 async fn rename_team(

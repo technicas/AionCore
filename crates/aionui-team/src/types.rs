@@ -334,6 +334,28 @@ impl MailboxMessage {
 }
 
 impl TeamTask {
+    /// REQ-036: skills required by this task, derived from `metadata.skills`.
+    /// Missing or malformed entries degrade to an empty list.
+    pub fn skills(&self) -> Vec<String> {
+        self.metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("skills"))
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                let mut out: Vec<String> = Vec::new();
+                for item in items {
+                    if let Some(name) = item.as_str() {
+                        let trimmed = name.trim();
+                        if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                            out.push(trimmed.to_owned());
+                        }
+                    }
+                }
+                out
+            })
+            .unwrap_or_default()
+    }
+
     pub fn from_row(row: &TeamTaskRow) -> Result<Self, serde_json::Error> {
         let status = TaskStatus::parse(&row.status).unwrap_or(TaskStatus::Pending);
         let blocked_by: Vec<String> = serde_json::from_str(&row.blocked_by)?;

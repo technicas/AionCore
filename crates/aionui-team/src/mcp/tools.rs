@@ -53,6 +53,10 @@ pub struct SendMessageInput {
     /// Optional bounded wait for the target to enter `Running` (capped at 5s).
     #[serde(default)]
     pub await_started_ms: Option<u64>,
+    /// Lead only (REQ-036): team-assign these skill names to each target
+    /// before delivering the message.
+    #[serde(default)]
+    pub skills: Option<Vec<String>>,
 }
 
 /// Arguments for the `team_read_messages` MCP tool call. `since_message_id` is a
@@ -94,6 +98,10 @@ pub struct TaskCreateInput {
     pub description: Option<String>,
     pub owner: Option<String>,
     pub blocked_by: Option<Vec<String>>,
+    /// Lead only (REQ-036): skills required by the task (stored in
+    /// `metadata.skills` and activated on the owner).
+    #[serde(default)]
+    pub skills: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -103,6 +111,54 @@ pub struct TaskUpdateInput {
     pub description: Option<String>,
     pub owner: Option<String>,
     pub blocked_by: Option<Vec<String>>,
+    /// Lead only (REQ-036): replace the task's skill list (`[]` clears).
+    #[serde(default)]
+    pub skills: Option<Vec<String>>,
+}
+
+/// Arguments for `team_set_agent_skills` (LeadOnly).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetAgentSkillsInput {
+    pub slot_id: String,
+    #[serde(default)]
+    pub add: Option<Vec<String>>,
+    #[serde(default)]
+    pub remove: Option<Vec<String>>,
+}
+
+/// Arguments for `team_list_skills` (AnyTeamAgent; empty object).
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListSkillsInput {}
+
+/// Arguments for `team_request_skills` (AnyTeamAgent).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequestSkillsInput {
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Arguments for `team_review_skill_request` (LeadOnly).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewSkillRequestInput {
+    pub request_id: String,
+    pub decision: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Arguments for `team_list_skill_requests` (LeadOnly).
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListSkillRequestsInput {
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub limit: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -168,7 +224,7 @@ mod tests {
 
     #[test]
     fn all_descriptors_count() {
-        assert_eq!(all_tool_descriptors().len(), 13);
+        assert_eq!(all_tool_descriptors().len(), 18);
     }
 
     #[test]
@@ -177,7 +233,56 @@ mod tests {
         let mut names: Vec<&str> = descs.iter().map(|d| d.name.as_str()).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 13);
+        assert_eq!(names.len(), 18);
+    }
+
+    #[test]
+    fn skill_tool_authorization_matches_permissions() {
+        for lead_only in [
+            "team_set_agent_skills",
+            "team_review_skill_request",
+            "team_list_skill_requests",
+        ] {
+            assert!(authorize_tool(TeammateRole::Lead, lead_only).is_ok());
+            assert!(authorize_tool(TeammateRole::Teammate, lead_only).is_err());
+        }
+        for any in ["team_list_skills", "team_request_skills"] {
+            assert!(authorize_tool(TeammateRole::Lead, any).is_ok());
+            assert!(authorize_tool(TeammateRole::Teammate, any).is_ok());
+        }
+    }
+
+    #[test]
+    fn skill_inputs_parse_and_reject_unknown_fields() {
+        let set: SetAgentSkillsInput = serde_json::from_value(json!({
+            "slot_id": "worker-1",
+            "add": ["cron"],
+        }))
+        .unwrap();
+        assert_eq!(set.slot_id, "worker-1");
+        assert_eq!(set.add.as_deref(), Some(["cron".to_owned()].as_slice()));
+        assert!(
+            serde_json::from_value::<SetAgentSkillsInput>(json!({
+                "slot_id": "worker-1",
+                "extra": true,
+            }))
+            .is_err()
+        );
+
+        let request: RequestSkillsInput = serde_json::from_value(json!({
+            "skills": ["pdf"],
+            "reason": "need PDF",
+        }))
+        .unwrap();
+        assert_eq!(request.skills, vec!["pdf"]);
+        let review: ReviewSkillRequestInput = serde_json::from_value(json!({
+            "request_id": "req-1",
+            "decision": "approve",
+        }))
+        .unwrap();
+        assert_eq!(review.decision, "approve");
+        let list: ListSkillRequestsInput = serde_json::from_value(json!({})).unwrap();
+        assert!(list.status.is_none());
     }
 
     #[test]

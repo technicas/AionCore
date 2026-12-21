@@ -78,6 +78,11 @@ pub enum TeamToolName {
     TeamRenameAgent,
     TeamClearAgentContext,
     TeamShutdownAgent,
+    TeamSetAgentSkills,
+    TeamListSkills,
+    TeamRequestSkills,
+    TeamReviewSkillRequest,
+    TeamListSkillRequests,
 }
 
 impl TeamToolName {
@@ -96,6 +101,11 @@ impl TeamToolName {
             Self::TeamRenameAgent => "team_rename_agent",
             Self::TeamClearAgentContext => "team_clear_agent_context",
             Self::TeamShutdownAgent => "team_shutdown_agent",
+            Self::TeamSetAgentSkills => "team_set_agent_skills",
+            Self::TeamListSkills => "team_list_skills",
+            Self::TeamRequestSkills => "team_request_skills",
+            Self::TeamReviewSkillRequest => "team_review_skill_request",
+            Self::TeamListSkillRequests => "team_list_skill_requests",
         }
     }
 
@@ -114,6 +124,11 @@ impl TeamToolName {
             "team_rename_agent" => Self::TeamRenameAgent,
             "team_clear_agent_context" => Self::TeamClearAgentContext,
             "team_shutdown_agent" => Self::TeamShutdownAgent,
+            "team_set_agent_skills" => Self::TeamSetAgentSkills,
+            "team_list_skills" => Self::TeamListSkills,
+            "team_request_skills" => Self::TeamRequestSkills,
+            "team_review_skill_request" => Self::TeamReviewSkillRequest,
+            "team_list_skill_requests" => Self::TeamListSkillRequests,
             _ => return None,
         })
     }
@@ -156,6 +171,12 @@ pub enum TeamToolErrorCode {
     TransportUnavailable,
     RuntimeContextMissing,
     RuntimeAuthFailed,
+    SkillUnknown,
+    SkillNotRemovable,
+    SkillRequestNotFound,
+    SkillRequestConflict,
+    SkillRequestLimit,
+    SkillUnsupported,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -370,13 +391,19 @@ fn tool_specs() -> Vec<TeamToolSpec> {
                         "minimum": 0,
                         "maximum": 5000,
                         "description": "Optional bounded wait (milliseconds, capped at 5000) for the target to enter Running; timeout returns started=false without failing"
+                    },
+                    "skills": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "maxItems": 20,
+                        "description": "Lead only. Team-assign these skill names to every target before delivering the message. Each name is normalized and must exist in the user's skill catalog; an unknown name fails the whole call without sending the message. Applied on the target's next turn."
                     }
                 },
                 "required": ["to", "message"]
             }),
             cli_command: &["send-message"],
             when: "Send teammate message",
-            input_summary: "to, message, optional files/task_id/await_started_ms",
+            input_summary: "to, message, optional files/task_id/await_started_ms/skills(lead)",
         },
         TeamToolSpec {
             name: TeamToolName::TeamInterruptAgent,
@@ -408,13 +435,19 @@ fn tool_specs() -> Vec<TeamToolSpec> {
                     "subject": { "type": "string", "description": "Task subject" },
                     "description": { "type": "string", "description": "Task description" },
                     "owner": { "type": "string", "description": "Owning agent slotId" },
-                    "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "Task IDs this task depends on" }
+                    "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "Task IDs this task depends on" },
+                    "skills": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "maxItems": 20,
+                        "description": "Lead only. Skills required by this task (stored in task metadata and activated on the owner). Each name must exist in the user's skill catalog."
+                    }
                 },
                 "required": ["subject"]
             }),
             cli_command: &["task", "create"],
             when: "Create task",
-            input_summary: "subject, optional owner/deps",
+            input_summary: "subject, optional owner/deps/skills(lead)",
         },
         TeamToolSpec {
             name: TeamToolName::TeamTaskUpdate,
@@ -428,13 +461,19 @@ fn tool_specs() -> Vec<TeamToolSpec> {
                     "status": { "type": "string", "enum": ["pending", "in_progress", "completed", "deleted"], "description": "New status" },
                     "description": { "type": "string", "description": "New description" },
                     "owner": { "type": "string", "description": "New owning agent slotId" },
-                    "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "New dependency list" }
+                    "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "New dependency list" },
+                    "skills": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "maxItems": 20,
+                        "description": "Lead only. Replace the task's skill list. Pass [] to clear the task list; clearing never removes skills already loaded by members."
+                    }
                 },
                 "required": ["task_id"]
             }),
             cli_command: &["task", "update"],
             when: "Update task",
-            input_summary: "task_id, optional status/owner/deps",
+            input_summary: "task_id, optional status/owner/deps/skills(lead)",
         },
         TeamToolSpec {
             name: TeamToolName::TeamTaskList,
@@ -577,6 +616,110 @@ fn tool_specs() -> Vec<TeamToolSpec> {
             when: "Shut down teammate",
             input_summary: "slot_id, optional reason",
         },
+        TeamToolSpec {
+            name: TeamToolName::TeamSetAgentSkills,
+            permission: TeamToolPermission::LeadOnly,
+            description: "Lead only. Assign or remove team-managed skills for a teammate. Added skills are persisted on the member's conversation and take effect on that member's next turn; removed skills can only be team-assigned ones (assistant-default and auto-inject skills are never removed). Use team_list_skills to discover valid skill names.",
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "slot_id": { "type": "string", "description": "Target teammate slot_id" },
+                    "add": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1,
+                        "maxItems": 20,
+                        "description": "Skill names to add (normalized against the user's skill catalog)"
+                    },
+                    "remove": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1,
+                        "maxItems": 20,
+                        "description": "Previously team-assigned skill names to remove"
+                    }
+                },
+                "required": ["slot_id"]
+            }),
+            cli_command: &["set-agent-skills"],
+            when: "Set teammate skills",
+            input_summary: "slot_id, optional add/remove",
+        },
+        TeamToolSpec {
+            name: TeamToolName::TeamListSkills,
+            permission: TeamToolPermission::AnyTeamAgent,
+            description: "List the user's available skills (name, description, source, auto_inject) that can be assigned to team members or requested. Read-only.",
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {}
+            }),
+            cli_command: &["list-skills"],
+            when: "List available skills",
+            input_summary: "{}",
+        },
+        TeamToolSpec {
+            name: TeamToolName::TeamRequestSkills,
+            permission: TeamToolPermission::AnyTeamAgent,
+            description: "Request additional skills for yourself. This only creates a pending request for the user or the Lead to approve or reject; it never changes your skills directly. Use team_list_skills to see valid skill names. Accepts 1-20 skill names and an optional reason (max 500 characters).",
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "skills": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1,
+                        "maxItems": 20,
+                        "description": "Skill names to request"
+                    },
+                    "reason": { "type": "string", "maxLength": 500, "description": "Optional reason for the request" }
+                },
+                "required": ["skills"]
+            }),
+            cli_command: &["request-skills"],
+            when: "Request skills",
+            input_summary: "skills, optional reason",
+        },
+        TeamToolSpec {
+            name: TeamToolName::TeamReviewSkillRequest,
+            permission: TeamToolPermission::LeadOnly,
+            description: "Lead only. Approve or reject a pending teammate skill request. Approving applies the requested skills to the requester's conversation (effective on their next turn); rejecting only records the decision and optional reason.",
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "request_id": { "type": "string", "description": "Skill request id from team_list_skill_requests" },
+                    "decision": { "type": "string", "enum": ["approve", "reject"], "description": "Decision to apply" },
+                    "reason": { "type": "string", "maxLength": 500, "description": "Optional decision reason (shown to the requester)" }
+                },
+                "required": ["request_id", "decision"]
+            }),
+            cli_command: &["review-skill-request"],
+            when: "Review skill request",
+            input_summary: "request_id, decision, optional reason",
+        },
+        TeamToolSpec {
+            name: TeamToolName::TeamListSkillRequests,
+            permission: TeamToolPermission::LeadOnly,
+            description: "Lead only. List teammate skill requests for this team. Defaults to pending requests; pass status for approved/rejected/cancelled/all and limit (1-200).",
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "status": {
+                        "type": "string",
+                        "enum": ["pending", "approved", "rejected", "cancelled", "all"],
+                        "description": "Filter by request status (default pending)"
+                    },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum number of requests (default 50)" }
+                }
+            }),
+            cli_command: &["list-skill-requests"],
+            when: "List skill requests",
+            input_summary: "optional status/limit",
+        },
     ]
 }
 
@@ -588,7 +731,7 @@ mod tests {
     #[test]
     fn descriptor_count_and_names_are_unique() {
         let descriptors = team_tool_descriptors();
-        assert_eq!(descriptors.len(), 13);
+        assert_eq!(descriptors.len(), 18);
         let names = descriptors
             .iter()
             .map(|descriptor| descriptor.name.as_str())
@@ -624,6 +767,11 @@ mod tests {
             ("team_rename_agent", vec!["rename-agent"]),
             ("team_clear_agent_context", vec!["clear-agent-context"]),
             ("team_shutdown_agent", vec!["shutdown-agent"]),
+            ("team_set_agent_skills", vec!["set-agent-skills"]),
+            ("team_list_skills", vec!["list-skills"]),
+            ("team_request_skills", vec!["request-skills"]),
+            ("team_review_skill_request", vec!["review-skill-request"]),
+            ("team_list_skill_requests", vec!["list-skill-requests"]),
         ];
         for (tool, path) in cases {
             assert_eq!(cli_command_for_tool(tool), Some(path.as_slice()));
@@ -643,8 +791,52 @@ mod tests {
         assert!(!names.contains(&"team_clear_agent_context".to_owned()));
         assert!(!names.contains(&"team_shutdown_agent".to_owned()));
         assert!(!names.contains(&"team_interrupt_agent".to_owned()));
+        assert!(!names.contains(&"team_set_agent_skills".to_owned()));
+        assert!(!names.contains(&"team_review_skill_request".to_owned()));
+        assert!(!names.contains(&"team_list_skill_requests".to_owned()));
         assert!(names.contains(&"team_read_messages".to_owned()));
         assert!(names.contains(&"team_send_message".to_owned()));
+        assert!(names.contains(&"team_list_skills".to_owned()));
+        assert!(names.contains(&"team_request_skills".to_owned()));
+    }
+
+    #[test]
+    fn skill_tools_expose_expected_permissions_and_schemas() {
+        let set = team_tool_descriptor("team_set_agent_skills").expect("set descriptor");
+        assert_eq!(set.permission, TeamToolPermission::LeadOnly);
+        assert_eq!(set.input_schema["additionalProperties"], json!(false));
+        let set_props = set.input_schema["properties"].as_object().unwrap();
+        assert!(set_props.contains_key("slot_id"));
+        assert!(set_props.contains_key("add"));
+        assert!(set_props.contains_key("remove"));
+
+        let list = team_tool_descriptor("team_list_skills").expect("list skills descriptor");
+        assert_eq!(list.permission, TeamToolPermission::AnyTeamAgent);
+
+        let request = team_tool_descriptor("team_request_skills").expect("request descriptor");
+        assert_eq!(request.permission, TeamToolPermission::AnyTeamAgent);
+        assert!(
+            request.input_schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("skills"))
+        );
+
+        let review = team_tool_descriptor("team_review_skill_request").expect("review descriptor");
+        assert_eq!(review.permission, TeamToolPermission::LeadOnly);
+        let required = review.input_schema["required"].as_array().unwrap();
+        assert!(required.contains(&json!("request_id")));
+        assert!(required.contains(&json!("decision")));
+
+        let list_requests = team_tool_descriptor("team_list_skill_requests").expect("list requests descriptor");
+        assert_eq!(list_requests.permission, TeamToolPermission::LeadOnly);
+
+        let send = team_tool_descriptor("team_send_message").expect("send descriptor");
+        assert!(send.input_schema["properties"].get("skills").is_some());
+        let create = team_tool_descriptor("team_task_create").expect("create descriptor");
+        assert!(create.input_schema["properties"].get("skills").is_some());
+        let update = team_tool_descriptor("team_task_update").expect("update descriptor");
+        assert!(update.input_schema["properties"].get("skills").is_some());
     }
 
     #[test]

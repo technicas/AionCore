@@ -54,6 +54,7 @@ pub fn task_to_response(task: &TeamTask) -> TeamTaskResponse {
         owner: task.owner.clone(),
         blocked_by: task.blocked_by.clone(),
         blocks: task.blocks.clone(),
+        skills: task.skills(),
         created_at: task.created_at,
         updated_at: task.updated_at,
     }
@@ -153,7 +154,7 @@ mod tests {
             owner: Some("a1".into()),
             blocked_by: vec!["tk0".into()],
             blocks: vec!["tk2".into()],
-            metadata: Some(serde_json::json!({"priority": "high"})),
+            metadata: Some(serde_json::json!({"priority": "high", "skills": ["cron"]})),
             created_at: 1,
             updated_at: 2,
         };
@@ -163,6 +164,7 @@ mod tests {
         assert_eq!(resp.owner.as_deref(), Some("a1"));
         assert_eq!(resp.blocked_by, vec!["tk0"]);
         assert_eq!(resp.blocks, vec!["tk2"]);
+        assert_eq!(resp.skills, vec!["cron"]);
         assert_eq!(resp.created_at, 1);
         assert_eq!(resp.updated_at, 2);
     }

@@ -162,8 +162,14 @@ fn status_for_error(code: TeamToolErrorCode) -> StatusCode {
         TeamToolErrorCode::PermissionDenied | TeamToolErrorCode::NotInTeam => StatusCode::FORBIDDEN,
         TeamToolErrorCode::ConversationNotFound
         | TeamToolErrorCode::TeamNotFound
-        | TeamToolErrorCode::AgentNotFound => StatusCode::NOT_FOUND,
+        | TeamToolErrorCode::AgentNotFound
+        | TeamToolErrorCode::SkillRequestNotFound => StatusCode::NOT_FOUND,
         TeamToolErrorCode::UnknownTool | TeamToolErrorCode::SchemaValidationFailed => StatusCode::BAD_REQUEST,
+        TeamToolErrorCode::SkillUnknown
+        | TeamToolErrorCode::SkillNotRemovable
+        | TeamToolErrorCode::SkillRequestConflict
+        | TeamToolErrorCode::SkillUnsupported => StatusCode::UNPROCESSABLE_ENTITY,
+        TeamToolErrorCode::SkillRequestLimit => StatusCode::TOO_MANY_REQUESTS,
         TeamToolErrorCode::TransportUnavailable | TeamToolErrorCode::RuntimeContextMissing => StatusCode::CONFLICT,
     }
 }

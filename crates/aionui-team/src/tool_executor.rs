@@ -96,24 +96,36 @@ fn team_tool_role(role: TeammateRole) -> TeamToolRole {
 }
 
 fn map_tool_error(error: ToolCallError) -> TeamToolErrorPayload {
-    let code = if error.message.starts_with("Unknown tool:") {
-        TeamToolErrorCode::UnknownTool
-    } else if error.message.starts_with("Only Lead") {
-        TeamToolErrorCode::PermissionDenied
-    } else if error.message.starts_with("Invalid params")
-        || error.message.starts_with("Missing required field")
-        || error.message.contains("does not accept arguments")
-        || error.message.contains("is no longer accepted")
-    {
-        TeamToolErrorCode::SchemaValidationFailed
-    } else if error.message.contains("Invalid agent target") {
-        TeamToolErrorCode::AgentNotFound
-    } else if error.message.contains("No active session") {
-        TeamToolErrorCode::TeamNotFound
-    } else if error.message.contains("Team service not available") {
-        TeamToolErrorCode::TransportUnavailable
-    } else {
-        TeamToolErrorCode::RuntimeContextMissing
+    let code = match error.domain_code {
+        Some("TEAM_SKILL_UNKNOWN") => TeamToolErrorCode::SkillUnknown,
+        Some("TEAM_SKILL_NOT_REMOVABLE") => TeamToolErrorCode::SkillNotRemovable,
+        Some("TEAM_SKILL_REQUEST_NOT_FOUND") => TeamToolErrorCode::SkillRequestNotFound,
+        Some("TEAM_SKILL_REQUEST_ALREADY_DECIDED") | Some("TEAM_SKILL_REQUEST_EXPIRED") => {
+            TeamToolErrorCode::SkillRequestConflict
+        }
+        Some("TEAM_SKILL_REQUEST_LIMIT") => TeamToolErrorCode::SkillRequestLimit,
+        Some("TEAM_SKILL_UNSUPPORTED") => TeamToolErrorCode::SkillUnsupported,
+        _ => {
+            if error.message.starts_with("Unknown tool:") {
+                TeamToolErrorCode::UnknownTool
+            } else if error.message.starts_with("Only Lead") {
+                TeamToolErrorCode::PermissionDenied
+            } else if error.message.starts_with("Invalid params")
+                || error.message.starts_with("Missing required field")
+                || error.message.contains("does not accept arguments")
+                || error.message.contains("is no longer accepted")
+            {
+                TeamToolErrorCode::SchemaValidationFailed
+            } else if error.message.contains("Invalid agent target") {
+                TeamToolErrorCode::AgentNotFound
+            } else if error.message.contains("No active session") {
+                TeamToolErrorCode::TeamNotFound
+            } else if error.message.contains("Team service not available") {
+                TeamToolErrorCode::TransportUnavailable
+            } else {
+                TeamToolErrorCode::RuntimeContextMissing
+            }
+        }
     };
 
     let mut payload = TeamToolErrorPayload::new(code, error.message);

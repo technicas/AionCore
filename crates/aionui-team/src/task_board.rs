@@ -58,6 +58,21 @@ impl TaskBoard {
         owner: Option<&str>,
         blocked_by: &[String],
     ) -> Result<TeamTask, TeamError> {
+        self.create_task_with_metadata(team_id, subject, description, owner, blocked_by, None)
+            .await
+    }
+
+    /// REQ-036: create a task carrying optional extension metadata (e.g.
+    /// `{"skills": [...]}`). `metadata` is stored as a JSON object.
+    pub async fn create_task_with_metadata(
+        &self,
+        team_id: &str,
+        subject: &str,
+        description: Option<&str>,
+        owner: Option<&str>,
+        blocked_by: &[String],
+        metadata: Option<serde_json::Value>,
+    ) -> Result<TeamTask, TeamError> {
         for dep_id in blocked_by {
             let dep = self.repo.find_task_by_id(&self.user_id, team_id, dep_id).await?;
             if dep.is_none() {
@@ -78,7 +93,7 @@ impl TaskBoard {
             owner: owner.map(str::to_owned),
             blocked_by: blocked_by_json,
             blocks: "[]".to_owned(),
-            metadata: None,
+            metadata: metadata.as_ref().map(serde_json::to_string).transpose()?,
             created_at: now,
             updated_at: now,
         };
@@ -218,6 +233,38 @@ impl TaskBoard {
         }
         Ok(())
     }
+}
+
+// ---------------------------------------------------------------------------
+// REQ-036 task skill metadata helpers
+// ---------------------------------------------------------------------------
+
+/// Returns a copy of `metadata` with `skills` replaced by `skills`. An empty
+/// list removes the `skills` key so a task with no skills carries no metadata.
+/// Returns `None` when the resulting metadata object is empty.
+pub fn metadata_with_skills(existing: Option<&serde_json::Value>, skills: &[String]) -> Option<serde_json::Value> {
+    let mut object = existing
+        .and_then(serde_json::Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if skills.is_empty() {
+        object.remove("skills");
+    } else {
+        object.insert(
+            "skills".to_owned(),
+            serde_json::Value::Array(skills.iter().cloned().map(serde_json::Value::String).collect()),
+        );
+    }
+    if object.is_empty() {
+        None
+    } else {
+        Some(serde_json::Value::Object(object))
+    }
+}
+
+/// Metadata for a freshly created task carrying `skills` (if non-empty).
+pub fn metadata_for_task_skills(skills: &[String]) -> Option<serde_json::Value> {
+    metadata_with_skills(None, skills)
 }
 
 #[cfg(test)]

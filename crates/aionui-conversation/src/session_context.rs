@@ -63,9 +63,9 @@ impl<'a> SessionContextBuilder<'a> {
         self.with_assistant_rules_revision(row, context)
     }
 
-    /// REQ-025: thread the conversation's assistant-rules revision into the
-    /// build request so a saved edit forces a build-first rebuild at the next
-    /// turn boundary.
+    /// REQ-025 / REQ-036: thread the conversation's assistant-rules revision and
+    /// skill-snapshot revision into the build request so saved edits or team
+    /// skill changes force a build-first rebuild at the next turn boundary.
     fn with_assistant_rules_revision(
         &self,
         row: &ConversationRow,
@@ -75,8 +75,10 @@ impl<'a> SessionContextBuilder<'a> {
         let revision = extra
             .get("assistant_rules_revision")
             .and_then(serde_json::Value::as_u64);
+        let skills_revision = extra.get("skills_revision").and_then(serde_json::Value::as_u64);
         let mut options = BuildTaskOptions::new(context);
         options.runtime_capabilities.assistant_rules_revision = revision;
+        options.runtime_capabilities.skills_revision = skills_revision;
         Ok(options)
     }
 
@@ -1600,6 +1602,12 @@ mod tests {
         let without_revision = row("aionrs", serde_json::json!({}), None);
         let options = repos.builder().build_options(&without_revision, None).await.unwrap();
         assert_eq!(options.runtime_capabilities.assistant_rules_revision, None);
+        assert_eq!(options.runtime_capabilities.skills_revision, None);
+
+        // REQ-036: the team skills revision rides the same build capabilities.
+        let with_skills = row("aionrs", serde_json::json!({ "skills_revision": 4 }), None);
+        let options = repos.builder().build_options(&with_skills, None).await.unwrap();
+        assert_eq!(options.runtime_capabilities.skills_revision, Some(4));
     }
 
     #[tokio::test]

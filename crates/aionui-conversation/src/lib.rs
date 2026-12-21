@@ -27,6 +27,7 @@ pub mod state;
 mod stream_persistence;
 pub mod stream_relay;
 pub mod task_options;
+pub mod team_skills;
 pub mod turn_activity;
 mod turn_activity_persistence;
 mod turn_continuation_policy;
@@ -48,6 +49,10 @@ pub use service::{
     SteerAckKind,
 };
 pub use state::ConversationRouterState;
+pub use team_skills::{
+    ConversationTeamSkillSnapshot, TeamSkillActorKind, TeamSkillCatalogItem, TeamSkillChangeError,
+    TeamSkillChangeOutcome, TeamSkillChangeRequest,
+};
 pub use turn_delivery::{ExternalTurnDeliveryPort, SendOrigin, TurnOutputDelivery, TurnOutputSegment};
 
 #[cfg(test)]
