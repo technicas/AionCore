@@ -25,6 +25,7 @@ use aion_protocol::elicitation::{
 use aion_protocol::{
     PlanApprovalManager, PlanDecision, QuestionAnswer, QuestionManager, ToolApprovalManager, ToolApprovalResult,
 };
+use aion_types::message::{ContentBlock, ImageInputCapability};
 use aionui_api_types::{
     AcpConfigOptionDto, AcpConfigSelectOptionDto, AgentModeResponse, ConfigOptionConfirmation,
     GetConfigOptionsResponse, SetConfigOptionResponse, SlashCommandItem,
@@ -52,7 +53,7 @@ use crate::protocol::send_error::AgentSendError;
 use crate::types::{AionrsResolvedConfig, SendMessageData};
 use crate::workflow_progress::CardStatus;
 
-use super::content::build_content_blocks;
+use super::content::{build_content_blocks, prompt_media_caps_for_image_input};
 use super::embedded_tool_policy::aionrs_embedded_tool_policy_for_conversation;
 use super::error::{aionrs_engine_error_to_send_error, aionrs_runtime_error_summary};
 
@@ -133,6 +134,10 @@ fn build_aionrs_final_input_dump_value(
 
 pub struct AionrsAgentManager {
     runtime: AgentRuntime,
+    /// BUG-077: resolved image-input capability (provider override or catalog).
+    /// Controls whether image attachments are inlined as `ContentBlock::Image`
+    /// on send; aionrs still projects/drops image blocks per the same cap.
+    image_input_capability: ImageInputCapability,
     /// Shared so the `kill_and_wait` future and background stop-hook task can
     /// call the engine after `send_message` releases it (REQ-050).
     engine: Arc<Mutex<AgentEngine>>,
@@ -444,6 +449,7 @@ impl AionrsAgentManager {
 
         Ok(Self {
             runtime,
+            image_input_capability,
             engine: Arc::new(Mutex::new(engine)),
             slash_commands,
             mcp_managers: result.mcp_managers,
@@ -733,13 +739,29 @@ impl IAgentTask for AionrsAgentManager {
         self.runtime.reset_for_new_turn(ConversationStatus::Running);
         self.dump_aionrs_final_input(&data);
 
-        // Keep attachment paths in the provider-independent history. Images
-        // are loaded on demand by aionrs's ViewImage tool.
+        // Keep attachment paths in the provider-independent history. When the
+        // model supports vision, image attachments are also inlined as image
+        // content blocks; otherwise aionrs's ViewImage tool loads them on demand.
+        let media_caps = prompt_media_caps_for_image_input(self.image_input_capability);
         debug!(
             attachment_count = data.files.len(),
+            inlines_images = media_caps.image,
             "Building structured Aionrs content blocks"
         );
-        let content_blocks = build_content_blocks(&data.content, &data.files);
+        let content_blocks = build_content_blocks(&data.content, &data.files, media_caps).await;
+        let inlined_images = content_blocks
+            .iter()
+            .filter(|block| matches!(block, ContentBlock::Image { .. }))
+            .count();
+        if inlined_images > 0 {
+            info!(
+                conversation_id = %self.runtime.conversation_id(),
+                msg_id = %data.msg_id,
+                inlined_images,
+                attachment_count = data.files.len(),
+                "Aionrs prompt carries inline image content blocks"
+            );
+        }
         debug!(
             block_count = content_blocks.len(),
             "Built structured Aionrs content blocks"
