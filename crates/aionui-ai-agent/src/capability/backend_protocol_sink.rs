@@ -2,6 +2,7 @@ use std::sync::{Arc, RwLock};
 
 use aion_protocol::events::{ProtocolEvent, ToolCategory};
 use aion_protocol::writer::ProtocolEmitter;
+use aionui_common::constants::is_cua_tool_name;
 use aionui_common::{Confirmation, ConfirmationOption, generate_id};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
@@ -121,6 +122,27 @@ impl BackendProtocolSink {
         let title = format!("{} wants to use: {}", category, tool_name);
         let command_type = Some(category.to_string());
 
+        // REQ-052: CUA tools drive the shared desktop. "Always allow" would
+        // persist auto-approval for the whole `mcp` category (i.e. every MCP
+        // server's tools), so CUA confirmations only offer once / cancel.
+        let mut options = vec![ConfirmationOption {
+            label: "messages.confirmation.yesAllowOnce".to_string(),
+            value: json!("proceed_once"),
+            params: None,
+        }];
+        if !is_cua_tool_name(tool_name) {
+            options.push(ConfirmationOption {
+                label: "messages.confirmation.yesAllowAlways".to_string(),
+                value: json!("proceed_always"),
+                params: None,
+            });
+        }
+        options.push(ConfirmationOption {
+            label: "messages.confirmation.no".to_string(),
+            value: json!("cancel"),
+            params: None,
+        });
+
         Confirmation {
             id: generate_id(),
             call_id: call_id.to_string(),
@@ -130,23 +152,7 @@ impl BackendProtocolSink {
             questions: None,
             plan: None,
             command_type,
-            options: vec![
-                ConfirmationOption {
-                    label: "messages.confirmation.yesAllowOnce".to_string(),
-                    value: json!("proceed_once"),
-                    params: None,
-                },
-                ConfirmationOption {
-                    label: "messages.confirmation.yesAllowAlways".to_string(),
-                    value: json!("proceed_always"),
-                    params: None,
-                },
-                ConfirmationOption {
-                    label: "messages.confirmation.no".to_string(),
-                    value: json!("cancel"),
-                    params: None,
-                },
-            ],
+            options,
         }
     }
 }
@@ -391,6 +397,35 @@ mod tests {
         assert_eq!(conf.options[0].value, json!("proceed_once"));
         assert_eq!(conf.options[1].value, json!("proceed_always"));
         assert_eq!(conf.options[2].value, json!("cancel"));
+    }
+
+    #[test]
+    fn cua_tool_confirmation_omits_always_option() {
+        // REQ-052: plain names and aionrs' collision-prefixed names for the
+        // built-in CUA tools must not offer "always allow".
+        for tool_name in [
+            "cua_get_api_reference",
+            "cua_run_code",
+            "cua_reset",
+            "mcp__aionui-cua_cua_run_code",
+        ] {
+            let conf = BackendProtocolSink::build_confirmation("c1", tool_name, &ToolCategory::Mcp, "run code");
+            let values: Vec<&serde_json::Value> = conf.options.iter().map(|option| &option.value).collect();
+            assert_eq!(
+                values,
+                vec![&json!("proceed_once"), &json!("cancel")],
+                "tool={tool_name} must only offer once/cancel"
+            );
+            assert_eq!(conf.action.as_deref(), Some(tool_name));
+            assert_eq!(conf.command_type.as_deref(), Some("mcp"));
+        }
+        // A regular MCP tool keeps the always option.
+        let conf = BackendProtocolSink::build_confirmation("c2", "web_search", &ToolCategory::Mcp, "search");
+        assert!(
+            conf.options
+                .iter()
+                .any(|option| option.value == json!("proceed_always"))
+        );
     }
 
     fn ask_event(call_id: &str) -> ProtocolEvent {

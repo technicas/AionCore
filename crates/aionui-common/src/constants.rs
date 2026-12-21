@@ -153,6 +153,42 @@ pub const SUPPORTED_IMAGE_EXTENSIONS: &[&str] = &[".jpg", ".jpeg", ".png", ".gif
 pub const REMOTE_IMAGE_MAX_SIZE: usize = 5 * 1024 * 1024;
 pub const REMOTE_IMAGE_MAX_REDIRECTS: u32 = 5;
 
+// --- Built-in CUA (REQ-052) ---
+
+/// Registered name of the built-in Computer Use MCP server (dsh cua-mcp).
+///
+/// Must match the AionUi constant `BUILTIN_CUA_MCP_NAME` verbatim: the desktop
+/// seeds the MCP row under this name and AionCore filters it out for IM
+/// channel sessions.
+pub const CUA_MCP_SERVER_NAME: &str = "aionui-cua";
+/// Tool names exposed by the built-in CUA MCP server (`dsh --profile cua-mcp`).
+pub const CUA_TOOL_GET_API_REFERENCE: &str = "cua_get_api_reference";
+pub const CUA_TOOL_RUN_CODE: &str = "cua_run_code";
+pub const CUA_TOOL_RESET: &str = "cua_reset";
+/// Every tool name the built-in CUA MCP server exposes.
+pub const CUA_TOOL_NAMES: [&str; 3] = [CUA_TOOL_GET_API_REFERENCE, CUA_TOOL_RUN_CODE, CUA_TOOL_RESET];
+
+/// Prefix aionrs MCP tool registration uses when a tool name collides with a
+/// built-in or another MCP server (`mcp__{server}_{tool}`, see
+/// `aion-mcp/src/tool_proxy.rs`).
+const CUA_PREFIXED_TOOL_PREFIX: &str = "mcp__aionui-cua_";
+
+/// Whether `name` is one of the built-in CUA server's tools, either under its
+/// plain name or under the aionrs collision prefix.
+pub fn is_cua_tool_name(name: &str) -> bool {
+    CUA_TOOL_NAMES.contains(&name) || name.starts_with(CUA_PREFIXED_TOOL_PREFIX)
+}
+
+/// Whether a conversation `source` (stored on the conversation row) is an
+/// external IM channel rather than the desktop (`aionui`) UI.
+///
+/// Missing/empty sources are treated as desktop. Shared by the embedded aionrs
+/// tool policy and the MCP snapshot filter so both agree on what a channel is.
+pub fn is_channel_conversation_source(source: Option<&str>) -> bool {
+    let source = source.map(str::trim).filter(|value| !value.is_empty());
+    source.is_some_and(|value| !value.eq_ignore_ascii_case("aionui"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,5 +261,34 @@ mod tests {
         assert!(supports_team_cli_fallback(Some(&json!({}))));
         assert!(!supports_team_cli_fallback(Some(&json!({"shell": false}))));
         assert!(!supports_team_cli_fallback(Some(&json!({"execution": {"cli": false}}))));
+    }
+
+    #[test]
+    fn cua_tool_name_matches_plain_and_collision_prefixed_names_only() {
+        for name in CUA_TOOL_NAMES {
+            assert!(is_cua_tool_name(name), "{name} must be recognised");
+        }
+        assert!(is_cua_tool_name("mcp__aionui-cua_cua_run_code"));
+        // No over-matching: unrelated tools stay untouched.
+        assert!(!is_cua_tool_name("ExecCommand"));
+        assert!(!is_cua_tool_name("cua_other"));
+        assert!(!is_cua_tool_name("mcp__aionui-websearch_web_search"));
+        assert!(!is_cua_tool_name("mcp__other_cua_run_code"));
+    }
+
+    #[test]
+    fn channel_source_detection_matches_embedded_policy_semantics() {
+        for source in [None, Some(""), Some("  "), Some("aionui"), Some("AionUI")] {
+            assert!(!is_channel_conversation_source(source), "source={source:?}");
+        }
+        for source in [
+            Some("lark"),
+            Some("weixin"),
+            Some("telegram"),
+            Some("dingtalk"),
+            Some("Lark"),
+        ] {
+            assert!(is_channel_conversation_source(source), "source={source:?}");
+        }
     }
 }

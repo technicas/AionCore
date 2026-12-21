@@ -29,6 +29,7 @@ use aionui_api_types::{
     CloneConversationRequest, CreateConversationRequest, ListConversationsQuery, SearchMessagesQuery,
     SendMessageRequest, UpdateConversationRequest, WebSocketMessage,
 };
+use aionui_common::constants::CUA_MCP_SERVER_NAME;
 use aionui_common::{
     AgentKillReason, AgentType, Confirmation, ConversationSource, ConversationStatus, PaginatedResult,
     ProviderWithModel, TimestampMs,
@@ -38,13 +39,13 @@ use aionui_db::models::{
     MessageRow, UpdateAgentHandshakeParams, UpsertAgentMetadataParams,
 };
 use aionui_db::{
-    ConversationFilters, ConversationRowUpdate, CreateAcpSessionParams, DbError, IAcpSessionRepository,
-    IAgentMetadataRepository, IAssistantDefinitionRepository, IAssistantOverlayRepository,
-    IAssistantPreferenceRepository, IConversationRepository, MessageRowUpdate, MessageSearchRow, PersistedSessionState,
-    SaveRuntimeStateParams, SqliteAssistantDefinitionRepository, SqliteAssistantOverlayRepository,
-    SqliteAssistantPreferenceRepository, UpdateAgentAvailabilitySnapshotParams, UpsertAssistantDefinitionParams,
-    UpsertAssistantOverlayParams, UpsertAssistantPreferenceParams, UpsertConversationAssistantSnapshotParams,
-    init_database_memory,
+    ConversationFilters, ConversationRowUpdate, CreateAcpSessionParams, CreateMcpServerParams, DbError,
+    IAcpSessionRepository, IAgentMetadataRepository, IAssistantDefinitionRepository, IAssistantOverlayRepository,
+    IAssistantPreferenceRepository, IConversationRepository, IMcpServerRepository, MessageRowUpdate, MessageSearchRow,
+    PersistedSessionState, SaveRuntimeStateParams, SqliteAssistantDefinitionRepository,
+    SqliteAssistantOverlayRepository, SqliteAssistantPreferenceRepository, SqliteMcpServerRepository,
+    UpdateAgentAvailabilitySnapshotParams, UpsertAssistantDefinitionParams, UpsertAssistantOverlayParams,
+    UpsertAssistantPreferenceParams, UpsertConversationAssistantSnapshotParams, init_database_memory,
 };
 use aionui_db::{MessagePageCursor, MessagePageDirection, MessagePageParams, MessagePageResult};
 use aionui_extension::{AssistantRuleDispatcher, ExtensionError};
@@ -10979,6 +10980,101 @@ async fn antigravity_terminal_error_keeps_session_id_for_replay() {
         Some("sess-live"),
         "session id must survive so auto-replay can resume it"
     );
+}
+
+#[tokio::test]
+async fn channel_conversation_snapshot_excludes_builtin_cua_mcp_desktop_keeps_it() {
+    let (svc, _broadcaster, _repo, _task_mgr) = make_service();
+    let db = init_database_memory().await.unwrap();
+    seed_test_user(db.pool(), "user_1").await;
+    let mcp_repo = Arc::new(SqliteMcpServerRepository::new(db.pool().clone()));
+    let cua = mcp_repo
+        .create(CreateMcpServerParams {
+            user_id: "user_1",
+            name: CUA_MCP_SERVER_NAME,
+            description: Some("built-in CUA"),
+            enabled: true,
+            transport_type: "stdio",
+            transport_config: r#"{"command":"node","args":["builtin-mcp-cua.js"]}"#,
+            tools: None,
+            original_json: None,
+            builtin: false,
+        })
+        .await
+        .unwrap();
+    let web = mcp_repo
+        .create(CreateMcpServerParams {
+            user_id: "user_1",
+            name: "aionui-websearch",
+            description: Some("built-in websearch"),
+            enabled: true,
+            transport_type: "stdio",
+            transport_config: r#"{"command":"node","args":["builtin-mcp-websearch.js"]}"#,
+            tools: None,
+            original_json: None,
+            builtin: false,
+        })
+        .await
+        .unwrap();
+    svc.with_mcp_server_repo(mcp_repo);
+    let workspace = ensure_test_workspace_path();
+
+    let make_req = |source: Option<&str>| -> CreateConversationRequest {
+        let mut body = json!({
+            "type": "acp",
+            "extra": {
+                "workspace": workspace,
+                "selected_mcp_server_ids": [cua.id, web.id],
+                "selected_session_mcp_servers": [
+                    {"id": "s-cua", "name": CUA_MCP_SERVER_NAME, "transport": {"type": "stdio", "command": "node", "args": ["x.js"]}},
+                    {"id": "s-other", "name": "aionui-other", "transport": {"type": "stdio", "command": "node", "args": ["y.js"]}}
+                ]
+            }
+        });
+        if let Some(source) = source {
+            body["source"] = json!(source);
+        }
+        serde_json::from_value(body).unwrap()
+    };
+
+    // IM channel conversation: every CUA representation is filtered out of the
+    // persisted snapshot; other MCP servers are untouched.
+    let channel = svc.create("user_1", make_req(Some("lark"))).await.unwrap();
+    assert_eq!(channel.extra["mcp_server_ids"], json!([web.id]));
+    let names: Vec<&str> = channel.extra["mcp_servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(!names.contains(&CUA_MCP_SERVER_NAME), "mcp_servers: {names:?}");
+    assert!(names.contains(&"aionui-websearch"));
+    let session_names: Vec<&str> = channel.extra["session_mcp_servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|server| server.get("name").and_then(serde_json::Value::as_str))
+        .collect();
+    assert_eq!(session_names, vec!["aionui-other"]);
+    assert!(
+        !channel.extra["mcp_statuses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|status| status.get("name").and_then(serde_json::Value::as_str) == Some(CUA_MCP_SERVER_NAME)),
+        "mcp_statuses must not mention the CUA server"
+    );
+
+    // Desktop conversation: the selected CUA row and snapshot entry are kept.
+    let desktop = svc.create("user_1", make_req(None)).await.unwrap();
+    assert_eq!(desktop.extra["mcp_server_ids"], json!([cua.id, web.id]));
+    let desktop_session_names: Vec<&str> = desktop.extra["session_mcp_servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|server| server.get("name").and_then(serde_json::Value::as_str))
+        .collect();
+    assert_eq!(desktop_session_names, vec![CUA_MCP_SERVER_NAME, "aionui-other"]);
 }
 
 #[tokio::test]

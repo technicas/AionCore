@@ -29,6 +29,7 @@ use aionui_api_types::{
     assistant_avatar_response_value, assistant_avatar_response_value_with_version, assistant_mcp_binding_fingerprint,
 };
 use aionui_api_types::{ChatFileRef, SessionRef};
+use aionui_common::constants::CUA_MCP_SERVER_NAME;
 use aionui_common::{
     AgentKillReason, AgentType, ConversationSource, ConversationStatus, ErrorChain, MessageType, OnConversationDelete,
     OnConversationTurnCancelled, PaginatedResult, TurnCancelCause, WorkspacePathValidationError, generate_short_id,
@@ -1567,11 +1568,18 @@ impl ConversationService {
         let mcp_snapshot = self
             .build_runtime_mcp_snapshot(
                 user_id,
-                selected_mcp_server_ids.as_deref(),
-                selected_session_mcp_servers.as_deref().unwrap_or(&[]),
-                &selected_mcp_statuses,
-                &effective_type,
-                &extra,
+                RuntimeMcpSnapshotInput {
+                    selected_ids: selected_mcp_server_ids.as_deref(),
+                    session_servers: selected_session_mcp_servers.as_deref().unwrap_or(&[]),
+                    additional_statuses: &selected_mcp_statuses,
+                    agent_type: &effective_type,
+                    extra: &extra,
+                    // REQ-052: the built-in CUA server drives the shared desktop
+                    // and has no confirmation card in IM channels, so channel
+                    // conversations never snapshot it (aionrs additionally denies
+                    // its tools in the embedded tool policy).
+                    exclude_cua: !matches!(source, ConversationSource::Aionui),
+                },
             )
             .await?;
 
@@ -6111,6 +6119,17 @@ fn context_skill_names(context: &AgentSessionContext) -> Vec<String> {
     context.skills.clone()
 }
 
+/// Inputs for [`ConversationService::build_runtime_mcp_snapshot`].
+struct RuntimeMcpSnapshotInput<'a> {
+    selected_ids: Option<&'a [String]>,
+    session_servers: &'a [SessionMcpServer],
+    additional_statuses: &'a [ConversationMcpStatus],
+    agent_type: &'a AgentType,
+    extra: &'a serde_json::Value,
+    /// REQ-052: omit the built-in CUA server from the snapshot (IM channels).
+    exclude_cua: bool,
+}
+
 impl ConversationService {
     /// Build the typed four-field runtime MCP snapshot from explicit request
     /// selections (or the global enabled fallback when `selected_ids` is
@@ -6120,12 +6139,16 @@ impl ConversationService {
     async fn build_runtime_mcp_snapshot(
         &self,
         user_id: &str,
-        selected_ids: Option<&[String]>,
-        session_servers: &[SessionMcpServer],
-        additional_statuses: &[ConversationMcpStatus],
-        agent_type: &AgentType,
-        extra: &serde_json::Value,
+        input: RuntimeMcpSnapshotInput<'_>,
     ) -> Result<McpRuntimeSnapshot, ConversationError> {
+        let RuntimeMcpSnapshotInput {
+            selected_ids,
+            session_servers,
+            additional_statuses,
+            agent_type,
+            extra,
+            exclude_cua,
+        } = input;
         let mcp_support = self.resolve_mcp_support_policy(user_id, agent_type, extra).await?;
         let mut mcp_server_ids: Vec<String> = Vec::new();
         let mut mcp_servers: Vec<String> = Vec::new();
@@ -6151,6 +6174,7 @@ impl ConversationService {
             let selected_rows = rows
                 .into_iter()
                 .filter(|row| !row.builtin && row.name != TEAM_MCP_SERVER_NAME)
+                .filter(|row| !(exclude_cua && row.name == CUA_MCP_SERVER_NAME))
                 .filter(|row| match selected_ids {
                     Some(ids) => ids.iter().any(|id| id == &row.id),
                     None => row.enabled,
@@ -6170,7 +6194,7 @@ impl ConversationService {
         }
         let mut selected_session_servers = Vec::with_capacity(session_servers.len());
         for server in session_servers {
-            if server.name == TEAM_MCP_SERVER_NAME {
+            if server.name == TEAM_MCP_SERVER_NAME || (exclude_cua && server.name == CUA_MCP_SERVER_NAME) {
                 continue;
             }
             selected_session_servers.push(server.clone());
@@ -6184,7 +6208,7 @@ impl ConversationService {
             );
         }
         for status in additional_statuses {
-            if status.name == TEAM_MCP_SERVER_NAME {
+            if status.name == TEAM_MCP_SERVER_NAME || (exclude_cua && status.name == CUA_MCP_SERVER_NAME) {
                 continue;
             }
             if seen_mcp_names.insert(status.name.clone()) {
@@ -6298,11 +6322,16 @@ impl ConversationService {
         let snapshot = self
             .build_runtime_mcp_snapshot(
                 user_id,
-                Some(&selection.mcp_server_ids),
-                &selection.session_mcp_servers,
-                &selection.mcp_statuses,
-                agent_type,
-                extra,
+                RuntimeMcpSnapshotInput {
+                    selected_ids: Some(&selection.mcp_server_ids),
+                    session_servers: &selection.session_mcp_servers,
+                    additional_statuses: &selection.mcp_statuses,
+                    agent_type,
+                    extra,
+                    // Team conversations are desktop-originated; they keep CUA
+                    // available when the user selected it.
+                    exclude_cua: false,
+                },
             )
             .await?;
         Ok(Some((snapshot, fingerprint)))

@@ -8,7 +8,8 @@ use aionui_ai_agent::session_context::{
 };
 use aionui_ai_agent::shared_kernel::{ConfigKey, ConfigValue, ModeId, ModelId, PersistedSessionState};
 use aionui_ai_agent::types::BuildTaskOptions;
-use aionui_api_types::{AcpBuildExtra, AionrsBuildExtra, TeamSessionBinding};
+use aionui_api_types::{AcpBuildExtra, AionrsBuildExtra, SessionMcpServer, TeamSessionBinding};
+use aionui_common::constants::{CUA_MCP_SERVER_NAME, is_channel_conversation_source};
 use aionui_common::{AgentType, WorkspacePathValidationError, validate_workspace_path_availability};
 use aionui_db::models::ConversationRow;
 use aionui_db::{IAcpSessionRepository, IAgentMetadataRepository};
@@ -256,6 +257,7 @@ impl<'a> SessionContextBuilder<'a> {
         config.user_id = Some(row.user_id.clone());
         apply_team_seed_to_acp_config(&team, &mut config);
         normalize_cron_alias(row, &extra, &mut config.cron_job_id);
+        strip_cua_snapshot_for_channel(row, &mut config.session_mcp_servers);
 
         if config.session_mode.is_none()
             && let Some(mode) = extra
@@ -477,6 +479,7 @@ fn build_aionrs_context(
     };
     config.user_id = Some(row.user_id.clone());
     apply_team_seed_to_aionrs_config(&team, &mut config);
+    strip_cua_snapshot_for_channel(row, &mut config.session_mcp_servers);
     let belongs_to_team = team.is_some();
     // Team-bound sessions keep the team seed / create-time value; runtime
     // resolved permission is intentionally NOT read back (centralized team
@@ -514,6 +517,17 @@ fn apply_runtime_permission_seed(
             "session_context: aionrs rebuild seeded from resolved runtime permission"
         );
         config.session_mode = Some(resolved);
+    }
+}
+
+/// REQ-052: drop the built-in CUA server from a channel conversation's inline
+/// MCP snapshot before it reaches any agent backend. Belt-and-braces behind the
+/// create-time snapshot filter in `ConversationService::create` — a persisted
+/// snapshot from another path must never hand the desktop-driving server to an
+/// IM channel session, which has no confirmation card to gate it.
+fn strip_cua_snapshot_for_channel(row: &ConversationRow, servers: &mut Vec<SessionMcpServer>) {
+    if is_channel_conversation_source(row.source.as_deref()) {
+        servers.retain(|server| server.name != CUA_MCP_SERVER_NAME);
     }
 }
 
@@ -1582,5 +1596,34 @@ mod tests {
         let without_revision = row("aionrs", serde_json::json!({}), None);
         let options = repos.builder().build_options(&without_revision, None).await.unwrap();
         assert_eq!(options.runtime_capabilities.assistant_rules_revision, None);
+    }
+
+    #[tokio::test]
+    async fn channel_source_strips_builtin_cua_from_aionrs_session_snapshot() {
+        let repos = setup().await;
+        let extra = serde_json::json!({
+            "session_mcp_servers": [
+                {"id": "s-cua", "name": CUA_MCP_SERVER_NAME, "transport": {"type": "stdio", "command": "node", "args": ["x.js"]}},
+                {"id": "s-other", "name": "aionui-other", "transport": {"type": "stdio", "command": "node", "args": ["y.js"]}}
+            ]
+        });
+
+        let mut channel = row("aionrs", extra.clone(), None);
+        channel.source = Some("lark".into());
+        let options = repos.builder().build_options(&channel, None).await.unwrap();
+        let AgentSessionKind::Aionrs(ctx) = options.context.kind else {
+            panic!("expected aionrs kind");
+        };
+        let names: Vec<&str> = ctx.config.session_mcp_servers.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["aionui-other"]);
+
+        let mut desktop = row("aionrs", extra, None);
+        desktop.source = Some("aionui".into());
+        let options = repos.builder().build_options(&desktop, None).await.unwrap();
+        let AgentSessionKind::Aionrs(ctx) = options.context.kind else {
+            panic!("expected aionrs kind");
+        };
+        let names: Vec<&str> = ctx.config.session_mcp_servers.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec![CUA_MCP_SERVER_NAME, "aionui-other"]);
     }
 }

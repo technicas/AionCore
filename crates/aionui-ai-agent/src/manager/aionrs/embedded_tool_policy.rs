@@ -9,6 +9,7 @@
 //! and dynamically registered MCP tool available.
 
 use aion_agent::tool_policy::ToolPolicy;
+use aionui_common::constants::{CUA_TOOL_NAMES, is_channel_conversation_source};
 
 /// Tool policy applied to every embedded aionrs bootstrap (session agent and
 /// provider health probe alike).
@@ -23,13 +24,17 @@ pub(crate) fn aionrs_embedded_tool_policy() -> ToolPolicy {
 /// have no interactive question card, so `AskUserQuestion` is denied there
 /// (REQ-045 decision 2) to avoid a turn that waits forever.
 pub(crate) fn aionrs_embedded_tool_policy_for_source(source: Option<&str>) -> ToolPolicy {
-    let source = source.map(str::trim).filter(|value| !value.is_empty());
-    let is_channel_session = source.is_some_and(|value| !value.eq_ignore_ascii_case("aionui"));
-    if is_channel_session {
+    if is_channel_conversation_source(source) {
         // REQ-048: IM channel sessions have no plan-approval card either;
         // denying Enter/ExitPlanMode avoids a turn that waits forever for a
         // decision nobody can give.
-        ToolPolicy::deny(["Skill", "AskUserQuestion", "EnterPlanMode", "ExitPlanMode"])
+        // REQ-052: the built-in CUA server drives the shared desktop and is
+        // desktop-only; IM channels have no confirmation card to gate it, so
+        // its tools are denied there as a second line of defence behind the
+        // conversation MCP snapshot filter.
+        let mut denied = vec!["Skill", "AskUserQuestion", "EnterPlanMode", "ExitPlanMode"];
+        denied.extend(CUA_TOOL_NAMES);
+        ToolPolicy::deny(denied)
     } else {
         ToolPolicy::deny(["Skill"])
     }
@@ -69,6 +74,22 @@ mod tests {
             assert!(!policy.allows("ExitPlanMode"), "source={source}");
             assert!(policy.allows("Memory"), "source={source}");
             assert!(policy.allows("Read"), "source={source}");
+        }
+    }
+
+    #[test]
+    fn channel_sources_deny_cua_tools_desktop_allows_them() {
+        for source in ["lark", "weixin", "telegram", "dingtalk", "Lark"] {
+            let policy = aionrs_embedded_tool_policy_for_source(Some(source));
+            for tool in CUA_TOOL_NAMES {
+                assert!(!policy.allows(tool), "source={source} must deny {tool}");
+            }
+        }
+        for source in [None, Some(""), Some("aionui"), Some("AionUI")] {
+            let policy = aionrs_embedded_tool_policy_for_source(source);
+            for tool in CUA_TOOL_NAMES {
+                assert!(policy.allows(tool), "source={source:?} must allow {tool}");
+            }
         }
     }
 
