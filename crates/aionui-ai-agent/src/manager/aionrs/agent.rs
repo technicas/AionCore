@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -13,6 +14,7 @@ use aion_agent::session::Session;
 use aion_agent::subagent::SubagentManager;
 use aion_config::compat::ProviderCompat;
 use aion_config::config::{CliArgs, Config, McpServerConfig, ProviderType};
+use aion_config::hooks::HooksConfig;
 use aion_mcp::manager::McpManager;
 use aion_protocol::commands::{ApprovalScope, SessionMode};
 use aion_protocol::{
@@ -52,7 +54,14 @@ use super::error::{aionrs_engine_error_to_send_error, aionrs_runtime_error_summa
 fn resolve_aionui_config(cli_args: &CliArgs) -> Result<Config, AgentError> {
     let mut config =
         Config::resolve(cli_args).map_err(|e| AgentError::internal(format!("Config resolve failed: {e}")))?;
+    apply_aionui_config_overrides(&mut config);
+    Ok(config)
+}
 
+/// AionCore-owned overrides applied on top of `Config::resolve`. Hooks are
+/// deliberately left untouched so the user-level `config.toml` `[hooks]`
+/// configuration inherited through `Config::resolve` stays effective (REQ-050).
+fn apply_aionui_config_overrides(config: &mut Config) {
     // AionUi owns the embedded runtime policy. Standalone aionrs max-token
     // settings must not leak in from global or workspace config files.
     config.max_tokens = None;
@@ -63,8 +72,6 @@ fn resolve_aionui_config(cli_args: &CliArgs) -> Result<Config, AgentError> {
     };
     config.compat.transport.default_max_tokens = default_transport.default_max_tokens;
     config.compat.transport.model_max_tokens = default_transport.model_max_tokens;
-
-    Ok(config)
 }
 
 #[derive(Clone, Debug)]
@@ -114,7 +121,9 @@ fn build_aionrs_final_input_dump_value(
 
 pub struct AionrsAgentManager {
     runtime: AgentRuntime,
-    engine: Mutex<AgentEngine>,
+    /// Shared so the `kill_and_wait` future and background stop-hook task can
+    /// call the engine after `send_message` releases it (REQ-050).
+    engine: Arc<Mutex<AgentEngine>>,
     /// Static slash command metadata captured at bootstrap so UI lookups do
     /// not wait behind an active `engine.run()` turn.
     slash_commands: Vec<SlashCommandItem>,
@@ -151,6 +160,12 @@ pub struct AionrsAgentManager {
     subagent_bridge: Arc<SubagentBridge>,
     /// REQ-049: session-scoped background sub-agent manager from bootstrap.
     subagent_manager: Arc<SubagentManager>,
+    /// REQ-050: one-shot `session_start` hooks guard and source
+    /// (`startup` | `resume`), fired on the first `send_message`.
+    session_start_done: AtomicBool,
+    session_start_source: &'static str,
+    /// REQ-050: one-shot `stop` hooks guard shared with spawned hook tasks.
+    stop_hooks_done: Arc<AtomicBool>,
 }
 
 impl Drop for AionrsAgentManager {
@@ -172,6 +187,29 @@ impl AionrsAgentManager {
         workspace: String,
         config_extra: AionrsResolvedConfig,
         resume_session: Option<Session>,
+    ) -> Result<Self, AgentError> {
+        Self::new_inner(conversation_id, workspace, config_extra, resume_session, None).await
+    }
+
+    /// Test-only constructor that overrides the resolved hook configuration
+    /// (the user-level config path cannot be redirected safely in tests).
+    #[cfg(test)]
+    async fn new_with_hooks(
+        conversation_id: String,
+        workspace: String,
+        config_extra: AionrsResolvedConfig,
+        resume_session: Option<Session>,
+        hooks: HooksConfig,
+    ) -> Result<Self, AgentError> {
+        Self::new_inner(conversation_id, workspace, config_extra, resume_session, Some(hooks)).await
+    }
+
+    async fn new_inner(
+        conversation_id: String,
+        workspace: String,
+        config_extra: AionrsResolvedConfig,
+        resume_session: Option<Session>,
+        hooks_override: Option<HooksConfig>,
     ) -> Result<Self, AgentError> {
         let runtime = AgentRuntime::new(conversation_id.clone(), workspace.clone(), 128);
         let background_tasks = Arc::new(BackgroundTaskBridge::new());
@@ -231,6 +269,9 @@ impl AionrsAgentManager {
         };
 
         let mut config = resolve_aionui_config(&cli_args)?;
+        if let Some(hooks) = hooks_override {
+            config.hooks = hooks;
+        }
 
         // Size the engine's compaction thresholds to the provider row's
         // context window (AionUi #1090); without one the defaults stand.
@@ -269,6 +310,7 @@ impl AionrsAgentManager {
         config.memory_dir = config_extra.memory_dir.clone();
 
         let is_resume = resume_session.is_some();
+        let session_start_source = if is_resume { "resume" } else { "startup" };
         let provider_label = config.provider_label.clone();
 
         // BUG-122: skills reach aionrs through the system-prompt index and the
@@ -352,7 +394,7 @@ impl AionrsAgentManager {
 
         Ok(Self {
             runtime,
-            engine: Mutex::new(engine),
+            engine: Arc::new(Mutex::new(engine)),
             slash_commands,
             mcp_managers: result.mcp_managers,
             approval_manager,
@@ -367,7 +409,32 @@ impl AionrsAgentManager {
             background_tasks,
             subagent_bridge,
             subagent_manager,
+            session_start_done: AtomicBool::new(false),
+            session_start_source,
+            stop_hooks_done: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// REQ-050: run `stop` hooks at most once (session stop/kill/delete),
+    /// best-effort on a background task (sync `cancel`/`kill` cannot await).
+    fn spawn_stop_hooks(&self) {
+        if self.stop_hooks_done.load(Ordering::Acquire) {
+            return;
+        }
+        let conversation_id = self.runtime.conversation_id().to_owned();
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            warn!(conversation_id, "No tokio runtime available; aionrs stop hooks skipped");
+            return;
+        };
+        if self.stop_hooks_done.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let engine = Arc::clone(&self.engine);
+        handle.spawn(async move {
+            let engine = engine.lock().await;
+            engine.run_stop_hooks().await;
+            info!(conversation_id = %conversation_id, "Aionrs stop hooks completed");
+        });
     }
 
     /// Settle every still-running background-task / sub-agent card and push
@@ -604,6 +671,12 @@ impl IAgentTask for AionrsAgentManager {
             .send(AgentStreamEvent::BackendTurnBound(turn_anchor.clone()));
 
         let mut engine = self.engine.lock().await;
+        // REQ-050: `session_start` hooks fire once per manager on the first
+        // turn (never in `AgentBootstrap::build`, so the provider-health probe
+        // never triggers user hooks).
+        if !self.session_start_done.swap(true, Ordering::AcqRel) {
+            engine.run_session_start_hooks(self.session_start_source).await;
+        }
         engine.set_next_turn_id(Some(turn_anchor));
 
         let result = tokio::select! {
@@ -713,12 +786,14 @@ impl IAgentTask for AionrsAgentManager {
     async fn cancel(&self) -> Result<(), AgentError> {
         self.settle_background_tasks(CardStatus::Cancelled);
         self.request_stop(None, "cancel");
+        self.spawn_stop_hooks();
         Ok(())
     }
 
     fn kill(&self, reason: Option<AgentKillReason>) -> Result<(), AgentError> {
         self.settle_background_tasks(CardStatus::Cancelled);
         self.request_stop(reason, "kill");
+        self.spawn_stop_hooks();
         Ok(())
     }
 }
@@ -731,6 +806,8 @@ impl AionrsAgentManager {
         let runtime = self.runtime.clone();
         let conversation_id = self.runtime.conversation_id().to_owned();
         let subagent_manager = Arc::clone(&self.subagent_manager);
+        let engine = Arc::clone(&self.engine);
+        let stop_hooks_done = Arc::clone(&self.stop_hooks_done);
 
         Box::pin(async move {
             if was_running
@@ -750,6 +827,13 @@ impl AionrsAgentManager {
             // REQ-049: wait for background sub-agent driver tasks to exit so a
             // killed session leaves no orphan tasks behind.
             subagent_manager.close_all_and_wait().await;
+            // REQ-050: run `stop` hooks once, awaited here (kill_and_wait can
+            // await; cancel/kill use the best-effort background path).
+            if !stop_hooks_done.swap(true, Ordering::AcqRel) {
+                let engine = engine.lock().await;
+                engine.run_stop_hooks().await;
+                info!(conversation_id = %conversation_id, "Aionrs stop hooks completed");
+            }
         })
     }
 }

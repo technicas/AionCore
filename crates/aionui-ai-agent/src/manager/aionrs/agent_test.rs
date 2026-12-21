@@ -1055,3 +1055,223 @@ async fn aionrs_manager_cancel_settles_subagent_cards_and_closes_subagents() {
     assert!(saw_cancelled, "cancel must settle a running subagent card as Canceled");
     assert_eq!(IAgentTask::live_background_tasks(&agent), 0);
 }
+
+// ── REQ-050 hooks lifecycle ────────────────────────────────────────────────
+
+use aion_config::hooks::{HookDef, HooksConfig};
+use aion_config::shell::{ShellKind, default_shell};
+
+fn hooks_marker_hook(name: &str, command: &str) -> HookDef {
+    HookDef {
+        name: name.to_owned(),
+        tool_match: Vec::new(),
+        file_match: Vec::new(),
+        matcher: None,
+        command: command.to_owned(),
+        timeout_ms: 5_000,
+    }
+}
+
+fn env_append_command(path: &std::path::Path, var: &str) -> String {
+    let p = path.display();
+    match default_shell().kind {
+        ShellKind::PowerShell => format!("Add-Content -Path '{p}' -Value $env:{var}"),
+        ShellKind::Cmd => format!("echo %{var}%>>\"{p}\""),
+        _ => format!("printf '%s\\n' \"${var}\" >> '{p}'"),
+    }
+}
+
+fn literal_append_command(path: &std::path::Path, text: &str) -> String {
+    let p = path.display();
+    match default_shell().kind {
+        ShellKind::PowerShell => format!("Add-Content -Path '{p}' -Value '{text}'"),
+        ShellKind::Cmd => format!("echo {text}>>\"{p}\""),
+        _ => format!("printf '%s\\n' '{text}' >> '{p}'"),
+    }
+}
+
+fn read_lines(path: &std::path::Path) -> Vec<String> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| line.trim().to_owned())
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
+async fn wait_for_lines(path: &std::path::Path, expected: usize) -> Vec<String> {
+    for _ in 0..400 {
+        let lines = read_lines(path);
+        if lines.len() >= expected {
+            return lines;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    read_lines(path)
+}
+
+#[test]
+fn resolve_aionui_config_preserves_hooks() {
+    let project = tempfile::tempdir().unwrap();
+    let cli_args = make_cli_args(project.path().to_path_buf(), "anthropic", "claude-sonnet-4-6");
+    let mut config = Config::resolve(&cli_args).unwrap();
+    config.hooks.session_start.push(hooks_marker_hook("start", "exit 0"));
+    config.hooks.stop.push(hooks_marker_hook("stop", "exit 0"));
+    config
+        .hooks
+        .user_prompt_submit
+        .push(hooks_marker_hook("prompt", "exit 0"));
+
+    apply_aionui_config_overrides(&mut config);
+
+    assert_eq!(
+        config.hooks.session_start.len(),
+        1,
+        "session_start hooks must survive overrides"
+    );
+    assert_eq!(config.hooks.stop.len(), 1, "stop hooks must survive overrides");
+    assert_eq!(config.hooks.user_prompt_submit.len(), 1);
+    assert_eq!(config.max_tokens, None);
+}
+
+#[tokio::test]
+async fn session_start_hook_runs_once_on_first_send_message_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("session-start.txt");
+    let hooks = HooksConfig {
+        session_start: vec![hooks_marker_hook(
+            "start",
+            &env_append_command(&marker, "SESSION_SOURCE"),
+        )],
+        ..Default::default()
+    };
+    let mut config = make_test_config();
+    // Fast-failing local endpoint: the provider call errors, but the hook
+    // must fire before the engine reaches the provider.
+    config.base_url = Some("http://127.0.0.1:1".to_owned());
+    let agent = AionrsAgentManager::new_with_hooks(
+        "conv-hook-start".into(),
+        dir.path().to_string_lossy().into_owned(),
+        config,
+        None,
+        hooks,
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        read_lines(&marker).is_empty(),
+        "bootstrap must not run session_start hooks (provider-health probe safety)"
+    );
+
+    let data = SendMessageData {
+        content: "hello".into(),
+        msg_id: "msg-1".into(),
+        turn_id: None,
+        files: Vec::new(),
+        inject_skills: Vec::new(),
+    };
+    let _first = agent.send_message(data.clone()).await;
+    let _second = agent.send_message(data).await;
+
+    let lines = wait_for_lines(&marker, 1).await;
+    assert_eq!(lines, vec!["startup".to_owned()], "session_start must run exactly once");
+}
+
+#[tokio::test]
+async fn session_start_hook_source_is_resume_on_resumed_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("session-resume.txt");
+    let sessions_dir = dir.path().join("sessions");
+    let session = aion_agent::session::SessionManager::new(sessions_dir, 5)
+        .create(
+            "anthropic",
+            "claude-sonnet-4-20250514",
+            &dir.path().to_string_lossy(),
+            Some("sess-resume"),
+        )
+        .unwrap();
+    let hooks = HooksConfig {
+        session_start: vec![hooks_marker_hook(
+            "start",
+            &env_append_command(&marker, "SESSION_SOURCE"),
+        )],
+        ..Default::default()
+    };
+    let mut config = make_test_config();
+    config.base_url = Some("http://127.0.0.1:1".to_owned());
+    let agent = AionrsAgentManager::new_with_hooks(
+        "conv-hook-resume".into(),
+        dir.path().to_string_lossy().into_owned(),
+        config,
+        Some(session),
+        hooks,
+    )
+    .await
+    .unwrap();
+
+    let data = SendMessageData {
+        content: "hello again".into(),
+        msg_id: "msg-2".into(),
+        turn_id: None,
+        files: Vec::new(),
+        inject_skills: Vec::new(),
+    };
+    let _result = agent.send_message(data).await;
+
+    let lines = wait_for_lines(&marker, 1).await;
+    assert_eq!(lines, vec!["resume".to_owned()]);
+}
+
+#[tokio::test]
+async fn kill_and_wait_runs_stop_hooks_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("stop-hooks.txt");
+    let hooks = HooksConfig {
+        stop: vec![hooks_marker_hook("stop", &literal_append_command(&marker, "stopped"))],
+        ..Default::default()
+    };
+    let agent = AionrsAgentManager::new_with_hooks(
+        "conv-hook-stop".into(),
+        dir.path().to_string_lossy().into_owned(),
+        make_test_config(),
+        None,
+        hooks,
+    )
+    .await
+    .unwrap();
+    assert!(
+        read_lines(&marker).is_empty(),
+        "stop hooks must not run at construction"
+    );
+
+    agent.kill_and_wait(None).await;
+    agent.kill_and_wait(None).await;
+
+    let lines = read_lines(&marker);
+    assert_eq!(lines, vec!["stopped".to_owned()], "stop hooks must run exactly once");
+}
+
+#[tokio::test]
+async fn cancel_spawns_stop_hooks_best_effort() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("stop-on-cancel.txt");
+    let hooks = HooksConfig {
+        stop: vec![hooks_marker_hook("stop", &literal_append_command(&marker, "cancelled"))],
+        ..Default::default()
+    };
+    let agent = AionrsAgentManager::new_with_hooks(
+        "conv-hook-cancel".into(),
+        dir.path().to_string_lossy().into_owned(),
+        make_test_config(),
+        None,
+        hooks,
+    )
+    .await
+    .unwrap();
+
+    agent.cancel().await.unwrap();
+
+    let lines = wait_for_lines(&marker, 1).await;
+    assert_eq!(lines, vec!["cancelled".to_owned()]);
+}
