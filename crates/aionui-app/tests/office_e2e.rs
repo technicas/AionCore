@@ -54,6 +54,35 @@ async fn build_office_app_with_roots(
     (router, services, tmp)
 }
 
+async fn build_office_app_with_spawner(
+    spawner: Arc<dyn aionui_office::ProcessSpawner>,
+) -> (axum::Router, AppServices, tempfile::TempDir) {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let data_dir = tmp.path().to_path_buf();
+
+    let db = aionui_db::init_database_memory().await.unwrap();
+    let config = AppConfig {
+        data_dir: data_dir.clone(),
+        work_dir: data_dir,
+        ..Default::default()
+    };
+    let services = AppServices::from_config(db, &config).await.unwrap();
+    let (mut states, _) = build_module_states(&services).await.expect("build module states");
+
+    let default_roots = vec![
+        std::env::temp_dir(),
+        dirs::home_dir().unwrap_or_else(std::env::temp_dir),
+    ];
+    states.office = build_test_office_state_with_spawner(
+        default_roots,
+        std::sync::Arc::new(services.project_service.clone()),
+        spawner,
+    );
+
+    let router = create_router_with_states(&services, states);
+    (router, services, tmp)
+}
+
 fn build_test_office_state(
     allowed_roots: Vec<std::path::PathBuf>,
     project: std::sync::Arc<aionui_project::ProjectService>,
@@ -74,25 +103,34 @@ fn build_test_office_state(
         ) -> Result<Box<dyn ProcessHandle>, OfficeError> {
             Err(OfficeError::OfficecliNotFound)
         }
-        async fn install_officecli(&self) -> Result<(), OfficeError> {
+        async fn install_officecli(&self) -> Result<aionui_office::InstalledOfficecli, OfficeError> {
             Err(OfficeError::InstallFailed("not available in test".into()))
         }
         async fn is_officecli_installed(&self) -> bool {
             false
         }
-        async fn check_update(&self, _doc_type: DocType) -> Result<(), OfficeError> {
-            Ok(())
+        async fn installed_officecli(&self) -> Option<aionui_office::InstalledOfficecli> {
+            None
         }
     }
 
+    build_test_office_state_with_spawner(allowed_roots, project, Arc::new(NoopSpawner))
+}
+
+fn build_test_office_state_with_spawner(
+    allowed_roots: Vec<std::path::PathBuf>,
+    project: std::sync::Arc<aionui_project::ProjectService>,
+    spawner: Arc<dyn aionui_office::ProcessSpawner>,
+) -> OfficeRouterState {
     struct NoopBroadcaster;
     impl aionui_realtime::EventBroadcaster for NoopBroadcaster {
         fn broadcast(&self, _msg: aionui_api_types::WebSocketMessage<serde_json::Value>) {}
     }
 
-    let spawner: Arc<dyn ProcessSpawner> = Arc::new(NoopSpawner);
     let bc: Arc<dyn aionui_realtime::EventBroadcaster> = Arc::new(NoopBroadcaster);
-    let wm = Arc::new(OfficecliWatchManager::new(spawner, bc));
+    // BUG-125: pin the legacy env switch off so tests are independent of the
+    // host environment.
+    let wm = Arc::new(OfficecliWatchManager::new(spawner, bc).with_auto_install(false));
 
     let conversion = Arc::new(ConversionService::new(None));
     let proxy = Arc::new(ProxyService::new(wm.clone()));
@@ -128,6 +166,7 @@ async fn au2_unauthenticated_all_office_endpoints() {
         "/api/excel-preview/start",
         "/api/ppt-preview/start",
         "/api/document/convert",
+        "/api/office/officecli/install",
     ];
 
     for endpoint in endpoints {
@@ -167,7 +206,7 @@ async fn wp4_word_preview_officecli_not_available() {
     assert_eq!(json["success"], true);
     let url = json["data"]["url"].as_str().unwrap();
     assert!(url.is_empty(), "url should be empty when officecli unavailable");
-    assert_eq!(json["data"]["error"], "OFFICECLI_INSTALL_FAILED");
+    assert_missing_consent(&json);
 }
 
 #[tokio::test]
@@ -190,7 +229,7 @@ async fn wp5_word_preview_with_workspace_accepts_non_sandbox_path() {
     assert_eq!(resp.status(), StatusCode::OK);
     let json = body_json(resp).await;
     assert_eq!(json["success"], true);
-    assert_eq!(json["data"]["error"], "OFFICECLI_INSTALL_FAILED");
+    assert_missing_consent(&json);
 }
 
 #[tokio::test]
@@ -234,7 +273,7 @@ async fn ep1_excel_preview_with_workspace_accepts_non_sandbox_path() {
     assert_eq!(resp.status(), StatusCode::OK);
     let json = body_json(resp).await;
     assert_eq!(json["success"], true);
-    assert_eq!(json["data"]["error"], "OFFICECLI_INSTALL_FAILED");
+    assert_missing_consent(&json);
 }
 
 #[tokio::test]
@@ -257,7 +296,7 @@ async fn pp1_ppt_preview_with_workspace_accepts_non_sandbox_path() {
     assert_eq!(resp.status(), StatusCode::OK);
     let json = body_json(resp).await;
     assert_eq!(json["success"], true);
-    assert_eq!(json["data"]["error"], "OFFICECLI_INSTALL_FAILED");
+    assert_missing_consent(&json);
 }
 
 // ── SO-1: Star Office detect route removed ───────────────────────────
@@ -425,6 +464,138 @@ async fn office_watch_proxy_root_path_returns_non_404() {
     let resp = app.oneshot(req).await.unwrap();
 
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+// ── BUG-125: officecli install consent + endpoint ────────────────────
+
+fn assert_missing_consent(json: &serde_json::Value) {
+    assert_eq!(json["data"]["url"], "");
+    let supported = cfg!(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        all(
+            target_os = "macos",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        all(
+            target_os = "windows",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+    ));
+    if supported {
+        assert_eq!(json["data"]["error"], "OFFICECLI_INSTALL_CONSENT_REQUIRED");
+        let plan = &json["data"]["install_plan"];
+        assert_eq!(plan["reason"], "missing");
+        assert_eq!(plan["mode"], "download_asset");
+        assert_eq!(plan["target_version"], aionui_office::OFFICECLI_PINNED_VERSION);
+        assert_eq!(plan["sha256"].as_str().unwrap().len(), 64);
+        assert!(
+            plan["source_url"]
+                .as_str()
+                .unwrap()
+                .starts_with("https://d.officecli.ai/releases/download/v")
+        );
+        assert!(
+            plan["fallback_url"]
+                .as_str()
+                .unwrap()
+                .starts_with("https://github.com/iOfficeAI/OfficeCLI/releases/download/v")
+        );
+    } else {
+        assert_eq!(json["data"]["error"], "OFFICECLI_UNSUPPORTED_PLATFORM");
+        assert!(json["data"].get("install_plan").is_none());
+    }
+}
+
+#[tokio::test]
+async fn officecli_install_endpoint_reports_failure_and_does_not_leak_success() {
+    let (mut app, services, _tmp) = build_office_app().await;
+    let (token, csrf) = setup_and_login(&mut app, &services, "user-install-fail", "pass123").await;
+
+    let req = json_with_token("POST", "/api/office/officecli/install", json!({}), &token, &csrf);
+    let resp = app.clone().oneshot(req).await.unwrap();
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp).await;
+    assert_eq!(json["success"], true);
+    assert_eq!(json["data"]["ok"], false);
+    assert_eq!(json["data"]["error"], "OFFICECLI_INSTALL_FAILED");
+    assert!(json["data"]["error_details"].is_string());
+    assert!(json["data"].get("installed_version").is_none());
+    assert!(json["data"].get("install_path").is_none());
+}
+
+#[tokio::test]
+async fn officecli_install_endpoint_succeeds_once() {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    struct InstallSpawner {
+        installed: AtomicBool,
+        install_count: AtomicU32,
+    }
+
+    #[async_trait::async_trait]
+    impl aionui_office::ProcessSpawner for InstallSpawner {
+        async fn spawn_officecli(
+            &self,
+            _file_path: &str,
+            _port: u16,
+            _doc_type: aionui_office::DocType,
+        ) -> Result<Box<dyn aionui_office::ProcessHandle>, aionui_office::error::OfficeError> {
+            Err(aionui_office::error::OfficeError::OfficecliNotFound)
+        }
+        async fn install_officecli(
+            &self,
+        ) -> Result<aionui_office::InstalledOfficecli, aionui_office::error::OfficeError> {
+            self.install_count.fetch_add(1, Ordering::SeqCst);
+            self.installed.store(true, Ordering::SeqCst);
+            Ok(aionui_office::InstalledOfficecli {
+                version: aionui_office::OFFICECLI_PINNED_VERSION.to_owned(),
+                path: std::path::PathBuf::from("/mock/officecli"),
+            })
+        }
+        async fn is_officecli_installed(&self) -> bool {
+            self.installed.load(Ordering::SeqCst)
+        }
+        async fn installed_officecli(&self) -> Option<aionui_office::InstalledOfficecli> {
+            self.installed
+                .load(Ordering::SeqCst)
+                .then(|| aionui_office::InstalledOfficecli {
+                    version: aionui_office::OFFICECLI_PINNED_VERSION.to_owned(),
+                    path: std::path::PathBuf::from("/mock/officecli"),
+                })
+        }
+    }
+
+    let spawner = Arc::new(InstallSpawner {
+        installed: AtomicBool::new(false),
+        install_count: AtomicU32::new(0),
+    });
+    let (mut app, services, _tmp) = build_office_app_with_spawner(spawner.clone()).await;
+    let (token, csrf) = setup_and_login(&mut app, &services, "user-install-ok", "pass123").await;
+
+    for _ in 0..2 {
+        let req = json_with_token("POST", "/api/office/officecli/install", json!({}), &token, &csrf);
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let json = body_json(resp).await;
+        assert_eq!(json["success"], true);
+        assert_eq!(json["data"]["ok"], true);
+        assert_eq!(
+            json["data"]["installed_version"],
+            aionui_office::OFFICECLI_PINNED_VERSION
+        );
+        assert_eq!(json["data"]["install_path"], "/mock/officecli");
+        assert!(json["data"].get("error").is_none());
+    }
+
+    assert_eq!(
+        spawner.install_count.load(Ordering::SeqCst),
+        1,
+        "a second install request when the pinned version is already present must not reinstall"
+    );
 }
 
 // ── Test utilities ──────────────────────────────────────────────────

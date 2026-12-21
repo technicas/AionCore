@@ -9,8 +9,8 @@ use axum::routing::{get, post};
 use std::path::{Path as FsPath, PathBuf};
 
 use aionui_api_types::{
-    ApiResponse, DocumentConversionRequest, PreviewUrlResponse, RefreshPreviewRequest, RefreshPreviewResponse,
-    StartPreviewRequest, StopPreviewRequest,
+    ApiResponse, DocumentConversionRequest, OfficecliInstallResponse, PreviewUrlResponse, RefreshPreviewRequest,
+    RefreshPreviewResponse, StartPreviewRequest, StopPreviewRequest,
 };
 use aionui_auth::CurrentUser;
 use aionui_common::ApiError;
@@ -25,7 +25,19 @@ impl From<OfficeError> for ApiError {
     fn from(err: OfficeError) -> Self {
         match err {
             OfficeError::OfficecliNotFound => ApiError::BadRequest("officecli not found".into()),
-            OfficeError::InstallFailed(_) => ApiError::Internal("officecli install failed".into()),
+            OfficeError::InstallConsentRequired { .. } => {
+                ApiError::BadRequest("officecli installation requires user consent".into())
+            }
+            OfficeError::UpdateConsentRequired { .. } => {
+                ApiError::BadRequest("officecli update requires user consent".into())
+            }
+            OfficeError::InstallFailed(_)
+            | OfficeError::InstallVerificationFailed(_)
+            | OfficeError::InstallDownloadFailed(_)
+            | OfficeError::InstallWriteFailed(_) => ApiError::Internal("officecli install failed".into()),
+            OfficeError::UnsupportedPlatform(_) => {
+                ApiError::Internal("officecli automatic installation is not supported on this platform".into())
+            }
             OfficeError::StartFailed(msg) => ApiError::Internal(format!("preview start failed: {msg}")),
             OfficeError::PortTimeout(path) => {
                 ApiError::Internal(format!("preview service readiness timeout for {path}"))
@@ -62,6 +74,7 @@ pub fn office_routes(state: OfficeRouterState) -> Router {
         .route("/api/ppt-preview/stop", post(stop_ppt_preview))
         .route("/api/ppt-preview/refresh", post(refresh_ppt_preview))
         .route("/api/document/convert", post(convert_document))
+        .route("/api/office/officecli/install", post(install_officecli))
         .with_state(state)
 }
 
@@ -186,15 +199,44 @@ async fn start_preview(
     let resp = match result {
         Ok(port) => {
             let url = format!("/api/{}/{}", doc_type.proxy_prefix(), port);
-            PreviewUrlResponse { url, error: None }
+            PreviewUrlResponse {
+                url,
+                error: None,
+                install_plan: None,
+                error_details: None,
+            }
         }
-        Err(e) => PreviewUrlResponse {
-            url: String::new(),
-            error: Some(preview_error_code(&e).to_owned()),
-        },
+        Err(e) => preview_error_response(&e),
     };
 
     Ok(Json(ApiResponse::ok(resp)))
+}
+
+/// BUG-125: `POST /api/office/officecli/install` — install or update the
+/// pinned, SHA-256-verified officecli release on explicit user consent.
+/// Takes no request parameters: the version, URLs and checksum come from the
+/// backend's built-in manifest so a client cannot redirect the download.
+async fn install_officecli(State(state): State<OfficeRouterState>) -> Json<ApiResponse<OfficecliInstallResponse>> {
+    match state.watch_manager.install().await {
+        Ok(installed) => Json(ApiResponse::ok(OfficecliInstallResponse {
+            ok: true,
+            error: None,
+            error_details: None,
+            installed_version: Some(installed.version),
+            install_path: Some(installed.path.to_string_lossy().into_owned()),
+        })),
+        Err(error) => {
+            let code = install_error_code(&error);
+            tracing::warn!(code, error = %error, "officecli install request failed");
+            Json(ApiResponse::ok(OfficecliInstallResponse {
+                ok: false,
+                error: Some(code.to_owned()),
+                error_details: Some(error.to_string()),
+                installed_version: None,
+                install_path: None,
+            }))
+        }
+    }
 }
 
 /// How long to wait on officecli's `/api/switch`. The switch re-renders the
@@ -398,10 +440,54 @@ fn file_error_to_api_error(error: FileError) -> ApiError {
     }
 }
 
+fn preview_error_response(error: &OfficeError) -> PreviewUrlResponse {
+    match error {
+        OfficeError::InstallConsentRequired { current_version } => {
+            consent_response("missing", "OFFICECLI_INSTALL_CONSENT_REQUIRED", current_version.clone())
+        }
+        OfficeError::UpdateConsentRequired { current_version } => consent_response(
+            "update",
+            "OFFICECLI_UPDATE_CONSENT_REQUIRED",
+            Some(current_version.clone()),
+        ),
+        other => PreviewUrlResponse {
+            url: String::new(),
+            error: Some(preview_error_code(other).to_owned()),
+            install_plan: None,
+            error_details: preview_error_details(other),
+        },
+    }
+}
+
+fn consent_response(reason: &str, code: &str, current_version: Option<String>) -> PreviewUrlResponse {
+    match crate::officecli_runtime::install_plan(reason, current_version) {
+        Ok(plan) => PreviewUrlResponse {
+            url: String::new(),
+            error: Some(code.to_owned()),
+            install_plan: Some(plan),
+            error_details: None,
+        },
+        // No pinned asset for this platform: report that instead of offering
+        // an install we cannot perform.
+        Err(unsupported) => PreviewUrlResponse {
+            url: String::new(),
+            error: Some("OFFICECLI_UNSUPPORTED_PLATFORM".to_owned()),
+            install_plan: None,
+            error_details: preview_error_details(&unsupported),
+        },
+    }
+}
+
 fn preview_error_code(error: &OfficeError) -> &'static str {
     match error {
         OfficeError::OfficecliNotFound => "OFFICECLI_NOT_FOUND",
+        OfficeError::InstallConsentRequired { .. } => "OFFICECLI_INSTALL_CONSENT_REQUIRED",
+        OfficeError::UpdateConsentRequired { .. } => "OFFICECLI_UPDATE_CONSENT_REQUIRED",
         OfficeError::InstallFailed(_) => "OFFICECLI_INSTALL_FAILED",
+        OfficeError::InstallVerificationFailed(_) => "OFFICECLI_INSTALL_VERIFICATION_FAILED",
+        OfficeError::InstallDownloadFailed(_) => "OFFICECLI_DOWNLOAD_FAILED",
+        OfficeError::InstallWriteFailed(_) => "OFFICECLI_WRITE_FAILED",
+        OfficeError::UnsupportedPlatform(_) => "OFFICECLI_UNSUPPORTED_PLATFORM",
         OfficeError::PortTimeout(_) => "OFFICECLI_PORT_TIMEOUT",
         OfficeError::StartFailed(_)
         | OfficeError::Io(_)
@@ -409,6 +495,27 @@ fn preview_error_code(error: &OfficeError) -> &'static str {
         | OfficeError::Json(_)
         | OfficeError::Conversion(_)
         | OfficeError::ToolNotFound(_) => "OFFICECLI_START_FAILED",
+    }
+}
+
+fn install_error_code(error: &OfficeError) -> &'static str {
+    match error {
+        OfficeError::InstallVerificationFailed(_) => "OFFICECLI_INSTALL_VERIFICATION_FAILED",
+        OfficeError::InstallDownloadFailed(_) => "OFFICECLI_DOWNLOAD_FAILED",
+        OfficeError::InstallWriteFailed(_) => "OFFICECLI_WRITE_FAILED",
+        OfficeError::UnsupportedPlatform(_) => "OFFICECLI_UNSUPPORTED_PLATFORM",
+        _ => "OFFICECLI_INSTALL_FAILED",
+    }
+}
+
+fn preview_error_details(error: &OfficeError) -> Option<String> {
+    match error {
+        OfficeError::InstallFailed(message)
+        | OfficeError::InstallVerificationFailed(message)
+        | OfficeError::InstallDownloadFailed(message)
+        | OfficeError::InstallWriteFailed(message)
+        | OfficeError::UnsupportedPlatform(message) => Some(message.clone()),
+        _ => None,
     }
 }
 
@@ -496,7 +603,10 @@ mod tests {
     use crate::types::DocType;
     use crate::watch_manager::{OfficecliWatchManager, ProcessHandle, ProcessSpawner};
 
-    use super::{ApiError, file_error_to_api_error, office_proxy_routes, office_routes};
+    use super::{
+        ApiError, file_error_to_api_error, install_error_code, office_proxy_routes, office_routes, preview_error_code,
+        preview_error_response,
+    };
 
     #[tokio::test]
     async fn office_routes_builds_without_panic() {
@@ -526,6 +636,126 @@ mod tests {
     fn start_failed_maps_to_internal() {
         let err = ApiError::from(OfficeError::StartFailed("spawn error".into()));
         assert!(matches!(err, ApiError::Internal(msg) if msg.contains("spawn error")));
+    }
+
+    #[test]
+    fn preview_error_codes_cover_bug125_variants() {
+        assert_eq!(
+            preview_error_code(&OfficeError::InstallConsentRequired { current_version: None }),
+            "OFFICECLI_INSTALL_CONSENT_REQUIRED"
+        );
+        assert_eq!(
+            preview_error_code(&OfficeError::UpdateConsentRequired {
+                current_version: "1.0.1".into()
+            }),
+            "OFFICECLI_UPDATE_CONSENT_REQUIRED"
+        );
+        assert_eq!(
+            preview_error_code(&OfficeError::InstallVerificationFailed("mismatch".into())),
+            "OFFICECLI_INSTALL_VERIFICATION_FAILED"
+        );
+        assert_eq!(
+            preview_error_code(&OfficeError::InstallDownloadFailed("timeout".into())),
+            "OFFICECLI_DOWNLOAD_FAILED"
+        );
+        assert_eq!(
+            preview_error_code(&OfficeError::InstallWriteFailed("denied".into())),
+            "OFFICECLI_WRITE_FAILED"
+        );
+        assert_eq!(
+            preview_error_code(&OfficeError::UnsupportedPlatform("linux/riscv64".into())),
+            "OFFICECLI_UNSUPPORTED_PLATFORM"
+        );
+    }
+
+    #[test]
+    fn install_error_codes_fold_unknown_failures_into_install_failed() {
+        assert_eq!(
+            install_error_code(&OfficeError::InstallVerificationFailed("mismatch".into())),
+            "OFFICECLI_INSTALL_VERIFICATION_FAILED"
+        );
+        assert_eq!(
+            install_error_code(&OfficeError::InstallDownloadFailed("timeout".into())),
+            "OFFICECLI_DOWNLOAD_FAILED"
+        );
+        assert_eq!(
+            install_error_code(&OfficeError::InstallWriteFailed("denied".into())),
+            "OFFICECLI_WRITE_FAILED"
+        );
+        assert_eq!(
+            install_error_code(&OfficeError::UnsupportedPlatform("linux/riscv64".into())),
+            "OFFICECLI_UNSUPPORTED_PLATFORM"
+        );
+        assert_eq!(
+            install_error_code(&OfficeError::InstallFailed("staged probe failed".into())),
+            "OFFICECLI_INSTALL_FAILED"
+        );
+        assert_eq!(
+            install_error_code(&OfficeError::StartFailed("unexpected".into())),
+            "OFFICECLI_INSTALL_FAILED"
+        );
+    }
+
+    #[test]
+    fn consent_requires_plan_and_never_claims_success() {
+        let response = preview_error_response(&OfficeError::InstallConsentRequired { current_version: None });
+        if cfg!(any(
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ),
+            all(
+                target_os = "macos",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ),
+            all(
+                target_os = "windows",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ),
+        )) {
+            assert_eq!(response.error.as_deref(), Some("OFFICECLI_INSTALL_CONSENT_REQUIRED"));
+            let plan = response.install_plan.expect("consent response must carry a plan");
+            assert_eq!(plan.reason, "missing");
+            assert_eq!(plan.mode, "download_asset");
+            assert_eq!(plan.target_version, crate::officecli_runtime::OFFICECLI_PINNED_VERSION);
+            assert_eq!(plan.sha256.len(), 64);
+            assert!(
+                plan.source_url
+                    .starts_with("https://d.officecli.ai/releases/download/v")
+            );
+            assert!(
+                plan.fallback_url
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("github.com/iOfficeAI/OfficeCLI")
+            );
+        } else {
+            assert_eq!(response.error.as_deref(), Some("OFFICECLI_UNSUPPORTED_PLATFORM"));
+            assert!(response.install_plan.is_none());
+        }
+        assert!(response.url.is_empty());
+    }
+
+    #[test]
+    fn update_consent_plan_carries_current_version() {
+        let response = preview_error_response(&OfficeError::UpdateConsentRequired {
+            current_version: "1.0.100".into(),
+        });
+        if let Some(plan) = &response.install_plan {
+            assert_eq!(response.error.as_deref(), Some("OFFICECLI_UPDATE_CONSENT_REQUIRED"));
+            assert_eq!(plan.reason, "update");
+            assert_eq!(plan.current_version.as_deref(), Some("1.0.100"));
+        } else {
+            assert_eq!(response.error.as_deref(), Some("OFFICECLI_UNSUPPORTED_PLATFORM"));
+        }
+    }
+
+    #[test]
+    fn install_failure_response_carries_code_and_details() {
+        let response = preview_error_response(&OfficeError::InstallVerificationFailed("sha256 mismatch".into()));
+        assert_eq!(response.error.as_deref(), Some("OFFICECLI_INSTALL_VERIFICATION_FAILED"));
+        assert_eq!(response.error_details.as_deref(), Some("sha256 mismatch"));
+        assert!(response.install_plan.is_none());
     }
 
     #[test]
@@ -608,14 +838,14 @@ mod tests {
             ) -> Result<Box<dyn ProcessHandle>, OfficeError> {
                 Err(OfficeError::OfficecliNotFound)
             }
-            async fn install_officecli(&self) -> Result<(), OfficeError> {
+            async fn install_officecli(&self) -> Result<crate::watch_manager::InstalledOfficecli, OfficeError> {
                 Err(OfficeError::InstallFailed("noop".into()))
             }
             async fn is_officecli_installed(&self) -> bool {
                 false
             }
-            async fn check_update(&self, _doc_type: DocType) -> Result<(), OfficeError> {
-                Ok(())
+            async fn installed_officecli(&self) -> Option<crate::watch_manager::InstalledOfficecli> {
+                None
             }
         }
 

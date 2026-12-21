@@ -9,9 +9,10 @@ use dashmap::DashMap;
 use tokio::sync::Mutex;
 
 use crate::error::OfficeError;
+use crate::officecli_install::{commit_staged_after_probe, download_verified_asset, stage_verified_asset};
 use crate::officecli_runtime::{
-    OFFICECLI_LATEST_RELEASE_URL, auto_install_disabled_error, auto_install_enabled, install_command,
-    resolve_officecli_path,
+    OFFICECLI_PINNED_VERSION, auto_install_enabled, install_plan, install_target_path, is_update_available,
+    normalize_officecli_version, resolve_officecli_path,
 };
 use crate::port::{allocate_port, is_port_listening};
 use crate::types::DocType;
@@ -24,7 +25,13 @@ const POLL_INTERVAL_MS: u64 = 100;
 const PORT_READY_DEADLINE: Duration = Duration::from_secs(15);
 const START_PORT_MAX_ATTEMPTS: usize = 3;
 const STOP_DELAY_MS: u64 = 500;
-const VERSION_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Result of a successful (or no-op) officecli installation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledOfficecli {
+    pub version: String,
+    pub path: PathBuf,
+}
 
 // ---------------------------------------------------------------------------
 // ProcessSpawner trait — abstraction for child process management
@@ -39,11 +46,15 @@ pub trait ProcessSpawner: Send + Sync {
         doc_type: DocType,
     ) -> Result<Box<dyn ProcessHandle>, OfficeError>;
 
-    async fn install_officecli(&self) -> Result<(), OfficeError>;
+    /// BUG-125: install (or update to) the pinned, SHA-256-verified release.
+    async fn install_officecli(&self) -> Result<InstalledOfficecli, OfficeError>;
 
     async fn is_officecli_installed(&self) -> bool;
 
-    async fn check_update(&self, doc_type: DocType) -> Result<(), OfficeError>;
+    /// Installed binary and its reported version, or `None` when missing or
+    /// not runnable. Used to decide whether a PPT preview needs a consented
+    /// update (BUG-125) instead of the old silent replacement.
+    async fn installed_officecli(&self) -> Option<InstalledOfficecli>;
 }
 
 pub trait ProcessHandle: Send + Sync {
@@ -88,13 +99,16 @@ pub struct OfficecliWatchManager {
     sessions: DashMap<WatchSessionKey, WatchSession>,
     spawner: Arc<dyn ProcessSpawner>,
     broadcaster: Arc<dyn EventBroadcaster>,
-    last_version_check: Mutex<Option<std::time::Instant>>,
     /// BUG-036: readiness probe, injectable in tests.
     probe: Arc<dyn PortProbe>,
-    /// Upstream #4405: snapshot of `AIONUI_OFFICECLI_AUTO_INSTALL` taken at
-    /// construction. When false, neither the missing-binary install nor the
-    /// PPT version-check replacement may execute the remote install script.
+    /// BUG-125: snapshot of `AIONUI_OFFICECLI_AUTO_INSTALL` taken at
+    /// construction. Defaults to false: missing/outdated officecli returns a
+    /// consent-required error instead of silently installing. An explicit
+    /// truthy value restores the legacy unattended path (still pinned+verified).
     auto_install: bool,
+    /// BUG-125: single-flight guard so concurrent install requests only run
+    /// one download/install.
+    install_lock: Mutex<()>,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -120,9 +134,9 @@ impl OfficecliWatchManager {
             sessions: DashMap::new(),
             spawner,
             broadcaster,
-            last_version_check: Mutex::new(None),
             probe: Arc::new(TcpPortProbe),
             auto_install: auto_install_enabled(),
+            install_lock: Mutex::new(()),
         }
     }
 
@@ -132,10 +146,9 @@ impl OfficecliWatchManager {
         self
     }
 
-    /// Upstream #4405 test seam: override the auto-install snapshot without
-    /// touching the process-wide environment (tests run in parallel).
-    #[cfg(test)]
-    fn with_auto_install(mut self, enabled: bool) -> Self {
+    /// BUG-125 test seam: override the auto-install snapshot without touching
+    /// the process-wide environment (tests run in parallel).
+    pub fn with_auto_install(mut self, enabled: bool) -> Self {
         self.auto_install = enabled;
         self
     }
@@ -163,9 +176,6 @@ impl OfficecliWatchManager {
         match &result {
             Ok(port) => {
                 self.broadcast_status_for_user(user_id, doc_type, PreviewState::Ready, None);
-                if doc_type == DocType::Ppt {
-                    self.maybe_check_update(doc_type).await;
-                }
                 Ok(*port)
             }
             Err(e) => {
@@ -175,17 +185,7 @@ impl OfficecliWatchManager {
                     PreviewState::Error,
                     Some(public_preview_error_message(e)),
                 );
-                Err(match e {
-                    OfficeError::OfficecliNotFound => OfficeError::OfficecliNotFound,
-                    OfficeError::InstallFailed(m) => OfficeError::InstallFailed(m.clone()),
-                    OfficeError::StartFailed(m) => OfficeError::StartFailed(m.clone()),
-                    OfficeError::PortTimeout(m) => OfficeError::PortTimeout(m.clone()),
-                    OfficeError::Io(io) => OfficeError::StartFailed(format!("IO error: {io}")),
-                    OfficeError::Snapshot(m) => OfficeError::StartFailed(m.clone()),
-                    OfficeError::Json(e) => OfficeError::StartFailed(format!("JSON error: {e}")),
-                    OfficeError::Conversion(m) => OfficeError::StartFailed(m.clone()),
-                    OfficeError::ToolNotFound(m) => OfficeError::StartFailed(m.clone()),
-                })
+                Err(clone_preview_error(e))
             }
         }
     }
@@ -239,24 +239,64 @@ impl OfficecliWatchManager {
         port: u16,
         doc_type: DocType,
     ) -> Result<Box<dyn ProcessHandle>, OfficeError> {
+        // BUG-125: PPT checks for an available update before serving the
+        // document. An outdated binary requires explicit consent; it is never
+        // replaced silently. The legacy env opt-in keeps the old automatic
+        // behavior but uses the pinned, checksum-verified installer.
+        if doc_type == DocType::Ppt
+            && let Some(installed) = self.spawner.installed_officecli().await
+            && is_update_available(&installed.version, OFFICECLI_PINNED_VERSION)
+        {
+            if !self.auto_install {
+                return Err(OfficeError::UpdateConsentRequired {
+                    current_version: installed.version,
+                });
+            }
+            tracing::info!(
+                current = %installed.version,
+                target = OFFICECLI_PINNED_VERSION,
+                "automatic officecli update enabled by AIONUI_OFFICECLI_AUTO_INSTALL"
+            );
+            self.broadcast_status_for_user(user_id, doc_type, PreviewState::Installing, None);
+            self.install().await?;
+        }
+
         match self.spawner.spawn_officecli(resolved, port, doc_type).await {
             Ok(process) => Ok(process),
             Err(OfficeError::OfficecliNotFound) => {
+                let current_version = self
+                    .spawner
+                    .installed_officecli()
+                    .await
+                    .map(|installed| installed.version);
                 if !self.auto_install {
-                    // Upstream #4405: never fetch or execute the remote installer
-                    // when the operator disabled automatic installation.
                     tracing::warn!(
                         file_path = resolved,
-                        "officecli is missing but automatic installation is disabled"
+                        "officecli is missing and requires user consent to install"
                     );
-                    return Err(auto_install_disabled_error());
+                    return Err(OfficeError::InstallConsentRequired { current_version });
                 }
+                tracing::info!("automatic officecli install enabled by AIONUI_OFFICECLI_AUTO_INSTALL");
                 self.broadcast_status_for_user(user_id, doc_type, PreviewState::Installing, None);
-                self.spawner.install_officecli().await?;
+                self.install().await?;
                 self.spawner.spawn_officecli(resolved, port, doc_type).await
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// BUG-125: install the pinned officecli release (or return the already
+    /// current installation). Serialized so concurrent requests only perform
+    /// one download/install.
+    pub async fn install(&self) -> Result<InstalledOfficecli, OfficeError> {
+        let _guard = self.install_lock.lock().await;
+        if let Some(installed) = self.spawner.installed_officecli().await
+            && !is_update_available(&installed.version, OFFICECLI_PINNED_VERSION)
+            && self.spawner.is_officecli_installed().await
+        {
+            return Ok(installed);
+        }
+        self.spawner.install_officecli().await
     }
 
     async fn poll_port_ready(&self, port: u16, file_path: &str) -> Result<(), OfficeError> {
@@ -377,33 +417,6 @@ impl OfficecliWatchManager {
         (!entry.aborted && entry.process.is_alive()).then_some(entry.port)
     }
 
-    async fn maybe_check_update(&self, doc_type: DocType) {
-        if !self.auto_install {
-            // Upstream #4405: the version check would auto-replace an installed
-            // binary by executing the remote installer — skip it entirely.
-            tracing::info!(
-                ?doc_type,
-                "officecli automatic update check skipped: automatic installation is disabled"
-            );
-            return;
-        }
-        let mut last = self.last_version_check.lock().await;
-        let should_check = match *last {
-            Some(t) => t.elapsed() >= VERSION_CHECK_INTERVAL,
-            None => true,
-        };
-        if should_check {
-            *last = Some(std::time::Instant::now());
-            drop(last);
-            let spawner = Arc::clone(&self.spawner);
-            tokio::spawn(async move {
-                if let Err(e) = spawner.check_update(doc_type).await {
-                    tracing::warn!("officecli version check failed: {e}");
-                }
-            });
-        }
-    }
-
     fn broadcast_status_for_user(
         &self,
         user_id: &str,
@@ -507,35 +520,39 @@ impl ProcessSpawner for DefaultProcessSpawner {
         }))
     }
 
-    async fn install_officecli(&self) -> Result<(), OfficeError> {
-        // Defense in depth (upstream #4405): the manager gates the call, but the
-        // function that actually executes remote code re-checks so a future
-        // caller cannot bypass the switch.
-        if !auto_install_enabled() {
-            tracing::info!("officecli automatic installation is disabled; skipping installer");
-            return Err(auto_install_disabled_error());
-        }
-        let command = install_command();
+    async fn install_officecli(&self) -> Result<InstalledOfficecli, OfficeError> {
+        // BUG-125: only download the pinned release asset (mirror → GitHub),
+        // verify SHA-256, stage beside the target, probe the staged binary, and
+        // atomically replace the target. Never executes a remote script.
+        let plan = install_plan("missing", None)?;
+        let target_path = install_target_path()?;
         tracing::info!(
             platform = std::env::consts::OS,
-            "installing officecli via official iOfficeAI/OfficeCli installer"
+            arch = std::env::consts::ARCH,
+            version = %plan.target_version,
+            target = %target_path.display(),
+            "installing pinned officecli release"
         );
 
-        let mut builder = CmdBuilder::clean_cli(&command.program);
-        builder.args(command.args.iter());
-        let output = builder
-            .output()
-            .await
-            .map_err(|e| OfficeError::InstallFailed(e.to_string()))?;
-
-        if !output.status.success() {
-            tracing::warn!(
-                status = ?output.status.code(),
-                "officecli official installer failed"
-            );
-            return Err(OfficeError::InstallFailed("official OfficeCLI installer failed".into()));
-        }
-        Ok(())
+        let bytes = download_verified_asset(&plan).await?;
+        let staged = stage_verified_asset(&bytes, &plan.sha256, &target_path)?;
+        let probe_result = match probe_officecli_binary(staged.path()).await {
+            Ok(version) if version != OFFICECLI_PINNED_VERSION => Err(OfficeError::InstallVerificationFailed(format!(
+                "staged officecli reported version {version}, expected {OFFICECLI_PINNED_VERSION}"
+            ))),
+            Ok(version) => Ok(version),
+            Err(error) => Err(error),
+        };
+        let version = commit_staged_after_probe(staged, probe_result)?;
+        tracing::info!(
+            version = %version,
+            path = %target_path.display(),
+            "officecli installed"
+        );
+        Ok(InstalledOfficecli {
+            version,
+            path: target_path,
+        })
     }
 
     async fn is_officecli_installed(&self) -> bool {
@@ -546,46 +563,10 @@ impl ProcessSpawner for DefaultProcessSpawner {
         officecli_supports_watch(&officecli).await
     }
 
-    async fn check_update(&self, _doc_type: DocType) -> Result<(), OfficeError> {
-        let officecli = resolve_officecli_path().ok_or(OfficeError::OfficecliNotFound)?;
-        if !officecli_supports_watch(&officecli).await {
-            return Err(OfficeError::OfficecliNotFound);
-        }
-
-        let mut builder = CmdBuilder::clean_cli(&officecli);
-        builder.arg("--version");
-        let output = builder
-            .output()
-            .await
-            .map_err(|e| OfficeError::StartFailed(e.to_string()))?;
-
-        if !output.status.success() {
-            return Ok(());
-        }
-
-        let local_version = normalize_officecli_version(&String::from_utf8_lossy(&output.stdout));
-        let response = reqwest::Client::new()
-            .get(OFFICECLI_LATEST_RELEASE_URL)
-            .send()
-            .await
-            .map_err(|e| OfficeError::StartFailed(e.to_string()))?;
-        let remote_version = response
-            .url()
-            .path_segments()
-            .and_then(|mut segments| segments.next_back())
-            .map(normalize_officecli_version)
-            .unwrap_or_default();
-
-        if !remote_version.is_empty() && remote_version != local_version {
-            tracing::info!(
-                local_version = %local_version,
-                remote_version = %remote_version,
-                "officecli update available, installing via official installer"
-            );
-            self.install_officecli().await?;
-        }
-
-        Ok(())
+    async fn installed_officecli(&self) -> Option<InstalledOfficecli> {
+        let path = resolve_officecli_path()?;
+        let version = probe_officecli_version(&path).await.ok()?;
+        Some(InstalledOfficecli { version, path })
     }
 }
 
@@ -615,12 +596,47 @@ fn is_port_in_use_message(message: &str) -> bool {
         || message.contains("os error 10048")
 }
 
-fn normalize_officecli_version(raw: &str) -> String {
-    raw.split_whitespace()
-        .last()
-        .unwrap_or_default()
-        .trim_start_matches('v')
-        .to_owned()
+/// Run `<path> --version` and return the parsed version token.
+async fn probe_officecli_version(path: &Path) -> Result<String, OfficeError> {
+    let mut builder = CmdBuilder::clean_cli(path);
+    builder.arg("--version");
+    let output = builder
+        .output()
+        .await
+        .map_err(|e| OfficeError::InstallFailed(format!("could not run {} --version: {e}", path.display())))?;
+    if !output.status.success() {
+        return Err(OfficeError::InstallFailed(format!(
+            "{} --version exited with {}",
+            path.display(),
+            output.status
+        )));
+    }
+    let version = normalize_officecli_version(&String::from_utf8_lossy(&output.stdout));
+    if version.is_empty() {
+        return Err(OfficeError::InstallFailed(format!(
+            "{} --version printed no version",
+            path.display()
+        )));
+    }
+    Ok(version)
+}
+
+/// Probe a staged binary: `--version` must work and `watch --help` must
+/// succeed, matching the capability check used when spawning previews.
+async fn probe_officecli_binary(path: &Path) -> Result<String, OfficeError> {
+    let version = probe_officecli_version(path).await?;
+    let mut builder = CmdBuilder::clean_cli(path);
+    builder.args(["watch", "--help"]);
+    match builder.output().await {
+        Ok(output) if output.status.success() => Ok(version),
+        Ok(output) => Err(OfficeError::InstallFailed(format!(
+            "staged officecli does not support watch (status {})",
+            output.status
+        ))),
+        Err(error) => Err(OfficeError::InstallFailed(format!(
+            "could not run staged officecli watch --help: {error}"
+        ))),
+    }
 }
 
 async fn officecli_supports_watch(officecli: &Path) -> bool {
@@ -639,10 +655,40 @@ async fn officecli_supports_watch(officecli: &Path) -> bool {
     ok
 }
 
+fn clone_preview_error(error: &OfficeError) -> OfficeError {
+    match error {
+        OfficeError::OfficecliNotFound => OfficeError::OfficecliNotFound,
+        OfficeError::InstallConsentRequired { current_version } => OfficeError::InstallConsentRequired {
+            current_version: current_version.clone(),
+        },
+        OfficeError::UpdateConsentRequired { current_version } => OfficeError::UpdateConsentRequired {
+            current_version: current_version.clone(),
+        },
+        OfficeError::InstallFailed(m) => OfficeError::InstallFailed(m.clone()),
+        OfficeError::InstallVerificationFailed(m) => OfficeError::InstallVerificationFailed(m.clone()),
+        OfficeError::InstallDownloadFailed(m) => OfficeError::InstallDownloadFailed(m.clone()),
+        OfficeError::InstallWriteFailed(m) => OfficeError::InstallWriteFailed(m.clone()),
+        OfficeError::UnsupportedPlatform(m) => OfficeError::UnsupportedPlatform(m.clone()),
+        OfficeError::StartFailed(m) => OfficeError::StartFailed(m.clone()),
+        OfficeError::PortTimeout(m) => OfficeError::PortTimeout(m.clone()),
+        OfficeError::Io(io) => OfficeError::StartFailed(format!("IO error: {io}")),
+        OfficeError::Snapshot(m) => OfficeError::StartFailed(m.clone()),
+        OfficeError::Json(e) => OfficeError::StartFailed(format!("JSON error: {e}")),
+        OfficeError::Conversion(m) => OfficeError::StartFailed(m.clone()),
+        OfficeError::ToolNotFound(m) => OfficeError::StartFailed(m.clone()),
+    }
+}
+
 fn public_preview_error_message(error: &OfficeError) -> String {
     match error {
-        OfficeError::InstallFailed(_) => "officecli install failed".to_owned(),
+        OfficeError::InstallFailed(_)
+        | OfficeError::InstallVerificationFailed(_)
+        | OfficeError::InstallDownloadFailed(_)
+        | OfficeError::InstallWriteFailed(_) => "officecli install failed".to_owned(),
+        OfficeError::UnsupportedPlatform(_) => "officecli install unsupported platform".to_owned(),
         OfficeError::OfficecliNotFound => "officecli not found".to_owned(),
+        OfficeError::InstallConsentRequired { .. } => "officecli install consent required".to_owned(),
+        OfficeError::UpdateConsentRequired { .. } => "officecli update consent required".to_owned(),
         _ => error.to_string(),
     }
 }
@@ -693,10 +739,12 @@ mod tests {
 
     struct MockSpawner {
         installed: AtomicBool,
+        version: std::sync::Mutex<Option<String>>,
         spawn_count: AtomicU32,
         install_count: AtomicU32,
-        update_count: AtomicU32,
         fail_spawn: AtomicBool,
+        fail_install_with_verification: AtomicBool,
+        install_delay_ms: AtomicU32,
         fail_with_address_in_use_once: AtomicBool,
         start_listener: AtomicBool,
     }
@@ -705,13 +753,19 @@ mod tests {
         fn new() -> Self {
             Self {
                 installed: AtomicBool::new(true),
+                version: std::sync::Mutex::new(Some(OFFICECLI_PINNED_VERSION.to_owned())),
                 spawn_count: AtomicU32::new(0),
                 install_count: AtomicU32::new(0),
-                update_count: AtomicU32::new(0),
                 fail_spawn: AtomicBool::new(false),
+                fail_install_with_verification: AtomicBool::new(false),
+                install_delay_ms: AtomicU32::new(0),
                 fail_with_address_in_use_once: AtomicBool::new(false),
                 start_listener: AtomicBool::new(true),
             }
+        }
+
+        fn set_version(&self, version: Option<&str>) {
+            *self.version.lock().unwrap() = version.map(str::to_owned);
         }
     }
 
@@ -746,19 +800,36 @@ mod tests {
             Ok(Box::new(MockProcessHandle::new()))
         }
 
-        async fn install_officecli(&self) -> Result<(), OfficeError> {
+        async fn install_officecli(&self) -> Result<InstalledOfficecli, OfficeError> {
             self.install_count.fetch_add(1, Ordering::SeqCst);
+            let delay = self.install_delay_ms.load(Ordering::SeqCst);
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(u64::from(delay))).await;
+            }
+            if self.fail_install_with_verification.load(Ordering::SeqCst) {
+                return Err(OfficeError::InstallVerificationFailed("mock sha256 mismatch".into()));
+            }
             self.installed.store(true, Ordering::SeqCst);
-            Ok(())
+            self.set_version(Some(OFFICECLI_PINNED_VERSION));
+            Ok(InstalledOfficecli {
+                version: OFFICECLI_PINNED_VERSION.to_owned(),
+                path: PathBuf::from("/mock/officecli"),
+            })
         }
 
         async fn is_officecli_installed(&self) -> bool {
             self.installed.load(Ordering::SeqCst)
         }
 
-        async fn check_update(&self, _doc_type: DocType) -> Result<(), OfficeError> {
-            self.update_count.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+        async fn installed_officecli(&self) -> Option<InstalledOfficecli> {
+            if !self.installed.load(Ordering::SeqCst) {
+                return None;
+            }
+            let version = self.version.lock().unwrap().clone()?;
+            Some(InstalledOfficecli {
+                version,
+                path: PathBuf::from("/mock/officecli"),
+            })
         }
     }
 
@@ -785,7 +856,9 @@ mod tests {
     }
 
     fn make_manager(spawner: Arc<MockSpawner>, broadcaster: Arc<RecordingBroadcaster>) -> OfficecliWatchManager {
-        OfficecliWatchManager::new(spawner, broadcaster)
+        // BUG-125: default behavior is consent-required, independent of the
+        // host process environment; auto-install tests opt in explicitly.
+        OfficecliWatchManager::new(spawner, broadcaster).with_auto_install(false)
     }
 
     #[test]
@@ -821,6 +894,28 @@ mod tests {
     fn install_failed_public_preview_message_is_sanitized() {
         let err = OfficeError::InstallFailed("installer stderr".into());
         assert_eq!(public_preview_error_message(&err), "officecli install failed");
+        assert_eq!(
+            public_preview_error_message(&OfficeError::InstallVerificationFailed("hash mismatch".into())),
+            "officecli install failed"
+        );
+        assert_eq!(
+            public_preview_error_message(&OfficeError::InstallDownloadFailed("network".into())),
+            "officecli install failed"
+        );
+        assert_eq!(
+            public_preview_error_message(&OfficeError::InstallWriteFailed("denied".into())),
+            "officecli install failed"
+        );
+        assert_eq!(
+            public_preview_error_message(&OfficeError::InstallConsentRequired { current_version: None }),
+            "officecli install consent required"
+        );
+        assert_eq!(
+            public_preview_error_message(&OfficeError::UpdateConsentRequired {
+                current_version: "1.0.1".into()
+            }),
+            "officecli update consent required"
+        );
     }
 
     #[test]
@@ -858,6 +953,17 @@ mod tests {
         std::fs::set_permissions(&officecli, perms).unwrap();
 
         assert!(!officecli_supports_watch(&officecli).await);
+    }
+
+    #[tokio::test]
+    async fn probe_officecli_binary_rejects_non_runnable_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("not-officecli");
+        std::fs::write(&path, b"not an executable").unwrap();
+
+        let err = probe_officecli_binary(&path).await.unwrap_err();
+
+        assert!(matches!(err, OfficeError::InstallFailed(_)), "got {err:?}");
     }
 
     #[tokio::test]
@@ -1069,7 +1175,7 @@ mod tests {
         let spawner = Arc::new(MockSpawner::new());
         spawner.installed.store(false, Ordering::SeqCst);
         let broadcaster = Arc::new(RecordingBroadcaster::new());
-        let mgr = make_manager(Arc::clone(&spawner), Arc::clone(&broadcaster));
+        let mgr = make_manager(Arc::clone(&spawner), Arc::clone(&broadcaster)).with_auto_install(true);
 
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("test.docx");
@@ -1082,12 +1188,11 @@ mod tests {
         assert_eq!(spawner.spawn_count.load(Ordering::SeqCst), 2);
     }
 
-    // Upstream #4405: with AIONUI_OFFICECLI_AUTO_INSTALL falsey, a missing
-    // binary must fail with an actionable error and MUST NOT execute the
-    // remote installer.
+    // BUG-125: with the env switch unset (default), a missing binary must
+    // request user consent and MUST NOT install anything.
 
     #[tokio::test]
-    async fn auto_install_disabled_reports_error_without_installing() {
+    async fn missing_officecli_requires_consent_without_installing() {
         let spawner = Arc::new(MockSpawner::new());
         spawner.installed.store(false, Ordering::SeqCst);
         let broadcaster = Arc::new(RecordingBroadcaster::new());
@@ -1099,24 +1204,34 @@ mod tests {
 
         let err = mgr.start(file.to_str().unwrap(), DocType::Word).await.unwrap_err();
         assert!(
-            matches!(&err, OfficeError::InstallFailed(m) if m.contains("AIONUI_OFFICECLI_AUTO_INSTALL")),
-            "expected an actionable disabled error, got {err:?}"
+            matches!(&err, OfficeError::InstallConsentRequired { current_version: None }),
+            "expected install consent required, got {err:?}"
         );
         assert_eq!(
             spawner.install_count.load(Ordering::SeqCst),
             0,
-            "the installer must not run when auto-install is disabled"
+            "nothing may be installed without consent"
         );
         assert_eq!(
             spawner.spawn_count.load(Ordering::SeqCst),
             1,
             "only the initial probe runs; there is no post-install retry"
         );
+        let states: Vec<String> = broadcaster
+            .events()
+            .iter()
+            .filter_map(|e| e.data["state"].as_str().map(str::to_owned))
+            .collect();
+        assert!(
+            !states.contains(&"installing".to_owned()),
+            "must not broadcast installing: {states:?}"
+        );
     }
 
     #[tokio::test]
-    async fn auto_install_disabled_skips_version_check_and_auto_update() {
+    async fn outdated_ppt_requires_update_consent_without_installing() {
         let spawner = Arc::new(MockSpawner::new());
+        spawner.set_version(Some("1.0.100"));
         let broadcaster = Arc::new(RecordingBroadcaster::new());
         let mgr = make_manager(Arc::clone(&spawner), Arc::clone(&broadcaster)).with_auto_install(false);
 
@@ -1124,16 +1239,52 @@ mod tests {
         let file = dir.path().join("test.pptx");
         std::fs::write(&file, b"test").unwrap();
 
-        // The binary is present, so the preview starts; the post-start update
-        // check is what must be skipped (it would replace the binary by running
-        // the remote installer).
-        mgr.start(file.to_str().unwrap(), DocType::Ppt).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(
-            spawner.update_count.load(Ordering::SeqCst),
-            0,
-            "the version check must be skipped when auto-install is disabled"
+        let err = mgr.start(file.to_str().unwrap(), DocType::Ppt).await.unwrap_err();
+        assert!(
+            matches!(&err, OfficeError::UpdateConsentRequired { current_version } if current_version == "1.0.100"),
+            "expected update consent required, got {err:?}"
         );
+        assert_eq!(spawner.install_count.load(Ordering::SeqCst), 0);
+        assert_eq!(spawner.spawn_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn outdated_ppt_auto_updates_only_when_env_opted_in() {
+        let spawner = Arc::new(MockSpawner::new());
+        spawner.set_version(Some("1.0.100"));
+        let broadcaster = Arc::new(RecordingBroadcaster::new());
+        let mgr = make_manager(Arc::clone(&spawner), Arc::clone(&broadcaster)).with_auto_install(true);
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("test.pptx");
+        std::fs::write(&file, b"test").unwrap();
+
+        let port = mgr.start(file.to_str().unwrap(), DocType::Ppt).await.unwrap();
+        assert!(port > 0);
+        assert_eq!(spawner.install_count.load(Ordering::SeqCst), 1);
+        assert_eq!(spawner.spawn_count.load(Ordering::SeqCst), 1);
+        let states: Vec<String> = broadcaster
+            .events()
+            .iter()
+            .filter_map(|e| e.data["state"].as_str().map(str::to_owned))
+            .collect();
+        assert!(states.contains(&"installing".to_owned()));
+        assert!(states.contains(&"ready".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn current_ppt_version_starts_without_consent() {
+        let spawner = Arc::new(MockSpawner::new());
+        let broadcaster = Arc::new(RecordingBroadcaster::new());
+        let mgr = make_manager(Arc::clone(&spawner), Arc::clone(&broadcaster));
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("test.pptx");
+        std::fs::write(&file, b"test").unwrap();
+
+        let port = mgr.start(file.to_str().unwrap(), DocType::Ppt).await.unwrap();
+        assert!(port > 0);
+        assert_eq!(spawner.install_count.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -1161,7 +1312,7 @@ mod tests {
         let spawner = Arc::new(MockSpawner::new());
         spawner.installed.store(false, Ordering::SeqCst);
         let broadcaster = Arc::new(RecordingBroadcaster::new());
-        let mgr = make_manager(Arc::clone(&spawner), Arc::clone(&broadcaster));
+        let mgr = make_manager(Arc::clone(&spawner), Arc::clone(&broadcaster)).with_auto_install(true);
 
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("test.docx");
@@ -1270,25 +1421,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ppt_triggers_version_check() {
+    async fn word_ignores_outdated_version_for_update_gate() {
         let spawner = Arc::new(MockSpawner::new());
-        let broadcaster = Arc::new(RecordingBroadcaster::new());
-        let mgr = make_manager(Arc::clone(&spawner), Arc::clone(&broadcaster));
-
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("test.pptx");
-        std::fs::write(&file, b"test").unwrap();
-
-        mgr.start(file.to_str().unwrap(), DocType::Ppt).await.unwrap();
-
-        // Give the spawned task a moment
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(spawner.update_count.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn word_does_not_trigger_version_check() {
-        let spawner = Arc::new(MockSpawner::new());
+        spawner.set_version(Some("1.0.100"));
         let broadcaster = Arc::new(RecordingBroadcaster::new());
         let mgr = make_manager(Arc::clone(&spawner), Arc::clone(&broadcaster));
 
@@ -1297,9 +1432,55 @@ mod tests {
         std::fs::write(&file, b"test").unwrap();
 
         mgr.start(file.to_str().unwrap(), DocType::Word).await.unwrap();
+        assert_eq!(spawner.install_count.load(Ordering::SeqCst), 0);
+        assert_eq!(spawner.spawn_count.load(Ordering::SeqCst), 1);
+    }
 
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(spawner.update_count.load(Ordering::SeqCst), 0);
+    #[tokio::test]
+    async fn install_propagates_verification_failure() {
+        let spawner = Arc::new(MockSpawner::new());
+        spawner.installed.store(false, Ordering::SeqCst);
+        spawner.fail_install_with_verification.store(true, Ordering::SeqCst);
+        let broadcaster = Arc::new(RecordingBroadcaster::new());
+        let mgr = make_manager(Arc::clone(&spawner), Arc::clone(&broadcaster));
+
+        let err = mgr.install().await.unwrap_err();
+        assert!(matches!(err, OfficeError::InstallVerificationFailed(_)), "got {err:?}");
+        assert_eq!(spawner.install_count.load(Ordering::SeqCst), 1);
+        assert_eq!(mgr.active_session_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn install_is_single_flight_for_concurrent_requests() {
+        let spawner = Arc::new(MockSpawner::new());
+        spawner.installed.store(false, Ordering::SeqCst);
+        spawner.install_delay_ms.store(50, Ordering::SeqCst);
+        let broadcaster = Arc::new(RecordingBroadcaster::new());
+        let mgr = Arc::new(make_manager(Arc::clone(&spawner), Arc::clone(&broadcaster)));
+
+        let (first, second) = tokio::join!(mgr.install(), mgr.install());
+
+        let first = first.unwrap();
+        let second = second.unwrap();
+        assert_eq!(first.version, OFFICECLI_PINNED_VERSION);
+        assert_eq!(second.version, OFFICECLI_PINNED_VERSION);
+        assert_eq!(
+            spawner.install_count.load(Ordering::SeqCst),
+            1,
+            "concurrent installs must only run once"
+        );
+    }
+
+    #[tokio::test]
+    async fn install_skips_download_when_pinned_version_already_present() {
+        let spawner = Arc::new(MockSpawner::new());
+        let broadcaster = Arc::new(RecordingBroadcaster::new());
+        let mgr = make_manager(Arc::clone(&spawner), Arc::clone(&broadcaster));
+
+        let installed = mgr.install().await.unwrap();
+
+        assert_eq!(installed.version, OFFICECLI_PINNED_VERSION);
+        assert_eq!(spawner.install_count.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

@@ -66,16 +66,22 @@ impl ProcessSpawner for HttpMockSpawner {
         Ok(Box::new(MockProcessHandle::new()))
     }
 
-    async fn install_officecli(&self) -> Result<(), OfficeError> {
-        Ok(())
+    async fn install_officecli(&self) -> Result<aionui_office::InstalledOfficecli, OfficeError> {
+        Ok(aionui_office::InstalledOfficecli {
+            version: aionui_office::OFFICECLI_PINNED_VERSION.to_owned(),
+            path: std::path::PathBuf::from("/mock/officecli"),
+        })
     }
 
     async fn is_officecli_installed(&self) -> bool {
         true
     }
 
-    async fn check_update(&self, _doc_type: DocType) -> Result<(), OfficeError> {
-        Ok(())
+    async fn installed_officecli(&self) -> Option<aionui_office::InstalledOfficecli> {
+        Some(aionui_office::InstalledOfficecli {
+            version: aionui_office::OFFICECLI_PINNED_VERSION.to_owned(),
+            path: std::path::PathBuf::from("/mock/officecli"),
+        })
     }
 }
 
@@ -95,16 +101,22 @@ impl ProcessSpawner for TcpOnlySpawner {
         Ok(Box::new(MockProcessHandle::new()))
     }
 
-    async fn install_officecli(&self) -> Result<(), OfficeError> {
-        Ok(())
+    async fn install_officecli(&self) -> Result<aionui_office::InstalledOfficecli, OfficeError> {
+        Ok(aionui_office::InstalledOfficecli {
+            version: aionui_office::OFFICECLI_PINNED_VERSION.to_owned(),
+            path: std::path::PathBuf::from("/mock/officecli"),
+        })
     }
 
     async fn is_officecli_installed(&self) -> bool {
         true
     }
 
-    async fn check_update(&self, _doc_type: DocType) -> Result<(), OfficeError> {
-        Ok(())
+    async fn installed_officecli(&self) -> Option<aionui_office::InstalledOfficecli> {
+        Some(aionui_office::InstalledOfficecli {
+            version: aionui_office::OFFICECLI_PINNED_VERSION.to_owned(),
+            path: std::path::PathBuf::from("/mock/officecli"),
+        })
     }
 }
 

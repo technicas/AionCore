@@ -3,6 +3,7 @@
 //! Office document preview, format conversion, and proxy.
 pub mod conversion;
 pub mod error;
+mod officecli_install;
 mod officecli_runtime;
 pub mod port;
 pub mod proxy;
@@ -13,8 +14,11 @@ pub mod watch_manager;
 
 pub use conversion::ConversionService;
 pub use error::OfficeError;
+pub use officecli_runtime::OFFICECLI_PINNED_VERSION;
 pub use proxy::{ProxyError, ProxyService};
 pub use routes::{office_proxy_routes, office_routes};
 pub use state::OfficeRouterState;
 pub use types::{DocType, OfficecliStatus};
-pub use watch_manager::{DefaultProcessSpawner, OfficecliWatchManager, ProcessHandle, ProcessSpawner};
+pub use watch_manager::{
+    DefaultProcessSpawner, InstalledOfficecli, OfficecliWatchManager, ProcessHandle, ProcessSpawner,
+};

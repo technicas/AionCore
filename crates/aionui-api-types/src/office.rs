@@ -61,6 +61,50 @@ pub struct PreviewUrlResponse {
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Present when the preview cannot start because `officecli` must be
+    /// installed or updated and the user has not consented yet (BUG-125).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_plan: Option<OfficecliInstallPlan>,
+    /// Optional diagnostic text for install failures (shown collapsed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_details: Option<String>,
+}
+
+/// Built-in installation manifest entry exposed to the client for consent
+/// (BUG-125). The version and SHA-256 come from the backend's pinned release
+/// manifest — clients never supply them.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OfficecliInstallPlan {
+    /// `missing` or `update`.
+    pub reason: String,
+    /// Delivery mode; always `download_asset` now that remote scripts are gone.
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_version: Option<String>,
+    pub target_version: String,
+    pub source_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_url: Option<String>,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_path: Option<String>,
+}
+
+/// Response body of `POST /api/office/officecli/install`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OfficecliInstallResponse {
+    pub ok: bool,
+    /// Stable error code (`OFFICECLI_*`) when `ok` is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_details: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_path: Option<String>,
 }
 
 /// `POST /api/{word|excel|ppt}-preview/refresh` response.
@@ -237,10 +281,14 @@ mod tests {
         let resp = PreviewUrlResponse {
             url: "http://localhost:3000/preview".into(),
             error: None,
+            install_plan: None,
+            error_details: None,
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json["url"], "http://localhost:3000/preview");
         assert!(json.get("error").is_none());
+        assert!(json.get("install_plan").is_none());
+        assert!(json.get("error_details").is_none());
     }
 
     #[test]
@@ -248,6 +296,8 @@ mod tests {
         let resp = PreviewUrlResponse {
             url: String::new(),
             error: Some("officecli not found".into()),
+            install_plan: None,
+            error_details: None,
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json["url"], "");
@@ -259,10 +309,68 @@ mod tests {
         let resp = PreviewUrlResponse {
             url: "http://localhost:8080".into(),
             error: None,
+            install_plan: None,
+            error_details: None,
         };
         let json = serde_json::to_string(&resp).unwrap();
         let parsed: PreviewUrlResponse = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, resp);
+    }
+
+    #[test]
+    fn preview_url_response_consent_plan_roundtrip() {
+        let resp = PreviewUrlResponse {
+            url: String::new(),
+            error: Some("OFFICECLI_INSTALL_CONSENT_REQUIRED".into()),
+            install_plan: Some(OfficecliInstallPlan {
+                reason: "missing".into(),
+                mode: "download_asset".into(),
+                current_version: None,
+                target_version: "1.0.165".into(),
+                source_url: "https://d.officecli.ai/releases/download/v1.0.165/officecli-win-x64.exe".into(),
+                fallback_url: Some(
+                    "https://github.com/iOfficeAI/OfficeCLI/releases/download/v1.0.165/officecli-win-x64.exe".into(),
+                ),
+                sha256: "cd983991c456c820fc85121dabcf4694d58a86a627821cbdde3b4c5452688ed5".into(),
+                size_bytes: Some(33600485),
+                install_path: Some("/opt/officecli".into()),
+            }),
+            error_details: None,
+        };
+        let json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(json["install_plan"]["reason"], "missing");
+        assert_eq!(json["install_plan"]["mode"], "download_asset");
+        assert_eq!(json["install_plan"]["target_version"], "1.0.165");
+        assert!(json["install_plan"].get("current_version").is_none());
+        let parsed: PreviewUrlResponse = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed, resp);
+    }
+
+    #[test]
+    fn officecli_install_response_serializes_minimal_shapes() {
+        let success = OfficecliInstallResponse {
+            ok: true,
+            error: None,
+            error_details: None,
+            installed_version: Some("1.0.165".into()),
+            install_path: Some("/home/u/.local/bin/officecli".into()),
+        };
+        let json = serde_json::to_value(&success).unwrap();
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["installed_version"], "1.0.165");
+        assert!(json.get("error").is_none());
+
+        let failure = OfficecliInstallResponse {
+            ok: false,
+            error: Some("OFFICECLI_INSTALL_VERIFICATION_FAILED".into()),
+            error_details: Some("sha256 mismatch".into()),
+            installed_version: None,
+            install_path: None,
+        };
+        let json = serde_json::to_value(&failure).unwrap();
+        assert_eq!(json["ok"], false);
+        assert_eq!(json["error"], "OFFICECLI_INSTALL_VERIFICATION_FAILED");
+        assert!(json.get("installed_version").is_none());
     }
 
     // -- B2. PreviewState / PreviewStatusEvent --------------------------------

@@ -3,7 +3,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use aionui_api_types::WebSocketMessage;
-use aionui_office::{DocType, OfficeError, OfficecliWatchManager, ProcessHandle, ProcessSpawner};
+use aionui_office::{
+    DocType, InstalledOfficecli, OFFICECLI_PINNED_VERSION, OfficeError, OfficecliWatchManager, ProcessHandle,
+    ProcessSpawner,
+};
 use aionui_realtime::EventBroadcaster;
 
 // ---------------------------------------------------------------------------
@@ -69,18 +72,24 @@ impl ProcessSpawner for TestSpawner {
         Ok(Box::new(MockHandle::new()))
     }
 
-    async fn install_officecli(&self) -> Result<(), OfficeError> {
+    async fn install_officecli(&self) -> Result<InstalledOfficecli, OfficeError> {
         self.install_count.fetch_add(1, Ordering::SeqCst);
         self.installed.store(true, Ordering::SeqCst);
-        Ok(())
+        Ok(InstalledOfficecli {
+            version: OFFICECLI_PINNED_VERSION.to_owned(),
+            path: std::path::PathBuf::from("/mock/officecli"),
+        })
     }
 
     async fn is_officecli_installed(&self) -> bool {
         self.installed.load(Ordering::SeqCst)
     }
 
-    async fn check_update(&self, _doc_type: DocType) -> Result<(), OfficeError> {
-        Ok(())
+    async fn installed_officecli(&self) -> Option<InstalledOfficecli> {
+        self.installed.load(Ordering::SeqCst).then(|| InstalledOfficecli {
+            version: OFFICECLI_PINNED_VERSION.to_owned(),
+            path: std::path::PathBuf::from("/mock/officecli"),
+        })
     }
 }
 
@@ -174,7 +183,7 @@ async fn wp3_stop_terminates_session() {
 async fn wp4_auto_install_on_not_found() {
     let spawner = Arc::new(TestSpawner::new(false));
     let broadcaster = Arc::new(TestBroadcaster::new());
-    let mgr = OfficecliWatchManager::new(spawner.clone(), broadcaster.clone());
+    let mgr = OfficecliWatchManager::new(spawner.clone(), broadcaster.clone()).with_auto_install(true);
 
     let dir = tempfile::tempdir().unwrap();
     let path = create_temp_file(&dir, "doc.docx");
