@@ -776,12 +776,15 @@ impl ConversationService {
     /// TITLE-ONLY watcher: pi/omp emit `session_info_update` at session-open
     /// (no turn running) and ~1ms before the turn's Finish (racing the relay's
     /// exit), so only a persistent consumer sees them; their other frames keep
-    /// the existing ACP delivery paths untouched. aionrs/test instances emit no
-    /// agent titles and get none.
+    /// the existing ACP delivery paths untouched. aionrs instances emit no
+    /// agent titles and no CLI-initiated turns, but background sub-agents can
+    /// settle after the parent turn's Finish (BUG-176), so they get a
+    /// card-refresh-only watcher.
     pub(crate) fn ensure_background_watcher(&self, user_id: &str, conversation_id: &str, agent: &AgentInstance) {
-        let (instance_ptr, title_only) = match agent {
-            AgentInstance::Session(task) => (Arc::as_ptr(task) as usize, false),
-            AgentInstance::Acp(mgr) => (Arc::as_ptr(mgr) as usize, true),
+        let (instance_ptr, title_only, card_refresh_only) = match agent {
+            AgentInstance::Session(task) => (Arc::as_ptr(task) as usize, false, false),
+            AgentInstance::Acp(mgr) => (Arc::as_ptr(mgr) as usize, true, false),
+            AgentInstance::Aionrs(mgr) => (Arc::as_ptr(mgr) as usize, false, true),
             _ => return,
         };
         let mut map = match self.background_watchers.lock() {
@@ -805,6 +808,7 @@ impl ConversationService {
             persistence: self.runtime_persistence(),
             runtime_state: Arc::clone(&self.runtime_state),
             title_only,
+            card_refresh_only,
             pending_started_ttl: crate::background_stream::PENDING_STARTED_TTL,
             turn_delivery: self.turn_delivery_port(),
             turn_activity_repo: self.turn_activity_repo(),

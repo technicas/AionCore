@@ -72,6 +72,11 @@ pub(crate) struct BackgroundStreamWatcher {
     /// session titles and leave every other frame to the existing ACP
     /// delivery paths (orphan turns / card refreshes are Session semantics).
     pub title_only: bool,
+    /// True for in-process aionrs instances: consume ONLY out-of-turn
+    /// `WorkflowProgress` card refreshes (e.g. a background sub-agent settling
+    /// after the parent turn's Finish, BUG-176). aionrs emits no CLI-initiated
+    /// turns and no agent titles, so everything else is ignored.
+    pub card_refresh_only: bool,
     /// Expiry for a pending `MessageLifecycle{Started}` (see
     /// [`PENDING_STARTED_TTL`]); injectable so tests can use a short bound.
     pub pending_started_ttl: std::time::Duration,
@@ -278,8 +283,34 @@ impl BackgroundStreamWatcher {
             if self.title_only && !Self::is_orphan_turn_content(&ev) {
                 continue;
             }
+            // card-refresh-only watchers (aionrs): aionrs emits neither
+            // agent titles nor CLI-initiated turns. Only out-of-turn
+            // WorkflowProgress refreshes matter (a background sub-agent / task
+            // settling after the parent relay exited). While a turn is live
+            // and still relaying, its relay owns the frame; once the turn is
+            // draining (relay finished, claim held for live background work),
+            // the watcher must consume it or the settle frame is lost
+            // (BUG-176).
+            if self.card_refresh_only {
+                if let AgentStreamEvent::WorkflowProgress(data) = &ev {
+                    let claimed = self.runtime_state.active_turn_id_for(&self.conversation_id).is_some();
+                    if !claimed || self.runtime_state.is_turn_draining(&self.conversation_id) {
+                        self.handle_card_refresh(data).await;
+                    }
+                }
+                continue;
+            }
             // While a user turn is active its own relay owns the stream.
             if let Some(active_turn_id) = self.runtime_state.active_turn_id_for(&self.conversation_id) {
+                // BUG-176: once the relay has finished and the claim is held
+                // only to drain live background containers, the watcher is the
+                // only consumer left — forward/persist card refreshes here.
+                if let AgentStreamEvent::WorkflowProgress(data) = &ev
+                    && self.runtime_state.is_turn_draining(&self.conversation_id)
+                {
+                    self.handle_card_refresh(data).await;
+                    continue;
+                }
                 // REQ-009 bisect: a late `prompt_suggestion` arriving before the
                 // turn claim is released would be dropped here permanently.
                 if matches!(ev, AgentStreamEvent::ReplySuggestion(_)) {
@@ -678,6 +709,19 @@ mod tests {
         pending_started_ttl: std::time::Duration,
         turn_delivery: Option<Arc<dyn crate::turn_delivery::ExternalTurnDeliveryPort>>,
     ) -> Rig {
+        rig_full(title_only, false, pending_started_ttl, turn_delivery).await
+    }
+
+    async fn rig_card_refresh_only() -> Rig {
+        rig_full(false, true, PENDING_STARTED_TTL, None).await
+    }
+
+    async fn rig_full(
+        title_only: bool,
+        card_refresh_only: bool,
+        pending_started_ttl: std::time::Duration,
+        turn_delivery: Option<Arc<dyn crate::turn_delivery::ExternalTurnDeliveryPort>>,
+    ) -> Rig {
         let db = init_database_memory().await.unwrap();
         let user_repo = SqliteUserRepository::new(db.pool().clone());
         let user = user_repo.create_user("user-1", "hash").await.unwrap();
@@ -713,6 +757,7 @@ mod tests {
             persistence: RuntimePersistenceCoordinator::new(Arc::clone(&runtime_state)),
             runtime_state: Arc::clone(&runtime_state),
             title_only,
+            card_refresh_only,
             pending_started_ttl,
             turn_delivery,
             turn_activity_repo: None,
@@ -1020,6 +1065,129 @@ mod tests {
             !ghost_forwarded,
             "a settle-only frame for an unknown row must not reach the UI"
         );
+    }
+
+    /// BUG-176: an aionrs background sub-agent settling after the parent
+    /// turn's Finish must still be forwarded and persisted. The parent turn's
+    /// relay has exited while the claim stays held for background draining, so
+    /// the watcher must consume WorkflowProgress both while draining and after
+    /// release — but not while the live turn's relay is still streaming.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn card_refresh_only_watcher_settles_background_card_during_drain() {
+        let rig = rig_card_refresh_only().await;
+        let claim = rig
+            .runtime_state
+            .try_claim_turn("conv-1", "turn-parent")
+            .expect("claimed");
+        let mut ws = rig.bus.subscribe();
+
+        // While the turn is still relaying (claimed, not draining) the
+        // watcher leaves the frame to the per-turn relay.
+        rig.tx
+            .send(settled_card_with("toolu_early", ToolCallStatus::Running))
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            rows_of_type(&rig, "tool_call").await.is_empty(),
+            "a frame owned by the live relay must not be persisted by the watcher"
+        );
+
+        // Once the relay has finished and the claim is draining, the settle
+        // frame (emitted by aionrs after the parent Finish) is the watcher's.
+        rig.runtime_state.mark_turn_draining("conv-1");
+        rig.tx
+            .send(settled_card_with("toolu_subagent", ToolCallStatus::Running))
+            .unwrap();
+        rig.tx
+            .send(settled_card_with("toolu_subagent", ToolCallStatus::Completed))
+            .unwrap();
+
+        let row = eventually(async || {
+            rows_of_type(&rig, "tool_call")
+                .await
+                .into_iter()
+                .find(|m| m.id == "toolu_subagent" && m.status.as_deref() == Some("finish"))
+        })
+        .await
+        .expect("the settle frame during drain must persist as finished");
+
+        let mut forwarded = false;
+        while let Ok(evt) = ws.try_recv() {
+            if evt.name == "message.stream"
+                && evt.data["type"] == "tool_call"
+                && evt.data["data"]["call_id"] == "toolu_subagent"
+            {
+                forwarded = true;
+            }
+        }
+        assert!(forwarded, "the settle frame during drain must reach the UI");
+
+        // After the claim is released (drain completed) a late settle is still
+        // consumed as an out-of-turn card refresh.
+        drop(claim);
+        rig.tx
+            .send(settled_card_with("toolu_late", ToolCallStatus::Running))
+            .unwrap();
+        eventually(async || {
+            rows_of_type(&rig, "tool_call")
+                .await
+                .into_iter()
+                .find(|m| m.id == "toolu_late")
+        })
+        .await
+        .expect("a card refresh after claim release must still be persisted");
+        assert!(row.content.contains("\"name\":\"Bash\""));
+    }
+
+    /// BUG-176: the aionrs watcher is card-refresh-only — stray content frames
+    /// must never fabricate an orphan turn.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn card_refresh_only_watcher_ignores_non_card_frames() {
+        let rig = rig_card_refresh_only().await;
+        let mut ws = rig.bus.subscribe();
+        rig.tx
+            .send(AgentStreamEvent::Text(TextEventData {
+                content: "stray".into(),
+            }))
+            .unwrap();
+        rig.tx
+            .send(AgentStreamEvent::Finish(FinishEventData::default()))
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        assert!(
+            rows_of_type(&rig, "text").await.is_empty(),
+            "card-refresh-only watcher must not open an orphan turn"
+        );
+        while let Ok(evt) = ws.try_recv() {
+            assert_ne!(evt.name, "turn.completed", "no orphan turn may complete");
+        }
+    }
+
+    /// BUG-176: the same drain-window card refresh works for the full Session
+    /// watcher (its per-turn relay is equally gone while the claim drains).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_watcher_settles_card_refresh_while_turn_draining() {
+        let rig = rig().await;
+        let claim = rig
+            .runtime_state
+            .try_claim_turn("conv-1", "turn-parent")
+            .expect("claimed");
+        rig.runtime_state.mark_turn_draining("conv-1");
+        rig.tx
+            .send(settled_card_with("toolu_session_drain", ToolCallStatus::Running))
+            .unwrap();
+        rig.tx
+            .send(settled_card_with("toolu_session_drain", ToolCallStatus::Completed))
+            .unwrap();
+        eventually(async || {
+            rows_of_type(&rig, "tool_call")
+                .await
+                .into_iter()
+                .find(|m| m.id == "toolu_session_drain" && m.status.as_deref() == Some("finish"))
+        })
+        .await
+        .expect("the settle frame during drain must persist for the full watcher too");
+        drop(claim);
     }
 
     /// P5-131: a Started arms only when the id names a persisted message.

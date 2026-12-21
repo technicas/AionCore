@@ -28,6 +28,13 @@ struct ConversationRuntimeState {
     deleting_conversations: HashSet<String>,
     cancelling_conversations: HashSet<String>,
     restarting_conversations: HashSet<String>,
+    /// Conversations whose active turn has finished its per-turn relay and is
+    /// waiting for live background containers to settle before the claim is
+    /// released (turn_orchestrator `wait_for_background_drain`). The relay is
+    /// gone during this window, so the background stream watcher must consume
+    /// out-of-turn `WorkflowProgress` card refreshes instead of dropping them
+    /// under the active-turn gate (BUG-176).
+    draining_conversations: HashSet<String>,
     /// Cancels that arrived before the turn's agent registered, keyed by
     /// conversation and holding the turn they were meant for.
     deferred_cancels: HashMap<String, String>,
@@ -321,6 +328,33 @@ impl ConversationRuntimeStateService {
         }
     }
 
+    /// Mark that the active turn's per-turn relay has finished and the
+    /// orchestrator is now draining live background containers while still
+    /// holding the turn claim. The claim is released (and this flag cleared)
+    /// by [`Self::release`] or the conversation/restart cleanup paths.
+    pub fn mark_turn_draining(&self, conversation_id: &str) {
+        match self.state.lock() {
+            Ok(mut state) => {
+                state.draining_conversations.insert(conversation_id.to_owned());
+            }
+            Err(_) => {
+                warn!(
+                    conversation_id,
+                    "conversation runtime state lock poisoned while marking turn draining"
+                );
+            }
+        }
+    }
+
+    /// Whether the active turn's per-turn relay has already finished and only
+    /// background-container draining is keeping the turn claim alive.
+    pub fn is_turn_draining(&self, conversation_id: &str) -> bool {
+        self.state
+            .lock()
+            .map(|state| state.draining_conversations.contains(conversation_id))
+            .unwrap_or(false)
+    }
+
     /// Remember a cancel that arrived before the turn's agent registered.
     ///
     /// Deliberately NOT `mark_cancelling`: that flag is also set on the ordinary
@@ -457,6 +491,7 @@ impl ConversationRuntimeStateService {
             Ok(mut state) => {
                 let had_active_turn = state.active_turns.remove(conversation_id).is_some();
                 let had_cancelling = state.cancelling_conversations.remove(conversation_id);
+                state.draining_conversations.remove(conversation_id);
                 state.deferred_cancels.remove(conversation_id);
                 if had_active_turn || had_cancelling {
                     info!(
@@ -480,6 +515,7 @@ impl ConversationRuntimeStateService {
                 let had_deleting = state.deleting_conversations.remove(conversation_id);
                 let had_cancelling = state.cancelling_conversations.remove(conversation_id);
                 let had_restarting = state.restarting_conversations.remove(conversation_id);
+                state.draining_conversations.remove(conversation_id);
                 state.deferred_cancels.remove(conversation_id);
                 state
                     .logged_once_per_turn
@@ -627,6 +663,7 @@ impl ConversationRuntimeStateService {
 
                 let was_deleting = state.deleting_conversations.remove(conversation_id);
                 state.cancelling_conversations.remove(conversation_id);
+                state.draining_conversations.remove(conversation_id);
                 info!(
                     conversation_id,
                     turn_id,
@@ -718,6 +755,27 @@ mod tests {
 
         assert!(!claim.release_for_turn("turn-a"));
         assert!(!state.is_claimed("conv-1"));
+    }
+
+    #[test]
+    fn draining_flag_is_cleared_when_the_turn_claim_is_released() {
+        let state = Arc::new(ConversationRuntimeStateService::default());
+        let mut claim = state
+            .try_claim_turn("conv-1", "turn-a")
+            .expect("claim should be created");
+        assert!(!state.is_turn_draining("conv-1"));
+
+        state.mark_turn_draining("conv-1");
+        assert!(state.is_turn_draining("conv-1"));
+
+        // A mismatched release must not clear the flag of the live turn.
+        assert!(!claim.release_for_turn("turn-b"));
+        assert!(state.is_turn_draining("conv-1"));
+
+        // release_for_turn returns "was deleting", not "released".
+        assert!(!claim.release_for_turn("turn-a"));
+        assert!(!state.is_claimed("conv-1"));
+        assert!(!state.is_turn_draining("conv-1"));
     }
 
     #[test]

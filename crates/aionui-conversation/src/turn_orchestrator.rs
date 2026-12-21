@@ -690,6 +690,12 @@ impl ConversationTurnOrchestrator {
         // 6–23ms empty_response loops. Hold the claim while the task reports
         // live background work, bounded so a wedged counter cannot pin the
         // conversation forever (degradation is logged at warn).
+        //
+        // The per-turn relay has already exited by now, so mark the turn as
+        // draining: the background stream watcher treats out-of-turn
+        // `WorkflowProgress` refreshes as its own during this window even
+        // though the turn claim is still held (BUG-176).
+        runtime_state.mark_turn_draining(&conv_id);
         {
             let task_manager = Arc::clone(&self.task_manager);
             let live_conv = conv_id.clone();
