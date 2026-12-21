@@ -1,10 +1,11 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-use aion_agent::output::OutputSink;
+use aion_agent::output::{OutputSink, SubagentUpdateEvent};
 use tokio::sync::broadcast;
 
 use crate::capability::background_task_bridge::BackgroundTaskBridge;
+use crate::capability::subagent_bridge::SubagentBridge;
 use crate::protocol::events::{
     AgentStreamEvent, ErrorEventData, FinishEventData, PlanEventData, StartEventData, TextEventData, ThinkingEventData,
     TipType, TipsEventData, ToolCallEventData, ToolCallStatus,
@@ -21,22 +22,27 @@ pub struct BackendOutputSink {
     /// run_in_background`, `BashOutput`, `KillShell`, `ListBackgroundTasks`)
     /// onto the existing background-task card frames.
     background_tasks: Option<Arc<BackgroundTaskBridge>>,
+    /// REQ-049: projects aionrs sub-agent lifecycle updates onto the existing
+    /// subagent background-task card frames.
+    subagent_bridge: Option<Arc<SubagentBridge>>,
 }
 
 impl BackendOutputSink {
-    /// Sink without the background-task bridge (unit-test helper; production
-    /// always wires [`Self::with_background_tasks`]).
+    /// Sink without the bridges (unit-test helper; production always wires
+    /// [`Self::with_bridges`]).
     #[cfg(test)]
     pub fn new(event_tx: broadcast::Sender<AgentStreamEvent>) -> Self {
         Self {
             event_tx,
             suppressed_tool_calls: Mutex::new(HashSet::new()),
             background_tasks: None,
+            subagent_bridge: None,
         }
     }
 
-    /// Sink wired to the shared background-task bridge (used by
-    /// `AionrsAgentManager`).
+    /// Sink wired to the shared background-task bridge only (unit-test helper;
+    /// production wires [`Self::with_bridges`]).
+    #[cfg(test)]
     pub fn with_background_tasks(
         event_tx: broadcast::Sender<AgentStreamEvent>,
         background_tasks: Arc<BackgroundTaskBridge>,
@@ -45,6 +51,22 @@ impl BackendOutputSink {
             event_tx,
             suppressed_tool_calls: Mutex::new(HashSet::new()),
             background_tasks: Some(background_tasks),
+            subagent_bridge: None,
+        }
+    }
+
+    /// Sink wired to both the background-task bridge (REQ-044) and the
+    /// sub-agent lifecycle bridge (REQ-049).
+    pub fn with_bridges(
+        event_tx: broadcast::Sender<AgentStreamEvent>,
+        background_tasks: Arc<BackgroundTaskBridge>,
+        subagent_bridge: Arc<SubagentBridge>,
+    ) -> Self {
+        Self {
+            event_tx,
+            suppressed_tool_calls: Mutex::new(HashSet::new()),
+            background_tasks: Some(background_tasks),
+            subagent_bridge: Some(subagent_bridge),
         }
     }
 
@@ -358,6 +380,16 @@ impl OutputSink for BackendOutputSink {
             params: None,
             supersedes_key: None,
         }));
+    }
+
+    fn emit_subagent_update(&self, event: &SubagentUpdateEvent) {
+        let Some(bridge) = &self.subagent_bridge else {
+            return;
+        };
+        let frames = bridge.on_update(event, aionui_common::now_ms());
+        for data in frames {
+            let _ = self.event_tx.send(AgentStreamEvent::WorkflowProgress(data));
+        }
     }
 }
 
@@ -955,6 +987,71 @@ mod tests {
         // swallow a future result that happens to reuse it.
         sink.emit_tool_result("call_todo", "Read", false, "ok");
         assert!(matches!(rx.try_recv().unwrap(), AgentStreamEvent::ToolCall(_)));
+    }
+
+    #[test]
+    fn subagent_update_projects_workflow_progress_and_tracks_live_cards() {
+        use aion_protocol::events::SubagentStatus;
+
+        let (tx, mut rx) = broadcast::channel(16);
+        let background = Arc::new(BackgroundTaskBridge::new());
+        let subagents = Arc::new(SubagentBridge::new());
+        let sink = BackendOutputSink::with_bridges(tx, background, Arc::clone(&subagents));
+
+        let running = SubagentUpdateEvent {
+            subagent_id: "sa_1".into(),
+            name: "worker".into(),
+            status: SubagentStatus::Running,
+            parent_call_id: Some("call_spawn".into()),
+            description: Some("summarize src/a".into()),
+            turns: None,
+            tokens_in: None,
+            tokens_out: None,
+            elapsed_ms: None,
+        };
+        sink.emit_subagent_update(&running);
+        assert_eq!(subagents.live_count(), 1);
+        match rx.try_recv().expect("running workflow frame") {
+            AgentStreamEvent::WorkflowProgress(data) => {
+                assert_eq!(data.card.call_id, "sa_1");
+                assert_eq!(data.card.status, ToolCallStatus::Running);
+                assert!(!data.settle_only);
+                match data.card.progress {
+                    Some(crate::protocol::events::tool_call::ToolProgress::BackgroundTask {
+                        task_kind,
+                        task_id,
+                        ..
+                    }) => {
+                        assert_eq!(
+                            task_kind,
+                            crate::protocol::events::tool_call::BackgroundTaskKind::Subagent
+                        );
+                        assert_eq!(task_id, "sa_1");
+                    }
+                    other => panic!("expected BackgroundTask progress, got {other:?}"),
+                }
+            }
+            other => panic!("expected WorkflowProgress, got {other:?}"),
+        }
+
+        let completed = SubagentUpdateEvent {
+            status: SubagentStatus::Completed,
+            turns: Some(1),
+            tokens_in: Some(10),
+            tokens_out: Some(5),
+            elapsed_ms: Some(250),
+            ..running
+        };
+        sink.emit_subagent_update(&completed);
+        assert_eq!(subagents.live_count(), 0);
+        match rx.try_recv().expect("completed workflow frame") {
+            AgentStreamEvent::WorkflowProgress(data) => {
+                assert_eq!(data.card.status, ToolCallStatus::Completed);
+                assert!(!data.settle_only);
+            }
+            other => panic!("expected WorkflowProgress, got {other:?}"),
+        }
+        assert!(rx.try_recv().is_err(), "no extra frames");
     }
 
     fn make_sink_with_bridge() -> (

@@ -10,6 +10,7 @@ use aion_agent::context_usage::ContextUsageSource;
 use aion_agent::engine::AgentEngine;
 use aion_agent::output::OutputSink;
 use aion_agent::session::Session;
+use aion_agent::subagent::SubagentManager;
 use aion_config::compat::ProviderCompat;
 use aion_config::config::{CliArgs, Config, McpServerConfig, ProviderType};
 use aion_mcp::manager::McpManager;
@@ -35,6 +36,7 @@ use crate::capability::backend_output_sink::BackendOutputSink;
 use crate::capability::backend_protocol_sink::BackendProtocolSink;
 use crate::capability::background_task_bridge::BackgroundTaskBridge;
 use crate::capability::image_input::resolve_image_input_capability;
+use crate::capability::subagent_bridge::SubagentBridge;
 use crate::compact_policy::UsageLatch;
 use crate::dev_prompt_dump::{AgentFinalInputDump, dump_agent_final_input};
 use crate::error::AgentError;
@@ -145,10 +147,17 @@ pub struct AionrsAgentManager {
     usage_latch: UsageLatch,
     /// REQ-044: aionrs background-command cards shared with the output sink.
     background_tasks: Arc<BackgroundTaskBridge>,
+    /// REQ-049: aionrs sub-agent lifecycle cards shared with the output sink.
+    subagent_bridge: Arc<SubagentBridge>,
+    /// REQ-049: session-scoped background sub-agent manager from bootstrap.
+    subagent_manager: Arc<SubagentManager>,
 }
 
 impl Drop for AionrsAgentManager {
     fn drop(&mut self) {
+        // REQ-049: signal every running sub-agent to close even if the manager
+        // was not torn down through request_stop/kill_and_wait.
+        self.subagent_manager.close_all();
         // McpManagers are held alive by the `mcp_managers` field specifically
         // so they outlive the agent's event loop. No explicit cleanup is needed
         // here — the Arc drop path releases each McpManager's underlying MCP
@@ -166,9 +175,11 @@ impl AionrsAgentManager {
     ) -> Result<Self, AgentError> {
         let runtime = AgentRuntime::new(conversation_id.clone(), workspace.clone(), 128);
         let background_tasks = Arc::new(BackgroundTaskBridge::new());
-        let sink: Arc<dyn OutputSink> = Arc::new(BackendOutputSink::with_background_tasks(
+        let subagent_bridge = Arc::new(SubagentBridge::new());
+        let sink: Arc<dyn OutputSink> = Arc::new(BackendOutputSink::with_bridges(
             runtime.event_sender(),
             Arc::clone(&background_tasks),
+            Arc::clone(&subagent_bridge),
         ));
         let runtime_env = config_extra.runtime_env.clone();
         let image_input_override = config_extra.compat_overrides.image_input;
@@ -299,6 +310,7 @@ impl AionrsAgentManager {
             .map_err(|e| AgentError::internal(format!("Agent bootstrap failed: {e}")))?;
 
         let mut engine = result.engine;
+        let subagent_manager = result.subagent_manager;
         if !is_resume && let Err(e) = engine.init_session(&provider_label, &workspace, Some(&conversation_id)) {
             error!(
                 conversation_id = %conversation_id,
@@ -353,12 +365,17 @@ impl AionrsAgentManager {
             turn_finished_notify: Arc::new(Notify::new()),
             usage_latch: UsageLatch::new(),
             background_tasks,
+            subagent_bridge,
+            subagent_manager,
         })
     }
 
-    /// Settle every still-running background-task card and push the frames.
+    /// Settle every still-running background-task / sub-agent card and push
+    /// the frames.
     fn settle_background_tasks(&self, status: CardStatus) {
-        let frames = self.background_tasks.settle_all(status, now_ms());
+        let now = now_ms();
+        let mut frames = self.background_tasks.settle_all(status, now);
+        frames.extend(self.subagent_bridge.settle_all(status, now));
         if frames.is_empty() {
             return;
         }
@@ -455,6 +472,11 @@ impl AionrsAgentManager {
             self.cancel_notify.notify_waiters();
         }
 
+        // REQ-049: signal every running background sub-agent to close. The
+        // driver tasks observe the command and exit on their own; kill_and_wait
+        // additionally awaits their join.
+        self.subagent_manager.close_all();
+
         info!(
             conversation_id = %self.runtime.conversation_id(),
             ?reason,
@@ -536,7 +558,7 @@ impl IAgentTask for AionrsAgentManager {
     }
 
     fn live_background_tasks(&self) -> usize {
-        self.background_tasks.live_count()
+        self.background_tasks.live_count() + self.subagent_bridge.live_count()
     }
 
     fn subscribe(&self) -> broadcast::Receiver<AgentStreamEvent> {
@@ -708,6 +730,7 @@ impl AionrsAgentManager {
         let turn_finished_notify = Arc::clone(&self.turn_finished_notify);
         let runtime = self.runtime.clone();
         let conversation_id = self.runtime.conversation_id().to_owned();
+        let subagent_manager = Arc::clone(&self.subagent_manager);
 
         Box::pin(async move {
             if was_running
@@ -724,6 +747,9 @@ impl AionrsAgentManager {
                     "Timed out waiting for aionrs turn to finish after kill"
                 );
             }
+            // REQ-049: wait for background sub-agent driver tasks to exit so a
+            // killed session leaves no orphan tasks behind.
+            subagent_manager.close_all_and_wait().await;
         })
     }
 }

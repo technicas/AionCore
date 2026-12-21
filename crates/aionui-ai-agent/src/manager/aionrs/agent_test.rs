@@ -965,3 +965,93 @@ async fn aionrs_manager_without_memory_dir_falls_back_and_stays_usable() {
         "memory tool registered via fallback: {names:?}"
     );
 }
+
+// ── REQ-049 sub-agent lifecycle wiring ─────────────────────────────────────
+
+use aion_agent::output::SubagentUpdateEvent;
+use aion_protocol::events::SubagentStatus;
+
+fn subagent_update(status: SubagentStatus) -> SubagentUpdateEvent {
+    SubagentUpdateEvent {
+        subagent_id: "sa_test1".to_owned(),
+        name: "worker".to_owned(),
+        status,
+        parent_call_id: Some("call_spawn".to_owned()),
+        description: Some("summarize src/a".to_owned()),
+        turns: None,
+        tokens_in: None,
+        tokens_out: None,
+        elapsed_ms: None,
+    }
+}
+
+#[tokio::test]
+async fn aionrs_manager_registers_subagent_lifecycle_tools() {
+    let agent = AionrsAgentManager::new(
+        "conv-subagent-tools".into(),
+        "/project".into(),
+        make_test_config(),
+        None,
+    )
+    .await
+    .unwrap();
+    let engine = agent.engine.lock().await;
+    let names = engine.tool_names();
+    for tool in [
+        "Spawn",
+        "ListAgents",
+        "SendMessage",
+        "WaitAgent",
+        "InterruptAgent",
+        "ResumeAgent",
+        "CloseAgent",
+    ] {
+        assert!(
+            names.iter().any(|name| name == tool),
+            "{tool} must be registered for embedded aionrs sessions: {names:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn aionrs_manager_live_background_tasks_counts_running_subagents() {
+    let agent = AionrsAgentManager::new("conv-subagent-live".into(), "/project".into(), make_test_config(), None)
+        .await
+        .unwrap();
+    assert_eq!(IAgentTask::live_background_tasks(&agent), 0);
+    let frames = agent
+        .subagent_bridge
+        .on_update(&subagent_update(SubagentStatus::Running), 1_000);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(IAgentTask::live_background_tasks(&agent), 1);
+}
+
+#[tokio::test]
+async fn aionrs_manager_cancel_settles_subagent_cards_and_closes_subagents() {
+    let agent = AionrsAgentManager::new(
+        "conv-subagent-cancel".into(),
+        "/project".into(),
+        make_test_config(),
+        None,
+    )
+    .await
+    .unwrap();
+    let mut rx = agent.subscribe();
+    agent
+        .subagent_bridge
+        .on_update(&subagent_update(SubagentStatus::Running), 1_000);
+
+    agent.cancel().await.unwrap();
+
+    let mut saw_cancelled = false;
+    while let Ok(event) = rx.try_recv() {
+        if let AgentStreamEvent::WorkflowProgress(data) = event
+            && data.card.call_id == "sa_test1"
+            && data.card.status == crate::protocol::events::ToolCallStatus::Canceled
+        {
+            saw_cancelled = true;
+        }
+    }
+    assert!(saw_cancelled, "cancel must settle a running subagent card as Canceled");
+    assert_eq!(IAgentTask::live_background_tasks(&agent), 0);
+}
