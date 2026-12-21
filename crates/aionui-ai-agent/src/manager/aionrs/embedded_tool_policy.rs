@@ -73,6 +73,21 @@ mod tests {
     }
 
     #[test]
+    fn apply_patch_and_read_are_governed_by_policy_not_denied() {
+        // REQ-047: ApplyPatch rides the ordinary ToolPolicy / approval path
+        // (Edit category); the embedded policy does not deny it.
+        for policy in [
+            aionrs_embedded_tool_policy(),
+            aionrs_embedded_tool_policy_for_source(Some("lark")),
+        ] {
+            assert!(policy.allows("ApplyPatch"));
+            assert!(policy.allows("Read"));
+            assert!(policy.allows("Write"));
+            assert!(policy.allows("Edit"));
+        }
+    }
+
+    #[test]
     fn aionui_and_missing_sources_allow_ask_user_question() {
         for source in [None, Some(""), Some("aionui"), Some("AionUI")] {
             let policy = aionrs_embedded_tool_policy_for_source(source);

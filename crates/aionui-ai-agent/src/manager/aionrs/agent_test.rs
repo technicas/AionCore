@@ -1275,3 +1275,20 @@ async fn cancel_spawns_stop_hooks_best_effort() {
     let lines = wait_for_lines(&marker, 1).await;
     assert_eq!(lines, vec!["cancelled".to_owned()]);
 }
+
+// ── REQ-047 phase B verification ───────────────────────────────────────────
+
+#[tokio::test]
+async fn aionrs_manager_registers_apply_patch_and_read_tools() {
+    let agent = AionrsAgentManager::new("conv-req047-tools".into(), "/project".into(), make_test_config(), None)
+        .await
+        .unwrap();
+    let engine = agent.engine.lock().await;
+    let names = engine.tool_names();
+    for tool in ["Read", "ApplyPatch", "Write", "Edit"] {
+        assert!(
+            names.iter().any(|name| name == tool),
+            "{tool} must be registered in the embedded aionrs v0.2.23 bootstrap: {names:?}"
+        );
+    }
+}
