@@ -36,6 +36,12 @@ edition = "2024"
 license = "Apache-2.0"
 description = "Unofficial community fork of AionCore: Rust backend for AionUi"
 
+# Keep the SQLx 0.8 / rusqlite 0.32 ABI while compiling the official SQLite
+# WAL-reset fix (SQLite 3.51.3). See vendor/libsqlite3-sys/AIONUI-PATCH.md
+# for provenance.
+[patch.crates-io]
+libsqlite3-sys = { path = "vendor/libsqlite3-sys" }
+
 [workspace.dependencies]
 # Internal crates
 aionui-common = { path = "crates/aionui-common" }

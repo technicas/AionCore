@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use aionui_db::maybe_copy_legacy_database;
+use aionui_db::{init_database_memory, maybe_copy_legacy_database};
 
 fn legacy_fixture(path: &Path) -> rusqlite::Connection {
     let source = rusqlite::Connection::open(path).unwrap();
@@ -88,4 +88,19 @@ fn legacy_copy_refuses_when_recovery_marker_is_present() {
     let error = maybe_copy_legacy_database(&target).expect_err("marker must block the legacy snapshot");
     assert!(error.to_string().contains("interrupted database recovery"));
     assert!(!target.exists());
+}
+
+#[tokio::test]
+async fn compiled_sqlite_includes_wal_reset_fix() {
+    let db = init_database_memory().await.unwrap();
+    let version: String = sqlx::query_scalar("SELECT sqlite_version()")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    let components: Vec<u32> = version.split('.').map(|part| part.parse().unwrap()).collect();
+    assert!(
+        components.as_slice() >= [3, 51, 3].as_slice(),
+        "unfixed SQLite {version}"
+    );
+    db.close().await;
 }
