@@ -3271,7 +3271,7 @@ impl TeamSessionService {
             .context_reset_capability_for_session(user_id, agent, session.as_deref())
             .await
         {
-            Ok(capability) => capability.supported,
+            Ok(capability) => capability.supported && capability.availability == TeamContextResetAvailability::Ready,
             Err(error) => {
                 debug!(
                     user_id,
@@ -7042,11 +7042,18 @@ mod tests {
             .find(|a| a.role == "teammate")
             .unwrap()
             .clone();
+        let session = Arc::clone(&svc.sessions.get(&created.id).expect("session").session);
 
+        assert!(
+            !svc.context_reset_offer_for_conversation("user-test", &worker.conversation_id)
+                .await,
+            "a dormant member (runtime not ready) must not be offered CLEAR"
+        );
+        mark_member_runtime_ready(&session, &worker.slot_id);
         assert!(
             svc.context_reset_offer_for_conversation("user-test", &worker.conversation_id)
                 .await,
-            "non-lead ACP member must be offered CLEAR"
+            "ready non-lead ACP member must be offered CLEAR"
         );
         assert!(
             !svc.context_reset_offer_for_conversation("user-test", &lead.conversation_id)
@@ -7064,8 +7071,9 @@ mod tests {
             "a foreign user must not get an offer"
         );
 
-        // Live roster flip: after change_leader the old lead becomes eligible and
-        // the promoted member is no longer offered CLEAR (extra.role is stale).
+        // Live roster flip: after change_leader the old lead becomes a non-lead
+        // member, but both slots get a queued membership-change notice, so
+        // availability is Busy (not Ready) and CLEAR is not offered yet.
         svc.change_leader("user-test", &created.id, &worker.slot_id)
             .await
             .unwrap();
@@ -7075,9 +7083,42 @@ mod tests {
             "the new lead must not be offered CLEAR"
         );
         assert!(
-            svc.context_reset_offer_for_conversation("user-test", &lead.conversation_id)
+            !svc.context_reset_offer_for_conversation("user-test", &lead.conversation_id)
                 .await,
-            "the demoted former lead is now a non-lead ACP member"
+            "a Busy demoted member must not be offered CLEAR"
+        );
+        let team = svc.load_owned_team("user-test", &created.id).await.unwrap();
+        let demoted = team
+            .agents
+            .iter()
+            .find(|a| a.conversation_id == lead.conversation_id)
+            .unwrap();
+        let demoted_capability = svc
+            .context_reset_capability_for_session("user-test", demoted, Some(session.as_ref()))
+            .await
+            .unwrap();
+        assert!(
+            demoted_capability.supported,
+            "the demoted former lead is now a non-lead reset-capable member"
+        );
+        assert_eq!(
+            demoted_capability.availability,
+            TeamContextResetAvailability::Busy,
+            "queued membership notice keeps the demoted slot Busy until drained"
+        );
+        let promoted = team
+            .agents
+            .iter()
+            .find(|a| a.conversation_id == worker.conversation_id)
+            .unwrap();
+        let promoted_capability = svc
+            .context_reset_capability_for_session("user-test", promoted, Some(session.as_ref()))
+            .await
+            .unwrap();
+        assert_eq!(
+            promoted_capability.availability,
+            TeamContextResetAvailability::LeaderNotTargetable,
+            "the roster flip marks the promoted slot as lead"
         );
 
         // BUG-169: aionrs non-lead members are eligible for CLEAR too.
@@ -7088,6 +7129,8 @@ mod tests {
         svc.ensure_session("user-test", &aionrs_team.id).await.unwrap();
         let butler = aionrs_team.assistants.iter().find(|a| a.name == "Butler").unwrap();
         let aionrs_lead = aionrs_team.assistants.iter().find(|a| a.role == "lead").unwrap();
+        let aionrs_session = Arc::clone(&svc.sessions.get(&aionrs_team.id).expect("session").session);
+        mark_member_runtime_ready(&aionrs_session, &butler.slot_id);
         assert!(
             svc.context_reset_offer_for_conversation("user-test", &butler.conversation_id)
                 .await,
@@ -7097,6 +7140,64 @@ mod tests {
             !svc.context_reset_offer_for_conversation("user-test", &aionrs_lead.conversation_id)
                 .await,
             "the aionrs team lead is never offered CLEAR"
+        );
+    }
+
+    #[tokio::test]
+    async fn context_reset_offer_requires_ready_availability() {
+        let (svc, _repo, _task_manager, _conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+        let created = svc
+            .create_team("user-test", two_agent_team_request("Offer Availability"))
+            .await
+            .unwrap();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|a| a.role == "teammate")
+            .unwrap()
+            .clone();
+
+        // No live session → SessionStopped (supported but not Ready).
+        assert!(
+            !svc.context_reset_offer_for_conversation("user-test", &worker.conversation_id)
+                .await,
+            "SessionStopped member must not be offered CLEAR"
+        );
+
+        svc.ensure_session("user-test", &created.id).await.unwrap();
+        let session = Arc::clone(&svc.sessions.get(&created.id).expect("session").session);
+        // Live session, member runtime absent → Dormant.
+        assert!(
+            !svc.context_reset_offer_for_conversation("user-test", &worker.conversation_id)
+                .await,
+            "Dormant member must not be offered CLEAR"
+        );
+
+        mark_member_runtime_ready(&session, &worker.slot_id);
+        assert!(
+            svc.context_reset_offer_for_conversation("user-test", &worker.conversation_id)
+                .await,
+            "Ready member must be offered CLEAR"
+        );
+
+        // Active/queued work flips availability to Busy → no offer.
+        let lease = session
+            .work_coordinator()
+            .acquire_enqueue(EnqueueRequest {
+                slot_id: worker.slot_id.clone(),
+                role: TeamRunTargetRole::Teammate,
+                source: WorkSource::UserMessage,
+                binding: CausalBinding::UserVisible,
+            })
+            .unwrap();
+        session
+            .work_coordinator()
+            .commit_enqueue(&lease, Some("queued-message".to_owned()))
+            .unwrap();
+        assert!(
+            !svc.context_reset_offer_for_conversation("user-test", &worker.conversation_id)
+                .await,
+            "Busy member must not be offered CLEAR"
         );
     }
 

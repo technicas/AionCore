@@ -2235,8 +2235,8 @@ mod tests {
         let mut ws = rig.bus.subscribe();
         let progress = ToolProgress::Workflow {
             phase: Some(WorkflowPhaseProgress {
-                index: 1,
-                title: "Run".into(),
+                index: Some(1),
+                title: Some("Run".into()),
                 done: 0,
                 known: 1,
             }),
@@ -2245,8 +2245,8 @@ mod tests {
             tokens: Some(2_000),
             elapsed_ms: 9_000,
             phases: vec![WorkflowPhaseProgress {
-                index: 1,
-                title: "Run".into(),
+                index: Some(1),
+                title: Some("Run".into()),
                 done: 0,
                 known: 1,
             }],

@@ -137,12 +137,24 @@ impl SqliteConversationRepository {
                                 json_extract(messages.content, '$.update.status') \
                             ) \
                             ELSE json_set( \
-                                json_patch(messages.content, excluded.content), \
+                                CASE WHEN json_type(excluded.content, '$.progress') IS NULL \
+                                    THEN json_patch(messages.content, excluded.content) \
+                                    ELSE json_patch( \
+                                        json_patch(messages.content, json_object('progress', json('null'))), \
+                                        excluded.content \
+                                    ) \
+                                END, \
                                 '$.status', \
                                 json_extract(messages.content, '$.status') \
                             ) \
                         END \
-                    ELSE json_patch(messages.content, excluded.content) \
+                    ELSE CASE WHEN json_type(excluded.content, '$.progress') IS NULL \
+                        THEN json_patch(messages.content, excluded.content) \
+                        ELSE json_patch( \
+                            json_patch(messages.content, json_object('progress', json('null'))), \
+                            excluded.content \
+                        ) \
+                    END \
                 END, \
                 status = CASE \
                     WHEN messages.status IN ('finish', 'error') AND excluded.status = 'work' THEN messages.status \
@@ -2803,6 +2815,90 @@ mod tests {
         let old_content: serde_json::Value = serde_json::from_str(&old_row.content).unwrap();
         assert!(old_content.get("progress").is_none());
         assert_eq!(old_content["description"], "sleep 15 · bg task b1 · 00:01");
+    }
+
+    /// REQ-035 low item 1: a later progress frame re-sends the workflow
+    /// `progress` object with nested `Option` keys omitted (serde skip None).
+    /// The DB merge must replace `progress` wholesale instead of letting RFC
+    /// 7396 retain stale nested `phase`/`agent_label`/`tokens` keys.
+    #[tokio::test]
+    async fn upsert_message_replaces_nested_tool_progress_when_frame_omits_keys() {
+        let (repo, _db) = setup().await;
+        let conv = sample_conversation(SYSTEM_USER_ID);
+        repo.create(&conv).await.unwrap();
+
+        let first_progress = serde_json::json!({
+            "kind": "workflow",
+            "phase": {"index": 1, "title": "Run", "done": 0, "known": 1},
+            "agent_label": "run:A",
+            "agents_count": 1,
+            "tokens": 2_000,
+            "elapsed_ms": 1_000,
+            "phases": [{"index": 1, "title": "Run", "done": 0, "known": 1}],
+            "agents": [{"label": "run:A", "done": false, "phase_index": 1, "phase_title": "Run"}]
+        });
+        let mut first = sample_message(&conv.id);
+        first.id = "toolu_wf_merge".into();
+        first.msg_id = Some("toolu_wf_merge".into());
+        first.r#type = "tool_call".into();
+        first.position = Some("left".into());
+        first.status = Some("work".into());
+        first.content = serde_json::json!({
+            "call_id": "toolu_wf_merge",
+            "name": "Workflow",
+            "args": {"script": "phase('Run')"},
+            "status": "running",
+            "description": "Run [0/1] · run:A · 1 agents · 2.0k tok · 00:01",
+            "progress": first_progress,
+        })
+        .to_string();
+        repo.upsert_message(&conv.user_id, &first).await.unwrap();
+
+        let next_progress = serde_json::json!({
+            "kind": "workflow",
+            "agents_count": 2,
+            "elapsed_ms": 4_000,
+            "phases": [{"index": 2, "title": "Summarize", "done": 0, "known": 1}],
+            "agents": [{"label": "summarize:B", "done": false, "phase_index": 2, "phase_title": "Summarize"}]
+        });
+        let mut second = first.clone();
+        second.content = serde_json::json!({
+            "call_id": "toolu_wf_merge",
+            "status": "running",
+            "description": "Summarize [0/1] · summarize:B · 2 agents · 0 tok · 00:04",
+            "progress": next_progress,
+        })
+        .to_string();
+        repo.upsert_message(&conv.user_id, &second).await.unwrap();
+
+        let stored = repo
+            .get_message(&conv.user_id, &conv.id, "toolu_wf_merge")
+            .await
+            .unwrap()
+            .expect("tool_call row exists");
+        let content: serde_json::Value = serde_json::from_str(&stored.content).unwrap();
+        assert_eq!(
+            content["progress"], next_progress,
+            "progress object must be replaced wholesale"
+        );
+        assert!(
+            content["progress"].get("phase").is_none(),
+            "stale phase must not survive"
+        );
+        assert!(
+            content["progress"].get("agent_label").is_none(),
+            "stale agent_label must not survive"
+        );
+        assert!(
+            content["progress"].get("tokens").is_none(),
+            "stale tokens must not survive"
+        );
+        assert_eq!(content["name"], "Workflow", "legacy name still merges");
+        assert_eq!(
+            content["args"],
+            serde_json::json!({"script": "phase('Run')"}),
+            "args retained across the later frame"
+        );
     }
 
     #[tokio::test]

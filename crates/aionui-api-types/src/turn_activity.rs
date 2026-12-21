@@ -319,10 +319,14 @@ pub enum BackgroundTaskKind {
     Subagent,
 }
 
+/// One workflow phase in an activity progress payload. `index`/`title` are
+/// optional to mirror the frontend DTO contract (REQ-035 low items 3/4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowPhaseProgress {
-    pub index: u32,
-    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub done: usize,
     pub known: usize,
 }

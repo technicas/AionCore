@@ -2191,7 +2191,10 @@ fn convert_label(label: &SourceLabel) -> TurnActivityToolLabel {
 fn convert_phase(phase: &WorkflowPhaseProgress) -> WirePhase {
     WirePhase {
         index: phase.index,
-        title: truncate_chars(&phase.title, MAX_HEADER_TITLE_TEXT),
+        title: phase
+            .title
+            .as_deref()
+            .map(|title| truncate_chars(title, MAX_HEADER_TITLE_TEXT)),
         done: phase.done,
         known: phase.known,
     }
@@ -2591,6 +2594,32 @@ mod tests {
         assert_eq!(snap.blocks[0].ended_at_ms, Some(1_000));
     }
 
+    /// REQ-035 low items 3/4: the activity DTO phase keeps optional `index` /
+    /// `title` instead of fabricating values during source→wire conversion.
+    #[test]
+    fn convert_phase_preserves_optional_index_and_title() {
+        let phase = SrcPhase {
+            index: None,
+            title: Some("Adhoc".into()),
+            done: 0,
+            known: 1,
+        };
+        let wire = convert_phase(&phase);
+        assert_eq!(wire.index, None);
+        assert_eq!(wire.title.as_deref(), Some("Adhoc"));
+
+        let missing = SrcPhase {
+            index: None,
+            title: None,
+            done: 0,
+            known: 1,
+        };
+        let wire = convert_phase(&missing);
+        let value = serde_json::to_value(&wire).unwrap();
+        assert!(value.get("index").is_none(), "absent index omitted: {value}");
+        assert!(value.get("title").is_none(), "absent title omitted: {value}");
+    }
+
     #[test]
     fn plan_subagent_background_permission_blocks() {
         let mut tracker = new_tracker();
@@ -2668,8 +2697,8 @@ mod tests {
             label: None,
             progress: Some(ToolProgress::Workflow {
                 phase: Some(SrcPhase {
-                    index: 1,
-                    title: "Run".into(),
+                    index: Some(1),
+                    title: Some("Run".into()),
                     done: 0,
                     known: 1,
                 }),
@@ -2678,8 +2707,8 @@ mod tests {
                 tokens: None,
                 elapsed_ms: 100,
                 phases: vec![SrcPhase {
-                    index: 1,
-                    title: "Run".into(),
+                    index: Some(1),
+                    title: Some("Run".into()),
                     done: 0,
                     known: 1,
                 }],
@@ -3495,8 +3524,8 @@ mod tests {
         let long = "p".repeat(200);
         let phases: Vec<SrcPhase> = (0..2_500)
             .map(|index| SrcPhase {
-                index,
-                title: long.clone(),
+                index: Some(index),
+                title: Some(long.clone()),
                 done: 0,
                 known: 1,
             })

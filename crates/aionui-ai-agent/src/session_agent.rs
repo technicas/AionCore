@@ -12616,7 +12616,7 @@ mod pump_tests {
             };
             assert_eq!(*agents_count, p.agents.len(), "card roster matches the group frame");
             assert_eq!(phases.len(), 1);
-            assert_eq!(phases[0].title, "Run");
+            assert_eq!(phases[0].title.as_deref(), Some("Run"));
             assert!(phases[0].known >= 1 && phases[0].known <= 2);
             assert!(phase.is_some(), "phase derives from the focus agent");
             assert!(agent_label.is_some());

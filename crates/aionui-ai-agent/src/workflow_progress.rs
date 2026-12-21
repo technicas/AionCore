@@ -485,8 +485,8 @@ impl WorkflowCard {
                 .or_else(|| agent.phase_index.and_then(|i| self.phases.get(&i).cloned()))?;
             let (done, known) = self.phase_progress(agent.phase_index);
             Some(WorkflowPhaseProgress {
-                index: agent.phase_index.unwrap_or(0),
-                title,
+                index: agent.phase_index,
+                title: Some(title),
                 done,
                 known,
             })
@@ -513,8 +513,8 @@ impl WorkflowCard {
                 })?;
                 let (done, known) = self.phase_progress(Some(idx));
                 Some(WorkflowPhaseProgress {
-                    index: idx,
-                    title,
+                    index: Some(idx),
+                    title: Some(title),
                     done,
                     known,
                 })
@@ -1377,6 +1377,37 @@ mod tests {
         );
         let e = serde_json::to_value(&entries[0]).unwrap();
         assert_eq!(e["progress"], serde_json::json!({"done": false}));
+        let text = serde_json::to_string(&f).unwrap();
+        assert!(!text.contains(":null"), "no null fields on the wire: {text}");
+    }
+
+    /// REQ-035 low item 4: a focus agent with `phase_title` but no
+    /// `phase_index` must not fabricate `index: 0`; the optional index is
+    /// omitted while the title/progress still render.
+    #[test]
+    fn focus_phase_without_index_omits_index_instead_of_fabricating_zero() {
+        let mut c = card();
+        c.upsert_agent(
+            "1",
+            AgentDetail {
+                label: Some("adhoc:A".into()),
+                phase_index: None,
+                phase_title: Some("Adhoc".into()),
+                loop_state: Some(WorkflowLoopState::Progress),
+                ..Default::default()
+            },
+        );
+        let (f, entries) = c.take_emission(2_000, true).unwrap();
+        let v = serde_json::to_value(&f).unwrap();
+        let phase = &v["progress"]["phase"];
+        assert_eq!(phase["title"], "Adhoc");
+        assert!(phase.get("index").is_none(), "no fabricated index 0: {phase}");
+        assert_eq!(phase["done"], 0);
+        assert_eq!(phase["known"], 1);
+
+        let entry = serde_json::to_value(&entries[0]).unwrap();
+        assert_eq!(entry["progress"]["phase_title"], "Adhoc");
+        assert!(entry["progress"].get("phase_index").is_none());
         let text = serde_json::to_string(&f).unwrap();
         assert!(!text.contains(":null"), "no null fields on the wire: {text}");
     }

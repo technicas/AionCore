@@ -71,10 +71,18 @@ pub enum BackgroundTaskKind {
 
 /// One phase's structured progress. `known` is what has been DISPATCHED so far
 /// (it legitimately grows as agents appear).
+///
+/// `index` and `title` are optional for contract defense (REQ-035 low items
+/// 3/4): frames produced here always fill both for declared phases, while a
+/// focus phase whose agent has a `phase_title` but no `phase_index` omits
+/// `index` instead of fabricating `0`. The frontend DTO already treats both as
+/// optional.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowPhaseProgress {
-    pub index: u32,
-    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub done: usize,
     pub known: usize,
 }
@@ -511,11 +519,28 @@ mod tests {
         assert_eq!(round_trip.label, with_label.label);
     }
 
+    /// REQ-035 low items 3/4: the frontend DTO treats phase `index`/`title` as
+    /// optional; a phase payload missing them must still deserialize and
+    /// re-serialize without fabricating defaults.
+    #[test]
+    fn workflow_phase_progress_tolerates_missing_optional_index_and_title() {
+        let phase: WorkflowPhaseProgress =
+            serde_json::from_value(serde_json::json!({"done": 0, "known": 1})).expect("optional fields");
+        assert_eq!(phase.index, None);
+        assert_eq!(phase.title, None);
+
+        let value = serde_json::to_value(&phase).unwrap();
+        assert!(value.get("index").is_none(), "absent index omitted: {value}");
+        assert!(value.get("title").is_none(), "absent title omitted: {value}");
+        assert_eq!(value["done"], 0);
+        assert_eq!(value["known"], 1);
+    }
+
     fn workflow_progress_sample() -> ToolProgress {
         ToolProgress::Workflow {
             phase: Some(WorkflowPhaseProgress {
-                index: 1,
-                title: "Run".into(),
+                index: Some(1),
+                title: Some("Run".into()),
                 done: 1,
                 known: 2,
             }),
@@ -524,8 +549,8 @@ mod tests {
             tokens: Some(2_000),
             elapsed_ms: 9_000,
             phases: vec![WorkflowPhaseProgress {
-                index: 1,
-                title: "Run".into(),
+                index: Some(1),
+                title: Some("Run".into()),
                 done: 1,
                 known: 2,
             }],
