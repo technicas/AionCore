@@ -11019,7 +11019,7 @@ async fn channel_conversation_snapshot_excludes_builtin_cua_mcp_desktop_keeps_it
     svc.with_mcp_server_repo(mcp_repo);
     let workspace = ensure_test_workspace_path();
 
-    let make_req = |source: Option<&str>| -> CreateConversationRequest {
+    let make_req = |source: Option<&str>, channel_chat_id: Option<&str>| -> CreateConversationRequest {
         let mut body = json!({
             "type": "acp",
             "extra": {
@@ -11034,12 +11034,15 @@ async fn channel_conversation_snapshot_excludes_builtin_cua_mcp_desktop_keeps_it
         if let Some(source) = source {
             body["source"] = json!(source);
         }
+        if let Some(channel_chat_id) = channel_chat_id {
+            body["channel_chat_id"] = json!(channel_chat_id);
+        }
         serde_json::from_value(body).unwrap()
     };
 
     // IM channel conversation: every CUA representation is filtered out of the
     // persisted snapshot; other MCP servers are untouched.
-    let channel = svc.create("user_1", make_req(Some("lark"))).await.unwrap();
+    let channel = svc.create("user_1", make_req(Some("lark"), None)).await.unwrap();
     assert_eq!(channel.extra["mcp_server_ids"], json!([web.id]));
     let names: Vec<&str> = channel.extra["mcp_servers"]
         .as_array()
@@ -11065,8 +11068,36 @@ async fn channel_conversation_snapshot_excludes_builtin_cua_mcp_desktop_keeps_it
         "mcp_statuses must not mention the CUA server"
     );
 
+    // BUG-178: Slack/Discord channel rows persist source=aionui with a
+    // channel_chat_id. The chat binding alone must exclude the CUA server from
+    // every snapshot representation.
+    let chat_bound = svc.create("user_1", make_req(None, Some("slack:C123"))).await.unwrap();
+    assert_eq!(chat_bound.extra["mcp_server_ids"], json!([web.id]));
+    let chat_bound_names: Vec<&str> = chat_bound.extra["mcp_servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(!chat_bound_names.contains(&CUA_MCP_SERVER_NAME), "{chat_bound_names:?}");
+    let chat_bound_session_names: Vec<&str> = chat_bound.extra["session_mcp_servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|server| server.get("name").and_then(serde_json::Value::as_str))
+        .collect();
+    assert_eq!(chat_bound_session_names, vec!["aionui-other"]);
+    assert!(
+        !chat_bound.extra["mcp_statuses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|status| status.get("name").and_then(serde_json::Value::as_str) == Some(CUA_MCP_SERVER_NAME)),
+        "mcp_statuses must not mention the CUA server for a chat-bound channel conversation"
+    );
+
     // Desktop conversation: the selected CUA row and snapshot entry are kept.
-    let desktop = svc.create("user_1", make_req(None)).await.unwrap();
+    let desktop = svc.create("user_1", make_req(None, None)).await.unwrap();
     assert_eq!(desktop.extra["mcp_server_ids"], json!([cua.id, web.id]));
     let desktop_session_names: Vec<&str> = desktop.extra["session_mcp_servers"]
         .as_array()

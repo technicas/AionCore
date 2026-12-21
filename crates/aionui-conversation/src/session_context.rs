@@ -9,7 +9,7 @@ use aionui_ai_agent::session_context::{
 use aionui_ai_agent::shared_kernel::{ConfigKey, ConfigValue, ModeId, ModelId, PersistedSessionState};
 use aionui_ai_agent::types::BuildTaskOptions;
 use aionui_api_types::{AcpBuildExtra, AionrsBuildExtra, SessionMcpServer, TeamSessionBinding};
-use aionui_common::constants::{CUA_MCP_SERVER_NAME, is_channel_conversation_source};
+use aionui_common::constants::{CUA_MCP_SERVER_NAME, is_channel_conversation};
 use aionui_common::{AgentType, WorkspacePathValidationError, validate_workspace_path_availability};
 use aionui_db::models::ConversationRow;
 use aionui_db::{IAcpSessionRepository, IAgentMetadataRepository};
@@ -526,8 +526,11 @@ fn apply_runtime_permission_seed(
 /// create-time snapshot filter in `ConversationService::create` — a persisted
 /// snapshot from another path must never hand the desktop-driving server to an
 /// IM channel session, which has no confirmation card to gate it.
+///
+/// Slack/Discord channel rows keep `source = "aionui"` with a non-empty
+/// `channel_chat_id`, so the decision uses both signals (BUG-178).
 fn strip_cua_snapshot_for_channel(row: &ConversationRow, servers: &mut Vec<SessionMcpServer>) {
-    if is_channel_conversation_source(row.source.as_deref()) {
+    if is_channel_conversation(row.source.as_deref(), row.channel_chat_id.as_deref()) {
         servers.retain(|server| server.name != CUA_MCP_SERVER_NAME);
     }
 }
@@ -1618,8 +1621,21 @@ mod tests {
         let names: Vec<&str> = ctx.config.session_mcp_servers.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, vec!["aionui-other"]);
 
+        // BUG-178: Slack/Discord channel rows persist source=aionui plus a
+        // channel_chat_id; the chat binding alone must strip the CUA server.
+        let mut chat_bound = row("aionrs", extra.clone(), None);
+        chat_bound.source = Some("aionui".into());
+        chat_bound.channel_chat_id = Some("chat:slack-1".into());
+        let options = repos.builder().build_options(&chat_bound, None).await.unwrap();
+        let AgentSessionKind::Aionrs(ctx) = options.context.kind else {
+            panic!("expected aionrs kind");
+        };
+        let names: Vec<&str> = ctx.config.session_mcp_servers.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["aionui-other"]);
+
         let mut desktop = row("aionrs", extra, None);
         desktop.source = Some("aionui".into());
+        desktop.channel_chat_id = None;
         let options = repos.builder().build_options(&desktop, None).await.unwrap();
         let AgentSessionKind::Aionrs(ctx) = options.context.kind else {
             panic!("expected aionrs kind");

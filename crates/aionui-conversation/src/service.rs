@@ -29,7 +29,7 @@ use aionui_api_types::{
     assistant_avatar_response_value, assistant_avatar_response_value_with_version, assistant_mcp_binding_fingerprint,
 };
 use aionui_api_types::{ChatFileRef, SessionRef};
-use aionui_common::constants::CUA_MCP_SERVER_NAME;
+use aionui_common::constants::{CUA_MCP_SERVER_NAME, is_channel_conversation};
 use aionui_common::{
     AgentKillReason, AgentType, ConversationSource, ConversationStatus, ErrorChain, MessageType, OnConversationDelete,
     OnConversationTurnCancelled, PaginatedResult, TurnCancelCause, WorkspacePathValidationError, generate_short_id,
@@ -1584,8 +1584,13 @@ impl ConversationService {
                     // REQ-052: the built-in CUA server drives the shared desktop
                     // and has no confirmation card in IM channels, so channel
                     // conversations never snapshot it (aionrs additionally denies
-                    // its tools in the embedded tool policy).
-                    exclude_cua: !matches!(source, ConversationSource::Aionui),
+                    // its tools in the embedded tool policy). Slack/Discord
+                    // channel rows persist source=aionui with a channel_chat_id,
+                    // so both signals are consulted (BUG-178).
+                    exclude_cua: is_channel_conversation(
+                        Some(enum_to_db(&source)?.as_str()),
+                        req.channel_chat_id.as_deref(),
+                    ),
                 },
             )
             .await?;
