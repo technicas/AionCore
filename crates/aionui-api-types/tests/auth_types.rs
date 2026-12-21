@@ -1,8 +1,8 @@
 //! Black-box tests for auth DTO serialization/deserialization.
 
 use aionui_api_types::{
-    AuthStatusResponse, ChangePasswordRequest, LoginRequest, LoginResponse, PublicUser, QrLoginRequest,
-    RefreshTokenRequest,
+    AuthStatusResponse, ChangePasswordRequest, ChangeUsernameRequest, ChangeUsernameResponse, LoginRequest,
+    LoginResponse, PublicUser, QrLoginRequest, RefreshTokenRequest,
 };
 
 // --- LoginRequest ---
@@ -80,6 +80,37 @@ fn change_password_request_rejects_camel_case() {
 fn change_password_request_missing_new_password() {
     let json = r#"{"current_password":"old"}"#;
     assert!(serde_json::from_str::<ChangePasswordRequest>(json).is_err());
+}
+
+// --- ChangeUsernameRequest / ChangeUsernameResponse ---
+
+#[test]
+fn change_username_request_snake_case() {
+    let json = r#"{"current_password":"old_pass","new_username":"renamed"}"#;
+    let req: ChangeUsernameRequest = serde_json::from_str(json).unwrap();
+    assert_eq!(req.current_password, "old_pass");
+    assert_eq!(req.new_username, "renamed");
+}
+
+#[test]
+fn change_username_request_rejects_camel_case() {
+    let json = r#"{"currentPassword":"old","newUsername":"new"}"#;
+    assert!(serde_json::from_str::<ChangeUsernameRequest>(json).is_err());
+}
+
+#[test]
+fn change_username_request_missing_new_username() {
+    let json = r#"{"current_password":"old"}"#;
+    assert!(serde_json::from_str::<ChangeUsernameRequest>(json).is_err());
+}
+
+#[test]
+fn change_username_response_serializes_username() {
+    let json = serde_json::to_value(ChangeUsernameResponse {
+        username: "renamed".into(),
+    })
+    .unwrap();
+    assert_eq!(json["username"], "renamed");
 }
 
 // --- QrLoginRequest ---

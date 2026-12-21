@@ -43,6 +43,25 @@ pub struct ChangePasswordRequest {
     pub new_password: String,
 }
 
+/// Change username request body for `POST /api/auth/change-username`.
+///
+/// Authenticated endpoint: the caller identifies itself with its session
+/// credential and re-proves its identity with `current_password`.
+#[derive(Debug, Deserialize)]
+pub struct ChangeUsernameRequest {
+    pub current_password: String,
+    pub new_username: String,
+}
+
+/// Response for `POST /api/auth/change-username`.
+///
+/// Reports the persisted (trimmed) username. The call bumps the caller's
+/// `session_generation`, so the client must re-authenticate afterwards.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ChangeUsernameResponse {
+    pub username: String,
+}
+
 /// QR code login request body for `POST /api/auth/qr-login`.
 #[derive(Debug, Deserialize)]
 pub struct QrLoginRequest {

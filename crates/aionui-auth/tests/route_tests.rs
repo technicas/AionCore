@@ -1920,3 +1920,490 @@ async fn owner_ready_hook_not_called_on_failed_or_rejected_requests() {
         "failed or rejected requests must not notify the owner-ready hook"
     );
 }
+
+// ===========================================================================
+// T8b. Change Username (POST /api/auth/change-username)
+// ===========================================================================
+
+#[tokio::test]
+async fn t8b_1_change_username_success_persists_and_revokes_old_token() {
+    let (mut app, ctx) = test_app().await;
+    create_test_user(&ctx, "admin", "OldP@ssword1").await;
+    let (old_token, user_id) = login(&mut app, "admin", "OldP@ssword1").await;
+
+    let req = json_post_with_token(
+        "/api/auth/change-username",
+        r#"{"current_password":"OldP@ssword1","new_username":"renamed_admin"}"#,
+        &old_token,
+    );
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp).await;
+    assert_eq!(json["success"], true);
+    assert_eq!(json["data"]["username"], "renamed_admin");
+
+    let user = ctx.user_repo.find_by_id(&user_id).await.unwrap().unwrap();
+    assert_eq!(user.username.as_deref(), Some("renamed_admin"));
+
+    // Old access token is rejected: bumping session_generation invalidates it
+    // even though its signature is still valid.
+    let resp = app
+        .clone()
+        .oneshot(get_with_token("/api/auth/user", &old_token))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(body_json(resp).await["code"], "UNAUTHORIZED");
+
+    // The old username no longer logs in; the new one does, and the fresh JWT
+    // carries the new username claim.
+    let old_login = app
+        .clone()
+        .oneshot(json_post("/login", r#"{"username":"admin","password":"OldP@ssword1"}"#))
+        .await
+        .unwrap();
+    assert_eq!(old_login.status(), StatusCode::UNAUTHORIZED);
+
+    let (new_token, _) = login(&mut app, "renamed_admin", "OldP@ssword1").await;
+    let claims = ctx.jwt_service.verify_access(&new_token).unwrap();
+    assert_eq!(claims.username, "renamed_admin");
+    assert_eq!(claims.user_id, user_id);
+    assert_eq!(claims.session_generation, 1);
+}
+
+#[tokio::test]
+async fn t8b_2_change_username_wrong_current_password_401() {
+    let (mut app, ctx) = test_app().await;
+    create_test_user(&ctx, "admin", "OldP@ssword1").await;
+    let (token, user_id) = login(&mut app, "admin", "OldP@ssword1").await;
+
+    let req = json_post_with_token(
+        "/api/auth/change-username",
+        r#"{"current_password":"WrongP@ssword1","new_username":"renamed_admin"}"#,
+        &token,
+    );
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(body_json(resp).await["code"], "UNAUTHORIZED");
+
+    let user = ctx.user_repo.find_by_id(&user_id).await.unwrap().unwrap();
+    assert_eq!(user.username.as_deref(), Some("admin"));
+    assert_eq!(user.session_generation, 0);
+
+    // A rejected attempt must not revoke the caller's live session.
+    let resp = app.oneshot(get_with_token("/api/auth/user", &token)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn t8b_3_change_username_invalid_username_400() {
+    let (mut app, ctx) = test_app().await;
+    create_test_user(&ctx, "admin", "OldP@ssword1").await;
+    let (token, user_id) = login(&mut app, "admin", "OldP@ssword1").await;
+
+    let long_name = "a".repeat(33);
+    let cases = [
+        "ab",
+        "bad name",
+        "bad@name",
+        "-badname",
+        "badname-",
+        "_badname",
+        "bad.name",
+        long_name.as_str(),
+    ];
+    for new_name in cases {
+        let body = format!(r#"{{"current_password":"OldP@ssword1","new_username":"{new_name}"}}"#);
+        let resp = app
+            .clone()
+            .oneshot(json_post_with_token("/api/auth/change-username", &body, &token))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "case: {new_name:?}");
+        assert_eq!(body_json(resp).await["code"], "BAD_REQUEST");
+    }
+
+    let user = ctx.user_repo.find_by_id(&user_id).await.unwrap().unwrap();
+    assert_eq!(user.username.as_deref(), Some("admin"));
+    assert_eq!(user.session_generation, 0);
+}
+
+#[tokio::test]
+async fn t8b_4_change_username_unauthenticated_401() {
+    let (app, ctx) = test_app().await;
+    create_test_user(&ctx, "admin", "OldP@ssword1").await;
+
+    let resp = app
+        .oneshot(json_post(
+            "/api/auth/change-username",
+            r#"{"current_password":"OldP@ssword1","new_username":"renamed_admin"}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(body_json(resp).await["code"], "UNAUTHORIZED");
+
+    let user = ctx.user_repo.find_by_id("system_default_user").await.unwrap().unwrap();
+    assert_eq!(user.username.as_deref(), Some("admin"));
+}
+
+#[tokio::test]
+async fn t8b_5_change_username_is_scoped_to_current_user() {
+    let (mut app, ctx) = test_app().await;
+    create_test_user(&ctx, "admin", "OldP@ssword1").await;
+    create_test_user(&ctx, "bobby", "BobP@ssword1").await;
+    let (admin_token, _admin_id) = login(&mut app, "admin", "OldP@ssword1").await;
+    let (bob_token, bob_id) = login(&mut app, "bobby", "BobP@ssword1").await;
+
+    // Body tries to smuggle a target user_id; the endpoint must ignore it and
+    // only rename the authenticated caller.
+    let body = format!(r#"{{"current_password":"OldP@ssword1","new_username":"admin_new","user_id":"{bob_id}"}}"#);
+    let resp = app
+        .clone()
+        .oneshot(json_post_with_token("/api/auth/change-username", &body, &admin_token))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await["data"]["username"], "admin_new");
+
+    let admin = ctx.user_repo.find_by_id("system_default_user").await.unwrap().unwrap();
+    let bob = ctx.user_repo.find_by_id(&bob_id).await.unwrap().unwrap();
+    assert_eq!(admin.username.as_deref(), Some("admin_new"));
+    assert_eq!(bob.username.as_deref(), Some("bobby"));
+
+    // Bob's session survives: only the caller's generation was bumped and the
+    // JWT signing secret was not rotated.
+    let resp = app
+        .clone()
+        .oneshot(get_with_token("/api/auth/user", &bob_token))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp).await;
+    assert_eq!(json["user"]["id"], bob_id);
+    assert_eq!(json["user"]["username"], "bobby");
+
+    // Bob's own rename cannot touch the other account either.
+    let body = r#"{"current_password":"BobP@ssword1","new_username":"bobby_two","user_id":"system_default_user"}"#;
+    let resp = app
+        .clone()
+        .oneshot(json_post_with_token("/api/auth/change-username", body, &bob_token))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await["data"]["username"], "bobby_two");
+    let admin = ctx.user_repo.find_by_id("system_default_user").await.unwrap().unwrap();
+    assert_eq!(admin.username.as_deref(), Some("admin_new"));
+    // Note: bob's rename bumped bob's own generation, so his earlier token is
+    // now revoked just like the admin's was.
+    let resp = app.oneshot(get_with_token("/api/auth/user", &bob_token)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn t8b_6_change_username_revokes_old_refresh_token() {
+    let (app, ctx) = test_app().await;
+    create_test_user(&ctx, "admin", "OldP@ssword1").await;
+
+    let login_resp = app
+        .clone()
+        .oneshot(json_post("/login", r#"{"username":"admin","password":"OldP@ssword1"}"#))
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), StatusCode::OK);
+    let token = extract_session_token(&login_resp).unwrap();
+    let refresh = extract_refresh_token(&login_resp).unwrap();
+
+    let resp = app
+        .clone()
+        .oneshot(json_post_with_token(
+            "/api/auth/change-username",
+            r#"{"current_password":"OldP@ssword1","new_username":"renamed_admin"}"#,
+            &token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = app
+        .oneshot(post_with_cookie(
+            "/api/auth/refresh",
+            &format!("aionui-refresh={refresh}"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(body_json(resp).await["code"], "UNAUTHORIZED");
+}
+
+#[tokio::test]
+async fn t8b_7_change_username_jwt_claim_consistency() {
+    let (mut app, ctx) = test_app().await;
+    create_test_user(&ctx, "admin", "OldP@ssword1").await;
+    let (old_token, user_id) = login(&mut app, "admin", "OldP@ssword1").await;
+
+    let old_claims = ctx.jwt_service.verify_access(&old_token).unwrap();
+    assert_eq!(old_claims.username, "admin");
+    assert_eq!(old_claims.session_generation, 0);
+
+    let resp = app
+        .clone()
+        .oneshot(json_post_with_token(
+            "/api/auth/change-username",
+            r#"{"current_password":"OldP@ssword1","new_username":"renamed_admin"}"#,
+            &old_token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // The old token still verifies cryptographically (secret unchanged) and
+    // its username claim is now stale, but the bumped session_generation makes
+    // the auth middleware reject it as an identity credential.
+    let stale_claims = ctx.jwt_service.verify_access(&old_token).unwrap();
+    assert_eq!(stale_claims.username, "admin");
+    assert_eq!(stale_claims.session_generation, 0);
+    let resp = app
+        .clone()
+        .oneshot(get_with_token("/api/auth/user", &old_token))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(body_json(resp).await["code"], "UNAUTHORIZED");
+
+    let (new_token, _) = login(&mut app, "renamed_admin", "OldP@ssword1").await;
+    let new_claims = ctx.jwt_service.verify_access(&new_token).unwrap();
+    assert_eq!(new_claims.user_id, user_id);
+    assert_eq!(new_claims.username, "renamed_admin");
+    assert_eq!(new_claims.session_generation, 1);
+}
+
+#[tokio::test]
+async fn t8b_8_change_username_duplicate_conflict_409() {
+    let (mut app, ctx) = test_app().await;
+    create_test_user(&ctx, "admin", "OldP@ssword1").await;
+    create_test_user(&ctx, "bobby", "BobP@ssword1").await;
+    let (token, user_id) = login(&mut app, "admin", "OldP@ssword1").await;
+
+    let resp = app
+        .clone()
+        .oneshot(json_post_with_token(
+            "/api/auth/change-username",
+            r#"{"current_password":"OldP@ssword1","new_username":"bobby"}"#,
+            &token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert_eq!(body_json(resp).await["code"], "CONFLICT");
+
+    let user = ctx.user_repo.find_by_id(&user_id).await.unwrap().unwrap();
+    assert_eq!(user.username.as_deref(), Some("admin"));
+    assert_eq!(user.session_generation, 0);
+
+    // Failed rename must not revoke the caller's live session.
+    let resp = app.oneshot(get_with_token("/api/auth/user", &token)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn t8b_9_change_username_same_name_is_noop() {
+    let (mut app, ctx) = test_app().await;
+    create_test_user(&ctx, "admin", "OldP@ssword1").await;
+    let (token, user_id) = login(&mut app, "admin", "OldP@ssword1").await;
+
+    let resp = app
+        .clone()
+        .oneshot(json_post_with_token(
+            "/api/auth/change-username",
+            r#"{"current_password":"OldP@ssword1","new_username":"admin"}"#,
+            &token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await["data"]["username"], "admin");
+
+    let user = ctx.user_repo.find_by_id(&user_id).await.unwrap().unwrap();
+    assert_eq!(user.session_generation, 0);
+    // No identity change happened, so the caller stays signed in.
+    let resp = app.oneshot(get_with_token("/api/auth/user", &token)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn t8b_10_change_username_hook_on_success_only() {
+    let hook_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls = hook_calls.clone();
+    let hook: Arc<SessionRevokedHook> = Arc::new(move |_user_id: &str| {
+        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    let (mut app, ctx) = test_app_with_options_and_hook(false, None, false, Some(hook)).await;
+    create_test_user(&ctx, "admin", "OldP@ssword1").await;
+    create_test_user(&ctx, "bobby", "BobP@ssword1").await;
+    let (token, _) = login(&mut app, "admin", "OldP@ssword1").await;
+
+    // Wrong password: no hook.
+    let resp = app
+        .clone()
+        .oneshot(json_post_with_token(
+            "/api/auth/change-username",
+            r#"{"current_password":"WrongP@ssword1","new_username":"renamed_admin"}"#,
+            &token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(hook_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // Duplicate username: no hook.
+    let resp = app
+        .clone()
+        .oneshot(json_post_with_token(
+            "/api/auth/change-username",
+            r#"{"current_password":"OldP@ssword1","new_username":"bobby"}"#,
+            &token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert_eq!(hook_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // Same name: no identity change, no hook.
+    let resp = app
+        .clone()
+        .oneshot(json_post_with_token(
+            "/api/auth/change-username",
+            r#"{"current_password":"OldP@ssword1","new_username":"admin"}"#,
+            &token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(hook_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // Successful rename: hook fires once.
+    let resp = app
+        .oneshot(json_post_with_token(
+            "/api/auth/change-username",
+            r#"{"current_password":"OldP@ssword1","new_username":"renamed_admin"}"#,
+            &token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(hook_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn t8b_11_change_username_missing_fields_400() {
+    let (mut app, ctx) = test_app().await;
+    create_test_user(&ctx, "admin", "OldP@ssword1").await;
+    let (token, _) = login(&mut app, "admin", "OldP@ssword1").await;
+
+    let resp = app
+        .clone()
+        .oneshot(json_post_with_token(
+            "/api/auth/change-username",
+            r#"{"current_password":"OldP@ssword1"}"#,
+            &token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    let resp = app
+        .oneshot(json_post_with_token(
+            "/api/auth/change-username",
+            r#"{"new_username":"renamed_admin"}"#,
+            &token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn t8b_12_change_username_trims_whitespace() {
+    let (mut app, ctx) = test_app().await;
+    create_test_user(&ctx, "admin", "OldP@ssword1").await;
+    let (token, user_id) = login(&mut app, "admin", "OldP@ssword1").await;
+
+    let resp = app
+        .oneshot(json_post_with_token(
+            "/api/auth/change-username",
+            r#"{"current_password":"OldP@ssword1","new_username":"  renamed_admin  "}"#,
+            &token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await["data"]["username"], "renamed_admin");
+
+    let user = ctx.user_repo.find_by_id(&user_id).await.unwrap().unwrap();
+    assert_eq!(user.username.as_deref(), Some("renamed_admin"));
+}
+
+#[tokio::test]
+async fn t8b_13_change_username_rejects_non_local_account_403() {
+    let (app, _ctx) = test_app_with_options(false, Some("bootstrap-secret")).await;
+
+    let provision = app
+        .clone()
+        .oneshot(json_put_with_bootstrap_secret(
+            "/api/auth/internal/external-users/pro-only",
+            r#"{"user_type":"aionpro","username":"Pro Only"}"#,
+            "bootstrap-secret",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(provision.status(), StatusCode::OK);
+
+    let session = app
+        .clone()
+        .oneshot(json_post_with_bootstrap_secret(
+            "/api/auth/internal/external-sessions",
+            r#"{"user_type":"aionpro","external_user_id":"pro-only"}"#,
+            "bootstrap-secret",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(session.status(), StatusCode::OK);
+    let token = extract_session_token(&session).unwrap();
+
+    let resp = app
+        .oneshot(json_post_with_token(
+            "/api/auth/change-username",
+            r#"{"current_password":"whatever","new_username":"renamed_pro"}"#,
+            &token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(body_json(resp).await["code"], "FORBIDDEN");
+}
+
+#[tokio::test]
+async fn t8b_14_change_username_passwordless_user_401() {
+    // The seeded system user starts with an empty password hash; a stale token
+    // minted for it must get 401 on the password check, never a 500 from bcrypt.
+    let (app, ctx) = test_app().await;
+    let token = ctx
+        .jwt_service
+        .sign_with_session_generation("system_default_user", "admin", 0)
+        .unwrap();
+
+    let resp = app
+        .oneshot(json_post_with_token(
+            "/api/auth/change-username",
+            r#"{"current_password":"whatever","new_username":"renamed_admin"}"#,
+            &token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(body_json(resp).await["code"], "UNAUTHORIZED");
+
+    let user = ctx.user_repo.find_by_id("system_default_user").await.unwrap().unwrap();
+    assert_eq!(user.username.as_deref(), Some("admin"));
+}

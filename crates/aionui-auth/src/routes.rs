@@ -13,11 +13,11 @@ use axum::{Extension, Router};
 use serde::{Deserialize, Serialize};
 
 use aionui_api_types::{
-    ApiResponse, AuthStatusResponse, ChangePasswordRequest, EnsureExternalSessionRequest, EnsureExternalUserRequest,
-    EnsureExternalUserResponse, LoginRequest, LoginResponse, PublicUser, QrLoginRequest, RefreshResponse,
-    RefreshTokenRequest, RevokeExternalSessionRequest, RevokeExternalSessionResponse, UserInfoResponse,
-    WebuiChangePasswordRequest, WebuiChangeUsernameRequest, WebuiChangeUsernameResponse, WebuiGenerateQrTokenResponse,
-    WebuiResetPasswordResponse, WsTokenResponse,
+    ApiResponse, AuthStatusResponse, ChangePasswordRequest, ChangeUsernameRequest, ChangeUsernameResponse,
+    EnsureExternalSessionRequest, EnsureExternalUserRequest, EnsureExternalUserResponse, LoginRequest, LoginResponse,
+    PublicUser, QrLoginRequest, RefreshResponse, RefreshTokenRequest, RevokeExternalSessionRequest,
+    RevokeExternalSessionResponse, UserInfoResponse, WebuiChangePasswordRequest, WebuiChangeUsernameRequest,
+    WebuiChangeUsernameResponse, WebuiGenerateQrTokenResponse, WebuiResetPasswordResponse, WsTokenResponse,
 };
 use aionui_common::ApiError;
 use aionui_common::constants::{COOKIE_MAX_AGE_DAYS, REFRESH_COOKIE_NAME};
@@ -265,6 +265,7 @@ fn user_context_required() -> ApiError {
 /// - `GET /api/auth/status`
 /// - `GET /api/auth/user`
 /// - `POST /api/auth/change-password`
+/// - `POST /api/auth/change-username`
 /// - `POST /api/auth/refresh`
 /// - `GET /api/ws-token`
 /// - `POST /api/auth/qr-login`
@@ -368,6 +369,7 @@ pub fn auth_routes(state: AuthRouterState) -> Router {
         .route("/logout", post(logout_handler))
         .route("/api/auth/user", get(user_handler))
         .route("/api/auth/change-password", post(change_password_handler))
+        .route("/api/auth/change-username", post(change_username_handler))
         .route("/api/ws-token", get(ws_token_handler))
         .route_layer(from_fn_with_state(
             action_limiter.clone(),
@@ -903,6 +905,97 @@ async fn change_password_handler(
     }
 
     Ok(Json(ApiResponse::message("Password changed successfully")))
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/auth/change-username
+// ---------------------------------------------------------------------------
+
+/// Change the signed-in user's username.
+///
+/// Authenticated counterpart of the local-only `/api/webui/change-username`.
+/// After re-proving the caller's password, the rename bumps
+/// `session_generation` so every token minted before the rename (whose
+/// `username` claim is now stale) stops authenticating; the client must sign
+/// in again under the new username. The JWT signing secret is deliberately
+/// not rotated so other accounts keep their sessions.
+async fn change_username_handler(
+    State(state): State<AuthRouterState>,
+    Extension(current_user): Extension<CurrentUser>,
+    body: Result<Json<ChangeUsernameRequest>, JsonRejection>,
+) -> Result<Json<ApiResponse<ChangeUsernameResponse>>, ApiError> {
+    let Json(req) = body.map_err(ApiError::from)?;
+
+    let trimmed = req.new_username.trim().to_owned();
+    validate_username(&trimmed)?;
+
+    let user = state
+        .user_repo
+        .find_by_id(&current_user.id)
+        .await
+        .map_err(|e| ApiError::Internal(format!("Database error: {e}")))?
+        .ok_or_else(|| ApiError::NotFound("User not found".into()))?;
+
+    // `update_username` only rewrites local accounts; external (AionPro)
+    // identities belong to the upstream provider and cannot be renamed here.
+    if user.user_type != UserType::Local {
+        return Err(ApiError::Forbidden(
+            "Usernames of external accounts cannot be changed here".into(),
+        ));
+    }
+
+    // Verify the current password. Missing/empty hashes (seeded first-run
+    // user) run a dummy verification so timing matches and bcrypt never sees
+    // an empty hash.
+    let valid = match user.password_hash.as_deref().filter(|hash| !hash.trim().is_empty()) {
+        Some(password_hash) => match verify_password_timed(&req.current_password, password_hash).await {
+            Ok(valid) => valid,
+            Err(error) => {
+                tracing::warn!(error = %error, "change-username password verification failed");
+                false
+            }
+        },
+        None => {
+            if let Err(error) = verify_password_timed(&req.current_password, dummy_password_hash()).await {
+                tracing::warn!(error = %error, "change-username dummy verification failed");
+            }
+            false
+        }
+    };
+    if !valid {
+        return Err(ApiError::Unauthorized("Current password is incorrect".into()));
+    }
+
+    // Same name is a no-op: no identity change, so the session stays valid.
+    if user.username.as_deref() == Some(trimmed.as_str()) {
+        return Ok(Json(ApiResponse::ok(ChangeUsernameResponse { username: trimmed })));
+    }
+
+    // Persists first; a duplicate name fails here with 409 before any session
+    // is revoked.
+    state
+        .user_repo
+        .update_username(&user.id, &trimmed)
+        .await
+        .map_err(db_error_to_api_error)?;
+
+    // Durable revocation of every token issued before the rename: their
+    // `username` claim is stale and must not stay a valid identity.
+    state
+        .user_repo
+        .increment_session_generation(&user.id)
+        .await
+        .map_err(|e| ApiError::Internal(format!("Database error: {e}")))?;
+
+    if !state.local
+        && let Some(hook) = state.session_revoked_hook.as_ref()
+    {
+        hook(&user.id);
+    }
+
+    tracing::info!(user_id = %user.id, "username changed; prior sessions revoked");
+
+    Ok(Json(ApiResponse::ok(ChangeUsernameResponse { username: trimmed })))
 }
 
 // ---------------------------------------------------------------------------
