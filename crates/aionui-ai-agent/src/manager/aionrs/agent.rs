@@ -2,14 +2,16 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aion_agent::bootstrap::AgentBootstrap;
+use aion_agent::cancel::CancelFlag;
 use aion_agent::context_usage::ContextUsageSource;
 use aion_agent::elicitation::EmitterElicitationHandler;
 use aion_agent::engine::{AgentEngine, AgentResult};
+use aion_agent::error::AgentError as AionrsAgentError;
 use aion_agent::output::OutputSink;
 use aion_agent::session::Session;
 use aion_agent::subagent::SubagentManager;
@@ -25,11 +27,13 @@ use aion_protocol::elicitation::{
 use aion_protocol::{
     PlanApprovalManager, PlanDecision, QuestionAnswer, QuestionManager, ToolApprovalManager, ToolApprovalResult,
 };
+use aion_providers::LlmProvider;
 use aion_types::message::{ContentBlock, ImageInputCapability};
 use aionui_api_types::{
     AcpConfigOptionDto, AcpConfigSelectOptionDto, AgentModeResponse, ConfigOptionConfirmation,
     GetConfigOptionsResponse, SetConfigOptionResponse, SlashCommandItem,
 };
+use aionui_common::constants::CODE_COMPACTION_COMPLETED;
 use aionui_common::{
     AgentKillReason, AgentType, Confirmation, ConversationStatus, ErrorChain, TimestampMs, generate_short_id, now_ms,
 };
@@ -41,14 +45,18 @@ use tracing::{debug, error, info, warn};
 use crate::agent_runtime::AgentRuntime;
 use crate::agent_task::IAgentTask;
 use crate::capability::backend_output_sink::BackendOutputSink;
+use crate::capability::backend_output_sink::usage_delta_frame;
 use crate::capability::backend_protocol_sink::BackendProtocolSink;
 use crate::capability::background_task_bridge::BackgroundTaskBridge;
 use crate::capability::image_input::resolve_image_input_capability;
 use crate::capability::subagent_bridge::SubagentBridge;
-use crate::compact_policy::UsageLatch;
+use crate::compact_policy::{
+    COMPACT_FORCE_PERCENT, ConsultConfig, UsageLatch, answers_compact_now, answers_no_compact, consult_prompt,
+    usage_percent,
+};
 use crate::dev_prompt_dump::{AgentFinalInputDump, dump_agent_final_input};
 use crate::error::AgentError;
-use crate::protocol::events::{AgentStreamEvent, AskResolvedEventData, FinalTextCandidateData};
+use crate::protocol::events::{AgentStreamEvent, AskResolvedEventData, FinalTextCandidateData, TipType, TipsEventData};
 use crate::protocol::send_error::AgentSendError;
 use crate::types::{AionrsResolvedConfig, SendMessageData};
 use crate::workflow_progress::CardStatus;
@@ -143,6 +151,109 @@ fn build_aionrs_final_input_dump_value(
     })
 }
 
+/// BUG-037 Phase 2: runtime state for the invisible aionrs compaction
+/// consultation worker (REQ-023). Shared via `Arc` so the spawned worker keeps
+/// working after `send_message` returns.
+struct AionrsConsultState {
+    consult: ConsultConfig,
+    consult_in_flight: AtomicBool,
+    consult_preempted: AtomicBool,
+    consult_seq: AtomicU64,
+    user_turn_seq: AtomicU64,
+    /// User sends waiting for / holding the engine turn. A send increments on
+    /// entry and decrements as soon as it owns the engine lock, so a nonzero
+    /// value at terminal means another user message is queued behind us.
+    pending_user_sends: AtomicUsize,
+    last_consult_percent: AtomicU8,
+    compact_in_flight: AtomicBool,
+    consult_cancel: std::sync::Mutex<Option<Arc<CancelFlag>>>,
+    consult_done_notify: Notify,
+    /// Effective engine autocompact trigger in tokens (M1 mutual exclusion).
+    engine_autocompact_threshold: u64,
+}
+
+impl AionrsConsultState {
+    fn new(consult: ConsultConfig, engine_autocompact_threshold: u64) -> Self {
+        Self {
+            consult,
+            consult_in_flight: AtomicBool::new(false),
+            consult_preempted: AtomicBool::new(false),
+            consult_seq: AtomicU64::new(0),
+            user_turn_seq: AtomicU64::new(0),
+            pending_user_sends: AtomicUsize::new(0),
+            last_consult_percent: AtomicU8::new(0),
+            compact_in_flight: AtomicBool::new(false),
+            consult_cancel: std::sync::Mutex::new(None),
+            consult_done_notify: Notify::new(),
+            engine_autocompact_threshold,
+        }
+    }
+
+    fn last_consult_percent(&self) -> Option<u8> {
+        match self.last_consult_percent.load(Ordering::SeqCst) {
+            0 => None,
+            percent => Some(percent),
+        }
+    }
+
+    /// Cancel an in-flight consultation (user message / stop / kill). Returns
+    /// true when a consultation was actually in flight.
+    fn preempt_consult(&self) -> bool {
+        if !self.consult_in_flight.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.consult_preempted.store(true, Ordering::SeqCst);
+        let cancel = self
+            .consult_cancel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(cancel) = cancel {
+            cancel.cancel();
+        }
+        true
+    }
+
+    fn settle_consult(&self) {
+        self.consult_cancel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        self.consult_in_flight.store(false, Ordering::SeqCst);
+        self.consult_done_notify.notify_waiters();
+    }
+}
+
+/// RAII guard for `pending_user_sends`: counts the send until it owns the
+/// engine lock (or returns early on error/cancel).
+struct PendingUserSendGuard {
+    state: Arc<AionrsConsultState>,
+    counted: bool,
+}
+
+impl PendingUserSendGuard {
+    fn enter(state: Arc<AionrsConsultState>) -> Self {
+        state.pending_user_sends.fetch_add(1, Ordering::SeqCst);
+        Self { state, counted: true }
+    }
+
+    fn mark_acquired(&mut self) {
+        if self.counted {
+            self.counted = false;
+            self.state.pending_user_sends.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for PendingUserSendGuard {
+    fn drop(&mut self) {
+        if self.counted {
+            self.counted = false;
+            self.state.pending_user_sends.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
 pub struct AionrsAgentManager {
     runtime: AgentRuntime,
     /// BUG-077: resolved image-input capability (provider override or catalog).
@@ -181,9 +292,10 @@ pub struct AionrsAgentManager {
     /// Signalled after an in-flight turn emits its terminal event.
     turn_finished_notify: Arc<Notify>,
     /// BUG-037 Phase 1: per-instance context-usage latch fed from the engine's
-    /// terminal `context_status()` (mirrors SessionRuntime's pump latch; does
-    /// not trigger consultation or compaction by itself).
-    usage_latch: UsageLatch,
+    /// terminal `context_status()` and shared with the consult worker.
+    usage_latch: Arc<UsageLatch>,
+    /// BUG-037 Phase 2: invisible compaction-consultation runtime state.
+    consult_state: Arc<AionrsConsultState>,
     /// REQ-044: aionrs background-command cards shared with the output sink.
     background_tasks: Arc<BackgroundTaskBridge>,
     /// REQ-049: aionrs sub-agent lifecycle cards shared with the output sink.
@@ -234,7 +346,16 @@ impl AionrsAgentManager {
         config_extra: AionrsResolvedConfig,
         resume_session: Option<Session>,
     ) -> Result<Self, AgentError> {
-        Self::new_inner(conversation_id, workspace, config_extra, resume_session, None).await
+        Self::new_inner(
+            conversation_id,
+            workspace,
+            config_extra,
+            resume_session,
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     /// Test-only constructor that overrides the resolved hook configuration
@@ -247,7 +368,30 @@ impl AionrsAgentManager {
         resume_session: Option<Session>,
         hooks: HooksConfig,
     ) -> Result<Self, AgentError> {
-        Self::new_inner(conversation_id, workspace, config_extra, resume_session, Some(hooks)).await
+        Self::new_inner(
+            conversation_id,
+            workspace,
+            config_extra,
+            resume_session,
+            Some(hooks),
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Test-only seams for BUG-037 Phase 2: inject a fake LLM provider and an
+    /// explicit `ConsultConfig` so consultation tests stay deterministic and do
+    /// not depend on process environment variables or live HTTP.
+    #[cfg(test)]
+    async fn new_with_test_seams(
+        conversation_id: String,
+        workspace: String,
+        config_extra: AionrsResolvedConfig,
+        provider: Option<Arc<dyn LlmProvider>>,
+        consult: Option<ConsultConfig>,
+    ) -> Result<Self, AgentError> {
+        Self::new_inner(conversation_id, workspace, config_extra, None, None, provider, consult).await
     }
 
     async fn new_inner(
@@ -256,6 +400,8 @@ impl AionrsAgentManager {
         config_extra: AionrsResolvedConfig,
         resume_session: Option<Session>,
         hooks_override: Option<HooksConfig>,
+        provider_override: Option<Arc<dyn LlmProvider>>,
+        consult_override: Option<ConsultConfig>,
     ) -> Result<Self, AgentError> {
         // BUG-069 H2: 256 (the runtime's recommended default) lowers the odds
         // of a fast stream overflowing the broadcast buffer. This is only
@@ -352,6 +498,11 @@ impl AionrsAgentManager {
                 "sized compaction thresholds to the provider context window"
             );
         }
+        // BUG-037 Phase 2 (M1): the effective engine autocompact trigger in
+        // tokens, from the resolved compact config (provider limit applied
+        // above; otherwise aionrs/user config defaults).
+        let engine_autocompact_threshold =
+            super::compact_window::effective_autocompact_threshold(&config.compact) as u64;
 
         // Backend-specific overrides
         config.bedrock = config_extra.bedrock_config;
@@ -425,6 +576,9 @@ impl AionrsAgentManager {
             .ask_manager(ask_manager.clone())
             .plan_approval_manager(plan_approval_manager.clone())
             .elicitation_handler(elicitation_handler);
+        if let Some(provider) = provider_override {
+            bootstrap = bootstrap.provider(provider);
+        }
         if !config_extra.skill_roots.is_empty() {
             // BUG-122 option B: native Skill tool backed by the host-owned
             // session skill view; the host keeps its own prompt index.
@@ -500,7 +654,11 @@ impl AionrsAgentManager {
             final_input_dump,
             cancel_notify: Arc::new(Notify::new()),
             turn_finished_notify: Arc::new(Notify::new()),
-            usage_latch: UsageLatch::new(),
+            usage_latch: Arc::new(UsageLatch::new()),
+            consult_state: Arc::new(AionrsConsultState::new(
+                consult_override.unwrap_or_else(ConsultConfig::from_env),
+                engine_autocompact_threshold,
+            )),
             background_tasks,
             subagent_bridge,
             subagent_manager,
@@ -558,6 +716,10 @@ impl AionrsAgentManager {
 
     fn request_stop(&self, reason: Option<AgentKillReason>, operation: &'static str) -> bool {
         let was_running = self.runtime.status() == Some(ConversationStatus::Running);
+        // BUG-037 Phase 2: a consultation worker can be in flight after the
+        // turn already reached Finished; cancel it independently of
+        // `was_running`.
+        let consult_preempted = self.consult_state.preempt_consult();
 
         // REQ-045: collect pending question ids before clearing confirmations,
         // then cancel their host waiters and close their activity blocks.
@@ -676,6 +838,7 @@ impl AionrsAgentManager {
             conversation_id = %self.runtime.conversation_id(),
             ?reason,
             was_running,
+            consult_preempted,
             operation,
             "Aionrs stop signal requested"
         );
@@ -767,6 +930,18 @@ impl IAgentTask for AionrsAgentManager {
 
     async fn send_message(&self, data: SendMessageData) -> Result<(), AgentSendError> {
         let started_at = now_ms();
+        // BUG-037 Phase 2: count this user send until we own the engine lock,
+        // bump the user-turn epoch, and preempt an in-flight consultation so a
+        // user message always wins.
+        let mut send_guard = PendingUserSendGuard::enter(Arc::clone(&self.consult_state));
+        let my_user_seq = self.consult_state.user_turn_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.consult_state.preempt_consult() {
+            info!(
+                conversation_id = %self.runtime.conversation_id(),
+                user_turn_seq = my_user_seq,
+                "compact consult: preempted by an incoming user message"
+            );
+        }
         info!(
             conversation_id = %self.runtime.conversation_id(),
             msg_id = %data.msg_id,
@@ -820,6 +995,9 @@ impl IAgentTask for AionrsAgentManager {
             .send(AgentStreamEvent::BackendTurnBound(turn_anchor.clone()));
 
         let mut engine = self.engine.lock().await;
+        // We own the engine turn now; `pending_user_sends` now counts only
+        // queued/concurrent user sends behind this one (terminal `user_queued`).
+        send_guard.mark_acquired();
         // REQ-050: `session_start` hooks fire once per manager on the first
         // turn (never in `AgentBootstrap::build`, so the provider-health probe
         // never triggers user hooks).
@@ -843,6 +1021,7 @@ impl IAgentTask for AionrsAgentManager {
         let elapsed_ms = now_ms() - started_at;
         self.runtime.bump_activity();
 
+        let mut consult_schedule: Option<(u64, u64, u8)> = None;
         let send_result = match result {
             Some(Ok(result)) => {
                 // BUG-052: report the engine's *current context occupancy*, not
@@ -862,9 +1041,9 @@ impl IAgentTask for AionrsAgentManager {
                 // this turn. The frame is still emitted when this turn reported
                 // zero provider tokens (the compact command), as long as an
                 // occupancy estimate exists.
-                // REQ-023 consultation remains unreachable for aionrs: this
-                // manager feeds the shared UsageLatch above (BUG-037 Phase 1)
-                // but runs no SessionAgentTask pump / invisible consult turn.
+                // BUG-037 Phase 2: after this terminal usage reading the M1
+                // decision below runs (force / engine-threshold skip /
+                // invisible consultation).
                 if let Some(frame) = crate::capability::backend_output_sink::usage_delta_frame(
                     status.context_usage,
                     Some(status.context_window),
@@ -897,6 +1076,73 @@ impl IAgentTask for AionrsAgentManager {
                     finalization_fallback = ?result.finalization_fallback,
                     "Aionrs engine.run() completed, emitting Finish"
                 );
+                // BUG-037 Phase 2 (M1): force >=75% first (independent of
+                // consult.enabled), then skip consultation at/above the engine
+                // autocompact trigger, otherwise soft-consult at >=60%.
+                let percent = usage_percent(status.context_usage, status.context_window);
+                if self.usage_latch.should_force() {
+                    let _ = run_internal_compact(
+                        InternalCompactContext {
+                            engine: &mut engine,
+                            msg_id: &data.msg_id,
+                            usage_latch: &self.usage_latch,
+                            consult_state: &self.consult_state,
+                            runtime: &self.runtime,
+                            conversation_id: self.runtime.conversation_id(),
+                        },
+                        "force_threshold",
+                        percent,
+                        false,
+                    )
+                    .await;
+                } else if status.context_usage >= self.consult_state.engine_autocompact_threshold {
+                    info!(
+                        conversation_id = %self.runtime.conversation_id(),
+                        percent = ?percent,
+                        context_usage = status.context_usage,
+                        engine_threshold = self.consult_state.engine_autocompact_threshold,
+                        "compact consult: skipped: engine autocompact threshold reached"
+                    );
+                } else {
+                    let last_asked_percent = self.consult_state.last_consult_percent();
+                    let pending_user_sends = self.consult_state.pending_user_sends.load(Ordering::SeqCst);
+                    let user_queued = pending_user_sends > 0;
+                    let busy = self.consult_state.consult_in_flight.load(Ordering::SeqCst)
+                        || self.consult_state.compact_in_flight.load(Ordering::SeqCst);
+                    if let Some(reason) =
+                        self.consult_state
+                            .consult
+                            .consult_skip_reason(percent, last_asked_percent, user_queued, busy)
+                    {
+                        info!(
+                            conversation_id = %self.runtime.conversation_id(),
+                            percent = ?percent,
+                            last_asked_percent = ?last_asked_percent,
+                            pending_user_sends,
+                            busy,
+                            reason,
+                            "compact consult: skipped"
+                        );
+                    } else if let Some(percent) = percent {
+                        self.consult_state.consult_preempted.store(false, Ordering::SeqCst);
+                        self.consult_state
+                            .consult_cancel
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .take();
+                        self.consult_state.consult_in_flight.store(true, Ordering::SeqCst);
+                        self.consult_state.last_consult_percent.store(percent, Ordering::SeqCst);
+                        let consult_seq = self.consult_state.consult_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                        info!(
+                            conversation_id = %self.runtime.conversation_id(),
+                            percent,
+                            last_asked_percent = ?last_asked_percent,
+                            consult_seq,
+                            "compact consult: scheduling invisible consultation turn"
+                        );
+                        consult_schedule = Some((my_user_seq, consult_seq, percent));
+                    }
+                }
                 // BUG-069 H1/H2: hand the authoritative answer to the relay just
                 // before Finish so dropped text frames (broadcast Lagged) can be
                 // reconciled. A finalization fallback is deliberately skipped:
@@ -952,6 +1198,10 @@ impl IAgentTask for AionrsAgentManager {
                 Ok(())
             }
         };
+        drop(engine);
+        if let Some((user_seq, consult_seq, percent)) = consult_schedule {
+            self.spawn_consult_worker(user_seq, consult_seq, percent);
+        }
         self.turn_finished_notify.notify_waiters();
         send_result
     }
@@ -975,6 +1225,202 @@ impl IAgentTask for AionrsAgentManager {
 }
 
 impl AionrsAgentManager {
+    /// BUG-037 Phase 2: spawn the invisible consultation worker after a
+    /// successful terminal. The worker holds its own `CancelFlag`, re-checks
+    /// preemption/staleness under the engine lock, runs one tool-less ephemeral
+    /// provider turn, and on `[COMPACT_NOW]` runs `/compact` in the same lock
+    /// interval. Never writes DB rows, never broadcasts `message.stream`
+    /// frames, and never changes the conversation status.
+    fn spawn_consult_worker(&self, captured_user_seq: u64, consult_seq: u64, _percent: u8) {
+        let engine = Arc::clone(&self.engine);
+        let runtime = self.runtime.clone();
+        let latch = Arc::clone(&self.usage_latch);
+        let state = Arc::clone(&self.consult_state);
+        let conversation_id = self.runtime.conversation_id().to_owned();
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            warn!(
+                conversation_id,
+                consult_seq, "No tokio runtime available; aionrs consult skipped"
+            );
+            state.settle_consult();
+            return;
+        };
+        handle.spawn(async move {
+            runtime.bump_activity();
+            let cancel = Arc::new(CancelFlag::new());
+            *state
+                .consult_cancel
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&cancel));
+            let mut engine_guard = engine.lock().await;
+            // Re-check under the lock: a user message may have arrived, the
+            // turn may have moved on, or another user send may be queued.
+            if state.pending_user_sends.load(Ordering::SeqCst) > 0
+                || state.consult_preempted.load(Ordering::SeqCst)
+                || state.user_turn_seq.load(Ordering::SeqCst) != captured_user_seq
+            {
+                info!(
+                    conversation_id = %conversation_id,
+                    consult_seq,
+                    result = "pending_user_message_or_stale",
+                    "compact consult: aborted before dispatch"
+                );
+                state.settle_consult();
+                return;
+            }
+            let status = engine_guard.context_status();
+            let fresh_percent = usage_percent(status.context_usage, status.context_window);
+            if status.context_usage >= state.engine_autocompact_threshold {
+                info!(
+                    conversation_id = %conversation_id,
+                    consult_seq,
+                    percent = ?fresh_percent,
+                    engine_threshold = state.engine_autocompact_threshold,
+                    result = "engine_threshold",
+                    "compact consult: aborted before dispatch"
+                );
+                state.settle_consult();
+                return;
+            }
+            let Some(fresh_percent) = fresh_percent.filter(|p| *p >= state.consult.start_percent) else {
+                info!(
+                    conversation_id = %conversation_id,
+                    consult_seq,
+                    percent = ?fresh_percent,
+                    result = "stale_below_threshold",
+                    "compact consult: aborted before dispatch"
+                );
+                state.settle_consult();
+                return;
+            };
+            info!(
+                conversation_id = %conversation_id,
+                consult_seq,
+                percent = fresh_percent,
+                timeout_secs = state.consult.timeout_secs,
+                "compact consult: invisible turn dispatched"
+            );
+            let prompt = consult_prompt(Some(fresh_percent), false);
+            let started = Instant::now();
+            let mut timed_out = false;
+            let result = tokio::select! {
+                res = engine_guard.run_ephemeral_prompt_with_cancel(&prompt, cancel.as_ref()) => res,
+                _ = tokio::time::sleep(Duration::from_secs(state.consult.timeout_secs)) => {
+                    timed_out = true;
+                    cancel.cancel();
+                    Err(AionrsAgentError::Interrupted)
+                }
+            };
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let preempted = || {
+                state.consult_preempted.load(Ordering::SeqCst)
+                    || state.user_turn_seq.load(Ordering::SeqCst) != captured_user_seq
+            };
+            if preempted() {
+                info!(
+                    conversation_id = %conversation_id,
+                    consult_seq,
+                    elapsed_ms,
+                    result = "preempted",
+                    "compact consult: preempted by a user message"
+                );
+                state.settle_consult();
+                return;
+            }
+            match result {
+                Ok(reply) if reply.is_error => {
+                    info!(
+                        conversation_id = %conversation_id,
+                        consult_seq,
+                        reply_len = reply.text.len(),
+                        is_error = true,
+                        elapsed_ms,
+                        result = "no_answer",
+                        "compact consult: evaluation returned an error reply; treating as NO_COMPACT"
+                    );
+                    state.settle_consult();
+                    return;
+                }
+                Ok(reply) => {
+                    if !answers_compact_now(&reply.text) {
+                        let declined = answers_no_compact(&reply.text);
+                        info!(
+                            conversation_id = %conversation_id,
+                            consult_seq,
+                            reply_len = reply.text.len(),
+                            elapsed_ms,
+                            result = if declined { "model_declined" } else { "no_answer" },
+                            "compact consult: not approved; treating as NO_COMPACT"
+                        );
+                        state.settle_consult();
+                        return;
+                    }
+                    info!(
+                        conversation_id = %conversation_id,
+                        consult_seq,
+                        reply_len = reply.text.len(),
+                        percent = fresh_percent,
+                        elapsed_ms,
+                        "compact consult: model approved compaction"
+                    );
+                    if preempted() {
+                        info!(
+                            conversation_id = %conversation_id,
+                            consult_seq,
+                            result = "preempted",
+                            "compact consult: preempted by a user message"
+                        );
+                        state.settle_consult();
+                        return;
+                    }
+                    let msg_id = format!("consult-compact-{consult_seq}");
+                    let outcome = run_internal_compact(
+                        InternalCompactContext {
+                            engine: &mut engine_guard,
+                            msg_id: &msg_id,
+                            usage_latch: &latch,
+                            consult_state: &state,
+                            runtime: &runtime,
+                            conversation_id: &conversation_id,
+                        },
+                        "model_marker",
+                        Some(fresh_percent),
+                        true,
+                    )
+                    .await;
+                    info!(
+                        conversation_id = %conversation_id,
+                        consult_seq,
+                        ?outcome,
+                        elapsed_ms,
+                        "compact consult: worker finished"
+                    );
+                }
+                Err(_) if timed_out => {
+                    warn!(
+                        conversation_id = %conversation_id,
+                        consult_seq,
+                        elapsed_ms,
+                        timeout_secs = state.consult.timeout_secs,
+                        result = "timeout",
+                        "compact consult: evaluation timed out"
+                    );
+                }
+                Err(error) => {
+                    info!(
+                        conversation_id = %conversation_id,
+                        consult_seq,
+                        elapsed_ms,
+                        result = "dispatch_failed",
+                        error = %error,
+                        "compact consult: dispatch failed"
+                    );
+                }
+            }
+            state.settle_consult();
+        });
+    }
+
     /// REQ-052 Phase B: close every MCP transport in the background (sync kill
     /// cannot await). The shared guard makes this run at most once across
     /// kill/kill_and_wait/Drop.
@@ -1015,6 +1461,7 @@ impl AionrsAgentManager {
         let runtime = self.runtime.clone();
         let conversation_id = self.runtime.conversation_id().to_owned();
         let subagent_manager = Arc::clone(&self.subagent_manager);
+        let consult_state = Arc::clone(&self.consult_state);
         let engine = Arc::clone(&self.engine);
         let stop_hooks_done = Arc::clone(&self.stop_hooks_done);
         let mcp_managers = self.mcp_managers.clone();
@@ -1034,6 +1481,20 @@ impl AionrsAgentManager {
                     conversation_id,
                     "Timed out waiting for aionrs turn to finish after kill"
                 );
+            }
+            // BUG-037 Phase 2: a consultation worker holds the engine lock
+            // without a running user turn; wait for it to settle after the
+            // preempt signal (polling avoids Notify missed-wakeup races).
+            let consult_wait_started = Instant::now();
+            while consult_state.consult_in_flight.load(Ordering::SeqCst) {
+                if consult_wait_started.elapsed() >= Duration::from_secs(5) {
+                    warn!(
+                        conversation_id,
+                        "Timed out waiting for aionrs consult worker to settle after kill"
+                    );
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
             // REQ-049: wait for background sub-agent driver tasks to exit so a
             // killed session leaves no orphan tasks behind.
@@ -1408,6 +1869,122 @@ fn context_usage_source_label(source: ContextUsageSource) -> &'static str {
 
 /// BUG-037 Phase 1: feed one terminal `context_status()` reading into the
 /// manager's usage latch and log the outcome (production runs at info).
+/// Outcome of an internal `/compact` run (BUG-037 Phase 2), logged only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InternalCompactOutcome {
+    Completed,
+    AlreadyCompactOrFailed,
+    Skipped,
+}
+
+/// Run the engine's `/compact` slash command while the caller holds the engine
+/// lock (force >=75% path and the consultation worker's approved path).
+///
+/// On success: refreshes the usage latch from the fresh post-compact
+/// `context_status()`, emits an `AcpContextUsage` frame, and (for the worker
+/// path) emits a coded `COMPACTION_COMPLETED` tip. Returns whether the history
+/// actually changed (compact_count incremented).
+struct InternalCompactContext<'a> {
+    engine: &'a mut AgentEngine,
+    msg_id: &'a str,
+    usage_latch: &'a UsageLatch,
+    consult_state: &'a AionrsConsultState,
+    runtime: &'a AgentRuntime,
+    conversation_id: &'a str,
+}
+
+async fn run_internal_compact(
+    ctx: InternalCompactContext<'_>,
+    reason: &'static str,
+    percent: Option<u8>,
+    emit_coded_tip: bool,
+) -> InternalCompactOutcome {
+    let InternalCompactContext {
+        engine,
+        msg_id,
+        usage_latch,
+        consult_state,
+        runtime,
+        conversation_id,
+    } = ctx;
+    if consult_state.compact_in_flight.swap(true, Ordering::SeqCst) {
+        info!(
+            conversation_id,
+            reason, "compact: skipped because another compaction is in flight"
+        );
+        return InternalCompactOutcome::Skipped;
+    }
+    let pre = engine.context_status();
+    let pre_percent = usage_percent(pre.context_usage, pre.context_window);
+    usage_latch.mark_compact_pending(pre_percent, now_ms());
+    let started = Instant::now();
+    info!(
+        conversation_id,
+        reason,
+        percent = ?percent.or(pre_percent),
+        pre_context_usage = pre.context_usage,
+        "compact: /compact dispatched after terminal"
+    );
+    let run_result = engine.run("/compact", msg_id).await;
+    let post = engine.context_status();
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let outcome = if let Err(error) = run_result {
+        warn!(
+            conversation_id,
+            reason,
+            error = %error,
+            elapsed_ms,
+            "compact: internal /compact failed"
+        );
+        usage_latch.settle_compact_effect();
+        usage_latch.record_compact_retry();
+        InternalCompactOutcome::AlreadyCompactOrFailed
+    } else if post.compact_count > pre.compact_count {
+        let update = usage_latch.record_usage(post.context_usage, post.context_window);
+        if update.percent.is_some_and(|p| p >= COMPACT_FORCE_PERCENT) {
+            usage_latch.mark_compacted();
+        }
+        usage_latch.settle_compact_effect();
+        if let Some(frame) = usage_delta_frame(post.context_usage, Some(post.context_window), 0, 0, 0, 0) {
+            runtime.emit(frame);
+        }
+        if emit_coded_tip {
+            runtime.emit(AgentStreamEvent::Tips(TipsEventData {
+                content: format!(
+                    "Context compacted: {} → {} tokens",
+                    pre.context_usage, post.context_usage
+                ),
+                tip_type: TipType::Success,
+                code: Some(CODE_COMPACTION_COMPLETED.to_owned()),
+                params: None,
+                supersedes_key: None,
+            }));
+        }
+        info!(
+            conversation_id,
+            reason,
+            pre_percent = ?pre_percent,
+            post_percent = ?update.percent,
+            compact_count = post.compact_count,
+            elapsed_ms,
+            "compact: compaction completed"
+        );
+        InternalCompactOutcome::Completed
+    } else {
+        usage_latch.settle_compact_effect();
+        info!(
+            conversation_id,
+            reason,
+            compact_count = post.compact_count,
+            elapsed_ms,
+            "compact: /compact left history unchanged (already compact or failed)"
+        );
+        InternalCompactOutcome::AlreadyCompactOrFailed
+    };
+    consult_state.compact_in_flight.store(false, Ordering::SeqCst);
+    outcome
+}
+
 fn latch_terminal_context_usage(
     latch: &UsageLatch,
     conversation_id: &str,

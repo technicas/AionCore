@@ -75,6 +75,21 @@ pub(crate) fn apply_context_window(compact: &mut CompactConfig, provider_context
     Some(window as u64)
 }
 
+/// Effective autocompact trigger in tokens for the resolved engine config.
+///
+/// Mirrors aionrs' own formula: `window * autocompact_threshold_pct / 100` when
+/// a percentage override is set, otherwise `window - output_reserve -
+/// autocompact_buffer`.
+pub(crate) fn effective_autocompact_threshold(compact: &CompactConfig) -> usize {
+    match compact.autocompact_threshold_pct {
+        Some(pct) => compact.context_window.saturating_mul(pct as usize) / 100,
+        None => compact
+            .context_window
+            .saturating_sub(compact.output_reserve)
+            .saturating_sub(compact.autocompact_buffer),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -85,13 +100,7 @@ mod tests {
     }
 
     fn threshold(compact: &CompactConfig) -> usize {
-        match compact.autocompact_threshold_pct {
-            Some(pct) => compact.context_window.saturating_mul(pct as usize) / 100,
-            None => compact
-                .context_window
-                .saturating_sub(compact.output_reserve)
-                .saturating_sub(compact.autocompact_buffer),
-        }
+        effective_autocompact_threshold(compact)
     }
 
     #[test]
@@ -207,5 +216,35 @@ mod tests {
         let floor = compact.output_reserve + compact.autocompact_buffer;
         apply_context_window(&mut compact, Some(floor as i64));
         assert_eq!(compact.autocompact_threshold_pct, Some(50));
+    }
+
+    #[test]
+    fn effective_threshold_covers_121k_1m_and_tiny_windows() {
+        let mut compact_121k = default_compact();
+        apply_context_window(&mut compact_121k, Some(121_000));
+        assert_eq!(effective_autocompact_threshold(&compact_121k), 88_000);
+
+        let mut compact_1m = default_compact();
+        apply_context_window(&mut compact_1m, Some(1_000_000));
+        assert_eq!(effective_autocompact_threshold(&compact_1m), 750_000);
+
+        let mut tiny = default_compact();
+        apply_context_window(&mut tiny, Some(10_000));
+        assert_eq!(effective_autocompact_threshold(&tiny), 5_000, "tiny windows pin 50%");
+    }
+
+    #[test]
+    fn effective_threshold_without_provider_limit_uses_resolved_defaults() {
+        let mut compact = default_compact();
+        assert_eq!(apply_context_window(&mut compact, None), None);
+        assert_eq!(effective_autocompact_threshold(&compact), 167_000);
+    }
+
+    #[test]
+    fn effective_threshold_preserves_explicit_percentage_override() {
+        let mut compact = default_compact();
+        compact.autocompact_threshold_pct = Some(60);
+        apply_context_window(&mut compact, Some(1_000_000));
+        assert_eq!(effective_autocompact_threshold(&compact), 600_000);
     }
 }

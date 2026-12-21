@@ -1809,3 +1809,770 @@ fn aionrs_manager_logs_skill_tool_enabled_fields() {
     assert!(captured.contains("skill_roots=1"), "{captured}");
     assert!(captured.contains("skills_prompt_suppressed=true"), "{captured}");
 }
+
+// ---------------------------------------------------------------------------
+// BUG-037 Phase 2: invisible compaction consultation (REQ-023 for aionrs)
+// ---------------------------------------------------------------------------
+
+use std::collections::VecDeque;
+use std::sync::Mutex;
+
+use aion_types::llm::{LlmEvent, LlmRequest};
+use aion_types::message::{ContentBlock, Role, StopReason, TokenUsage};
+
+#[derive(Clone)]
+enum ConsultBehavior {
+    Reply(String),
+    ReplyMaxTokens(String),
+    Error,
+    Hang,
+}
+
+struct FakeProvider {
+    normal: Mutex<VecDeque<(String, u64, u64)>>,
+    consult: Mutex<ConsultBehavior>,
+    consult_calls: AtomicUsize,
+    summary_calls: AtomicUsize,
+}
+
+impl FakeProvider {
+    fn new(normal: Vec<(&str, u64)>, consult: ConsultBehavior) -> Arc<Self> {
+        Arc::new(Self {
+            normal: Mutex::new(
+                normal
+                    .into_iter()
+                    .map(|(text, tokens)| (text.to_owned(), tokens, 0))
+                    .collect(),
+            ),
+            consult: Mutex::new(consult),
+            consult_calls: AtomicUsize::new(0),
+            summary_calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn with_delay(normal: Vec<(&str, u64, u64)>, consult: ConsultBehavior) -> Arc<Self> {
+        Arc::new(Self {
+            normal: Mutex::new(normal.into_iter().map(|(t, u, d)| (t.to_owned(), u, d)).collect()),
+            consult: Mutex::new(consult),
+            consult_calls: AtomicUsize::new(0),
+            summary_calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn tests_summary() -> String {
+        "<summary>\nAlpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega. The session covered architecture notes, implementation steps, and verification details.\n</summary>".to_owned()
+    }
+}
+
+fn last_user_text(request: &LlmRequest) -> String {
+    request
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == Role::User)
+        .map(|message| {
+            message
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for FakeProvider {
+    async fn stream(
+        &self,
+        request: &LlmRequest,
+    ) -> Result<tokio::sync::mpsc::Receiver<LlmEvent>, aion_providers::ProviderError> {
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        if request.system.contains("summarizing conversations") {
+            self.summary_calls.fetch_add(1, Ordering::SeqCst);
+            let _ = tx.try_send(LlmEvent::TextDelta(Self::tests_summary()));
+            let _ = tx.try_send(LlmEvent::Done {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            });
+            return Ok(rx);
+        }
+        if last_user_text(request).contains("Context compaction check") {
+            self.consult_calls.fetch_add(1, Ordering::SeqCst);
+            let behavior = self.consult.lock().unwrap().clone();
+            match behavior {
+                ConsultBehavior::Reply(text) => {
+                    let _ = tx.try_send(LlmEvent::TextDelta(text));
+                    let _ = tx.try_send(LlmEvent::Done {
+                        stop_reason: StopReason::EndTurn,
+                        usage: TokenUsage::default(),
+                    });
+                }
+                ConsultBehavior::ReplyMaxTokens(text) => {
+                    let _ = tx.try_send(LlmEvent::TextDelta(text));
+                    let _ = tx.try_send(LlmEvent::Done {
+                        stop_reason: StopReason::MaxTokens,
+                        usage: TokenUsage::default(),
+                    });
+                }
+                ConsultBehavior::Error => {
+                    return Err(aion_providers::ProviderError::Api {
+                        status: 500,
+                        message: "fake consult error".into(),
+                    });
+                }
+                ConsultBehavior::Hang => {
+                    tokio::spawn(async move {
+                        let _tx = tx;
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                            _ = _tx.closed() => {}
+                        }
+                    });
+                }
+            }
+            return Ok(rx);
+        }
+
+        let (text, tokens, delay_ms) = self
+            .normal
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| ("ok".to_owned(), 0, 0));
+        if delay_ms == 0 {
+            let _ = tx.try_send(LlmEvent::TextDelta(text));
+            let _ = tx.try_send(LlmEvent::Done {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage {
+                    input_tokens: tokens,
+                    output_tokens: 0,
+                    cache_creation_tokens: 0,
+                    cache_read_tokens: 0,
+                },
+            });
+        } else {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                let _ = tx.send(LlmEvent::TextDelta(text)).await;
+                let _ = tx
+                    .send(LlmEvent::Done {
+                        stop_reason: StopReason::EndTurn,
+                        usage: TokenUsage {
+                            input_tokens: tokens,
+                            output_tokens: 0,
+                            cache_creation_tokens: 0,
+                            cache_read_tokens: 0,
+                        },
+                    })
+                    .await;
+            });
+        }
+        Ok(rx)
+    }
+}
+
+fn consult_config(enabled: bool, timeout_secs: u64) -> ConsultConfig {
+    ConsultConfig {
+        enabled,
+        start_percent: 60,
+        step_percent: 0,
+        timeout_secs,
+    }
+}
+
+async fn build_consult_agent(
+    tmp: &tempfile::TempDir,
+    conv: &str,
+    provider: Arc<FakeProvider>,
+    consult: ConsultConfig,
+    context_limit: Option<i64>,
+) -> AionrsAgentManager {
+    let mut config = make_test_config();
+    config.session_directory = tmp.path().to_path_buf();
+    config.context_limit = context_limit;
+    AionrsAgentManager::new_with_test_seams(
+        conv.to_owned(),
+        tmp.path().to_string_lossy().into_owned(),
+        config,
+        Some(provider),
+        Some(consult),
+    )
+    .await
+    .unwrap()
+}
+
+fn consult_user_msg(conv: &str, text: &str, seq: &AtomicUsize) -> SendMessageData {
+    let index = seq.fetch_add(1, Ordering::SeqCst);
+    SendMessageData {
+        content: text.to_owned(),
+        msg_id: format!("msg-{conv}-{index}"),
+        turn_id: Some(format!("turn-{conv}-{index}")),
+        files: Vec::new(),
+        inject_skills: Vec::new(),
+    }
+}
+
+async fn wait_consult_settled(agent: &AionrsAgentManager) {
+    let started = Instant::now();
+    while agent.consult_state.consult_in_flight.load(Ordering::SeqCst) {
+        if started.elapsed() > Duration::from_secs(10) {
+            panic!("consult worker did not settle within 10s");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_consult_dispatched(agent: &AionrsAgentManager, provider: &FakeProvider) {
+    let started = Instant::now();
+    while !agent.consult_state.consult_in_flight.load(Ordering::SeqCst)
+        || provider.consult_calls.load(Ordering::SeqCst) == 0
+    {
+        if started.elapsed() > Duration::from_secs(10) {
+            panic!("consult worker was not dispatched within 10s");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn compact_count(agent: &AionrsAgentManager) -> u64 {
+    agent.engine.lock().await.context_status().compact_count
+}
+
+#[tokio::test]
+async fn consult_skips_below_start_percent_and_dispatches_at_60() {
+    // 59% -> no consult.
+    let tmp = tempfile::tempdir().unwrap();
+    let provider = FakeProvider::new(vec![("ok", 59_000)], ConsultBehavior::Reply("NO_COMPACT".into()));
+    let agent = build_consult_agent(
+        &tmp,
+        "conv-consult-59",
+        provider.clone(),
+        consult_config(true, 5),
+        Some(100_000),
+    )
+    .await;
+    let seq = AtomicUsize::new(0);
+    agent
+        .send_message(consult_user_msg("conv-consult-59", "hello", &seq))
+        .await
+        .unwrap();
+    wait_consult_settled(&agent).await;
+    assert_eq!(
+        provider.consult_calls.load(Ordering::SeqCst),
+        0,
+        "59% is below the 60% start threshold"
+    );
+    assert_eq!(compact_count(&agent).await, 0);
+    assert_eq!(agent.usage_latch.last_usage_percent(), Some(59));
+    assert_eq!(agent.status(), Some(ConversationStatus::Finished));
+    assert_eq!(agent.consult_state.last_consult_percent(), None);
+
+    // 60% -> invisible consult dispatched, NO_COMPACT leaves history alone.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let provider2 = FakeProvider::new(vec![("ok", 60_000)], ConsultBehavior::Reply("NO_COMPACT".into()));
+    let agent2 = build_consult_agent(
+        &tmp2,
+        "conv-consult-60",
+        provider2.clone(),
+        consult_config(true, 5),
+        Some(100_000),
+    )
+    .await;
+    let seq2 = AtomicUsize::new(0);
+    agent2
+        .send_message(consult_user_msg("conv-consult-60", "hello", &seq2))
+        .await
+        .unwrap();
+    wait_consult_settled(&agent2).await;
+    assert_eq!(provider2.consult_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(compact_count(&agent2).await, 0, "NO_COMPACT must not compact");
+    assert_eq!(agent2.consult_state.last_consult_percent(), Some(60));
+    assert_eq!(agent2.status(), Some(ConversationStatus::Finished));
+}
+
+#[tokio::test]
+async fn consult_approved_compacts_once_and_emits_usage_and_coded_tip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let provider = FakeProvider::new(
+        vec![("hi", 10_000), ("ok", 60_000)],
+        ConsultBehavior::Reply("[COMPACT_NOW]".into()),
+    );
+    let agent = build_consult_agent(
+        &tmp,
+        "conv-consult-compact",
+        provider.clone(),
+        consult_config(true, 5),
+        Some(100_000),
+    )
+    .await;
+    let mut rx = agent.subscribe();
+    let seq = AtomicUsize::new(0);
+
+    agent
+        .send_message(consult_user_msg("conv-consult-compact", "first", &seq))
+        .await
+        .unwrap();
+    wait_consult_settled(&agent).await;
+    assert_eq!(provider.consult_calls.load(Ordering::SeqCst), 0, "10% must not consult");
+    let _ = drain_events(&mut rx);
+
+    agent
+        .send_message(consult_user_msg("conv-consult-compact", "second", &seq))
+        .await
+        .unwrap();
+    wait_consult_settled(&agent).await;
+
+    assert_eq!(
+        provider.consult_calls.load(Ordering::SeqCst),
+        1,
+        "one invisible consult turn"
+    );
+    assert_eq!(compact_count(&agent).await, 1, "exactly one /compact after approval");
+    assert!(
+        provider.summary_calls.load(Ordering::SeqCst) >= 1,
+        "summarization provider call ran"
+    );
+    let latch_percent = agent
+        .usage_latch
+        .last_usage_percent()
+        .expect("latch refreshed post-compact");
+    let post_status = agent.engine.lock().await.context_status();
+    assert_eq!(
+        Some(latch_percent),
+        crate::compact_policy::usage_percent(post_status.context_usage, post_status.context_window)
+    );
+    assert_eq!(
+        agent.status(),
+        Some(ConversationStatus::Finished),
+        "consult must not change status"
+    );
+
+    let events = drain_events(&mut rx);
+    let finish_pos = events
+        .iter()
+        .rposition(|e| matches!(e, AgentStreamEvent::Finish(_)))
+        .expect("second user turn emitted Finish");
+    let worker_events = &events[finish_pos + 1..];
+    assert!(
+        worker_events.iter().any(|e| matches!(e, AgentStreamEvent::Tips(t) if t.code.as_deref() == Some(aionui_common::constants::CODE_COMPACTION_COMPLETED))),
+        "worker must emit a coded COMPACTION_COMPLETED tip after Finish: {worker_events:?}"
+    );
+    assert!(
+        worker_events
+            .iter()
+            .any(|e| matches!(e, AgentStreamEvent::AcpContextUsage(_))),
+        "worker must emit a refreshed usage frame after Finish: {worker_events:?}"
+    );
+    assert!(
+        worker_events
+            .iter()
+            .all(|e| matches!(e, AgentStreamEvent::Tips(_) | AgentStreamEvent::AcpContextUsage(_))),
+        "consult must only emit tips/usage after the turn terminal: {worker_events:?}"
+    );
+}
+
+#[tokio::test]
+async fn consult_non_approval_replies_and_errors_treat_as_no_compact() {
+    let cases: Vec<(&str, ConsultBehavior)> = vec![
+        ("garbage", ConsultBehavior::Reply("I think maybe yes".into())),
+        ("empty", ConsultBehavior::Reply(String::new())),
+        ("clear_now_ignored", ConsultBehavior::Reply("[CLEAR_NOW]".into())),
+        ("is_error", ConsultBehavior::ReplyMaxTokens("[COMPACT_NOW]".into())),
+        ("provider_error", ConsultBehavior::Error),
+    ];
+    for (name, behavior) in cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let provider = FakeProvider::new(vec![("ok", 60_000)], behavior);
+        let conv = format!("conv-consult-variant-{name}");
+        let agent = build_consult_agent(&tmp, &conv, provider.clone(), consult_config(true, 5), Some(100_000)).await;
+        let seq = AtomicUsize::new(0);
+        agent
+            .send_message(consult_user_msg(&conv, "hello", &seq))
+            .await
+            .unwrap();
+        wait_consult_settled(&agent).await;
+        assert_eq!(provider.consult_calls.load(Ordering::SeqCst), 1, "{name}");
+        assert_eq!(compact_count(&agent).await, 0, "{name}: must not compact");
+        assert_eq!(agent.status(), Some(ConversationStatus::Finished), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn consult_timeout_treats_as_no_compact_and_clears_in_flight() {
+    let tmp = tempfile::tempdir().unwrap();
+    let provider = FakeProvider::new(vec![("ok", 60_000)], ConsultBehavior::Hang);
+    let agent = build_consult_agent(
+        &tmp,
+        "conv-consult-timeout",
+        provider.clone(),
+        consult_config(true, 1),
+        Some(100_000),
+    )
+    .await;
+    let seq = AtomicUsize::new(0);
+    let started = Instant::now();
+    agent
+        .send_message(consult_user_msg("conv-consult-timeout", "hello", &seq))
+        .await
+        .unwrap();
+    wait_consult_dispatched(&agent, &provider).await;
+    wait_consult_settled(&agent).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "timeout must abort the consult"
+    );
+    assert_eq!(provider.consult_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(compact_count(&agent).await, 0);
+    assert_eq!(agent.status(), Some(ConversationStatus::Finished));
+}
+
+#[tokio::test]
+async fn force_compaction_runs_at_75_percent_even_when_consult_disabled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let provider = FakeProvider::new(
+        vec![("hi", 10_000), ("ok", 80_000)],
+        ConsultBehavior::Reply("NO_COMPACT".into()),
+    );
+    let agent = build_consult_agent(
+        &tmp,
+        "conv-force-75",
+        provider.clone(),
+        consult_config(false, 5),
+        Some(100_000),
+    )
+    .await;
+    let mut rx = agent.subscribe();
+    let seq = AtomicUsize::new(0);
+
+    agent
+        .send_message(consult_user_msg("conv-force-75", "first", &seq))
+        .await
+        .unwrap();
+    let _ = drain_events(&mut rx);
+
+    agent
+        .send_message(consult_user_msg("conv-force-75", "second", &seq))
+        .await
+        .unwrap();
+    wait_consult_settled(&agent).await;
+
+    assert_eq!(
+        provider.consult_calls.load(Ordering::SeqCst),
+        0,
+        "force path must not consult"
+    );
+    assert_eq!(compact_count(&agent).await, 1, "force must compact once");
+    assert_eq!(agent.status(), Some(ConversationStatus::Finished));
+
+    let events = drain_events(&mut rx);
+    let finish_pos = events
+        .iter()
+        .position(|e| matches!(e, AgentStreamEvent::Finish(_)))
+        .expect("Finish emitted");
+    let usage_pos = events
+        .iter()
+        .position(|e| matches!(e, AgentStreamEvent::AcpContextUsage(_)))
+        .expect("usage frame emitted");
+    assert!(usage_pos < finish_pos, "usage frame must precede Finish: {events:?}");
+    let tip_pos = events.iter().position(|e| match e {
+        AgentStreamEvent::Tips(tip) => tip.content.contains("Context compacted"),
+        _ => false,
+    });
+    assert!(
+        tip_pos.is_some_and(|pos| pos < finish_pos),
+        "force /compact notice must precede Finish: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn engine_autocompact_threshold_skips_consult_in_the_gap() {
+    // 100K window -> engine threshold 67K; 70% is >=67K and <75%, so consult is skipped.
+    let tmp = tempfile::tempdir().unwrap();
+    let provider = FakeProvider::new(vec![("ok", 70_000)], ConsultBehavior::Reply("[COMPACT_NOW]".into()));
+    let agent = build_consult_agent(
+        &tmp,
+        "conv-engine-gap",
+        provider.clone(),
+        consult_config(true, 5),
+        Some(100_000),
+    )
+    .await;
+    let seq = AtomicUsize::new(0);
+    agent
+        .send_message(consult_user_msg("conv-engine-gap", "hello", &seq))
+        .await
+        .unwrap();
+    wait_consult_settled(&agent).await;
+    assert_eq!(
+        provider.consult_calls.load(Ordering::SeqCst),
+        0,
+        "engine threshold gap must skip consult"
+    );
+    assert_eq!(compact_count(&agent).await, 0);
+    assert_eq!(agent.usage_latch.last_usage_percent(), Some(70));
+}
+
+#[tokio::test]
+async fn consult_disabled_skips_even_above_start_percent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let provider = FakeProvider::new(vec![("ok", 62_000)], ConsultBehavior::Reply("[COMPACT_NOW]".into()));
+    let agent = build_consult_agent(
+        &tmp,
+        "conv-consult-disabled",
+        provider.clone(),
+        consult_config(false, 5),
+        Some(100_000),
+    )
+    .await;
+    let seq = AtomicUsize::new(0);
+    agent
+        .send_message(consult_user_msg("conv-consult-disabled", "hello", &seq))
+        .await
+        .unwrap();
+    wait_consult_settled(&agent).await;
+    assert_eq!(provider.consult_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(compact_count(&agent).await, 0);
+}
+
+#[tokio::test]
+async fn user_message_preempts_inflight_consult_and_runs_normally() {
+    let tmp = tempfile::tempdir().unwrap();
+    let provider = FakeProvider::new(vec![("first", 60_000), ("second", 10_000)], ConsultBehavior::Hang);
+    let agent = build_consult_agent(
+        &tmp,
+        "conv-preempt",
+        provider.clone(),
+        consult_config(true, 30),
+        Some(100_000),
+    )
+    .await;
+    let seq = Arc::new(AtomicUsize::new(0));
+    let msg1 = consult_user_msg("conv-preempt", "hello one", &seq);
+    agent.send_message(msg1).await.unwrap();
+    wait_consult_dispatched(&agent, &provider).await;
+    assert_eq!(
+        agent.status(),
+        Some(ConversationStatus::Finished),
+        "consult runs after Finished"
+    );
+
+    let msg2 = consult_user_msg("conv-preempt", "hello two", &seq);
+    agent.send_message(msg2).await.unwrap();
+    wait_consult_settled(&agent).await;
+    assert_eq!(compact_count(&agent).await, 0, "preempted consult must not compact");
+    assert_eq!(
+        provider.consult_calls.load(Ordering::SeqCst),
+        1,
+        "second turn (10%) must not start a new consult"
+    );
+    assert_eq!(agent.status(), Some(ConversationStatus::Finished));
+    assert_eq!(agent.consult_state.pending_user_sends.load(Ordering::SeqCst), 0);
+    assert_eq!(agent.usage_latch.last_usage_percent(), Some(10));
+}
+
+#[tokio::test]
+async fn queued_user_message_suppresses_consult_at_terminal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let provider = FakeProvider::with_delay(
+        vec![("first", 60_000, 200), ("second", 10_000, 0)],
+        ConsultBehavior::Reply("[COMPACT_NOW]".into()),
+    );
+    let agent = Arc::new(
+        build_consult_agent(
+            &tmp,
+            "conv-queued",
+            provider.clone(),
+            consult_config(true, 5),
+            Some(100_000),
+        )
+        .await,
+    );
+    let seq = Arc::new(AtomicUsize::new(0));
+    let agent1 = Arc::clone(&agent);
+    let seq1 = Arc::clone(&seq);
+    let send1 = tokio::spawn(async move {
+        let msg = consult_user_msg("conv-queued", "slow first", &seq1);
+        agent1.send_message(msg).await.unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let agent2 = Arc::clone(&agent);
+    let seq2 = Arc::clone(&seq);
+    let send2 = tokio::spawn(async move {
+        let msg = consult_user_msg("conv-queued", "queued second", &seq2);
+        agent2.send_message(msg).await.unwrap();
+    });
+    send1.await.unwrap();
+    send2.await.unwrap();
+    wait_consult_settled(&agent).await;
+    assert_eq!(
+        provider.consult_calls.load(Ordering::SeqCst),
+        0,
+        "a queued user send must suppress consult"
+    );
+    assert_eq!(compact_count(&agent).await, 0);
+    assert_eq!(agent.consult_state.pending_user_sends.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn kill_and_wait_cancels_inflight_consult_and_waits_for_settle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let provider = FakeProvider::new(vec![("ok", 60_000)], ConsultBehavior::Hang);
+    let agent = build_consult_agent(
+        &tmp,
+        "conv-kill-consult",
+        provider.clone(),
+        consult_config(true, 30),
+        Some(100_000),
+    )
+    .await;
+    let seq = AtomicUsize::new(0);
+    agent
+        .send_message(consult_user_msg("conv-kill-consult", "hello", &seq))
+        .await
+        .unwrap();
+    wait_consult_dispatched(&agent, &provider).await;
+    assert!(agent.consult_state.consult_in_flight.load(Ordering::SeqCst));
+
+    let started = Instant::now();
+    agent.kill_and_wait(None).await;
+    assert!(
+        !agent.consult_state.consult_in_flight.load(Ordering::SeqCst),
+        "kill_and_wait must wait for consult settle"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "preempted consult must settle promptly"
+    );
+    assert_eq!(compact_count(&agent).await, 0);
+}
+
+#[test]
+fn pending_user_sends_guard_counts_only_queued_sends() {
+    let state = Arc::new(AionrsConsultState::new(consult_config(true, 5), 0));
+    let mut first = PendingUserSendGuard::enter(Arc::clone(&state));
+    assert_eq!(state.pending_user_sends.load(Ordering::SeqCst), 1);
+    first.mark_acquired();
+    assert_eq!(
+        state.pending_user_sends.load(Ordering::SeqCst),
+        0,
+        "owning the engine lock clears self-count"
+    );
+    let second = PendingUserSendGuard::enter(Arc::clone(&state));
+    assert_eq!(
+        state.pending_user_sends.load(Ordering::SeqCst),
+        1,
+        "queued send counts as pending"
+    );
+    drop(second);
+    assert_eq!(state.pending_user_sends.load(Ordering::SeqCst), 0);
+    drop(first);
+    assert_eq!(
+        state.pending_user_sends.load(Ordering::SeqCst),
+        0,
+        "drop after acquire must not underflow"
+    );
+}
+
+#[test]
+fn consult_logs_skip_reason_and_scheduling_fields() {
+    let tmp = tempfile::tempdir().unwrap();
+    let provider = FakeProvider::new(
+        vec![("hi", 59_000), ("ok", 60_000)],
+        ConsultBehavior::Reply("NO_COMPACT".into()),
+    );
+    let captured = capture_logs(tracing::Level::INFO, || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let provider = Arc::clone(&provider);
+        rt.block_on(async move {
+            let agent = build_consult_agent(
+                &tmp,
+                "conv-consult-log",
+                provider.clone(),
+                consult_config(true, 5),
+                Some(100_000),
+            )
+            .await;
+            let seq = AtomicUsize::new(0);
+            agent
+                .send_message(consult_user_msg("conv-consult-log", "one", &seq))
+                .await
+                .unwrap();
+            wait_consult_settled(&agent).await;
+            agent
+                .send_message(consult_user_msg("conv-consult-log", "two", &seq))
+                .await
+                .unwrap();
+            wait_consult_settled(&agent).await;
+        });
+    });
+    assert!(captured.contains("compact consult: skipped"), "{captured}");
+    assert!(
+        captured.contains("reason=below_start_percent") || captured.contains("below_start_percent"),
+        "{captured}"
+    );
+    assert!(
+        captured.contains("compact consult: scheduling invisible consultation turn"),
+        "{captured}"
+    );
+    assert!(
+        captured.contains("compact consult: invisible turn dispatched"),
+        "{captured}"
+    );
+    assert!(
+        captured.contains("compact consult: not approved; treating as NO_COMPACT"),
+        "{captured}"
+    );
+}
+
+#[tokio::test]
+async fn consult_respects_growth_step_percent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let provider = FakeProvider::new(
+        vec![("a", 60_000), ("b", 65_000)],
+        ConsultBehavior::Reply("NO_COMPACT".into()),
+    );
+    let mut config = make_test_config();
+    config.session_directory = tmp.path().to_path_buf();
+    config.context_limit = Some(100_000);
+    let agent = AionrsAgentManager::new_with_test_seams(
+        "conv-consult-step".into(),
+        tmp.path().to_string_lossy().into_owned(),
+        config,
+        Some(provider.clone()),
+        Some(ConsultConfig {
+            enabled: true,
+            start_percent: 60,
+            step_percent: 10,
+            timeout_secs: 5,
+        }),
+    )
+    .await
+    .unwrap();
+    let seq = AtomicUsize::new(0);
+
+    agent
+        .send_message(consult_user_msg("conv-consult-step", "one", &seq))
+        .await
+        .unwrap();
+    wait_consult_settled(&agent).await;
+    assert_eq!(provider.consult_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(agent.consult_state.last_consult_percent(), Some(60));
+
+    agent
+        .send_message(consult_user_msg("conv-consult-step", "two", &seq))
+        .await
+        .unwrap();
+    wait_consult_settled(&agent).await;
+    assert_eq!(
+        provider.consult_calls.load(Ordering::SeqCst),
+        1,
+        "60% -> 65% growth is below step_percent=10, so no second consult"
+    );
+}

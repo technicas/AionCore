@@ -301,6 +301,15 @@ impl BackgroundStreamWatcher {
                     if !claimed || self.runtime_state.is_turn_draining(&self.conversation_id) {
                         self.handle_card_refresh(data).await;
                     }
+                } else if let AgentStreamEvent::Tips(tip) = &ev
+                    && tip.code.as_deref() == Some(CODE_COMPACTION_COMPLETED)
+                {
+                    // BUG-037 Phase 2: an aionrs post-terminal consultation
+                    // compaction emits this coded tip after the turn relay has
+                    // exited. Persist + forward it like the generic out-of-turn
+                    // branch below; ordinary stray tips stay ignored.
+                    self.persist_out_of_turn_tip(tip).await;
+                    self.forward_out_of_turn_frame(&ev);
                 }
                 continue;
             }
@@ -1276,6 +1285,58 @@ mod tests {
         while let Ok(evt) = ws.try_recv() {
             assert_ne!(evt.name, "turn.completed", "no orphan turn may complete");
         }
+    }
+
+    /// BUG-037 Phase 2: the aionrs card-refresh-only watcher must persist and
+    /// forward the coded COMPACTION_COMPLETED tip produced by the post-terminal
+    /// consultation worker, while still dropping ordinary stray tips.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn card_refresh_only_watcher_forwards_compaction_completed_tip() {
+        let rig = rig_card_refresh_only().await;
+        let mut ws = rig.bus.subscribe();
+        rig.tx
+            .send(AgentStreamEvent::Tips(TipsEventData {
+                content: "Context compacted: 70000 → 12000 tokens".into(),
+                tip_type: TipType::Success,
+                code: Some(CODE_COMPACTION_COMPLETED.into()),
+                params: None,
+                supersedes_key: None,
+            }))
+            .unwrap();
+        rig.tx
+            .send(AgentStreamEvent::Tips(TipsEventData {
+                content: "ordinary stray tip".into(),
+                tip_type: TipType::Info,
+                code: None,
+                params: None,
+                supersedes_key: None,
+            }))
+            .unwrap();
+
+        let row = eventually(async || rows_of_type(&rig, "tips").await.into_iter().next())
+            .await
+            .expect("the compaction tip must be persisted");
+        assert!(row.content.contains(CODE_COMPACTION_COMPLETED), "{}", row.content);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut forwarded: Option<aionui_api_types::WebSocketMessage<serde_json::Value>> = None;
+        while std::time::Instant::now() < deadline && forwarded.is_none() {
+            while let Ok(msg) = ws.try_recv() {
+                if msg.name == "message.stream" && msg.data["type"] == "tips" {
+                    forwarded = Some(msg);
+                    break;
+                }
+            }
+            if forwarded.is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+        let msg = forwarded.expect("the compaction tip must be forwarded to the frontend");
+        assert_eq!(msg.data["data"]["code"], CODE_COMPACTION_COMPLETED);
+
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let rows = rows_of_type(&rig, "tips").await;
+        assert_eq!(rows.len(), 1, "ordinary stray tips must still be dropped: {rows:?}");
     }
 
     /// BUG-176: the same drain-window card refresh works for the full Session
