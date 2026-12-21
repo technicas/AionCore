@@ -18,13 +18,12 @@ use aionui_api_types::{TurnActivitySubagent, TurnActivitySubagentStatus};
 use crate::protocol::events::WorkflowProgressData;
 use crate::workflow_progress::{CardStatus, WorkflowCard};
 
-/// REQ-049 2a: project one aionrs sub-agent lifecycle update onto the wire
+/// REQ-049 2a/2b: project one aionrs sub-agent lifecycle update onto the wire
 /// metadata embedded in the card's `ToolProgress::BackgroundTask`.
 ///
-/// The pinned aionrs `SubagentUpdateEvent` carries no result/error body and no
-/// `steps_total` (and `description` is the prompt preview — input, never
-/// exposed as an excerpt), so those optional fields stay `None` until the
-/// upstream event grows them.
+/// `result_excerpt`, `error_excerpt` and `steps_total` come straight from the
+/// upstream event (the excerpts are plain-text summaries, never prompt input);
+/// `.normalized()` bounds them to 1000 chars and drops empty excerpts.
 fn subagent_meta(event: &SubagentUpdateEvent) -> TurnActivitySubagent {
     let status = match event.status {
         SubagentStatus::Running => TurnActivitySubagentStatus::Running,
@@ -39,9 +38,9 @@ fn subagent_meta(event: &SubagentUpdateEvent) -> TurnActivitySubagent {
         tokens_in: event.tokens_in,
         tokens_out: event.tokens_out,
         elapsed_ms: event.elapsed_ms,
-        result_excerpt: None,
-        error_excerpt: None,
-        steps_total: None,
+        result_excerpt: event.result_excerpt.clone(),
+        error_excerpt: event.error_excerpt.clone(),
+        steps_total: event.steps_total,
         parent_call_id: event.parent_call_id.clone(),
     }
     .normalized()

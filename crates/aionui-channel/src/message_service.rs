@@ -347,6 +347,9 @@ impl ChannelMessageService {
             // web UI; an IM transcript has no card to update, and streaming one
             // message per refresh would spam the channel.
             | AgentStreamEvent::WorkflowProgress(_)
+            // REQ-049 2b: sub-agent step lifecycle is a TurnActivity children
+            // detail only; IM channels render no sub-agent step list.
+            | AgentStreamEvent::SubagentStep(_)
             | AgentStreamEvent::AcpDialectSignal(_)
             // Internal-only correlation frame for mid-turn interjection; never
             // user-facing (consumed by the conversation layer's watcher).
@@ -729,6 +732,20 @@ mod tests {
         // relays themselves decide whether to honour it (switch off = ignore).
         let action = ChannelMessageService::process_stream_event(&AgentStreamEvent::SegmentBreak);
         assert!(matches!(action, Some(StreamAction::SegmentBreak)));
+    }
+
+    #[test]
+    fn subagent_step_event_produces_none() {
+        let event = AgentStreamEvent::SubagentStep(aionui_ai_agent::protocol::events::SubagentStepEventData {
+            subagent_id: "sa_1".into(),
+            run_seq: 1,
+            step_index: 0,
+            call_id: "call_0".into(),
+            tool_name: "Read".into(),
+            status: aionui_ai_agent::protocol::events::SubagentStepStatus::Running,
+            elapsed_ms: None,
+        });
+        assert!(ChannelMessageService::process_stream_event(&event).is_none());
     }
 
     #[test]

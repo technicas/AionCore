@@ -595,6 +595,9 @@ impl StreamRelay {
                             | AgentStreamEvent::AskResolved(_)
                             | AgentStreamEvent::PlanApprovalResolved(_)
                             | AgentStreamEvent::ElicitationResolved(_)
+                            // REQ-049 2b: consumed explicitly below (observe +
+                            // flush only); exempt here to avoid observing twice.
+                            | AgentStreamEvent::SubagentStep(_)
                     ) {
                         if let Some(tracker) = tracker.as_mut() {
                             tracker.observe(&event);
@@ -1072,6 +1075,16 @@ impl StreamRelay {
                             // submit; stop/cancel resolves via `Unknown` here.
                             self.broadcast_confirmation_removed(&data.request_id);
                         }
+                        AgentStreamEvent::SubagentStep(_) => {
+                            // REQ-049 2b: sub-agent tool-call steps only feed
+                            // the TurnActivity snapshot (children of the
+                            // sub-agent card). Never forward a message.stream
+                            // frame, never persist a message row.
+                            if let Some(tracker) = tracker.as_mut() {
+                                tracker.observe(&event);
+                            }
+                            self.flush_turn_activity(&mut tracker, &mut activity_db).await;
+                        }
                         AgentStreamEvent::MessageLifecycle(_) => {
                             // Internal-only correlation frame (mid-turn interjection
                             // Task 3): consumed by the BackgroundStreamWatcher between
@@ -1293,6 +1306,7 @@ impl StreamRelay {
             AgentStreamEvent::MessageLifecycle(_) => "MessageLifecycle",
             AgentStreamEvent::ReplySuggestion(_) => "ReplySuggestion",
             AgentStreamEvent::FinalTextCandidate(_) => "FinalTextCandidate",
+            AgentStreamEvent::SubagentStep(_) => "SubagentStep",
         }
     }
 
@@ -5819,6 +5833,172 @@ b9"
         assert!(
             !outcome.attempt.saw_visible_output,
             "a Warning-level engine diagnostic must not count as visible output"
+        );
+    }
+
+    // ── REQ-049 2b: sub-agent step events ─────────────────────────
+
+    fn subagent_step_event(
+        step_index: u32,
+        status: aionui_ai_agent::protocol::events::SubagentStepStatus,
+        elapsed_ms: Option<u64>,
+    ) -> AgentStreamEvent {
+        AgentStreamEvent::SubagentStep(aionui_ai_agent::protocol::events::SubagentStepEventData {
+            subagent_id: "sa_1".into(),
+            run_seq: 1,
+            step_index,
+            call_id: format!("call_{step_index}"),
+            tool_name: "Read".into(),
+            status,
+            elapsed_ms,
+        })
+    }
+
+    fn subagent_parent_progress() -> AgentStreamEvent {
+        use aionui_ai_agent::protocol::events::tool_call::{BackgroundTaskKind, ToolProgress};
+        AgentStreamEvent::WorkflowProgress(aionui_ai_agent::protocol::events::WorkflowProgressData {
+            card: aionui_ai_agent::protocol::events::ToolCallEventData {
+                call_id: "sa_1".into(),
+                name: "Spawn".into(),
+                args: serde_json::Value::Null,
+                status: aionui_ai_agent::protocol::events::ToolCallStatus::Running,
+                input: None,
+                output: None,
+                description: Some("worker · subagent sa_1".into()),
+                parent_call_id: None,
+                image: None,
+                label: None,
+                progress: Some(ToolProgress::BackgroundTask {
+                    task_kind: BackgroundTaskKind::Subagent,
+                    task_id: "sa_1".into(),
+                    description: Some("worker".into()),
+                    elapsed_ms: 10,
+                    subagent: Some(aionui_api_types::TurnActivitySubagent {
+                        status: aionui_api_types::TurnActivitySubagentStatus::Running,
+                        turns: Some(1),
+                        tokens_in: Some(1),
+                        tokens_out: Some(1),
+                        elapsed_ms: Some(10),
+                        result_excerpt: None,
+                        error_excerpt: None,
+                        steps_total: Some(2),
+                        parent_call_id: None,
+                    }),
+                }),
+                file_changes: None,
+            },
+            agents: Vec::new(),
+            settle_only: false,
+        })
+    }
+
+    #[tokio::test]
+    async fn subagent_step_alone_is_neither_forwarded_nor_persisted() {
+        let repo = Arc::new(RecordingRepo::new());
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(128));
+        let mut ws_rx = bus.subscribe();
+        let (tx, _) = broadcast::channel(64);
+        let relay = base_relay(repo.clone(), bus)
+            .with_turn_activity_enabled(true)
+            .with_activity_started_at_ms(Some(10_000));
+        let rx = tx.subscribe();
+        tx.send(subagent_step_event(
+            0,
+            aionui_ai_agent::protocol::events::SubagentStepStatus::Running,
+            None,
+        ))
+        .unwrap();
+        tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+
+        let outcome = relay.consume(rx).await;
+        assert_eq!(outcome.terminal, RelayTerminal::Finish);
+
+        while let Ok(msg) = ws_rx.try_recv() {
+            let serialized = serde_json::to_string(&msg).unwrap();
+            assert!(
+                !serialized.contains("subagent_step") && !serialized.contains("substep:"),
+                "SubagentStep must never reach the WebSocket: {serialized}"
+            );
+        }
+        let inserts = serde_json::to_string(&repo.take_inserts()).unwrap();
+        assert!(
+            !inserts.contains("subagent_step") && !inserts.contains("substep:"),
+            "{inserts}"
+        );
+        let updates = format!("{:?}", repo.take_updates());
+        assert!(
+            !updates.contains("subagent_step") && !updates.contains("substep:"),
+            "{updates}"
+        );
+    }
+
+    #[tokio::test]
+    async fn subagent_step_feeds_turn_activity_children_without_message_stream_frames() {
+        let repo = Arc::new(RecordingRepo::new());
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(128));
+        let mut ws_rx = bus.subscribe();
+        let (tx, _) = broadcast::channel(64);
+        let relay = base_relay(repo.clone(), bus)
+            .with_turn_activity_enabled(true)
+            .with_activity_started_at_ms(Some(10_000));
+        let rx = tx.subscribe();
+        tx.send(subagent_parent_progress()).unwrap();
+        tx.send(subagent_step_event(
+            0,
+            aionui_ai_agent::protocol::events::SubagentStepStatus::Running,
+            None,
+        ))
+        .unwrap();
+        tx.send(subagent_step_event(
+            0,
+            aionui_ai_agent::protocol::events::SubagentStepStatus::Done,
+            Some(40),
+        ))
+        .unwrap();
+        tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+
+        let outcome = relay.consume(rx).await;
+        assert_eq!(outcome.terminal, RelayTerminal::Finish);
+
+        let mut latest_activity: Option<TurnActivity> = None;
+        while let Ok(msg) = ws_rx.try_recv() {
+            if msg.name == "message.stream" {
+                let serialized = serde_json::to_string(&msg).unwrap();
+                assert!(
+                    !serialized.contains("subagent_step") && !serialized.contains("substep:"),
+                    "SubagentStep must never be forwarded as message.stream: {serialized}"
+                );
+            } else if msg.name == "message.turnActivity" {
+                let activity: TurnActivity =
+                    serde_json::from_value(msg.data["activity"].clone()).expect("activity payload");
+                latest_activity = Some(activity);
+            }
+        }
+        let activity = latest_activity.expect("turnActivity snapshot");
+        let parent = activity
+            .blocks
+            .iter()
+            .find(|b| b.id == "sa_1")
+            .expect("subagent parent block");
+        let child = parent
+            .children
+            .iter()
+            .find(|c| c.id == "substep:sa_1:0")
+            .expect("substep child under subagent card");
+        assert_eq!(child.kind, aionui_api_types::TurnActivityBlockKind::ToolCall);
+        assert_eq!(child.status, aionui_api_types::TurnActivityBlockStatus::Done);
+        assert_eq!(child.parent_id.as_deref(), Some("sa_1"));
+        assert_eq!(child.raw_name.as_deref(), Some("Read"));
+
+        let inserts = serde_json::to_string(&repo.take_inserts()).unwrap();
+        assert!(
+            !inserts.contains("subagent_step") && !inserts.contains("substep:"),
+            "{inserts}"
+        );
+        let updates = format!("{:?}", repo.take_updates());
+        assert!(
+            !updates.contains("subagent_step") && !updates.contains("substep:"),
+            "{updates}"
         );
     }
 }

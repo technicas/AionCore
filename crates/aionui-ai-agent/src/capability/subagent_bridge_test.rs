@@ -192,9 +192,9 @@ fn terminal_updates_carry_mapped_subagent_metadata() {
         assert_eq!(meta.tokens_out, Some(8));
         assert_eq!(meta.elapsed_ms, Some(1_500));
         assert_eq!(meta.parent_call_id.as_deref(), Some("call_spawn"));
-        assert!(meta.result_excerpt.is_none(), "Source event carries no result body");
-        assert!(meta.error_excerpt.is_none(), "Source event carries no error body");
-        assert!(meta.steps_total.is_none(), "Pinned event carries no steps_total");
+        assert!(meta.result_excerpt.is_none(), "absent source excerpt maps to None");
+        assert!(meta.error_excerpt.is_none(), "absent source excerpt maps to None");
+        assert!(meta.steps_total.is_none(), "absent source steps_total maps to None");
     }
 }
 
@@ -210,4 +210,40 @@ fn unknown_terminal_settle_only_frame_also_carries_metadata() {
     let meta = subagent.as_ref().expect("settle-only carries metadata");
     assert_eq!(meta.status, aionui_api_types::TurnActivitySubagentStatus::Failed);
     assert_eq!(meta.turns, Some(2));
+}
+
+#[test]
+fn terminal_update_maps_result_error_excerpts_and_steps_total() {
+    let bridge = SubagentBridge::new();
+    bridge.on_update(&update(SubagentStatus::Running), 1_000);
+    let mut done = update(SubagentStatus::Completed);
+    done.result_excerpt = Some("finished the job".into());
+    done.error_excerpt = Some("   ".into());
+    done.steps_total = Some(11);
+    let frames = bridge.on_update(&done, 2_000);
+    assert_eq!(frames.len(), 1);
+    let Some(ToolProgress::BackgroundTask { subagent, .. }) = frames[0].card.progress.as_ref() else {
+        panic!("expected BackgroundTask progress");
+    };
+    let meta = subagent.as_ref().expect("subagent metadata");
+    assert_eq!(meta.result_excerpt.as_deref(), Some("finished the job"));
+    assert!(meta.error_excerpt.is_none(), "blank excerpt is normalized away");
+    assert_eq!(meta.steps_total, Some(11));
+}
+
+#[test]
+fn terminal_update_bounds_long_excerpts_to_1000_chars() {
+    let bridge = SubagentBridge::new();
+    let mut failed = update(SubagentStatus::Failed);
+    failed.error_excerpt = Some("x".repeat(2_000));
+    let frames = bridge.on_update(&failed, 2_000);
+    let Some(ToolProgress::BackgroundTask { subagent, .. }) = frames[0].card.progress.as_ref() else {
+        panic!("expected BackgroundTask progress");
+    };
+    let excerpt = subagent
+        .as_ref()
+        .and_then(|meta| meta.error_excerpt.as_deref())
+        .expect("error excerpt");
+    assert_eq!(excerpt.chars().count(), aionui_api_types::SUBAGENT_EXCERPT_MAX_CHARS);
+    assert!(excerpt.ends_with('…'));
 }

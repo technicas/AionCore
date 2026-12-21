@@ -170,6 +170,39 @@ pub enum AgentStreamEvent {
     /// live answer. Consumed internally; never forwarded to the WebSocket,
     /// never persisted as an event, never counted as user-visible output.
     FinalTextCandidate(FinalTextCandidateData),
+    /// Internal-only (REQ-049 2b): tool-call lifecycle step inside an aionrs
+    /// background sub-agent (`OutputSink::emit_subagent_step`). Metadata only —
+    /// never tool input/output or model text. Consumed by the relay to feed
+    /// the TurnActivity snapshot; never forwarded as a `message.stream` frame,
+    /// never persisted as a message row.
+    SubagentStep(SubagentStepEventData),
+}
+
+/// Lifecycle status of one tool-call step inside a background sub-agent
+/// (REQ-049 2b).
+///
+/// Local mirror of `aion_protocol::events::StepStatus`, which only derives
+/// `Serialize`; mirroring keeps `AgentStreamEvent` `Deserialize`-able with the
+/// same snake_case wire values (`running` / `done` / `error`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentStepStatus {
+    Running,
+    Done,
+    Error,
+}
+
+/// Data for the internal [`AgentStreamEvent::SubagentStep`] event (REQ-049 2b).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentStepEventData {
+    pub subagent_id: String,
+    pub run_seq: u64,
+    pub step_index: u32,
+    pub call_id: String,
+    pub tool_name: String,
+    pub status: SubagentStepStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
 }
 
 /// Data for the [`AgentStreamEvent::FinalTextCandidate`] event.
@@ -906,5 +939,48 @@ mod tests {
         let json = serde_json::to_value(&event).unwrap();
         assert_eq!(json["type"], "thinking");
         assert_eq!(json["data"]["duration"], 1500);
+    }
+
+    #[test]
+    fn subagent_step_event_serde_is_metadata_only() {
+        let event = AgentStreamEvent::SubagentStep(SubagentStepEventData {
+            subagent_id: "sa_1".into(),
+            run_seq: 1,
+            step_index: 2,
+            call_id: "call_2".into(),
+            tool_name: "Read".into(),
+            status: SubagentStepStatus::Running,
+            elapsed_ms: None,
+        });
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["type"], "subagent_step");
+        assert_eq!(json["data"]["subagent_id"], "sa_1");
+        assert_eq!(json["data"]["run_seq"], 1);
+        assert_eq!(json["data"]["step_index"], 2);
+        assert_eq!(json["data"]["call_id"], "call_2");
+        assert_eq!(json["data"]["tool_name"], "Read");
+        assert_eq!(json["data"]["status"], "running");
+        assert!(json["data"].get("elapsed_ms").is_none());
+        assert!(json["data"].get("input").is_none());
+        assert!(json["data"].get("output").is_none());
+        assert!(json["data"].get("content").is_none());
+        let round_trip: AgentStreamEvent = serde_json::from_value(json).unwrap();
+        let round_trip_json = serde_json::to_value(&round_trip).unwrap();
+        assert_eq!(round_trip_json["type"], "subagent_step");
+        assert_eq!(round_trip_json["data"]["subagent_id"], "sa_1");
+        assert_eq!(round_trip_json["data"]["step_index"], 2);
+
+        let done = AgentStreamEvent::SubagentStep(SubagentStepEventData {
+            subagent_id: "sa_1".into(),
+            run_seq: 1,
+            step_index: 2,
+            call_id: "call_2".into(),
+            tool_name: "Read".into(),
+            status: SubagentStepStatus::Error,
+            elapsed_ms: Some(120),
+        });
+        let json = serde_json::to_value(&done).unwrap();
+        assert_eq!(json["data"]["status"], "error");
+        assert_eq!(json["data"]["elapsed_ms"], 120);
     }
 }

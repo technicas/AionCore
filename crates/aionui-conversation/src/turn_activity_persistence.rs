@@ -508,6 +508,37 @@ mod tests {
     }
 
     #[test]
+    fn substep_children_round_trip_through_db_row() {
+        let mut snap = snapshot(2, TurnActivityStatus::Running, None);
+        let template = snap.blocks[0].clone();
+        let mut parent = template.clone();
+        parent.id = "sa_1".into();
+        parent.seq = 1;
+        parent.kind = TurnActivityBlockKind::ToolGroup;
+        parent.status = TurnActivityBlockStatus::Running;
+        parent.group_kind = Some(aionui_api_types::ToolGroupKind::Workflow);
+        let mut child = template.clone();
+        child.id = "substep:sa_1:0".into();
+        child.seq = 2;
+        child.kind = TurnActivityBlockKind::ToolCall;
+        child.status = TurnActivityBlockStatus::Failed;
+        child.parent_id = Some("sa_1".into());
+        child.raw_name = Some("Read".into());
+        child.ended_at_ms = Some(1_050);
+        parent.children = vec![child];
+        snap.blocks = vec![parent];
+        crate::turn_activity::recount_snapshot_counts(&mut snap);
+
+        let row = row_from_activity("conv-1", "turn-1", &snap, 2_000).unwrap();
+        let back = activity_from_row(&row).unwrap();
+        assert_eq!(back, snap);
+        assert_eq!(back.blocks[0].children.len(), 1);
+        assert_eq!(back.blocks[0].children[0].id, "substep:sa_1:0");
+        assert_eq!(back.blocks[0].children[0].status, TurnActivityBlockStatus::Failed);
+        assert_eq!(back.header.step_count, 1);
+    }
+
+    #[test]
     fn large_snapshot_with_tool_group_children_round_trips() {
         let mut snap = snapshot(1, TurnActivityStatus::Done, Some("done"));
         let template = snap.blocks[0].clone();

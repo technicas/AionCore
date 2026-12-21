@@ -9,7 +9,7 @@
 //! `tool_use_summary` / `thinking_summary_delta` / `tool_progress` (P5-798
 //! captured 0 occurrences from Claude CLI 2.1.347).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use aionui_ai_agent::AgentStreamEvent;
@@ -19,8 +19,9 @@ use aionui_ai_agent::protocol::events::tool_call::{
 };
 use aionui_ai_agent::protocol::events::{
     AcpPermissionEventData, AcpToolCallEventData, AcpToolCallStatus, AgentStatusEventData, ErrorEventData,
-    PlanEventData, ThinkingEventData, TipType, TipsEventData, ToolCallEventData, ToolCallStatus, ToolGroupEntry,
-    ToolGroupStatus, ToolStepKind as SourceStepKind, ToolStepLabel as SourceLabel, WorkflowProgressData,
+    PlanEventData, SubagentStepEventData, SubagentStepStatus, ThinkingEventData, TipType, TipsEventData,
+    ToolCallEventData, ToolCallStatus, ToolGroupEntry, ToolGroupStatus, ToolStepKind as SourceStepKind,
+    ToolStepLabel as SourceLabel, WorkflowProgressData,
 };
 use aionui_api_types::{
     ActivityDetailRef, ActivityProgress, ActivityToolProgress, BackgroundTaskKind, HeaderTitleKind,
@@ -48,6 +49,9 @@ pub const MAX_DESCRIPTION: usize = 256;
 /// after detail stripping (~120 B/block ⇒ ~2180 blocks fit) and still bounds
 /// pathological tiny-block turns.
 pub const MAX_BLOCKS: usize = 2000;
+/// REQ-049 2b: defensive per-sub-agent cap on `substep:` child blocks (aionrs
+/// emits at most 30 step events per sub-agent; extras only grow `steps_total`).
+pub const MAX_SUBAGENT_STEP_CHILDREN: usize = 30;
 /// Final payload safety budget (WS frame / DB TEXT / snapshot history). When
 /// exceeded, details are cleared oldest-first and, only if still needed, the
 /// oldest top-level blocks / children are dropped; `truncated` becomes true.
@@ -111,6 +115,9 @@ pub struct TurnActivityTracker {
     text_segments: u32,
     parallel_rounds: u32,
     pending_permissions: Vec<String>,
+    /// REQ-049 2b: sub-agent steps that arrived before their parent card
+    /// (`subagent_id`) was created, keyed by `subagent_id` (bounded).
+    pending_subagent_steps: HashMap<String, Vec<SubagentStepEventData>>,
     truncated: bool,
     /// Blocks rejected by `push_block` after `max_blocks` was reached.
     dropped_blocks: u64,
@@ -145,6 +152,7 @@ impl TurnActivityTracker {
             text_segments: 0,
             parallel_rounds: 0,
             pending_permissions: Vec::new(),
+            pending_subagent_steps: HashMap::new(),
             truncated: false,
             dropped_blocks: 0,
             block_limit_logged: false,
@@ -223,6 +231,7 @@ impl TurnActivityTracker {
                 AgentStreamEvent::AcpToolCall(data) => self.on_acp_tool_call(data, now),
                 AgentStreamEvent::ToolGroup(entries) => self.on_tool_group(entries, now),
                 AgentStreamEvent::WorkflowProgress(data) => self.on_workflow_progress(data, now),
+                AgentStreamEvent::SubagentStep(data) => self.on_subagent_step(data, now),
                 AgentStreamEvent::Plan(data) => self.on_plan(data, now),
                 AgentStreamEvent::Permission(value) => self.on_permission_value(value, now),
                 AgentStreamEvent::AcpPermission(data) => self.on_acp_permission(data, now),
@@ -334,6 +343,7 @@ impl TurnActivityTracker {
                 }
             }
         }
+        self.pending_subagent_steps.clear();
         if self.dropped_blocks > 0 {
             let (top_level_blocks, child_blocks) = self.block_counts();
             warn!(
@@ -807,6 +817,106 @@ impl TurnActivityTracker {
         self.refresh_groups(now);
     }
 
+    /// REQ-049 2b: fold one sub-agent tool-call step into the parent
+    /// sub-agent card's children (`substep:{subagent_id}:{step_index}`).
+    ///
+    /// Out-of-order steps (before the parent lifecycle card exists) are
+    /// buffered per `subagent_id` (bounded to
+    /// [`MAX_SUBAGENT_STEP_CHILDREN`]) and replayed when
+    /// `upsert_workflow_group` creates the parent. A late step for an
+    /// already-terminal parent only updates an existing child block; it never
+    /// appends a new child after the parent closed.
+    fn on_subagent_step(&mut self, data: &SubagentStepEventData, now: i64) {
+        if self.find_block_index(&data.subagent_id).is_none() {
+            let pending = self.pending_subagent_steps.entry(data.subagent_id.clone()).or_default();
+            if let Some(existing) = pending
+                .iter_mut()
+                .find(|step| step.step_index == data.step_index && step.call_id == data.call_id)
+            {
+                *existing = data.clone();
+            } else if pending.len() < MAX_SUBAGENT_STEP_CHILDREN {
+                pending.push(data.clone());
+            }
+            return;
+        }
+        self.apply_subagent_step(data, now);
+    }
+
+    fn flush_pending_subagent_steps(&mut self, subagent_id: &str, now: i64) {
+        let Some(steps) = self.pending_subagent_steps.remove(subagent_id) else {
+            return;
+        };
+        for step in steps {
+            self.apply_subagent_step(&step, now);
+        }
+    }
+
+    fn apply_subagent_step(&mut self, data: &SubagentStepEventData, now: i64) {
+        let status = map_subagent_step_status(data.status);
+        let child_id = format!("substep:{}:{}", data.subagent_id, data.step_index);
+        let raw_name = (!data.tool_name.trim().is_empty()).then(|| truncate_chars(data.tool_name.trim(), 120));
+        if let Some(index) = self.find_block_index(&child_id) {
+            let block = &mut self.blocks[index].block;
+            block.status = status;
+            if let Some(name) = raw_name {
+                block.raw_name = Some(name);
+            }
+            if let Some(elapsed_ms) = data.elapsed_ms {
+                block.ended_at_ms = Some(block.started_at_ms.saturating_add(elapsed_ms as i64));
+            }
+            if status.is_terminal_status() && block.ended_at_ms.is_none() {
+                block.ended_at_ms = Some(now);
+            }
+            return;
+        }
+        let Some(parent_index) = self.find_block_index(&data.subagent_id) else {
+            return;
+        };
+        if self.blocks[parent_index].block.status.is_terminal_status() {
+            return;
+        }
+        if self.substep_child_count(&data.subagent_id) >= MAX_SUBAGENT_STEP_CHILDREN {
+            return;
+        }
+        let (started_at_ms, ended_at_ms) = if status.is_terminal_status() {
+            match data.elapsed_ms {
+                Some(elapsed_ms) => (now.saturating_sub(elapsed_ms as i64), Some(now)),
+                None => (now, Some(now)),
+            }
+        } else {
+            (now, None)
+        };
+        let block = TurnActivityBlock {
+            id: child_id,
+            seq: 0,
+            kind: TurnActivityBlockKind::ToolCall,
+            status,
+            started_at_ms,
+            ended_at_ms,
+            parent_id: Some(data.subagent_id.clone()),
+            title_kind: None,
+            title_text: None,
+            label: None,
+            raw_name,
+            description: None,
+            detail_ref: None,
+            progress: None,
+            group_kind: None,
+            subagent: None,
+            children: Vec::new(),
+        };
+        let _ = self.push_block(block, now);
+    }
+
+    fn substep_child_count(&self, subagent_id: &str) -> usize {
+        self.blocks
+            .iter()
+            .filter(|state| {
+                state.block.parent_id.as_deref() == Some(subagent_id) && state.block.id.starts_with("substep:")
+            })
+            .count()
+    }
+
     fn on_plan(&mut self, data: &PlanEventData, now: i64) {
         let msg_id = self.assistant_msg_id.clone().unwrap_or_else(|| "turn".into());
         let id = format!("plan:{msg_id}");
@@ -1225,7 +1335,7 @@ impl TurnActivityTracker {
                 description,
                 detail_ref: Some(ActivityDetailRef {
                     message_id: None,
-                    call_id: Some(id),
+                    call_id: Some(id.clone()),
                     source: Some("workflow".into()),
                 }),
                 progress,
@@ -1235,6 +1345,7 @@ impl TurnActivityTracker {
             },
             now,
         );
+        self.flush_pending_subagent_steps(&id, now);
     }
 
     fn sync_workflow_children(&mut self, group_id: &str, progress: Option<&ToolProgress>, now: i64) {
@@ -2134,6 +2245,16 @@ fn blocks_structurally_differ(a: &[TurnActivityBlock], b: &[TurnActivityBlock]) 
             || x.title_kind != y.title_kind
             || blocks_structurally_differ(&x.children, &y.children)
     })
+}
+
+/// REQ-049 2b: map an aionrs sub-agent step lifecycle status onto the
+/// TurnActivity block status (`Error` → `Failed`).
+fn map_subagent_step_status(status: SubagentStepStatus) -> TurnActivityBlockStatus {
+    match status {
+        SubagentStepStatus::Running => TurnActivityBlockStatus::Running,
+        SubagentStepStatus::Done => TurnActivityBlockStatus::Done,
+        SubagentStepStatus::Error => TurnActivityBlockStatus::Failed,
+    }
 }
 
 pub(crate) fn map_tool_status(status: ToolCallStatus) -> TurnActivityBlockStatus {
@@ -3803,5 +3924,221 @@ mod tests {
         denied.resolve_permission("elicit-2", false);
         let snap = denied.poll().unwrap();
         assert_eq!(snap.blocks[0].status, TurnActivityBlockStatus::Denied);
+    }
+
+    // ── REQ-049 2b: aionrs sub-agent steps ─────────────────────────
+
+    fn subagent_parent_card(status: ToolCallStatus) -> ToolCallEventData {
+        let meta_status = match status {
+            ToolCallStatus::Running => aionui_api_types::TurnActivitySubagentStatus::Running,
+            ToolCallStatus::Completed => aionui_api_types::TurnActivitySubagentStatus::Completed,
+            _ => aionui_api_types::TurnActivitySubagentStatus::Failed,
+        };
+        ToolCallEventData {
+            call_id: "sa_1".into(),
+            name: "Spawn".into(),
+            args: serde_json::json!({"name": "worker"}),
+            status,
+            input: None,
+            output: None,
+            description: Some("worker · subagent sa_1".into()),
+            parent_call_id: None,
+            image: None,
+            label: None,
+            progress: Some(ToolProgress::BackgroundTask {
+                task_kind: SourceBgKind::Subagent,
+                task_id: "sa_1".into(),
+                description: Some("worker".into()),
+                elapsed_ms: 100,
+                subagent: Some(TurnActivitySubagent {
+                    status: meta_status,
+                    turns: Some(1),
+                    tokens_in: Some(10),
+                    tokens_out: Some(4),
+                    elapsed_ms: Some(100),
+                    result_excerpt: None,
+                    error_excerpt: None,
+                    steps_total: Some(2),
+                    parent_call_id: Some("call_spawn".into()),
+                }),
+            }),
+            file_changes: None,
+        }
+    }
+
+    fn observe_parent(tracker: &mut TurnActivityTracker, status: ToolCallStatus) {
+        tracker.observe(&AgentStreamEvent::WorkflowProgress(WorkflowProgressData {
+            card: subagent_parent_card(status),
+            agents: Vec::new(),
+            settle_only: false,
+        }));
+    }
+
+    fn subagent_step(step_index: u32, status: SubagentStepStatus, elapsed_ms: Option<u64>) -> AgentStreamEvent {
+        AgentStreamEvent::SubagentStep(SubagentStepEventData {
+            subagent_id: "sa_1".into(),
+            run_seq: 1,
+            step_index,
+            call_id: format!("call_{step_index}"),
+            tool_name: "Read".into(),
+            status,
+            elapsed_ms,
+        })
+    }
+
+    fn find_child<'a>(snap: &'a TurnActivity, parent_id: &str, child_id: &str) -> &'a TurnActivityBlock {
+        let parent = snap
+            .blocks
+            .iter()
+            .find(|b| b.id == parent_id)
+            .unwrap_or_else(|| panic!("parent {parent_id} missing: {:?}", snap.blocks));
+        parent
+            .children
+            .iter()
+            .find(|c| c.id == child_id)
+            .unwrap_or_else(|| panic!("child {child_id} missing under {parent_id}: {:?}", parent.children))
+    }
+
+    #[test]
+    fn subagent_step_creates_running_child_and_updates_to_done_under_parent() {
+        let clock = FakeClock::new(1_000);
+        let mut tracker = tracker_with(Arc::clone(&clock));
+        observe_parent(&mut tracker, ToolCallStatus::Running);
+
+        clock.advance(100);
+        tracker.observe(&subagent_step(0, SubagentStepStatus::Running, None));
+        let snap = tracker.snapshot();
+        let child = find_child(&snap, "sa_1", "substep:sa_1:0");
+        assert_eq!(child.kind, TurnActivityBlockKind::ToolCall);
+        assert_eq!(child.status, TurnActivityBlockStatus::Running);
+        assert_eq!(child.parent_id.as_deref(), Some("sa_1"));
+        assert_eq!(child.raw_name.as_deref(), Some("Read"));
+        assert_eq!(child.started_at_ms, 1_100);
+        assert!(child.ended_at_ms.is_none());
+        assert_eq!(snap.header.step_count, 1, "substep ToolCall counts as a step");
+
+        clock.advance(120);
+        tracker.observe(&subagent_step(0, SubagentStepStatus::Done, Some(120)));
+        let snap = tracker.snapshot();
+        let child = find_child(&snap, "sa_1", "substep:sa_1:0");
+        assert_eq!(child.status, TurnActivityBlockStatus::Done);
+        assert_eq!(child.ended_at_ms, Some(1_100 + 120));
+        assert_eq!(child.started_at_ms, 1_100);
+        assert_eq!(snap.header.counts.done, 1);
+    }
+
+    #[test]
+    fn subagent_step_error_maps_to_failed_and_truncates_tool_name() {
+        let clock = FakeClock::new(2_000);
+        let mut tracker = tracker_with(Arc::clone(&clock));
+        observe_parent(&mut tracker, ToolCallStatus::Running);
+        let long_name = "x".repeat(200);
+        tracker.observe(&AgentStreamEvent::SubagentStep(SubagentStepEventData {
+            subagent_id: "sa_1".into(),
+            run_seq: 1,
+            step_index: 3,
+            call_id: "call_3".into(),
+            tool_name: long_name,
+            status: SubagentStepStatus::Error,
+            elapsed_ms: Some(50),
+        }));
+        let snap = tracker.snapshot();
+        let child = find_child(&snap, "sa_1", "substep:sa_1:3");
+        assert_eq!(child.status, TurnActivityBlockStatus::Failed);
+        let name = child.raw_name.as_deref().expect("raw_name");
+        assert_eq!(name.chars().count(), 120);
+        assert_eq!(child.started_at_ms, 2_000 - 50);
+        assert_eq!(child.ended_at_ms, Some(2_000));
+    }
+
+    #[test]
+    fn subagent_step_before_parent_is_buffered_then_flushed() {
+        let clock = FakeClock::new(3_000);
+        let mut tracker = tracker_with(Arc::clone(&clock));
+        tracker.observe(&subagent_step(0, SubagentStepStatus::Running, None));
+        tracker.observe(&subagent_step(1, SubagentStepStatus::Done, Some(10)));
+        assert!(tracker.snapshot().blocks.is_empty(), "no parent card yet");
+
+        observe_parent(&mut tracker, ToolCallStatus::Running);
+        let snap = tracker.snapshot();
+        let child0 = find_child(&snap, "sa_1", "substep:sa_1:0");
+        let child1 = find_child(&snap, "sa_1", "substep:sa_1:1");
+        assert_eq!(child0.status, TurnActivityBlockStatus::Running);
+        assert_eq!(child1.status, TurnActivityBlockStatus::Done);
+        assert_eq!(child1.ended_at_ms, Some(3_000));
+    }
+
+    #[test]
+    fn pending_subagent_steps_are_bounded_per_parent() {
+        let clock = FakeClock::new(4_000);
+        let mut tracker = tracker_with(Arc::clone(&clock));
+        for index in 0..35 {
+            tracker.observe(&subagent_step(index, SubagentStepStatus::Running, None));
+        }
+        observe_parent(&mut tracker, ToolCallStatus::Running);
+        let snap = tracker.snapshot();
+        let parent = snap.blocks.iter().find(|b| b.id == "sa_1").unwrap();
+        assert_eq!(parent.children.len(), MAX_SUBAGENT_STEP_CHILDREN);
+        assert!(parent.children.iter().any(|c| c.id == "substep:sa_1:0"));
+        assert!(parent.children.iter().any(|c| c.id == "substep:sa_1:29"));
+        assert!(!parent.children.iter().any(|c| c.id == "substep:sa_1:30"));
+    }
+
+    #[test]
+    fn substep_children_are_capped_at_30_per_parent() {
+        let clock = FakeClock::new(5_000);
+        let mut tracker = tracker_with(Arc::clone(&clock));
+        observe_parent(&mut tracker, ToolCallStatus::Running);
+        for index in 0..35 {
+            tracker.observe(&subagent_step(index, SubagentStepStatus::Running, None));
+        }
+        let snap = tracker.snapshot();
+        let parent = snap.blocks.iter().find(|b| b.id == "sa_1").unwrap();
+        assert_eq!(parent.children.len(), MAX_SUBAGENT_STEP_CHILDREN);
+        assert!(!parent.children.iter().any(|c| c.id == "substep:sa_1:30"));
+    }
+
+    #[test]
+    fn late_step_after_terminal_parent_only_updates_existing_child() {
+        let clock = FakeClock::new(6_000);
+        let mut tracker = tracker_with(Arc::clone(&clock));
+        observe_parent(&mut tracker, ToolCallStatus::Running);
+        tracker.observe(&subagent_step(0, SubagentStepStatus::Running, None));
+        observe_parent(&mut tracker, ToolCallStatus::Completed);
+        // A new step for the closed card is not appended.
+        tracker.observe(&subagent_step(1, SubagentStepStatus::Running, None));
+        // But an existing child can still settle.
+        tracker.observe(&subagent_step(0, SubagentStepStatus::Done, Some(40)));
+        let snap = tracker.snapshot();
+        let parent = snap.blocks.iter().find(|b| b.id == "sa_1").unwrap();
+        assert_eq!(
+            parent.children.len(),
+            1,
+            "terminal parent must not grow: {:?}",
+            parent.children
+        );
+        assert_eq!(parent.children[0].status, TurnActivityBlockStatus::Done);
+    }
+
+    #[test]
+    fn substep_children_round_trip_through_snapshot_json_and_recount() {
+        let clock = FakeClock::new(7_000);
+        let mut tracker = tracker_with(Arc::clone(&clock));
+        observe_parent(&mut tracker, ToolCallStatus::Running);
+        tracker.observe(&subagent_step(0, SubagentStepStatus::Done, Some(15)));
+        tracker.observe(&subagent_step(1, SubagentStepStatus::Error, Some(30)));
+        let snap = tracker.snapshot();
+        let blocks_json = serde_json::to_string(&snap.blocks).unwrap();
+        let reloaded_blocks: Vec<TurnActivityBlock> = serde_json::from_str(&blocks_json).unwrap();
+        let mut reloaded = snap.clone();
+        reloaded.blocks = reloaded_blocks;
+        recount_snapshot_counts(&mut reloaded);
+        assert_eq!(reloaded.blocks, snap.blocks);
+        assert_eq!(reloaded.header, snap.header);
+        let parent = reloaded.blocks.iter().find(|b| b.id == "sa_1").unwrap();
+        assert_eq!(parent.children.len(), 2);
+        assert_eq!(parent.children[0].id, "substep:sa_1:0");
+        assert_eq!(parent.children[1].status, TurnActivityBlockStatus::Failed);
+        assert_eq!(reloaded.header.step_count, 2);
     }
 }

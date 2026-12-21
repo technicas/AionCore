@@ -1,16 +1,16 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-use aion_agent::output::{BackgroundTaskUpdateEvent, InfoLevel, OutputSink, SubagentUpdateEvent};
-use aion_protocol::events::BackgroundTaskStatus;
+use aion_agent::output::{BackgroundTaskUpdateEvent, InfoLevel, OutputSink, SubagentStepEvent, SubagentUpdateEvent};
+use aion_protocol::events::{BackgroundTaskStatus, StepStatus};
 use tokio::sync::broadcast;
 
 use crate::capability::background_task_bridge::BackgroundTaskBridge;
 use crate::capability::file_change_bridge::FileChangeTracker;
 use crate::capability::subagent_bridge::SubagentBridge;
 use crate::protocol::events::{
-    AgentStreamEvent, ErrorEventData, FinishEventData, PlanEventData, StartEventData, TextEventData, ThinkingEventData,
-    TipType, TipsEventData, ToolCallEventData, ToolCallStatus,
+    AgentStreamEvent, ErrorEventData, FinishEventData, PlanEventData, StartEventData, SubagentStepEventData,
+    SubagentStepStatus, TextEventData, ThinkingEventData, TipType, TipsEventData, ToolCallEventData, ToolCallStatus,
 };
 
 pub struct BackendOutputSink {
@@ -130,6 +130,15 @@ impl BackendOutputSink {
 /// (`content` non-empty string; optional `active_text` / `id` / `priority`).
 /// Anything else falls through to the ordinary tool path so a malformed call
 /// is never silently swallowed (same policy as the claude/ACP lanes).
+/// Map aionrs's step lifecycle status onto the AionCore event mirror.
+fn map_subagent_step_status(status: StepStatus) -> SubagentStepStatus {
+    match status {
+        StepStatus::Running => SubagentStepStatus::Running,
+        StepStatus::Done => SubagentStepStatus::Done,
+        StepStatus::Error => SubagentStepStatus::Error,
+    }
+}
+
 fn todo_plan_entries(input: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
     let todos = input.get("todos")?.as_array()?;
     let entries: Vec<serde_json::Value> = todos.iter().filter_map(todo_plan_entry).collect();
@@ -424,6 +433,23 @@ impl OutputSink for BackendOutputSink {
         for data in frames {
             let _ = self.event_tx.send(AgentStreamEvent::WorkflowProgress(data));
         }
+    }
+
+    /// REQ-049 2b: forward one sub-agent tool-call step straight onto the
+    /// event stream. The TurnActivity tracker consumes it; the sub-agent
+    /// bridge stays lifecycle-only.
+    fn emit_subagent_step(&self, event: &SubagentStepEvent) {
+        let _ = self
+            .event_tx
+            .send(AgentStreamEvent::SubagentStep(SubagentStepEventData {
+                subagent_id: event.subagent_id.clone(),
+                run_seq: event.run_seq,
+                step_index: event.step_index,
+                call_id: event.call_id.clone(),
+                tool_name: event.tool_name.clone(),
+                status: map_subagent_step_status(event.status),
+                elapsed_ms: event.elapsed_ms,
+            }));
     }
 
     /// REQ-044 #1: aionrs's background watcher reports a shell task's terminal
@@ -1633,5 +1659,50 @@ mod tests {
             panic!("expected ToolCall");
         };
         assert!(data.file_changes.is_none(), "pending file inputs are per-turn");
+    }
+
+    #[test]
+    fn subagent_step_events_are_forwarded_as_internal_events() {
+        let (tx, mut rx) = broadcast::channel(8);
+        let sink = BackendOutputSink::new(tx);
+        sink.emit_subagent_step(&SubagentStepEvent {
+            subagent_id: "sa_1".into(),
+            run_seq: 2,
+            step_index: 3,
+            call_id: "call_3".into(),
+            tool_name: "Read".into(),
+            status: StepStatus::Running,
+            elapsed_ms: None,
+        });
+        sink.emit_subagent_step(&SubagentStepEvent {
+            subagent_id: "sa_1".into(),
+            run_seq: 2,
+            step_index: 3,
+            call_id: "call_3".into(),
+            tool_name: "Read".into(),
+            status: StepStatus::Done,
+            elapsed_ms: Some(45),
+        });
+        let events = drain_events(&mut rx);
+        assert_eq!(events.len(), 2, "{events:?}");
+        match &events[0] {
+            AgentStreamEvent::SubagentStep(data) => {
+                assert_eq!(data.subagent_id, "sa_1");
+                assert_eq!(data.run_seq, 2);
+                assert_eq!(data.step_index, 3);
+                assert_eq!(data.call_id, "call_3");
+                assert_eq!(data.tool_name, "Read");
+                assert_eq!(data.status, SubagentStepStatus::Running);
+                assert_eq!(data.elapsed_ms, None);
+            }
+            other => panic!("expected SubagentStep, got {other:?}"),
+        }
+        match &events[1] {
+            AgentStreamEvent::SubagentStep(data) => {
+                assert_eq!(data.status, SubagentStepStatus::Done);
+                assert_eq!(data.elapsed_ms, Some(45));
+            }
+            other => panic!("expected SubagentStep, got {other:?}"),
+        }
     }
 }
