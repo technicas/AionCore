@@ -105,6 +105,7 @@ impl ProviderHealthCheckService {
             session_directory: self.data_dir.join("aionrs-health-check-sessions"),
             session_mode: None,
             skills: Vec::new(),
+            skill_roots: Vec::new(),
             extra_mcp_servers: HashMap::new(),
             bedrock_config,
             runtime_env: Vec::new(),

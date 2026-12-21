@@ -38,6 +38,7 @@ fn make_test_config() -> AionrsResolvedConfig {
         session_directory: env::temp_dir().join("aionrs-test-sessions"),
         session_mode: None,
         skills: Vec::new(),
+        skill_roots: Vec::new(),
         extra_mcp_servers: HashMap::new(),
         bedrock_config: None,
         runtime_env: Vec::new(),
@@ -1726,4 +1727,85 @@ fn apply_provider_extra_headers_sets_transport_headers_and_preserves_existing() 
     let empty = std::collections::BTreeMap::new();
     apply_provider_extra_headers(&mut config, Some(&empty));
     assert!(config.compat.transport.extra_headers.is_some());
+}
+
+fn write_test_skill_root() -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let skill_dir = tmp.path().join("skills").join("alpha");
+    fs::create_dir_all(&skill_dir).expect("create skill dir");
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\ndescription: alpha skill\n---\n\nalpha body\n",
+    )
+    .expect("write SKILL.md");
+    tmp
+}
+
+#[test]
+fn merge_skill_allow_appends_missing_names_without_dropping_user_entries() {
+    let mut allow = vec!["Read".to_owned(), "alpha".to_owned()];
+    merge_skill_allow(&mut allow, &["alpha".to_owned(), "beta".to_owned(), "beta".to_owned()]);
+    assert_eq!(allow, vec!["Read", "alpha", "beta"]);
+}
+
+#[tokio::test]
+async fn aionrs_manager_registers_native_skill_tool_when_skill_roots_present() {
+    let tmp = write_test_skill_root();
+    let mut config = make_test_config();
+    config.skills = vec!["alpha".to_owned()];
+    config.skill_roots = vec![tmp.path().join("skills")];
+
+    let agent = AionrsAgentManager::new("conv-skill-enabled".into(), "/project".into(), config, None)
+        .await
+        .unwrap();
+    let engine = agent.engine.lock().await;
+    let names = engine.tool_names();
+    assert!(
+        names.iter().any(|name| name == "Skill"),
+        "native Skill tool must be registered when skill roots are present: {names:?}"
+    );
+}
+
+#[tokio::test]
+async fn aionrs_manager_keeps_native_skill_tool_denied_for_channel_sessions_with_roots() {
+    let tmp = write_test_skill_root();
+    let mut config = make_test_config();
+    config.skills = vec!["alpha".to_owned()];
+    config.skill_roots = vec![tmp.path().join("skills")];
+    config.conversation_source = Some("aionui".into());
+    config.channel_chat_id = Some("chat:1".into());
+
+    let agent = AionrsAgentManager::new("conv-skill-channel".into(), "/project".into(), config, None)
+        .await
+        .unwrap();
+    let engine = agent.engine.lock().await;
+    let names = engine.tool_names();
+    assert!(
+        !names.iter().any(|name| name == "Skill"),
+        "channel sessions must keep the native Skill tool denied: {names:?}"
+    );
+}
+
+#[test]
+fn aionrs_manager_logs_skill_tool_enabled_fields() {
+    let tmp = write_test_skill_root();
+    let skills_root = tmp.path().join("skills");
+    let captured = capture_logs(tracing::Level::INFO, || {
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let mut config = make_test_config();
+        config.skills = vec!["alpha".to_owned()];
+        config.skill_roots = vec![skills_root];
+        let _agent = rt
+            .block_on(AionrsAgentManager::new(
+                "conv-skill-log".into(),
+                "/project".into(),
+                config,
+                None,
+            ))
+            .expect("agent");
+    });
+    assert!(captured.contains("Aionrs bootstrap tool policy applied"), "{captured}");
+    assert!(captured.contains("skill_tool_enabled=true"), "{captured}");
+    assert!(captured.contains("skill_roots=1"), "{captured}");
+    assert!(captured.contains("skills_prompt_suppressed=true"), "{captured}");
 }

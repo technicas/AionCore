@@ -233,6 +233,9 @@ pub struct AionrsResolvedConfig {
     pub session_mode: Option<String>,
     /// Resolved skill names from the conversation snapshot.
     pub skills: Vec<String>,
+    /// Direct skills roots for the native aionrs `Skill` tool (BUG-122
+    /// option B). Empty keeps the legacy deny-Skill path.
+    pub skill_roots: Vec<PathBuf>,
     /// Extra MCP servers to inject (team coordination or guide).
     pub extra_mcp_servers: HashMap<String, aion_config::config::McpServerConfig>,
     /// AWS Bedrock credentials (region + access key or profile).

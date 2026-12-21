@@ -1,12 +1,13 @@
 //! Embedded aionrs tool policy (BUG-122).
 //!
 //! AionCore delivers skills to the embedded aionrs backend through the
-//! system-prompt skill index and the helper CLI (`injected` mode), not through
-//! aionrs's native `Skill` tool. aionrs registers that tool unconditionally
-//! with the skills loaded from the workspace, so without this policy it would
-//! be advertised with an empty registry and fail every invocation. Denying
-//! `Skill` hides it from the tool surface while keeping every other built-in
-//! and dynamically registered MCP tool available.
+//! system-prompt skill index and the helper CLI (`injected` mode). When direct
+//! skill roots are available on a desktop session (BUG-122 option B), the
+//! native `Skill` tool is enabled instead and the host keeps owning the prompt
+//! index. Otherwise `Skill` is denied: aionrs would advertise it with an empty
+//! registry and fail every invocation. Denying `Skill` hides it from the tool
+//! surface while keeping every other built-in and dynamically registered MCP
+//! tool available.
 
 use aion_agent::tool_policy::ToolPolicy;
 use aionui_common::constants::{CUA_TOOL_NAMES, is_channel_conversation};
@@ -14,7 +15,7 @@ use aionui_common::constants::{CUA_TOOL_NAMES, is_channel_conversation};
 /// Tool policy applied to every embedded aionrs bootstrap (session agent and
 /// provider health probe alike).
 pub(crate) fn aionrs_embedded_tool_policy() -> ToolPolicy {
-    aionrs_embedded_tool_policy_for_conversation(None, None)
+    aionrs_embedded_tool_policy_for_conversation(None, None, false)
 }
 
 /// Tool policy for one embedded aionrs session, given only the row `source`.
@@ -25,7 +26,7 @@ pub(crate) fn aionrs_embedded_tool_policy() -> ToolPolicy {
 /// channel rows have `source = "aionui"`.
 #[cfg(test)]
 pub(crate) fn aionrs_embedded_tool_policy_for_source(source: Option<&str>) -> ToolPolicy {
-    aionrs_embedded_tool_policy_for_conversation(source, None)
+    aionrs_embedded_tool_policy_for_conversation(source, None, false)
 }
 
 /// Tool policy for one embedded aionrs session.
@@ -37,9 +38,14 @@ pub(crate) fn aionrs_embedded_tool_policy_for_source(source: Option<&str>) -> To
 /// `source = "aionui"` and are only identifiable through `channel_chat_id`.
 /// IM channel sessions have no interactive question card, so `AskUserQuestion`
 /// is denied there (REQ-045 decision 2) to avoid a turn that waits forever.
+///
+/// `allow_skill` enables the native `Skill` tool on desktop sessions when the
+/// host provides direct skill roots (BUG-122 option B). Channel sessions
+/// ignore it and always deny `Skill`.
 pub(crate) fn aionrs_embedded_tool_policy_for_conversation(
     source: Option<&str>,
     channel_chat_id: Option<&str>,
+    allow_skill: bool,
 ) -> ToolPolicy {
     if is_channel_conversation(source, channel_chat_id) {
         // REQ-048: IM channel sessions have no plan-approval card either;
@@ -64,6 +70,8 @@ pub(crate) fn aionrs_embedded_tool_policy_for_conversation(
         );
         denied.extend(CUA_TOOL_NAMES);
         ToolPolicy::deny(denied)
+    } else if allow_skill {
+        ToolPolicy::default()
     } else {
         ToolPolicy::deny(["Skill"])
     }
@@ -128,7 +136,7 @@ mod tests {
         // source = "aionui" together with a channel_chat_id. They are channel
         // sessions and must hit the same deny as lark/weixin/telegram/dingtalk.
         for chat_id in ["chat:1", "channel:42", "  user:123  "] {
-            let policy = aionrs_embedded_tool_policy_for_conversation(Some("aionui"), Some(chat_id));
+            let policy = aionrs_embedded_tool_policy_for_conversation(Some("aionui"), Some(chat_id), false);
             assert!(!policy.allows("AskUserQuestion"), "chat_id={chat_id}");
             assert!(!policy.allows("EnterPlanMode"), "chat_id={chat_id}");
             assert!(!policy.allows("ExitPlanMode"), "chat_id={chat_id}");
@@ -139,13 +147,13 @@ mod tests {
         }
         // An empty/whitespace chat binding does not make a desktop row a channel.
         for chat_id in [None, Some(""), Some("   ")] {
-            let policy = aionrs_embedded_tool_policy_for_conversation(Some("aionui"), chat_id);
+            let policy = aionrs_embedded_tool_policy_for_conversation(Some("aionui"), chat_id, false);
             assert!(policy.allows("AskUserQuestion"), "chat_id={chat_id:?}");
             assert!(policy.allows("EnterPlanMode"), "chat_id={chat_id:?}");
             assert!(policy.allows("ExitPlanMode"), "chat_id={chat_id:?}");
         }
         // Channel platforms still deny even when no chat binding is present.
-        let policy = aionrs_embedded_tool_policy_for_conversation(Some("lark"), None);
+        let policy = aionrs_embedded_tool_policy_for_conversation(Some("lark"), None, false);
         assert!(!policy.allows("AskUserQuestion"));
     }
 
@@ -212,7 +220,7 @@ mod tests {
         }
 
         for chat_id in ["chat:1", "channel:42", "  user:123  "] {
-            let policy = aionrs_embedded_tool_policy_for_conversation(Some("aionui"), Some(chat_id));
+            let policy = aionrs_embedded_tool_policy_for_conversation(Some("aionui"), Some(chat_id), false);
             for tool in SHELL_TOOLS {
                 assert!(!policy.allows(tool), "chat_id={chat_id} must deny {tool}");
             }
@@ -225,10 +233,67 @@ mod tests {
             }
         }
         for chat_id in [None, Some(""), Some("   ")] {
-            let policy = aionrs_embedded_tool_policy_for_conversation(Some("aionui"), chat_id);
+            let policy = aionrs_embedded_tool_policy_for_conversation(Some("aionui"), chat_id, false);
             for tool in SHELL_TOOLS {
                 assert!(policy.allows(tool), "chat_id={chat_id:?} must allow {tool}");
             }
         }
+    }
+
+    #[test]
+    fn desktop_allow_skill_enables_native_skill_and_keeps_other_tools() {
+        let policy = aionrs_embedded_tool_policy_for_conversation(Some("aionui"), None, true);
+        assert!(
+            policy.allows("Skill"),
+            "desktop session with skill roots must allow Skill"
+        );
+        for allowed in [
+            "Read",
+            "Write",
+            "Edit",
+            "ExecCommand",
+            "AskUserQuestion",
+            "EnterPlanMode",
+            "ExitPlanMode",
+        ] {
+            assert!(policy.allows(allowed), "{allowed} must stay available");
+        }
+        for tool in CUA_TOOL_NAMES {
+            assert!(policy.allows(tool), "{tool} must stay available on desktop");
+        }
+    }
+
+    #[test]
+    fn desktop_without_skill_roots_keeps_skill_denied() {
+        for chat_id in [None, Some(""), Some("   ")] {
+            let policy = aionrs_embedded_tool_policy_for_conversation(Some("aionui"), chat_id, false);
+            assert!(!policy.allows("Skill"), "chat_id={chat_id:?}");
+        }
+    }
+
+    #[test]
+    fn channel_sessions_deny_skill_even_when_allow_skill_is_true() {
+        for (source, chat_id) in [
+            (Some("lark"), None),
+            (Some("weixin"), None),
+            (Some("telegram"), None),
+            (Some("dingtalk"), None),
+            (Some("aionui"), Some("chat:1")),
+            (Some("aionui"), Some("channel:42")),
+        ] {
+            let policy = aionrs_embedded_tool_policy_for_conversation(source, chat_id, true);
+            assert!(!policy.allows("Skill"), "source={source:?} chat_id={chat_id:?}");
+            assert!(
+                !policy.allows("AskUserQuestion"),
+                "source={source:?} chat_id={chat_id:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn health_probe_policy_keeps_skill_denied() {
+        let policy = aionrs_embedded_tool_policy();
+        assert!(!policy.allows("Skill"), "health probe must keep Skill denied");
+        assert!(policy.allows("Read"));
     }
 }

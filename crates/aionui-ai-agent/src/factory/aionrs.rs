@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use aion_agent::session::{ForkBoundary, Session, SessionManager};
@@ -97,6 +97,29 @@ fn apply_aionrs_cua_consent(servers: &mut HashMap<String, McpServerConfig>, conv
 async fn skill_index_text(deps: &AgentFactoryDeps, user_id: &str, skills: &[String]) -> String {
     let index = deps.skill_manager.discover_by_names_for_user(user_id, skills).await;
     crate::capability::skill_manager::build_skills_index_text(&index)
+}
+
+/// Resolve the direct skills roots handed to aionrs's native `Skill` tool
+/// (BUG-122 option B).
+///
+/// Only desktop sessions with a non-empty resolved skill list and an existing
+/// session skill view directory get a root. Channel sessions and skill-less
+/// conversations return empty, which keeps the legacy deny-Skill path.
+fn resolve_aionrs_skill_roots(
+    data_dir: &Path,
+    user_id: &str,
+    conversation_id: &str,
+    is_channel_session: bool,
+    skills: &[String],
+) -> Vec<PathBuf> {
+    if is_channel_session || skills.is_empty() {
+        return Vec::new();
+    }
+    aionui_extension::skill_view::view_skills_dir(data_dir, user_id, conversation_id)
+        .ok()
+        .filter(|path| path.is_dir())
+        .into_iter()
+        .collect()
 }
 
 /// Append the index to the system prompt, keeping the assistant's own rules in
@@ -268,6 +291,14 @@ pub(super) async fn build(
         overrides.fork.as_ref(),
     )?;
 
+    let skill_roots = resolve_aionrs_skill_roots(
+        &deps.data_dir,
+        &ctx.user_id,
+        &ctx.conversation_id,
+        ctx.is_channel_session(),
+        &resolved_skills,
+    );
+
     let config = AionrsResolvedConfig {
         provider,
         api_key,
@@ -283,6 +314,7 @@ pub(super) async fn build(
         session_directory,
         session_mode: overrides.session_mode,
         skills: resolved_skills,
+        skill_roots,
         extra_mcp_servers,
         bedrock_config,
         runtime_env: ctx.runtime_env,
@@ -983,6 +1015,10 @@ fn team_mcp_to_config(cfg: &TeamMcpStdioConfig) -> HashMap<String, McpServerConf
 #[cfg(test)]
 #[path = "aionrs_model_settings_test.rs"]
 mod model_settings_test;
+
+#[cfg(test)]
+#[path = "aionrs_skill_roots_test.rs"]
+mod skill_roots_test;
 
 #[cfg(test)]
 mod tests {

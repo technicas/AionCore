@@ -64,6 +64,17 @@ use super::error::{aionrs_engine_error_to_send_error, aionrs_runtime_error_summa
 /// Realistic builds can run for hours, so keep this generous (6h).
 const LIVE_BACKGROUND_TASK_IDLE_TTL_MS: i64 = 6 * 60 * 60 * 1000;
 
+/// Merge host-resolved skill names into `config.tools.skills.allow` without
+/// dropping user-configured entries (BUG-122 option B). Order is preserved and
+/// duplicates are skipped.
+fn merge_skill_allow(allow: &mut Vec<String>, extra: &[String]) {
+    for skill in extra {
+        if !allow.iter().any(|existing| existing == skill) {
+            allow.push(skill.clone());
+        }
+    }
+}
+
 fn resolve_aionui_config(cli_args: &CliArgs) -> Result<Config, AgentError> {
     let mut config =
         Config::resolve(cli_args).map_err(|e| AgentError::internal(format!("Config resolve failed: {e}")))?;
@@ -324,6 +335,10 @@ impl AionrsAgentManager {
         if let Some(hooks) = hooks_override {
             config.hooks = hooks;
         }
+        // BUG-122 option B: the host decides which skills are active for this
+        // session, so allow them in aionrs's permission checker without
+        // dropping any allow entries from the user's config.toml.
+        merge_skill_allow(&mut config.tools.skills.allow, &config_extra.skills);
 
         // Size the engine's compaction thresholds to the provider row's
         // context window (AionUi #1090); without one the defaults stand.
@@ -378,15 +393,23 @@ impl AionrsAgentManager {
         // background-task tools are denied there as well.
         // Slack/Discord rows keep source=aionui, so the persisted channel chat
         // binding is part of the decision (REQ-045 channel deny boundary).
+        let is_channel_session = aionui_common::constants::is_channel_conversation(
+            config_extra.conversation_source.as_deref(),
+            config_extra.channel_chat_id.as_deref(),
+        );
+        let skill_tool_enabled = !config_extra.skill_roots.is_empty() && !is_channel_session;
         let tool_policy = aionrs_embedded_tool_policy_for_conversation(
             config_extra.conversation_source.as_deref(),
             config_extra.channel_chat_id.as_deref(),
+            skill_tool_enabled,
         );
         let ask_tool_enabled = tool_policy.allows("AskUserQuestion");
         let exec_tool_enabled = tool_policy.allows("ExecCommand");
         info!(
             conversation_id = %conversation_id,
-            skill_tool_enabled = false,
+            skill_tool_enabled,
+            skill_roots = config_extra.skill_roots.len(),
+            skills_prompt_suppressed = skill_tool_enabled,
             skill_index_source = "system_prompt",
             skills = config_extra.skills.len(),
             ask_tool_enabled,
@@ -402,6 +425,13 @@ impl AionrsAgentManager {
             .ask_manager(ask_manager.clone())
             .plan_approval_manager(plan_approval_manager.clone())
             .elicitation_handler(elicitation_handler);
+        if !config_extra.skill_roots.is_empty() {
+            // BUG-122 option B: native Skill tool backed by the host-owned
+            // session skill view; the host keeps its own prompt index.
+            bootstrap = bootstrap
+                .skill_roots(config_extra.skill_roots.clone())
+                .skills_prompt(false);
+        }
         if let Some(session) = resume_session {
             info!(
                 conversation_id = %conversation_id,
