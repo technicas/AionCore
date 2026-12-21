@@ -9,6 +9,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "adobe-cmap-parser"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae8abfa9a4688de8fc9f42b3f013b6fffec18ed8a554f5f113577e0b9b3212a3"
+dependencies = [
+ "pom",
+]
+
+[[package]]
 name = "aead"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -116,8 +125,8 @@ dependencies = [
 
 [[package]]
 name = "aion-agent"
-version = "0.2.22"
-source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.22#80f49c2cd3e8f42791c3d3cb02dfdcb246295fca"
+version = "0.2.23"
+source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.23#6b28450146b2039bb7a57ed91f3d9410a77b0439"
 dependencies = [
  "aion-compact",
  "aion-config",
@@ -147,8 +156,8 @@ dependencies = [
 
 [[package]]
 name = "aion-compact"
-version = "0.2.22"
-source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.22#80f49c2cd3e8f42791c3d3cb02dfdcb246295fca"
+version = "0.2.23"
+source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.23#6b28450146b2039bb7a57ed91f3d9410a77b0439"
 dependencies = [
  "regex",
  "serde",
@@ -159,8 +168,8 @@ dependencies = [
 
 [[package]]
 name = "aion-config"
-version = "0.2.22"
-source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.22#80f49c2cd3e8f42791c3d3cb02dfdcb246295fca"
+version = "0.2.23"
+source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.23#6b28450146b2039bb7a57ed91f3d9410a77b0439"
 dependencies = [
  "aion-compact",
  "aion-process",
@@ -184,8 +193,8 @@ dependencies = [
 
 [[package]]
 name = "aion-mcp"
-version = "0.2.22"
-source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.22#80f49c2cd3e8f42791c3d3cb02dfdcb246295fca"
+version = "0.2.23"
+source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.23#6b28450146b2039bb7a57ed91f3d9410a77b0439"
 dependencies = [
  "aion-config",
  "aion-protocol",
@@ -205,8 +214,8 @@ dependencies = [
 
 [[package]]
 name = "aion-memory"
-version = "0.2.22"
-source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.22#80f49c2cd3e8f42791c3d3cb02dfdcb246295fca"
+version = "0.2.23"
+source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.23#6b28450146b2039bb7a57ed91f3d9410a77b0439"
 dependencies = [
  "aion-config",
  "chrono",
@@ -219,8 +228,8 @@ dependencies = [
 
 [[package]]
 name = "aion-process"
-version = "0.2.22"
-source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.22#80f49c2cd3e8f42791c3d3cb02dfdcb246295fca"
+version = "0.2.23"
+source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.23#6b28450146b2039bb7a57ed91f3d9410a77b0439"
 dependencies = [
  "libc",
  "tokio",
@@ -230,8 +239,8 @@ dependencies = [
 
 [[package]]
 name = "aion-protocol"
-version = "0.2.22"
-source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.22#80f49c2cd3e8f42791c3d3cb02dfdcb246295fca"
+version = "0.2.23"
+source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.23#6b28450146b2039bb7a57ed91f3d9410a77b0439"
 dependencies = [
  "aion-types",
  "serde",
@@ -243,8 +252,8 @@ dependencies = [
 
 [[package]]
 name = "aion-providers"
-version = "0.2.22"
-source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.22#80f49c2cd3e8f42791c3d3cb02dfdcb246295fca"
+version = "0.2.23"
+source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.23#6b28450146b2039bb7a57ed91f3d9410a77b0439"
 dependencies = [
  "aion-config",
  "aion-types",
@@ -272,8 +281,8 @@ dependencies = [
 
 [[package]]
 name = "aion-skills"
-version = "0.2.22"
-source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.22#80f49c2cd3e8f42791c3d3cb02dfdcb246295fca"
+version = "0.2.23"
+source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.23#6b28450146b2039bb7a57ed91f3d9410a77b0439"
 dependencies = [
  "aion-config",
  "aion-mcp",
@@ -299,8 +308,8 @@ dependencies = [
 
 [[package]]
 name = "aion-tools"
-version = "0.2.22"
-source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.22#80f49c2cd3e8f42791c3d3cb02dfdcb246295fca"
+version = "0.2.23"
+source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.23#6b28450146b2039bb7a57ed91f3d9410a77b0439"
 dependencies = [
  "aion-config",
  "aion-process",
@@ -312,6 +321,7 @@ dependencies = [
  "futures",
  "glob",
  "lru",
+ "pdf-extract",
  "serde",
  "serde_json",
  "tokio",
@@ -321,8 +331,8 @@ dependencies = [
 
 [[package]]
 name = "aion-types"
-version = "0.2.22"
-source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.22#80f49c2cd3e8f42791c3d3cb02dfdcb246295fca"
+version = "0.2.23"
+source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.23#6b28450146b2039bb7a57ed91f3d9410a77b0439"
 dependencies = [
  "async-trait",
  "base64",
@@ -1827,6 +1837,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "block-padding"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a8894febbff9f758034a5b8e12d87918f56dfc64a8e1fe757d65e29041538d93"
+dependencies = [
+ "generic-array",
+]
+
+[[package]]
 name = "blocking"
 version = "1.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1933,6 +1952,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cbc"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "26b52a9543ae338f279b96b0b9fed9c8093744685043739079ce85cd58f289a6"
+dependencies = [
+ "cipher",
+]
+
+[[package]]
 name = "cc"
 version = "1.2.62"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1945,6 +1973,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "cff-parser"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c5810ca1a2b5870df2aab1c03e11c40c361ba51d6e3e361e56310f1cb3b4e087"
+
+[[package]]
 name = "cfg-if"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1955,6 +1989,17 @@ name = "cfg_aliases"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "613afe47fcd5fac7ccf1db93babcb082c5994d996f20b8b159f2ad1658eb5724"
+
+[[package]]
+name = "chacha20"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.0",
+ "rand_core 0.10.1",
+]
 
 [[package]]
 name = "chrono"
@@ -2574,6 +2619,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
+name = "ecb"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1a8bfa975b1aec2145850fcaa1c6fe269a16578c44705a532ae3edc92b8881c7"
+dependencies = [
+ "cipher",
+]
+
+[[package]]
 name = "ecdsa"
 version = "0.14.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2685,6 +2739,15 @@ dependencies = [
  "cfg-if",
  "home",
  "windows-sys 0.48.0",
+]
+
+[[package]]
+name = "euclid"
+version = "0.20.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bb7ef65b3777a325d1eeefefab5b6d4959da54747e33bd6258e789640f307ad"
+dependencies = [
+ "num-traits",
 ]
 
 [[package]]
@@ -2977,6 +3040,7 @@ checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
 dependencies = [
  "typenum",
  "version_check",
+ "zeroize",
 ]
 
 [[package]]
@@ -3023,10 +3087,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0de51e6874e94e7bf76d726fc5d13ba782deca734ff60d5bb2fb2607c7406555"
 dependencies = [
  "cfg-if",
+ "js-sys",
  "libc",
  "r-efi 6.0.0",
+ "rand_core 0.10.1",
  "wasip2",
  "wasip3",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -3576,6 +3643,7 @@ version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
 dependencies = [
+ "block-padding",
  "generic-array",
 ]
 
@@ -3828,6 +3896,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5e5032e24019045c762d3c0f28f5b6b8bbf38563a65908389bf7978758920897"
 
 [[package]]
+name = "lopdf"
+version = "0.42.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "25aab26d99567469098e64a02f42679f8965c6401263eefa31d8f2dcc37a221c"
+dependencies = [
+ "aes",
+ "bitflags",
+ "cbc",
+ "ecb",
+ "encoding_rs",
+ "flate2",
+ "getrandom 0.4.2",
+ "indexmap 2.14.0",
+ "itoa",
+ "log",
+ "md-5",
+ "nom",
+ "rand 0.10.5",
+ "rangemap",
+ "sha2 0.10.9",
+ "stringprep",
+ "thiserror 2.0.18",
+ "ttf-parser",
+ "weezl",
+]
+
+[[package]]
 name = "lru"
 version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3947,6 +4042,15 @@ dependencies = [
  "mime",
  "spin",
  "version_check",
+]
+
+[[package]]
+name = "nom"
+version = "8.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df9761775871bdef83bee530e60050f7e54b1105350d6884eb0fb4f46c2f9405"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]
@@ -4260,6 +4364,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "pdf-extract"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e5c4820f5811e424ce037d08493ac87752ecc54339e0f1e40c3d17da93278861"
+dependencies = [
+ "adobe-cmap-parser",
+ "cff-parser",
+ "encoding_rs",
+ "euclid",
+ "log",
+ "lopdf",
+ "postscript",
+ "type1-encoding-parser",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "pem"
 version = "3.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4413,6 +4534,18 @@ dependencies = [
  "opaque-debug",
  "universal-hash",
 ]
+
+[[package]]
+name = "pom"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60f6ce597ecdcc9a098e7fddacb1065093a3d66446fa16c675e7e71d1b5c28e6"
+
+[[package]]
+name = "postscript"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78451badbdaebaf17f053fd9152b3ffb33b516104eacb45e7864aaa9c712f306"
 
 [[package]]
 name = "potential_utf"
@@ -4613,6 +4746,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rand"
+version = "0.10.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
+dependencies = [
+ "chacha20",
+ "getrandom 0.4.2",
+ "rand_core 0.10.1",
+]
+
+[[package]]
 name = "rand_chacha"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4651,6 +4795,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "rand_core"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
+
+[[package]]
 name = "rand_xorshift"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4658,6 +4808,12 @@ checksum = "513962919efc330f829edb2535844d1b912b0fbe2ca165d613e4e8788bb05a5a"
 dependencies = [
  "rand_core 0.9.5",
 ]
+
+[[package]]
+name = "rangemap"
+version = "1.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29c02dfcabcb2d496f41c9cdf9d5a33e115455225c68012e1a98f589e04dbffd"
 
 [[package]]
 name = "redox_syscall"
@@ -6230,6 +6386,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
+name = "ttf-parser"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
+
+[[package]]
 name = "tungstenite"
 version = "0.26.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6262,6 +6424,15 @@ dependencies = [
  "rand 0.9.4",
  "sha1",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "type1-encoding-parser"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fa10c302f5a53b7ad27fd42a3996e23d096ba39b5b8dd6d9e683a05b01bee749"
+dependencies = [
+ "pom",
 ]
 
 [[package]]
@@ -6616,6 +6787,12 @@ checksum = "52f5ee44c96cf55f1b349600768e3ece3a8f26010c05265ab73f945bb1a2eb9d"
 dependencies = [
  "rustls-pki-types",
 ]
+
+[[package]]
+name = "weezl"
+version = "0.1.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
 name = "which"
@@ -7122,17 +7299,19 @@ dependencies = [
 [[package]]
 name = "workspace-hack"
 version = "0.1.0"
-source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.22#80f49c2cd3e8f42791c3d3cb02dfdcb246295fca"
+source = "git+https://github.com/technicas/aionrs.git?tag=v0.2.23#6b28450146b2039bb7a57ed91f3d9410a77b0439"
 dependencies = [
  "bitflags",
  "cc",
+ "digest 0.10.7",
  "futures-channel",
  "futures-core",
  "futures-sink",
  "futures-task",
  "futures-util",
+ "generic-array",
  "getrandom 0.2.17",
- "getrandom 0.3.4",
+ "getrandom 0.4.2",
  "hyper",
  "hyper-rustls",
  "hyper-util",
@@ -7149,6 +7328,7 @@ dependencies = [
  "rustls",
  "rustls-webpki",
  "serde_core",
+ "sha2 0.10.9",
  "slab",
  "smallvec",
  "subtle",
@@ -7161,8 +7341,8 @@ dependencies = [
  "toml_parser",
  "tracing",
  "tracing-core",
+ "typenum",
  "uuid",
- "windows-sys 0.60.2",
  "windows-sys 0.61.2",
  "winnow 1.0.2",
  "zeroize",

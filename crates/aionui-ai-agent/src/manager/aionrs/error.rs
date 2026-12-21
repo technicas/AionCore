@@ -29,6 +29,8 @@ pub(super) fn aionrs_engine_error_to_send_error(error: &AionrsAgentError) -> Age
         ),
         AionrsAgentError::ApiError(_) => unknown_upstream_send_error(detail),
         AionrsAgentError::UserAborted => unknown_upstream_send_error(detail),
+        AionrsAgentError::Interrupted => unknown_upstream_send_error(detail),
+        AionrsAgentError::UserPromptBlocked { .. } => unknown_upstream_send_error(detail),
     }
 }
 
@@ -91,6 +93,8 @@ pub(super) fn aionrs_runtime_error_summary(error: &AionrsAgentError) -> AionrsRu
         }
         AionrsAgentError::ApiError(_) => AionrsRuntimeErrorSummary::new("api_error", None),
         AionrsAgentError::UserAborted => AionrsRuntimeErrorSummary::new("user_aborted", None),
+        AionrsAgentError::Interrupted => AionrsRuntimeErrorSummary::new("interrupted", None),
+        AionrsAgentError::UserPromptBlocked { .. } => AionrsRuntimeErrorSummary::new("user_prompt_blocked", None),
     }
 }
 
