@@ -51,6 +51,13 @@ use super::content::build_content_blocks;
 use super::embedded_tool_policy::aionrs_embedded_tool_policy_for_conversation;
 use super::error::{aionrs_engine_error_to_send_error, aionrs_runtime_error_summary};
 
+/// REQ-044 #2 defense: a background card whose task has emitted no activity
+/// (open, running refresh, or terminal update) for this long stops protecting
+/// the agent from idle reclamation. The card stays tracked and settleable; the
+/// TTL only prevents a lost terminal event from pinning the agent forever.
+/// Realistic builds can run for hours, so keep this generous (6h).
+const LIVE_BACKGROUND_TASK_IDLE_TTL_MS: i64 = 6 * 60 * 60 * 1000;
+
 fn resolve_aionui_config(cli_args: &CliArgs) -> Result<Config, AgentError> {
     let mut config =
         Config::resolve(cli_args).map_err(|e| AgentError::internal(format!("Config resolve failed: {e}")))?;
@@ -170,6 +177,19 @@ pub struct AionrsAgentManager {
 
 impl Drop for AionrsAgentManager {
     fn drop(&mut self) {
+        // REQ-044 #4: Drop cannot await, so broadcast the Cancelled settle
+        // frames synchronously (best effort: no subscribers is fine) before
+        // the bridges are dropped with the manager. Callers that can await
+        // still use cancel()/kill()/kill_and_wait(), which settle first.
+        let live_background_tasks = self.background_tasks.live_count() + self.subagent_bridge.live_count();
+        if live_background_tasks > 0 {
+            warn!(
+                conversation_id = %self.runtime.conversation_id(),
+                live_background_tasks,
+                "AionrsAgentManager dropped with live background cards; broadcasting Cancelled settle frames"
+            );
+        }
+        self.settle_background_tasks(CardStatus::Cancelled);
         // REQ-049: signal every running sub-agent to close even if the manager
         // was not torn down through request_stop/kill_and_wait.
         self.subagent_manager.close_all();
@@ -634,7 +654,12 @@ impl IAgentTask for AionrsAgentManager {
     }
 
     fn live_background_tasks(&self) -> usize {
-        self.background_tasks.live_count() + self.subagent_bridge.live_count()
+        let now = now_ms();
+        self.background_tasks
+            .live_count_within_ttl(now, LIVE_BACKGROUND_TASK_IDLE_TTL_MS)
+            + self
+                .subagent_bridge
+                .live_count_within_ttl(now, LIVE_BACKGROUND_TASK_IDLE_TTL_MS)
     }
 
     fn subscribe(&self) -> broadcast::Receiver<AgentStreamEvent> {

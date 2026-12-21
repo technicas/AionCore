@@ -20,6 +20,8 @@ use crate::workflow_progress::{CardStatus, WorkflowCard};
 #[derive(Debug)]
 struct ActiveSubagent {
     card: WorkflowCard,
+    last_activity_ms: i64,
+    ttl_warned: bool,
 }
 
 #[derive(Debug, Default)]
@@ -48,6 +50,35 @@ impl SubagentBridge {
         self.state().cards.len()
     }
 
+    /// Same idle-protection TTL defense as the background shell bridge: a
+    /// sub-agent card with no lifecycle update for longer than `ttl_ms` stops
+    /// blocking idle reclaim (warned once) while still remaining settleable.
+    pub(crate) fn live_count_within_ttl(&self, now_ms: i64, ttl_ms: i64) -> usize {
+        if ttl_ms <= 0 {
+            return self.live_count();
+        }
+        let mut state = self.state();
+        let mut live = 0usize;
+        for (subagent_id, active) in state.cards.iter_mut() {
+            let age_ms = now_ms.saturating_sub(active.last_activity_ms);
+            if age_ms > ttl_ms {
+                if !active.ttl_warned {
+                    active.ttl_warned = true;
+                    tracing::warn!(
+                        target: "aionui_ai_agent::subagent",
+                        subagent_id = %subagent_id,
+                        age_ms,
+                        ttl_ms,
+                        "subagent card exceeded idle-protection TTL; idle reclaim no longer blocked by it"
+                    );
+                }
+            } else {
+                live += 1;
+            }
+        }
+        live
+    }
+
     /// Observe one sub-agent lifecycle update and return any card frames to
     /// emit.
     pub(crate) fn on_update(&self, event: &SubagentUpdateEvent, now_ms: i64) -> Vec<WorkflowProgressData> {
@@ -60,6 +91,7 @@ impl SubagentBridge {
     fn emit_running(&self, event: &SubagentUpdateEvent, now_ms: i64) -> Vec<WorkflowProgressData> {
         let mut state = self.state();
         if let Some(active) = state.cards.get_mut(&event.subagent_id) {
+            active.last_activity_ms = now_ms;
             return active
                 .card
                 .take_emission(now_ms, true)
@@ -76,7 +108,14 @@ impl SubagentBridge {
         let Some((frame_card, agents)) = card.take_emission(now_ms, true) else {
             return Vec::new();
         };
-        state.cards.insert(event.subagent_id.clone(), ActiveSubagent { card });
+        state.cards.insert(
+            event.subagent_id.clone(),
+            ActiveSubagent {
+                card,
+                last_activity_ms: now_ms,
+                ttl_warned: false,
+            },
+        );
         tracing::info!(
             target: "aionui_ai_agent::subagent",
             subagent_id = %event.subagent_id,

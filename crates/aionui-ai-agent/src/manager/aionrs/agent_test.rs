@@ -1056,7 +1056,7 @@ async fn aionrs_manager_live_background_tasks_counts_running_subagents() {
     assert_eq!(IAgentTask::live_background_tasks(&agent), 0);
     let frames = agent
         .subagent_bridge
-        .on_update(&subagent_update(SubagentStatus::Running), 1_000);
+        .on_update(&subagent_update(SubagentStatus::Running), aionui_common::now_ms());
     assert_eq!(frames.len(), 1);
     assert_eq!(IAgentTask::live_background_tasks(&agent), 1);
 }
@@ -1089,6 +1089,103 @@ async fn aionrs_manager_cancel_settles_subagent_cards_and_closes_subagents() {
     }
     assert!(saw_cancelled, "cancel must settle a running subagent card as Canceled");
     assert_eq!(IAgentTask::live_background_tasks(&agent), 0);
+}
+
+// ── REQ-044 #1/#2/#4: pushed terminal update, TTL/idle release, Drop settle ──
+
+use aion_agent::output::BackgroundTaskUpdateEvent;
+use aion_protocol::events::BackgroundTaskStatus;
+
+#[tokio::test]
+async fn aionrs_manager_background_update_event_settles_card_and_releases_idle_protection() {
+    let agent = AionrsAgentManager::new("conv-bg-update".into(), "/project".into(), make_test_config(), None)
+        .await
+        .unwrap();
+    let mut rx = agent.subscribe();
+    let sink = crate::capability::backend_output_sink::BackendOutputSink::with_background_tasks(
+        agent.runtime.event_sender(),
+        Arc::clone(&agent.background_tasks),
+    );
+    sink.emit_tool_call(
+        "tu_bg_update",
+        "ExecCommand",
+        r#"{"cmd":"sleep 60","run_in_background":true}"#,
+    );
+    sink.emit_tool_result(
+        "tu_bg_update",
+        "ExecCommand",
+        false,
+        "Command running in background with ID: b0000007\nStatus: running\nOutput file: /tmp/b0000007.log",
+    );
+    while rx.try_recv().is_ok() {}
+    assert_eq!(IAgentTask::live_background_tasks(&agent), 1);
+
+    sink.emit_background_task_update(&BackgroundTaskUpdateEvent {
+        task_id: "b0000007".into(),
+        status: BackgroundTaskStatus::Completed,
+        exit_code: Some(0),
+        output_path: "/tmp/b0000007.log".into(),
+        elapsed_ms: 1_500,
+    });
+
+    let mut saw_completed = false;
+    while let Ok(event) = rx.try_recv() {
+        if let AgentStreamEvent::WorkflowProgress(data) = event {
+            assert_eq!(data.card.call_id, "aionrs-tu_bg_update");
+            assert_eq!(data.card.status, crate::protocol::events::ToolCallStatus::Completed);
+            let description = data.card.description.as_deref().unwrap_or_default();
+            assert!(description.ends_with("exit 0"), "{description:?}");
+            saw_completed = true;
+        }
+    }
+    assert!(
+        saw_completed,
+        "terminal event must emit a WorkflowProgress settle frame"
+    );
+    assert_eq!(
+        IAgentTask::live_background_tasks(&agent),
+        0,
+        "settled card must release idle protection"
+    );
+}
+
+#[tokio::test]
+async fn aionrs_manager_drop_settles_live_background_cards_as_cancelled() {
+    let agent = AionrsAgentManager::new("conv-bg-drop".into(), "/project".into(), make_test_config(), None)
+        .await
+        .unwrap();
+    let mut rx = agent.subscribe();
+    agent.background_tasks.on_tool_call(
+        "aionrs-tu_drop",
+        "ExecCommand",
+        &serde_json::json!({"cmd":"sleep 60","run_in_background":true}),
+    );
+    let outcome = agent.background_tasks.on_tool_result(
+        "aionrs-tu_drop",
+        "ExecCommand",
+        false,
+        "Command running in background with ID: b0000009\nStatus: running\nOutput file: /tmp/b0000009.log",
+        aionui_common::now_ms(),
+    );
+    assert_eq!(outcome.frames.len(), 1);
+    assert_eq!(IAgentTask::live_background_tasks(&agent), 1);
+    while rx.try_recv().is_ok() {}
+
+    drop(agent);
+
+    let mut saw_cancelled = false;
+    while let Ok(event) = rx.try_recv() {
+        if let AgentStreamEvent::WorkflowProgress(data) = event
+            && data.card.call_id == "aionrs-tu_drop"
+            && data.card.status == crate::protocol::events::ToolCallStatus::Canceled
+        {
+            saw_cancelled = true;
+        }
+    }
+    assert!(
+        saw_cancelled,
+        "Drop must broadcast Cancelled settle frames for live background cards"
+    );
 }
 
 // ── REQ-050 hooks lifecycle ────────────────────────────────────────────────

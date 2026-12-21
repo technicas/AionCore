@@ -139,3 +139,21 @@ fn missing_description_falls_back_to_subagent_name() {
         other => panic!("expected BackgroundTask progress, got {other:?}"),
     }
 }
+
+#[test]
+fn subagent_live_count_within_ttl_expires_and_running_refreshes() {
+    let bridge = SubagentBridge::new();
+    bridge.on_update(&update(SubagentStatus::Running), 1_000);
+    assert_eq!(bridge.live_count_within_ttl(2_000, 1_000), 1, "at TTL boundary");
+    assert_eq!(bridge.live_count_within_ttl(2_001, 1_000), 0, "past TTL");
+    bridge.on_update(&update(SubagentStatus::Running), 5_000);
+    assert_eq!(
+        bridge.live_count_within_ttl(5_500, 1_000),
+        1,
+        "a running update refreshes the TTL clock"
+    );
+    assert_eq!(bridge.live_count(), 1, "TTL expiration keeps the card tracked");
+    let frames = bridge.on_update(&update(SubagentStatus::Completed), 6_000);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].card.status, ToolCallStatus::Completed);
+}

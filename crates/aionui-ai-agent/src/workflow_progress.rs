@@ -194,6 +194,10 @@ pub(crate) struct WorkflowCard {
     last_touched: Option<String>,
     last_render: Option<Rendered>,
     last_emit_ms: Option<i64>,
+    /// Terminal detail for a background shell card (e.g. "exit 0" /
+    /// "exit code 2" / "killed") appended to the rendered description when the
+    /// card settles from an aionrs `background_task_update` event.
+    bg_terminal_note: Option<String>,
 }
 
 impl WorkflowCard {
@@ -214,6 +218,7 @@ impl WorkflowCard {
             last_touched: None,
             last_render: None,
             last_emit_ms: None,
+            bg_terminal_note: None,
         }
     }
 
@@ -362,6 +367,18 @@ impl WorkflowCard {
         }
     }
 
+    /// Settle with a terminal note rendered at the end of a background card's
+    /// description (exit code / killed). Used by the aionrs
+    /// `background_task_update` terminal event path.
+    pub fn settle_with_note(&mut self, status: CardStatus, note: Option<String>) {
+        self.settle(status);
+        if self.kind == CardKind::BackgroundTask
+            && let Some(note) = note.filter(|note| !note.trim().is_empty())
+        {
+            self.bg_terminal_note = Some(note);
+        }
+    }
+
     /// Decide whether to emit now, and if so return the frames.
     ///
     /// `forced` covers state changes and settlement; otherwise an emission needs
@@ -418,8 +435,13 @@ impl WorkflowCard {
         if self.kind == CardKind::BackgroundTask {
             // One live row: headline + elapsed. No roster, no expandable tree.
             let elapsed_ms = self.elapsed_ms(now_ms);
+            let mut description = format!("{} · {}", self.bg_headline, fmt_clock(elapsed_ms));
+            if let Some(note) = &self.bg_terminal_note {
+                description.push_str(" · ");
+                description.push_str(note);
+            }
             return Rendered {
-                description: format!("{} · {}", self.bg_headline, fmt_clock(elapsed_ms)),
+                description,
                 output: String::new(),
                 entries: Vec::new(),
                 progress: Some(ToolProgress::BackgroundTask {

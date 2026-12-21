@@ -71,6 +71,10 @@ enum PendingTool {
 struct ActiveBackground {
     card: WorkflowCard,
     call_id: String,
+    /// Last observed activity for this card (open or running refresh); used by
+    /// the idle-protection TTL defense.
+    last_activity_ms: i64,
+    ttl_warned: bool,
 }
 
 #[derive(Debug, Default)]
@@ -111,6 +115,37 @@ impl BackgroundTaskBridge {
     /// Number of background tasks still represented by a running card.
     pub(crate) fn live_count(&self) -> usize {
         self.state().cards.len()
+    }
+
+    /// Live cards that still protect the agent from idle reclamation. A card
+    /// with no activity (open or running refresh) for longer than `ttl_ms` is
+    /// treated as stale and stops blocking idle reclaim, logging once per card.
+    /// The card itself stays tracked so a late terminal event / `settle_all`
+    /// can still settle it — this is a protection TTL, not state reclamation.
+    pub(crate) fn live_count_within_ttl(&self, now_ms: i64, ttl_ms: i64) -> usize {
+        if ttl_ms <= 0 {
+            return self.live_count();
+        }
+        let mut state = self.state();
+        let mut live = 0usize;
+        for (task_id, active) in state.cards.iter_mut() {
+            let age_ms = now_ms.saturating_sub(active.last_activity_ms);
+            if age_ms > ttl_ms {
+                if !active.ttl_warned {
+                    active.ttl_warned = true;
+                    tracing::warn!(
+                        target: "aionui_ai_agent::background_task",
+                        task_id = %task_id,
+                        age_ms,
+                        ttl_ms,
+                        "background task card exceeded idle-protection TTL; idle reclaim no longer blocked by it"
+                    );
+                }
+            } else {
+                live += 1;
+            }
+        }
+        live
     }
 
     /// Observe a tool call start. Only the background-related tools are kept.
@@ -173,19 +208,20 @@ impl BackgroundTaskBridge {
                 };
                 match status.card_status() {
                     Some(card_status) => {
-                        if let Some(frame) = settle_card(&mut state, &task_id, card_status, now_ms) {
+                        if let Some(frame) = settle_card(&mut state, &task_id, card_status, None, now_ms) {
                             outcome.frames.push(frame);
                         }
                     }
                     None => {
-                        if let Some(active) = state.cards.get_mut(&task_id)
-                            && let Some((card, agents)) = active.card.take_emission(now_ms, false)
-                        {
-                            outcome.frames.push(WorkflowProgressData {
-                                card,
-                                agents,
-                                settle_only: false,
-                            });
+                        if let Some(active) = state.cards.get_mut(&task_id) {
+                            active.last_activity_ms = now_ms;
+                            if let Some((card, agents)) = active.card.take_emission(now_ms, false) {
+                                outcome.frames.push(WorkflowProgressData {
+                                    card,
+                                    agents,
+                                    settle_only: false,
+                                });
+                            }
                         }
                     }
                 }
@@ -197,7 +233,7 @@ impl BackgroundTaskBridge {
                 });
                 if let Some((task_id, status)) = parse_kill_result(content, shell_id.as_deref()) {
                     let card_status = status.card_status().unwrap_or(CardStatus::Cancelled);
-                    if let Some(frame) = settle_card(&mut state, &task_id, card_status, now_ms) {
+                    if let Some(frame) = settle_card(&mut state, &task_id, card_status, None, now_ms) {
                         outcome.frames.push(frame);
                     }
                 }
@@ -205,7 +241,7 @@ impl BackgroundTaskBridge {
             ("ListBackgroundTasks", Some(PendingTool::ListTasks)) => {
                 for (task_id, status) in parse_task_list(content) {
                     if let Some(card_status) = status.card_status()
-                        && let Some(frame) = settle_card(&mut state, &task_id, card_status, now_ms)
+                        && let Some(frame) = settle_card(&mut state, &task_id, card_status, None, now_ms)
                     {
                         outcome.frames.push(frame);
                     }
@@ -216,6 +252,20 @@ impl BackgroundTaskBridge {
         outcome
     }
 
+    /// Settle one task by id from a pushed terminal update (aionrs
+    /// `background_task_update`). No-op when the task is unknown or already
+    /// settled.
+    pub(crate) fn settle_task(
+        &self,
+        task_id: &str,
+        status: CardStatus,
+        note: Option<String>,
+        now_ms: i64,
+    ) -> Option<WorkflowProgressData> {
+        let mut state = self.state();
+        settle_card(&mut state, task_id, status, note, now_ms)
+    }
+
     /// Settle every still-running card (turn error/cancel or session teardown).
     pub(crate) fn settle_all(&self, status: CardStatus, now_ms: i64) -> Vec<WorkflowProgressData> {
         let mut state = self.state();
@@ -223,7 +273,7 @@ impl BackgroundTaskBridge {
         let task_ids: Vec<String> = state.cards.keys().cloned().collect();
         let mut frames = Vec::new();
         for task_id in task_ids {
-            if let Some(frame) = settle_card(&mut state, &task_id, status, now_ms) {
+            if let Some(frame) = settle_card(&mut state, &task_id, status, None, now_ms) {
                 frames.push(frame);
             }
         }
@@ -264,6 +314,8 @@ fn open_card(
         ActiveBackground {
             card,
             call_id: call_id.to_owned(),
+            last_activity_ms: now_ms,
+            ttl_warned: false,
         },
     );
     tracing::info!(
@@ -283,11 +335,12 @@ fn settle_card(
     state: &mut BridgeState,
     task_id: &str,
     status: CardStatus,
+    note: Option<String>,
     now_ms: i64,
 ) -> Option<WorkflowProgressData> {
     let mut active = state.cards.remove(task_id)?;
     let call_id = active.call_id.clone();
-    active.card.settle(status);
+    active.card.settle_with_note(status, note);
     let (card, agents) = active.card.take_emission(now_ms, true)?;
     tracing::info!(
         target: "aionui_ai_agent::background_task",

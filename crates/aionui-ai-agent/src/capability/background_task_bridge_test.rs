@@ -210,6 +210,85 @@ mod tests {
         assert!(bridge.settle_all(CardStatus::Cancelled, 6_000).is_empty());
     }
 
+    // REQ-044 #1: the pushed terminal update settles the card by task id even
+    // with no BashOutput/ListBackgroundTasks/KillShell call, carrying the
+    // terminal note (exit code / killed).
+    #[test]
+    fn settle_task_by_id_settles_card_with_terminal_note() {
+        let bridge = BackgroundTaskBridge::new();
+        let _ = open_one(&bridge, 1_000);
+
+        let frame = bridge
+            .settle_task("b0000001", CardStatus::Completed, Some("exit 0".to_owned()), 2_000)
+            .expect("terminal update settles the card");
+        assert_eq!(frame.card.call_id, "aionrs-tu1");
+        assert_eq!(frame.card.status, ToolCallStatus::Completed);
+        let description = frame.card.description.as_deref().unwrap_or_default();
+        assert!(
+            description.contains("bg task b0000001") && description.ends_with("exit 0"),
+            "terminal note must render: {description:?}"
+        );
+        assert_eq!(bridge.live_count(), 0);
+        assert!(
+            bridge
+                .settle_task("b0000001", CardStatus::Errored, None, 3_000)
+                .is_none(),
+            "a second terminal update must not emit twice"
+        );
+    }
+
+    #[test]
+    fn settle_task_unknown_id_is_noop() {
+        let bridge = BackgroundTaskBridge::new();
+        let _ = open_one(&bridge, 1_000);
+        assert!(
+            bridge
+                .settle_task("bmissing", CardStatus::Completed, None, 2_000)
+                .is_none()
+        );
+        assert_eq!(bridge.live_count(), 1, "the unrelated live card stays");
+    }
+
+    // REQ-044 #2 defense: a card with no activity past TTL stops protecting
+    // idle reclaim (logged once) but stays tracked so a late settle still works.
+    #[test]
+    fn live_count_within_ttl_expires_stale_card_without_dropping_it() {
+        let bridge = BackgroundTaskBridge::new();
+        let _ = open_one(&bridge, 1_000);
+
+        assert_eq!(bridge.live_count_within_ttl(2_000, 1_000), 1, "at TTL boundary");
+        assert_eq!(bridge.live_count_within_ttl(2_001, 1_000), 0, "past TTL");
+        assert_eq!(bridge.live_count_within_ttl(3_000, 1_000), 0);
+        assert_eq!(bridge.live_count(), 1, "card remains tracked for late settle");
+        assert!(
+            bridge
+                .settle_task("b0000001", CardStatus::Errored, Some("failed".into()), 3_001)
+                .is_some(),
+            "a stale card can still be settled by a late terminal event"
+        );
+    }
+
+    #[test]
+    fn running_bash_output_refresh_extends_idle_ttl() {
+        let bridge = BackgroundTaskBridge::new();
+        let _ = open_one(&bridge, 1_000);
+        bridge.on_tool_call("aionrs-tu2", "BashOutput", &json!({"bash_id": "b0000001"}));
+        let content = "Task ID: b0000001\nStatus: running\nOutput file: /tmp/b0000001.log\nOutput:\nworking";
+        let outcome = bridge.on_tool_result("aionrs-tu2", "BashOutput", false, content, 5_000);
+        assert!(!outcome.keep_result_running);
+
+        assert_eq!(
+            bridge.live_count_within_ttl(5_500, 1_000),
+            1,
+            "activity at 5_000 keeps the card fresh"
+        );
+        assert_eq!(
+            bridge.live_count_within_ttl(6_001, 1_000),
+            0,
+            "expires one TTL after the last refresh, not after open"
+        );
+    }
+
     #[test]
     fn summarize_command_uses_first_line_and_truncates() {
         assert_eq!(summarize_command("echo hi\necho bye").as_deref(), Some("echo hi"));

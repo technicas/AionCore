@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-use aion_agent::output::{OutputSink, SubagentUpdateEvent};
+use aion_agent::output::{BackgroundTaskUpdateEvent, OutputSink, SubagentUpdateEvent};
+use aion_protocol::events::BackgroundTaskStatus;
 use tokio::sync::broadcast;
 
 use crate::capability::background_task_bridge::BackgroundTaskBridge;
@@ -390,6 +391,69 @@ impl OutputSink for BackendOutputSink {
         for data in frames {
             let _ = self.event_tx.send(AgentStreamEvent::WorkflowProgress(data));
         }
+    }
+
+    /// REQ-044 #1: aionrs's background watcher reports a shell task's terminal
+    /// state (natural exit or kill) as a pushed event, so the card settles even
+    /// when the model never calls BashOutput/ListBackgroundTasks again.
+    fn emit_background_task_update(&self, event: &BackgroundTaskUpdateEvent) {
+        let Some(bridge) = &self.background_tasks else {
+            return;
+        };
+        let Some((status, note)) = background_update_card(event) else {
+            tracing::debug!(
+                target: "aionui_ai_agent::background_task",
+                task_id = %event.task_id,
+                status = ?event.status,
+                "ignoring non-terminal background task update"
+            );
+            return;
+        };
+        tracing::info!(
+            target: "aionui_ai_agent::background_task",
+            task_id = %event.task_id,
+            status = ?event.status,
+            exit_code = ?event.exit_code,
+            output_path = %event.output_path,
+            elapsed_ms = event.elapsed_ms,
+            failed = matches!(status, crate::workflow_progress::CardStatus::Errored),
+            "aionrs background task terminal update"
+        );
+        let now = aionui_common::now_ms();
+        match bridge.settle_task(&event.task_id, status, note, now) {
+            Some(data) => {
+                let _ = self.event_tx.send(AgentStreamEvent::WorkflowProgress(data));
+            }
+            None => {
+                tracing::warn!(
+                    target: "aionui_ai_agent::background_task",
+                    task_id = %event.task_id,
+                    status = ?event.status,
+                    "background task update for unknown or already-settled card; no frame emitted"
+                );
+            }
+        }
+    }
+}
+
+fn background_update_card(
+    event: &BackgroundTaskUpdateEvent,
+) -> Option<(crate::workflow_progress::CardStatus, Option<String>)> {
+    use crate::workflow_progress::CardStatus;
+    match event.status {
+        BackgroundTaskStatus::Running => None,
+        BackgroundTaskStatus::Completed => Some((
+            CardStatus::Completed,
+            event.exit_code.map(|code| format!("exit {code}")),
+        )),
+        BackgroundTaskStatus::Failed => Some((
+            CardStatus::Errored,
+            Some(match event.exit_code {
+                Some(code) => format!("exit code {code}"),
+                None => "failed".to_owned(),
+            }),
+        )),
+        BackgroundTaskStatus::Killed => Some((CardStatus::Cancelled, Some("killed".to_owned()))),
     }
 }
 
@@ -1267,5 +1331,77 @@ mod tests {
             events.is_empty(),
             "AskUserQuestion must not surface as an ordinary tool row: {events:?}"
         );
+    }
+
+    #[test]
+    fn background_task_update_event_settles_card_by_task_id() {
+        for (status, exit_code, expected, note) in [
+            (
+                BackgroundTaskStatus::Completed,
+                Some(0),
+                ToolCallStatus::Completed,
+                "exit 0",
+            ),
+            (
+                BackgroundTaskStatus::Failed,
+                Some(2),
+                ToolCallStatus::Error,
+                "exit code 2",
+            ),
+            (BackgroundTaskStatus::Failed, None, ToolCallStatus::Error, "failed"),
+            (BackgroundTaskStatus::Killed, None, ToolCallStatus::Canceled, "killed"),
+        ] {
+            let (sink, mut rx, bridge) = make_sink_with_bridge();
+            let task_id = launch_background(&sink, &mut rx);
+            assert_eq!(bridge.live_count(), 1);
+
+            sink.emit_background_task_update(&BackgroundTaskUpdateEvent {
+                task_id: task_id.clone(),
+                status,
+                exit_code,
+                output_path: "/tmp/b0000001.log".into(),
+                elapsed_ms: 1_234,
+            });
+
+            let events = drain_events(&mut rx);
+            assert_eq!(events.len(), 1, "{status:?}: {events:?}");
+            let AgentStreamEvent::WorkflowProgress(data) = &events[0] else {
+                panic!("expected WorkflowProgress, got {:?}", events[0]);
+            };
+            assert_eq!(data.card.call_id, "aionrs-tu_exec_1");
+            assert_eq!(data.card.status, expected, "{status:?}");
+            let description = data.card.description.as_deref().unwrap_or_default();
+            assert!(
+                description.contains("bg task b0000001") && description.ends_with(note),
+                "{status:?}: {description:?}"
+            );
+            assert_eq!(bridge.live_count(), 0, "{status:?}");
+        }
+    }
+
+    #[test]
+    fn background_task_update_event_ignores_running_and_unknown_task() {
+        let (sink, mut rx, bridge) = make_sink_with_bridge();
+        let task_id = launch_background(&sink, &mut rx);
+
+        sink.emit_background_task_update(&BackgroundTaskUpdateEvent {
+            task_id: task_id.clone(),
+            status: BackgroundTaskStatus::Running,
+            exit_code: None,
+            output_path: String::new(),
+            elapsed_ms: 10,
+        });
+        assert!(drain_events(&mut rx).is_empty(), "running is not a terminal update");
+        assert_eq!(bridge.live_count(), 1);
+
+        sink.emit_background_task_update(&BackgroundTaskUpdateEvent {
+            task_id: "bunknown".into(),
+            status: BackgroundTaskStatus::Completed,
+            exit_code: Some(0),
+            output_path: "/tmp/bunknown.log".into(),
+            elapsed_ms: 10,
+        });
+        assert!(drain_events(&mut rx).is_empty(), "unknown task id emits nothing");
+        assert_eq!(bridge.live_count(), 1, "the real card stays live");
     }
 }
