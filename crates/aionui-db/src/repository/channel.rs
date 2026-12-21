@@ -147,6 +147,21 @@ pub trait IChannelRepository: Send + Sync {
 
     /// Deletes processed-message rows received before `before_ms`.
     async fn prune_channel_processed_messages(&self, before_ms: TimestampMs) -> Result<u64, DbError>;
+
+    /// Whether an authorized platform user of `owner_user_id` on
+    /// `platform_type` has a session for `chat_id` that is currently bound to
+    /// `conversation_id` (BUG-023 P2 outbound ownership check).
+    ///
+    /// Returns `false` when the owner has no platform-user mapping for
+    /// `platform_type`, when no session exists for that chat, or when the
+    /// session's conversation differs — callers fail closed.
+    async fn session_binding_matches(
+        &self,
+        owner_user_id: &str,
+        platform_type: &str,
+        chat_id: &str,
+        conversation_id: &str,
+    ) -> Result<bool, DbError>;
 }
 
 /// Parameters for updating plugin runtime status.

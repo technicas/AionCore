@@ -4281,6 +4281,9 @@ impl IMockAgent for MidturnMockAgent {
             self.held_claim.lock().unwrap().take();
             return Err(err);
         }
+        // Model the race where the turn ends (claim released) immediately after
+        // the steer was accepted: any later runtime-state read sees nothing.
+        self.held_claim.lock().unwrap().take();
         self.delivered.lock().unwrap().push(data);
         Ok(())
     }
@@ -4343,6 +4346,75 @@ async fn midturn_send_delivers_into_the_active_turn() {
         .collect();
     assert_eq!(rows.len(), 1, "persisted exactly once");
     assert_eq!(rows[0].status.as_deref(), Some("pending"));
+}
+/// BUG-023 P3: the response must carry the active turn's origin snapshot even
+/// when that turn ends right after the steer is accepted (the exact race that
+/// previously left `delivered_midturn=true, origin=None` and spawned a relay
+/// while the completion outlet also delivered).
+#[tokio::test]
+async fn midturn_response_carries_origin_snapshot_even_after_turn_releases() {
+    let (svc, _broadcaster, _repo, _d) = make_service();
+    let conv = svc.create("user_1", make_create_req()).await.unwrap();
+    let claim = svc
+        .runtime_state()
+        .try_claim_turn_with_origin(&conv.id, "turn_active", SendOrigin::External)
+        .expect("claim the active turn");
+    let agent = Arc::new(MidturnMockAgent::new(&conv.id));
+    // The mock releases this claim inside deliver_midturn on success.
+    *agent.held_claim.lock().unwrap() = Some(claim);
+    let task_mgr = Arc::new(MockTaskManager::new());
+    task_mgr.insert_agent(&conv.id, AgentInstance::Mock(agent.clone()));
+    let task_mgr_dyn: Arc<dyn IWorkerTaskManager> = task_mgr;
+
+    let response = svc
+        .send_message_with_origin(
+            "user_1",
+            &conv.id,
+            make_send_req(),
+            SendOrigin::ChannelInbound,
+            &task_mgr_dyn,
+        )
+        .await
+        .expect("mid-turn send must not 409");
+
+    assert!(response.delivered_midturn, "message merged into the active turn");
+    assert_eq!(response.turn_id, "turn_active");
+    // The turn is already released: a later runtime read would see no origin.
+    assert_eq!(
+        svc.runtime_state().active_turn_origin(&conv.id),
+        None,
+        "the active turn ended during delivery"
+    );
+    assert_eq!(
+        response.active_turn_origin.as_deref(),
+        Some("external"),
+        "the response must already carry the active turn's origin snapshot"
+    );
+}
+
+/// An ordinary new-turn send carries no mid-turn origin snapshot and omits the
+/// field on the wire.
+#[tokio::test]
+async fn ordinary_send_response_omits_active_turn_origin() {
+    let (svc, _broadcaster, _repo, _d) = make_service();
+    let conv = svc.create("user_1", make_create_req()).await.unwrap();
+    let task_mgr = Arc::new(MockTaskManager::new());
+    let agent = Arc::new(MidturnMockAgent::new(&conv.id));
+    task_mgr.insert_agent(&conv.id, AgentInstance::Mock(agent));
+    let task_mgr_dyn: Arc<dyn IWorkerTaskManager> = task_mgr;
+
+    let response = svc
+        .send_message("user_1", &conv.id, make_send_req(), &task_mgr_dyn)
+        .await
+        .expect("ordinary send");
+    assert!(!response.delivered_midturn);
+    assert_eq!(response.active_turn_origin, None);
+    let json = serde_json::to_value(&response).unwrap();
+    assert!(
+        json.get("active_turn_origin").is_none(),
+        "absent for ordinary sends: {json}"
+    );
+    wait_for_turn_released(&svc, &conv.id).await;
 }
 
 /// B5 fallback (spec §6甲.1): codex rejected the steer because the turn ended

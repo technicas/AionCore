@@ -210,6 +210,20 @@ impl ConversationRuntimeStateService {
             .and_then(|state| state.active_turns.get(conversation_id).cloned())
     }
 
+    /// BUG-023 P3: the active turn id and the origin recorded at claim time,
+    /// read under ONE lock so the pair cannot straddle a turn release. The
+    /// origin is `Option` only for defensive compatibility (the two maps are
+    /// inserted/removed together; an invariant break must not drop the turn).
+    pub fn active_turn_with_origin(
+        &self,
+        conversation_id: &str,
+    ) -> Option<(String, Option<crate::turn_delivery::SendOrigin>)> {
+        let state = self.state.lock().ok()?;
+        let turn_id = state.active_turns.get(conversation_id)?.clone();
+        let origin = state.turn_origins.get(conversation_id).copied();
+        Some((turn_id, origin))
+    }
+
     /// BUG-046: register a waiter for the CLI `command_lifecycle` echo of a
     /// steered client message id. The receiver yields every reported phase; the
     /// steer caller resolves on the first (`queued` acks the team batch).
@@ -490,6 +504,7 @@ impl ConversationRuntimeStateService {
         match self.state.lock() {
             Ok(mut state) => {
                 let had_active_turn = state.active_turns.remove(conversation_id).is_some();
+                state.turn_origins.remove(conversation_id);
                 let had_cancelling = state.cancelling_conversations.remove(conversation_id);
                 state.draining_conversations.remove(conversation_id);
                 state.deferred_cancels.remove(conversation_id);
@@ -512,6 +527,7 @@ impl ConversationRuntimeStateService {
         match self.state.lock() {
             Ok(mut state) => {
                 let had_active_turn = state.active_turns.remove(conversation_id).is_some();
+                state.turn_origins.remove(conversation_id);
                 let had_deleting = state.deleting_conversations.remove(conversation_id);
                 let had_cancelling = state.cancelling_conversations.remove(conversation_id);
                 let had_restarting = state.restarting_conversations.remove(conversation_id);

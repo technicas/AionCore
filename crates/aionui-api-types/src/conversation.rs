@@ -201,6 +201,13 @@ pub struct SendMessageResponse {
     /// Absent/false for an ordinary send that opened a new turn.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub delivered_midturn: bool,
+    /// BUG-023 P3: origin of the ACTIVE turn this message merged into,
+    /// captured atomically with `delivered_midturn` at the delivery point so
+    /// callers never re-read runtime state after the turn may have ended.
+    /// Wire value: `rest` / `channel_inbound` / `external` / `team_mailbox`.
+    /// Absent for an ordinary send that opened a new turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_turn_origin: Option<String>,
     pub runtime: ConversationRuntimeSummary,
 }
 

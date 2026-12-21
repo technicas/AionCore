@@ -1177,6 +1177,16 @@ mod tests {
         async fn prune_channel_processed_messages(&self, _before_ms: TimestampMs) -> Result<u64, DbError> {
             Ok(0)
         }
+
+        async fn session_binding_matches(
+            &self,
+            _owner_user_id: &str,
+            _platform_type: &str,
+            _chat_id: &str,
+            _conversation_id: &str,
+        ) -> Result<bool, DbError> {
+            Ok(false)
+        }
     }
 
     // ── Mock ChannelPlugin ─────────────────────────────────────────────

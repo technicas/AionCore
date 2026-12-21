@@ -295,7 +295,7 @@ async fn handle_dispatched(
 /// deliver that answer a second time. An inbound turn keeps its relay, and a
 /// team-mailbox turn is not outlet-delivered, so both still spawn; an unknown
 /// origin keeps today's behaviour.
-fn should_spawn_relay(delivered_midturn: bool, active_turn_origin: Option<SendOrigin>) -> bool {
+pub(crate) fn should_spawn_relay(delivered_midturn: bool, active_turn_origin: Option<SendOrigin>) -> bool {
     !(delivered_midturn
         && active_turn_origin.is_some_and(|origin| matches!(origin, SendOrigin::Rest | SendOrigin::External)))
 }

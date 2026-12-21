@@ -123,15 +123,13 @@ impl ChannelMessageService {
         // the active turn's relay is still alive. Dropping it here would lose
         // the reply when the previous relay had already exited.
         let delivered_midturn = response.delivered_midturn;
-        // BUG-040: when this message merged into a running turn, the turn's
-        // origin (recorded at claim time) decides whether the channel relay may
-        // still spawn: an External turn is delivered by the turn-completion
-        // outlet instead, and a second sender would double-post.
-        let active_turn_origin = if delivered_midturn {
-            self.conversation_svc.active_turn_origin(&conversation_id)
-        } else {
-            None
-        };
+        // BUG-040 + BUG-023 P3: when this message merged into a running turn,
+        // the turn's origin (recorded at claim time) decides whether the
+        // channel relay may still spawn. The snapshot arrives atomically on
+        // the response — reading runtime state again here raced a turn ending
+        // between the two reads and double-delivered.
+        let active_turn_origin =
+            midturn_origin_from_snapshot(delivered_midturn, response.active_turn_origin.as_deref());
 
         info!(
             conversation_id = %conversation_id,
@@ -455,6 +453,19 @@ impl ChannelMessageService {
         }
         extra
     }
+}
+
+/// BUG-023 P3: resolve the mid-turn origin from the atomic snapshot carried by
+/// `SendMessageResponse`. Never re-reads runtime state: the turn may already
+/// have ended by the time the channel layer decides whether to spawn a relay.
+pub(crate) fn midturn_origin_from_snapshot(
+    delivered_midturn: bool,
+    active_turn_origin: Option<&str>,
+) -> Option<aionui_conversation::turn_delivery::SendOrigin> {
+    if !delivered_midturn {
+        return None;
+    }
+    active_turn_origin.and_then(aionui_conversation::turn_delivery::SendOrigin::from_wire_str)
 }
 
 /// Result of sending a message to the agent.
@@ -917,5 +928,53 @@ mod tests {
     fn conv_name_non_acp_ignores_backend() {
         let name = channel_conversation_name(PluginType::Telegram, "aionrs", Some("claude"), Some("70880480"));
         assert_eq!(name, "tg-aionrs-70880480");
+    }
+
+    /// BUG-023 P3: the mid-turn origin comes from the atomic snapshot on
+    /// `SendMessageResponse`; the orchestrator decision uses that same value,
+    /// so a turn that ended between delivery and the relay decision cannot
+    /// flip the answer into a second delivery.
+    #[test]
+    fn midturn_origin_comes_from_the_response_snapshot() {
+        use aionui_conversation::turn_delivery::SendOrigin;
+
+        assert_eq!(midturn_origin_from_snapshot(true, Some("rest")), Some(SendOrigin::Rest));
+        assert_eq!(
+            midturn_origin_from_snapshot(true, Some("external")),
+            Some(SendOrigin::External)
+        );
+        assert_eq!(
+            midturn_origin_from_snapshot(true, Some("channel_inbound")),
+            Some(SendOrigin::ChannelInbound)
+        );
+        assert_eq!(
+            midturn_origin_from_snapshot(true, Some("team_mailbox")),
+            Some(SendOrigin::TeamMailbox)
+        );
+        // Ordinary new-turn response carries no snapshot.
+        assert_eq!(midturn_origin_from_snapshot(false, Some("external")), None);
+        // Missing/unknown wire value keeps today's "unknown origin" behaviour.
+        assert_eq!(midturn_origin_from_snapshot(true, None), None);
+        assert_eq!(midturn_origin_from_snapshot(true, Some("bogus")), None);
+
+        // Orchestrator decision on the SAME snapshot: an outlet-delivered turn
+        // must never spawn a relay, even if the turn has already ended by the
+        // time the channel layer decides.
+        let external = midturn_origin_from_snapshot(true, Some("external"));
+        assert_eq!(external, Some(SendOrigin::External));
+        assert!(
+            !crate::orchestrator::should_spawn_relay(true, external),
+            "external mid-turn snapshot must not spawn a channel relay"
+        );
+        let rest = midturn_origin_from_snapshot(true, Some("rest"));
+        assert!(
+            !crate::orchestrator::should_spawn_relay(true, rest),
+            "rest mid-turn snapshot must not spawn a channel relay"
+        );
+        let inbound = midturn_origin_from_snapshot(true, Some("channel_inbound"));
+        assert!(
+            crate::orchestrator::should_spawn_relay(true, inbound),
+            "inbound mid-turn keeps its relay path"
+        );
     }
 }

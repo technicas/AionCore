@@ -51,6 +51,19 @@ impl SendOrigin {
             Self::TeamMailbox => "team_mailbox",
         }
     }
+
+    /// Parse the stable wire value produced by [`Self::as_wire_str`].
+    /// Unknown values return `None` so callers keep the "unknown origin"
+    /// fallback behaviour instead of guessing.
+    pub fn from_wire_str(raw: &str) -> Option<Self> {
+        match raw {
+            "rest" => Some(Self::Rest),
+            "channel_inbound" => Some(Self::ChannelInbound),
+            "external" => Some(Self::External),
+            "team_mailbox" => Some(Self::TeamMailbox),
+            _ => None,
+        }
+    }
 }
 
 /// One deliverable piece of a turn's answer. `index` preserves render order;

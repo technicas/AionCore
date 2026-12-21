@@ -573,6 +573,36 @@ impl IChannelRepository for SqliteChannelRepository {
             .await?;
         Ok(result.rows_affected())
     }
+
+    async fn session_binding_matches(
+        &self,
+        owner_user_id: &str,
+        platform_type: &str,
+        chat_id: &str,
+        conversation_id: &str,
+    ) -> Result<bool, DbError> {
+        // BUG-023 P2: the conversation may only deliver to a chat when an
+        // authorized platform user of this owner on this platform still has a
+        // session for that exact chat pointing at this exact conversation.
+        // Missing platform-user mapping or session => no row => fail closed.
+        let matched: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 \
+             FROM assistant_sessions s \
+             JOIN assistant_users u ON u.id = s.user_id \
+             WHERE u.owner_user_id = ? \
+               AND u.platform_type = ? \
+               AND s.chat_id = ? \
+               AND s.conversation_id = ? \
+             LIMIT 1",
+        )
+        .bind(owner_user_id)
+        .bind(platform_type)
+        .bind(chat_id)
+        .bind(conversation_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(matched.is_some())
+    }
 }
 
 /// Checks whether a sqlx error indicates a UNIQUE constraint violation.
@@ -1532,5 +1562,57 @@ mod tests {
 
         let found = repo.get_pairing_by_code(OWNER_A, "333333").await.unwrap().unwrap();
         assert_eq!(found.status, "approved");
+    }
+
+    #[tokio::test]
+    async fn session_binding_matches_requires_exact_owner_platform_chat_and_conversation() {
+        let (repo, db) = setup().await;
+        create_owner(db.pool(), OWNER_A).await;
+        create_owner(db.pool(), OWNER_B).await;
+        repo.create_user(OWNER_A, &sample_user()).await.unwrap();
+        let new = sample_session("usr-1");
+        repo.get_or_create_session(OWNER_A, "usr-1", "chat-abc", &new)
+            .await
+            .unwrap();
+        create_stub_conversation(db.pool(), OWNER_A, "conv-42").await;
+        create_stub_conversation(db.pool(), OWNER_A, "conv-other").await;
+        repo.update_session_conversation(OWNER_A, "sess-1", "conv-42")
+            .await
+            .unwrap();
+
+        // Exact match: owner + platform_type + chat_id + conversation_id.
+        assert!(
+            repo.session_binding_matches(OWNER_A, "telegram", "chat-abc", "conv-42")
+                .await
+                .unwrap()
+        );
+        // The chat's session points at another conversation.
+        assert!(
+            !repo
+                .session_binding_matches(OWNER_A, "telegram", "chat-abc", "conv-other")
+                .await
+                .unwrap()
+        );
+        // Wrong chat for the same conversation.
+        assert!(
+            !repo
+                .session_binding_matches(OWNER_A, "telegram", "chat-zzz", "conv-42")
+                .await
+                .unwrap()
+        );
+        // Wrong platform: no platform-user mapping for lark under this owner.
+        assert!(
+            !repo
+                .session_binding_matches(OWNER_A, "lark", "chat-abc", "conv-42")
+                .await
+                .unwrap()
+        );
+        // Wrong owner.
+        assert!(
+            !repo
+                .session_binding_matches(OWNER_B, "telegram", "chat-abc", "conv-42")
+                .await
+                .unwrap()
+        );
     }
 }

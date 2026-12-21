@@ -1108,6 +1108,7 @@ impl ConversationService {
             msg_id,
             turn_id,
             delivered_midturn: false,
+            active_turn_origin: None,
             runtime: self.runtime_summary_for(conversation_id).await,
         }
     }
@@ -4145,6 +4146,10 @@ impl ConversationService {
         hidden: bool,
         agent: AgentInstance,
         active_turn_id: String,
+        // BUG-023 P3: origin of the active turn, snapshotted under the same
+        // runtime-state lock that resolved `active_turn_id` so the response
+        // never depends on a second read after the turn may have ended.
+        active_turn_origin: Option<SendOrigin>,
         inject_skills: Vec<String>,
     ) -> Result<MidturnOutcome, ConversationError> {
         let user_msg_id = Self::mint_msg_id();
@@ -4206,6 +4211,7 @@ impl ConversationService {
                     .send_message_response(conversation_id, user_msg_id, active_turn_id)
                     .await;
                 response.delivered_midturn = true;
+                response.active_turn_origin = active_turn_origin.map(|origin| origin.as_wire_str().to_owned());
                 Ok(MidturnOutcome::Delivered(response))
             }
             Err(e) if steer_rejection_is_turn_ended(&e) => {
@@ -4495,7 +4501,7 @@ impl ConversationService {
         // with the active turn's id. Every other case (including the 409 for
         // non-supporting backends) is unchanged and handled by the claim below.
         let mut fallback_user_msg: Option<String> = None;
-        if let Some(active_turn_id) = self.runtime_state.active_turn_id_for(conversation_id)
+        if let Some((active_turn_id, active_turn_origin)) = self.runtime_state.active_turn_with_origin(conversation_id)
             && let Some(agent) = task_manager.get_task(conversation_id)
             && agent.supports_midturn_delivery()
         {
@@ -4532,6 +4538,7 @@ impl ConversationService {
                         req.hidden,
                         agent,
                         active_turn_id,
+                        active_turn_origin,
                         req.inject_skills.clone(),
                     )
                     .await?

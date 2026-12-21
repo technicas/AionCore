@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aionui_conversation::turn_delivery::{ExternalTurnDeliveryPort, SendOrigin, TurnOutputDelivery, TurnOutputSegment};
-use aionui_db::IConversationRepository;
+use aionui_db::{IChannelRepository, IConversationRepository};
 use async_trait::async_trait;
 use dashmap::DashMap;
 use tracing::{info, warn};
@@ -34,6 +34,9 @@ use crate::types::{OutgoingMessageType, PluginType, UnifiedOutgoingMessage};
 
 /// One retry before a failed segment is logged and skipped.
 const SEGMENT_RETRY_DELAY: Duration = Duration::from_millis(300);
+
+/// Policy name carried by the BUG-023 P2 ownership-skip logs.
+const CHANNEL_SESSION_OWNERSHIP_POLICY: &str = "channel_session_ownership";
 
 /// Suppression window for an identical segment already delivered to the same
 /// chat by the same turn. Covers "send succeeded but the response was lost,
@@ -356,6 +359,10 @@ pub struct ChannelTurnDelivery {
     /// BUG-152: app-layer path-policy resolver for attachment blocks. `None`
     /// fails attachments closed with a failure notice.
     attachment_resolver: Option<Arc<dyn AttachmentResolver>>,
+    /// BUG-023 P2: channel repository used to re-validate that the conversation
+    /// is still the current session of its `(platform, chat_id)` chat before
+    /// delivering to a chat. `None` fails channel-bound deliveries closed.
+    channel_repo: Option<Arc<dyn IChannelRepository>>,
 }
 
 impl ChannelTurnDelivery {
@@ -370,12 +377,20 @@ impl ChannelTurnDelivery {
             registry,
             deduper: SegmentDeduper::default(),
             attachment_resolver: None,
+            channel_repo: None,
         }
     }
 
     /// Inject the app-layer attachment resolver (BUG-152).
     pub fn with_attachment_resolver(mut self, resolver: Option<Arc<dyn AttachmentResolver>>) -> Self {
         self.attachment_resolver = resolver;
+        self
+    }
+
+    /// Inject the channel repository for the BUG-023 P2 outbound ownership
+    /// re-validation. Without it, channel-bound deliveries are skipped.
+    pub fn with_channel_repo(mut self, channel_repo: Arc<dyn IChannelRepository>) -> Self {
+        self.channel_repo = Some(channel_repo);
         self
     }
 }
@@ -438,6 +453,52 @@ impl ExternalTurnDeliveryPort for ChannelTurnDelivery {
             return;
         };
         let plugin_id = platform.to_string();
+        // BUG-023 P2 (strict ownership): a Rest/External turn may only be
+        // delivered to a chat when the conversation is STILL the current
+        // session of that (owner, platform, chat). Legacy conversations whose
+        // session binding was replaced (or never existed) must not post into
+        // the group. Archived conversations go through the same check; no
+        // platform-user mapping fails closed.
+        let Some(channel_repo) = self.channel_repo.as_ref() else {
+            warn!(
+                conversation_id = %delivery.conversation_id,
+                turn_id = %delivery.turn_id,
+                plugin_id,
+                chat_id,
+                policy = CHANNEL_SESSION_OWNERSHIP_POLICY,
+                "external turn delivery skipped: channel repository not wired (fail-closed)"
+            );
+            return;
+        };
+        match channel_repo
+            .session_binding_matches(&delivery.user_id, &plugin_id, &chat_id, &delivery.conversation_id)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                warn!(
+                    conversation_id = %delivery.conversation_id,
+                    turn_id = %delivery.turn_id,
+                    plugin_id,
+                    chat_id,
+                    policy = CHANNEL_SESSION_OWNERSHIP_POLICY,
+                    "external turn delivery skipped: conversation is not the current session of this chat"
+                );
+                return;
+            }
+            Err(error) => {
+                warn!(
+                    conversation_id = %delivery.conversation_id,
+                    turn_id = %delivery.turn_id,
+                    plugin_id,
+                    chat_id,
+                    policy = CHANNEL_SESSION_OWNERSHIP_POLICY,
+                    error = %error,
+                    "external turn delivery skipped: session ownership lookup failed (fail-closed)"
+                );
+                return;
+            }
+        }
         let Some(_guard) = self.registry.try_acquire(&delivery.user_id, &plugin_id, &chat_id) else {
             info!(
                 conversation_id = %delivery.conversation_id,
@@ -544,8 +605,11 @@ mod tests {
     use super::*;
     use crate::stream_relay::MessageRecorder;
     use aionui_common::now_ms;
-    use aionui_db::models::ConversationRow;
-    use aionui_db::{IUserRepository, SqliteConversationRepository, SqliteUserRepository, init_database_memory};
+    use aionui_db::models::{AssistantSessionRow, AssistantUserRow, ConversationRow};
+    use aionui_db::{
+        IChannelRepository, ISidebarStore, IUserRepository, SqliteChannelRepository, SqliteConversationRepository,
+        SqliteSidebarStore, SqliteUserRepository, init_database_memory,
+    };
 
     fn segment(index: u32, text: &str) -> TurnOutputSegment {
         TurnOutputSegment {
@@ -941,37 +1005,118 @@ mod tests {
         );
     }
 
+    /// One in-memory DB backing the conversation, channel and sidebar repos
+    /// the outbound port needs (BUG-023 P2 ownership check).
+    struct OutboundFixture {
+        conv: Arc<dyn aionui_db::IConversationRepository>,
+        channel: Arc<dyn IChannelRepository>,
+        sidebar: Arc<dyn ISidebarStore>,
+        user_id: String,
+    }
+
+    impl OutboundFixture {
+        async fn add_conversation(&self, id: &str, source: Option<&str>, chat: Option<&str>, extra: &str) {
+            self.conv
+                .create(&ConversationRow {
+                    id: id.into(),
+                    user_id: self.user_id.clone(),
+                    name: "test".into(),
+                    r#type: "claude".into(),
+                    extra: extra.into(),
+                    model: None,
+                    status: Some("running".into()),
+                    source: source.map(str::to_owned),
+                    channel_chat_id: chat.map(str::to_owned),
+                    pinned: false,
+                    pinned_at: None,
+                    created_at: now_ms(),
+                    updated_at: now_ms(),
+                    project_id: None,
+                    folder_id: None,
+                    name_source: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        /// Seed an authorized platform user on `platform` plus the per-chat
+        /// session bound to `conversation_id` (what an inbound message leaves
+        /// behind).
+        async fn bind_session(&self, platform: &str, platform_user_id: &str, chat_id: &str, conversation_id: &str) {
+            let channel_user_id = format!("au-{platform}-{platform_user_id}");
+            self.channel
+                .create_user(
+                    &self.user_id,
+                    &AssistantUserRow {
+                        id: channel_user_id.clone(),
+                        owner_user_id: self.user_id.clone(),
+                        platform_user_id: platform_user_id.into(),
+                        platform_type: platform.into(),
+                        display_name: None,
+                        authorized_at: now_ms(),
+                        last_active: None,
+                        session_id: None,
+                    },
+                )
+                .await
+                .unwrap();
+            let new_session = AssistantSessionRow {
+                id: format!("sess-{platform}-{platform_user_id}-{chat_id}"),
+                user_id: channel_user_id.clone(),
+                agent_type: "acp".into(),
+                conversation_id: Some(conversation_id.to_owned()),
+                workspace: None,
+                chat_id: Some(chat_id.to_owned()),
+                created_at: now_ms(),
+                last_activity: now_ms(),
+            };
+            self.channel
+                .get_or_create_session(&self.user_id, &channel_user_id, chat_id, &new_session)
+                .await
+                .unwrap();
+        }
+
+        async fn archive(&self, conversation_id: &str) {
+            assert!(
+                self.sidebar
+                    .set_conversation_archived(&self.user_id, conversation_id, Some(now_ms()))
+                    .await
+                    .unwrap(),
+                "archive must update the conversation row"
+            );
+        }
+
+        fn channel_repo(&self) -> Arc<dyn IChannelRepository> {
+            Arc::clone(&self.channel)
+        }
+
+        fn port(&self, sender: Arc<dyn ChannelSender>) -> ChannelTurnDelivery {
+            ChannelTurnDelivery::new(Arc::clone(&self.conv), sender, OutboundRegistry::default())
+                .with_channel_repo(self.channel_repo())
+        }
+
+        fn port_with(&self, sender: Arc<dyn ChannelSender>, registry: OutboundRegistry) -> ChannelTurnDelivery {
+            ChannelTurnDelivery::new(Arc::clone(&self.conv), sender, registry).with_channel_repo(self.channel_repo())
+        }
+    }
+
     async fn repo_with_conversation(
         id: &str,
         source: Option<&str>,
         chat: Option<&str>,
         extra: &str,
-    ) -> (Arc<SqliteConversationRepository>, String) {
+    ) -> OutboundFixture {
         let db = init_database_memory().await.unwrap();
         let users = SqliteUserRepository::new(db.pool().clone());
         let user = users.create_user("user-1", "hash").await.unwrap();
-        let repo = Arc::new(SqliteConversationRepository::new(db.pool().clone()));
-        repo.create(&ConversationRow {
-            id: id.into(),
-            user_id: user.id.clone(),
-            name: "test".into(),
-            r#type: "claude".into(),
-            extra: extra.into(),
-            model: None,
-            status: Some("running".into()),
-            source: source.map(str::to_owned),
-            channel_chat_id: chat.map(str::to_owned),
-            pinned: false,
-            pinned_at: None,
-            created_at: now_ms(),
-            updated_at: now_ms(),
-            project_id: None,
-            folder_id: None,
-            name_source: None,
-        })
-        .await
-        .unwrap();
-        (repo, user.id)
+        let fixture = OutboundFixture {
+            conv: Arc::new(SqliteConversationRepository::new(db.pool().clone())),
+            channel: Arc::new(SqliteChannelRepository::new(db.pool().clone())),
+            sidebar: Arc::new(SqliteSidebarStore::new(db.pool().clone())),
+            user_id: user.id,
+        };
+        fixture.add_conversation(id, source, chat, extra).await;
+        fixture
     }
 
     fn delivery(user_id: &str, conversation_id: &str) -> TurnOutputDelivery {
@@ -991,14 +1136,14 @@ mod tests {
     // conversation must NOT reach any channel.
     #[tokio::test]
     async fn external_turn_on_unbound_conversation_delivers_nothing() {
-        let (repo, user_id) = repo_with_conversation("conv-team", Some("aionui"), None, "{}").await;
+        let fx = repo_with_conversation("conv-team", Some("aionui"), None, "{}").await;
         let sender = Arc::new(MessageRecorder::new());
         let port = ChannelTurnDelivery::new(
-            repo,
+            Arc::clone(&fx.conv),
             sender.clone() as Arc<dyn ChannelSender>,
             OutboundRegistry::default(),
         );
-        port.deliver_turn_output(delivery(&user_id, "conv-team")).await;
+        port.deliver_turn_output(delivery(&fx.user_id, "conv-team")).await;
         assert!(
             sender.take_sends().is_empty(),
             "a team-internal conversation must never be delivered to a channel"
@@ -1011,7 +1156,7 @@ mod tests {
     // leak into Feishu just because the origin says "external".
     #[tokio::test]
     async fn external_team_session_message_is_not_delivered_to_a_channel() {
-        let (repo, user_id) = repo_with_conversation(
+        let fx = repo_with_conversation(
             "conv-team-session",
             None,
             None,
@@ -1020,11 +1165,12 @@ mod tests {
         .await;
         let sender = Arc::new(MessageRecorder::new());
         let port = ChannelTurnDelivery::new(
-            repo,
+            Arc::clone(&fx.conv),
             sender.clone() as Arc<dyn ChannelSender>,
             OutboundRegistry::default(),
         );
-        port.deliver_turn_output(delivery(&user_id, "conv-team-session")).await;
+        port.deliver_turn_output(delivery(&fx.user_id, "conv-team-session"))
+            .await;
         assert!(
             sender.take_sends().is_empty(),
             "External + team-owned conversation (no channel binding) must deliver 0 times"
@@ -1034,14 +1180,11 @@ mod tests {
     // The report conversation: bound to Lark → exactly one delivery.
     #[tokio::test]
     async fn external_turn_on_bound_conversation_delivers_once() {
-        let (repo, user_id) = repo_with_conversation("conv-report", Some("lark"), Some("oc_1"), "{}").await;
+        let fx = repo_with_conversation("conv-report", Some("lark"), Some("oc_1"), "{}").await;
+        fx.bind_session("lark", "ou_1", "oc_1", "conv-report").await;
         let sender = Arc::new(MessageRecorder::new());
-        let port = ChannelTurnDelivery::new(
-            repo,
-            sender.clone() as Arc<dyn ChannelSender>,
-            OutboundRegistry::default(),
-        );
-        port.deliver_turn_output(delivery(&user_id, "conv-report")).await;
+        let port = fx.port(sender.clone() as Arc<dyn ChannelSender>);
+        port.deliver_turn_output(delivery(&fx.user_id, "conv-report")).await;
         let sends = sender.take_sends();
         assert_eq!(sends.len(), 1, "one turn → one message");
         assert_eq!(sends[0].text.as_deref(), Some("report body"));
@@ -1052,14 +1195,14 @@ mod tests {
     // already streams that answer.
     #[tokio::test]
     async fn inbound_channel_delivery_is_dropped_by_the_port() {
-        let (repo, user_id) = repo_with_conversation("conv-report", Some("lark"), Some("oc_1"), "{}").await;
+        let fx = repo_with_conversation("conv-report", Some("lark"), Some("oc_1"), "{}").await;
         let sender = Arc::new(MessageRecorder::new());
         let port = ChannelTurnDelivery::new(
-            repo,
+            Arc::clone(&fx.conv),
             sender.clone() as Arc<dyn ChannelSender>,
             OutboundRegistry::default(),
         );
-        let mut inbound = delivery(&user_id, "conv-report");
+        let mut inbound = delivery(&fx.user_id, "conv-report");
         inbound.origin = SendOrigin::ChannelInbound;
         port.deliver_turn_output(inbound).await;
         assert!(
@@ -1072,14 +1215,14 @@ mod tests {
     // chat even when the conversation happens to be channel-bound.
     #[tokio::test]
     async fn team_mailbox_delivery_is_dropped_by_the_port() {
-        let (repo, user_id) = repo_with_conversation("conv-report", Some("lark"), Some("oc_1"), "{}").await;
+        let fx = repo_with_conversation("conv-report", Some("lark"), Some("oc_1"), "{}").await;
         let sender = Arc::new(MessageRecorder::new());
         let port = ChannelTurnDelivery::new(
-            repo,
+            Arc::clone(&fx.conv),
             sender.clone() as Arc<dyn ChannelSender>,
             OutboundRegistry::default(),
         );
-        let mut mailbox = delivery(&user_id, "conv-report");
+        let mut mailbox = delivery(&fx.user_id, "conv-report");
         mailbox.origin = SendOrigin::TeamMailbox;
         port.deliver_turn_output(mailbox).await;
         assert!(
@@ -1093,14 +1236,11 @@ mod tests {
     // check above is what keeps it confined to bound conversations.
     #[tokio::test]
     async fn rest_turn_on_bound_conversation_delivers_once() {
-        let (repo, user_id) = repo_with_conversation("conv-report", Some("lark"), Some("oc_1"), "{}").await;
+        let fx = repo_with_conversation("conv-report", Some("lark"), Some("oc_1"), "{}").await;
+        fx.bind_session("lark", "ou_1", "oc_1", "conv-report").await;
         let sender = Arc::new(MessageRecorder::new());
-        let port = ChannelTurnDelivery::new(
-            repo,
-            sender.clone() as Arc<dyn ChannelSender>,
-            OutboundRegistry::default(),
-        );
-        let mut rest = delivery(&user_id, "conv-report");
+        let port = fx.port(sender.clone() as Arc<dyn ChannelSender>);
+        let mut rest = delivery(&fx.user_id, "conv-report");
         rest.origin = SendOrigin::Rest;
         port.deliver_turn_output(rest).await;
         let sends = sender.take_sends();
@@ -1113,14 +1253,14 @@ mod tests {
     // security boundary.
     #[tokio::test]
     async fn rest_turn_on_unbound_conversation_delivers_nothing() {
-        let (repo, user_id) = repo_with_conversation("conv-team", Some("aionui"), None, "{}").await;
+        let fx = repo_with_conversation("conv-team", Some("aionui"), None, "{}").await;
         let sender = Arc::new(MessageRecorder::new());
         let port = ChannelTurnDelivery::new(
-            repo,
+            Arc::clone(&fx.conv),
             sender.clone() as Arc<dyn ChannelSender>,
             OutboundRegistry::default(),
         );
-        let mut rest = delivery(&user_id, "conv-team");
+        let mut rest = delivery(&fx.user_id, "conv-team");
         rest.origin = SendOrigin::Rest;
         port.deliver_turn_output(rest).await;
         assert!(
@@ -1178,14 +1318,11 @@ mod tests {
         origin: SendOrigin,
     ) -> Vec<(String, String, String)> {
         let extra = format!(r#"{{"session_mode":"yolo","channel_platform":"{platform}"}}"#);
-        let (repo, user_id) = repo_with_conversation(conversation_id, Some("aionui"), Some(chat_id), &extra).await;
+        let fx = repo_with_conversation(conversation_id, Some("aionui"), Some(chat_id), &extra).await;
+        fx.bind_session(platform, "ou_1", chat_id, conversation_id).await;
         let sender = Arc::new(RoutingRecorder::default());
-        let port = ChannelTurnDelivery::new(
-            repo,
-            sender.clone() as Arc<dyn ChannelSender>,
-            OutboundRegistry::default(),
-        );
-        let mut d = delivery(&user_id, conversation_id);
+        let port = fx.port(sender.clone() as Arc<dyn ChannelSender>);
+        let mut d = delivery(&fx.user_id, conversation_id);
         d.origin = origin;
         port.deliver_turn_output(d).await;
         sender.sends()
@@ -1232,14 +1369,15 @@ mod tests {
     // source=aionui, so delivery stays off rather than guessing.
     #[tokio::test]
     async fn legacy_aionui_channel_row_without_platform_stays_undelivered() {
-        let (repo, user_id) = repo_with_conversation("conv-legacy-slack", Some("aionui"), Some("C123"), "{}").await;
+        let fx = repo_with_conversation("conv-legacy-slack", Some("aionui"), Some("C123"), "{}").await;
         let sender = Arc::new(RoutingRecorder::default());
         let port = ChannelTurnDelivery::new(
-            repo,
+            Arc::clone(&fx.conv),
             sender.clone() as Arc<dyn ChannelSender>,
             OutboundRegistry::default(),
         );
-        port.deliver_turn_output(delivery(&user_id, "conv-legacy-slack")).await;
+        port.deliver_turn_output(delivery(&fx.user_id, "conv-legacy-slack"))
+            .await;
         assert!(
             sender.sends().is_empty(),
             "without extra.channel_platform the binding must not guess a platform"
@@ -1251,20 +1389,21 @@ mod tests {
     // delivering), so the chat receives exactly one message.
     #[tokio::test]
     async fn external_turn_is_skipped_while_a_relay_holds_the_chat() {
-        let (repo, user_id) = repo_with_conversation("conv-report", Some("lark"), Some("oc_1"), "{}").await;
+        let fx = repo_with_conversation("conv-report", Some("lark"), Some("oc_1"), "{}").await;
+        fx.bind_session("lark", "ou_1", "oc_1", "conv-report").await;
         let sender = Arc::new(MessageRecorder::new());
         let registry = OutboundRegistry::default();
         let relay_guard = registry
-            .try_acquire(&user_id, "lark", "oc_1")
+            .try_acquire(&fx.user_id, "lark", "oc_1")
             .expect("inbound relay acquired");
-        let port = ChannelTurnDelivery::new(repo, sender.clone() as Arc<dyn ChannelSender>, registry.clone());
-        port.deliver_turn_output(delivery(&user_id, "conv-report")).await;
+        let port = fx.port_with(sender.clone() as Arc<dyn ChannelSender>, registry.clone());
+        port.deliver_turn_output(delivery(&fx.user_id, "conv-report")).await;
         assert!(
             sender.take_sends().is_empty(),
             "the outlet must not double-deliver while a relay owns the chat"
         );
         drop(relay_guard);
-        port.deliver_turn_output(delivery(&user_id, "conv-report")).await;
+        port.deliver_turn_output(delivery(&fx.user_id, "conv-report")).await;
         assert_eq!(
             sender.take_sends().len(),
             1,
@@ -1381,15 +1520,13 @@ mod tests {
 
     #[tokio::test]
     async fn external_turn_sends_text_then_file_then_caption() {
-        let (repo, user_id) = repo_with_conversation("conv-lark", Some("lark"), Some("oc_1"), "{}").await;
+        let fx = repo_with_conversation("conv-lark", Some("lark"), Some("oc_1"), "{}").await;
+        fx.bind_session("lark", "ou_1", "oc_1", "conv-lark").await;
         let sender = Arc::new(AttachmentOrderRecorder::default());
-        let port = ChannelTurnDelivery::new(
-            repo,
-            sender.clone() as Arc<dyn ChannelSender>,
-            OutboundRegistry::default(),
-        )
-        .with_attachment_resolver(Some(ok_resolver()));
-        let mut d = delivery(&user_id, "conv-lark");
+        let port = fx
+            .port(sender.clone() as Arc<dyn ChannelSender>)
+            .with_attachment_resolver(Some(ok_resolver()));
+        let mut d = delivery(&fx.user_id, "conv-lark");
         d.attachments = vec![attachment_block(Some("周报"))];
         port.deliver_turn_output(d).await;
 
@@ -1413,15 +1550,13 @@ mod tests {
 
     #[tokio::test]
     async fn attachment_only_external_turn_still_delivers_with_summary() {
-        let (repo, user_id) = repo_with_conversation("conv-lark-only", Some("lark"), Some("oc_1"), "{}").await;
+        let fx = repo_with_conversation("conv-lark-only", Some("lark"), Some("oc_1"), "{}").await;
+        fx.bind_session("lark", "ou_1", "oc_1", "conv-lark-only").await;
         let sender = Arc::new(AttachmentOrderRecorder::default());
-        let port = ChannelTurnDelivery::new(
-            repo,
-            sender.clone() as Arc<dyn ChannelSender>,
-            OutboundRegistry::default(),
-        )
-        .with_attachment_resolver(Some(ok_resolver()));
-        let mut d = delivery(&user_id, "conv-lark-only");
+        let port = fx
+            .port(sender.clone() as Arc<dyn ChannelSender>)
+            .with_attachment_resolver(Some(ok_resolver()));
+        let mut d = delivery(&fx.user_id, "conv-lark-only");
         d.segments = Vec::new();
         d.attachments = vec![attachment_block(None)];
         port.deliver_turn_output(d).await;
@@ -1442,15 +1577,13 @@ mod tests {
 
     #[tokio::test]
     async fn unsupported_channel_with_attachment_only_turn_emits_notice() {
-        let (repo, user_id) = repo_with_conversation("conv-tg", Some("telegram"), Some("chat_9"), "{}").await;
+        let fx = repo_with_conversation("conv-tg", Some("telegram"), Some("chat_9"), "{}").await;
+        fx.bind_session("telegram", "ou_1", "chat_9", "conv-tg").await;
         let sender = Arc::new(MessageRecorder::new());
-        let port = ChannelTurnDelivery::new(
-            repo,
-            sender.clone() as Arc<dyn ChannelSender>,
-            OutboundRegistry::default(),
-        )
-        .with_attachment_resolver(Some(ok_resolver()));
-        let mut d = delivery(&user_id, "conv-tg");
+        let port = fx
+            .port(sender.clone() as Arc<dyn ChannelSender>)
+            .with_attachment_resolver(Some(ok_resolver()));
+        let mut d = delivery(&fx.user_id, "conv-tg");
         d.segments = Vec::new();
         d.attachments = vec![attachment_block(None)];
         port.deliver_turn_output(d).await;
@@ -1471,15 +1604,15 @@ mod tests {
 
     #[tokio::test]
     async fn inbound_origin_attachments_never_reach_the_chat() {
-        let (repo, user_id) = repo_with_conversation("conv-lark-inbound", Some("lark"), Some("oc_1"), "{}").await;
+        let fx = repo_with_conversation("conv-lark-inbound", Some("lark"), Some("oc_1"), "{}").await;
         let sender = Arc::new(AttachmentOrderRecorder::default());
         let port = ChannelTurnDelivery::new(
-            repo,
+            Arc::clone(&fx.conv),
             sender.clone() as Arc<dyn ChannelSender>,
             OutboundRegistry::default(),
         )
         .with_attachment_resolver(Some(ok_resolver()));
-        let mut d = delivery(&user_id, "conv-lark-inbound");
+        let mut d = delivery(&fx.user_id, "conv-lark-inbound");
         d.origin = SendOrigin::ChannelInbound;
         d.attachments = vec![attachment_block(None)];
         port.deliver_turn_output(d).await;
@@ -1488,14 +1621,11 @@ mod tests {
 
     #[tokio::test]
     async fn external_turn_issues_emit_format_notice() {
-        let (repo, user_id) = repo_with_conversation("conv-lark-issues", Some("lark"), Some("oc_1"), "{}").await;
+        let fx = repo_with_conversation("conv-lark-issues", Some("lark"), Some("oc_1"), "{}").await;
+        fx.bind_session("lark", "ou_1", "oc_1", "conv-lark-issues").await;
         let sender = Arc::new(MessageRecorder::new());
-        let port = ChannelTurnDelivery::new(
-            repo,
-            sender.clone() as Arc<dyn ChannelSender>,
-            OutboundRegistry::default(),
-        );
-        let mut d = delivery(&user_id, "conv-lark-issues");
+        let port = fx.port(sender.clone() as Arc<dyn ChannelSender>);
+        let mut d = delivery(&fx.user_id, "conv-lark-issues");
         d.segments = Vec::new();
         d.attachments = Vec::new();
         d.issues = vec![aionui_common::channel_send::ChannelSendIssue::InvalidJson];
@@ -1509,19 +1639,112 @@ mod tests {
         );
 
         // With a text segment, the notice follows the final text.
-        let (repo, user_id) = repo_with_conversation("conv-lark-issues2", Some("lark"), Some("oc_1"), "{}").await;
+        let fx = repo_with_conversation("conv-lark-issues2", Some("lark"), Some("oc_1"), "{}").await;
+        fx.bind_session("lark", "ou_1", "oc_1", "conv-lark-issues2").await;
         let sender = Arc::new(MessageRecorder::new());
-        let port = ChannelTurnDelivery::new(
-            repo,
-            sender.clone() as Arc<dyn ChannelSender>,
-            OutboundRegistry::default(),
-        );
-        let mut d = delivery(&user_id, "conv-lark-issues2");
+        let port = fx.port(sender.clone() as Arc<dyn ChannelSender>);
+        let mut d = delivery(&fx.user_id, "conv-lark-issues2");
         d.issues = vec![aionui_common::channel_send::ChannelSendIssue::Unclosed];
         port.deliver_turn_output(d).await;
         let sends = sender.take_sends();
         assert_eq!(sends.len(), 2, "text then notice: {sends:?}");
         assert_eq!(sends[0].text.as_deref(), Some("report body"));
         assert_eq!(sends[1].text.as_deref(), Some("⚠️ 附件发送指令格式有误，未发送"));
+    }
+
+    // ── BUG-023 P2: strict session-ownership re-validation before delivery ──
+
+    // The legacy rows: lark/chat flagged on the conversation, but no session
+    // currently points at it. External/Rest turns must not post into the group.
+    #[tokio::test]
+    async fn legacy_unbound_channel_conversation_is_not_delivered() {
+        let fx = repo_with_conversation("conv-legacy-lark", Some("lark"), Some("oc_1"), "{}").await;
+        let sender = Arc::new(MessageRecorder::new());
+        let port = fx.port(sender.clone() as Arc<dyn ChannelSender>);
+        port.deliver_turn_output(delivery(&fx.user_id, "conv-legacy-lark"))
+            .await;
+        assert!(
+            sender.take_sends().is_empty(),
+            "a channel-bound conversation with no current session binding must not deliver"
+        );
+    }
+
+    // The chat's current session points at ANOTHER conversation: the stale
+    // conversation must not deliver into that chat.
+    #[tokio::test]
+    async fn session_bound_to_another_conversation_blocks_delivery() {
+        let fx = repo_with_conversation("conv-old", Some("lark"), Some("oc_1"), "{}").await;
+        fx.add_conversation("conv-current", Some("lark"), Some("oc_1"), "{}")
+            .await;
+        fx.bind_session("lark", "ou_1", "oc_1", "conv-current").await;
+        let sender = Arc::new(MessageRecorder::new());
+        let port = fx.port(sender.clone() as Arc<dyn ChannelSender>);
+        port.deliver_turn_output(delivery(&fx.user_id, "conv-old")).await;
+        assert!(
+            sender.take_sends().is_empty(),
+            "a conversation that is no longer the chat's current session must not deliver"
+        );
+    }
+
+    // No authorized platform-user mapping for this platform: fail closed even
+    // when a session row exists under another platform.
+    #[tokio::test]
+    async fn missing_platform_user_mapping_fails_closed() {
+        let fx = repo_with_conversation("conv-report", Some("lark"), Some("oc_1"), "{}").await;
+        // A session exists for this chat/conversation, but under telegram only.
+        fx.bind_session("telegram", "ou_1", "oc_1", "conv-report").await;
+        let sender = Arc::new(MessageRecorder::new());
+        let port = fx.port(sender.clone() as Arc<dyn ChannelSender>);
+        port.deliver_turn_output(delivery(&fx.user_id, "conv-report")).await;
+        assert!(
+            sender.take_sends().is_empty(),
+            "a session under a different platform must not authorize this platform's delivery"
+        );
+    }
+
+    // Without the channel repository wired, the ownership check cannot run —
+    // fail closed rather than skipping the security boundary.
+    #[tokio::test]
+    async fn delivery_without_channel_repo_fails_closed() {
+        let fx = repo_with_conversation("conv-report", Some("lark"), Some("oc_1"), "{}").await;
+        fx.bind_session("lark", "ou_1", "oc_1", "conv-report").await;
+        let sender = Arc::new(MessageRecorder::new());
+        let port = ChannelTurnDelivery::new(
+            Arc::clone(&fx.conv),
+            sender.clone() as Arc<dyn ChannelSender>,
+            OutboundRegistry::default(),
+        );
+        port.deliver_turn_output(delivery(&fx.user_id, "conv-report")).await;
+        assert!(
+            sender.take_sends().is_empty(),
+            "an unwired channel repo must fail closed"
+        );
+    }
+
+    // Archived conversations go through the same ownership check: no automatic
+    // allow (archived without a binding is blocked) and no automatic block
+    // (archived with a live session binding still delivers).
+    #[tokio::test]
+    async fn archived_conversation_uses_the_same_ownership_check() {
+        let fx = repo_with_conversation("conv-archived", Some("lark"), Some("oc_1"), "{}").await;
+        fx.archive("conv-archived").await;
+
+        let sender = Arc::new(MessageRecorder::new());
+        let port = fx.port(sender.clone() as Arc<dyn ChannelSender>);
+        port.deliver_turn_output(delivery(&fx.user_id, "conv-archived")).await;
+        assert!(
+            sender.take_sends().is_empty(),
+            "an archived conversation without a session binding must not deliver"
+        );
+
+        fx.bind_session("lark", "ou_1", "oc_1", "conv-archived").await;
+        let sender = Arc::new(MessageRecorder::new());
+        let port = fx.port(sender.clone() as Arc<dyn ChannelSender>);
+        port.deliver_turn_output(delivery(&fx.user_id, "conv-archived")).await;
+        assert_eq!(
+            sender.take_sends().len(),
+            1,
+            "an archived conversation with the matching session binding still delivers"
+        );
     }
 }

@@ -818,7 +818,9 @@ pub async fn build_channel_state(
             // Shares the same inner map as the orchestrator's registry.
             (*outbound).clone(),
         )
-        .with_attachment_resolver(Some(attachment_policy)),
+        .with_attachment_resolver(Some(attachment_policy))
+        // BUG-023 P2: re-validate session ownership before delivering to a chat.
+        .with_channel_repo(Arc::clone(&repo)),
     );
     services.conversation_service.set_turn_delivery_port(turn_delivery);
 
