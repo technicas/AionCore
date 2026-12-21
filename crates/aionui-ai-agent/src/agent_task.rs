@@ -151,6 +151,18 @@ pub trait IMockAgent: IAgentTask {
             "answer_plan_approval is not supported by this agent".into(),
         ))
     }
+    /// Answer a pending MCP elicitation request (REQ-052 Phase B). Default:
+    /// not an elicitation-capable agent.
+    fn answer_elicitation(
+        &self,
+        _request_id: &str,
+        _action: aionui_api_types::ElicitationAction,
+        _content: Option<serde_json::Value>,
+    ) -> Result<(), AgentError> {
+        Err(AgentError::BadRequest(
+            "answer_elicitation is not supported by this agent".into(),
+        ))
+    }
     fn get_session_key(&self) -> Option<String> {
         None
     }
@@ -411,6 +423,24 @@ impl AgentInstance {
             )),
             #[cfg(any(test, feature = "test-support"))]
             Self::Mock(m) => m.answer_plan_approval(request_id, approved, feedback),
+        }
+    }
+
+    /// Answer a pending MCP elicitation request over its dedicated channel
+    /// (REQ-052 Phase B, aionrs only).
+    pub fn answer_elicitation(
+        &self,
+        request_id: &str,
+        action: aionui_api_types::ElicitationAction,
+        content: Option<serde_json::Value>,
+    ) -> Result<(), AgentError> {
+        match self {
+            Self::Aionrs(m) => m.answer_elicitation(request_id, action, content),
+            Self::Acp(_) | Self::Session(_) => Err(AgentError::BadRequest(
+                "answer_elicitation is not supported by this agent".into(),
+            )),
+            #[cfg(any(test, feature = "test-support"))]
+            Self::Mock(m) => m.answer_elicitation(request_id, action, content),
         }
     }
 

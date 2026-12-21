@@ -321,6 +321,9 @@ impl ChannelMessageService {
             // REQ-048: plan approvals are a web-UI card; channel sessions deny
             // EnterPlanMode/ExitPlanMode so this frame never fires there.
             | AgentStreamEvent::PlanApproval(_)
+            // REQ-052 Phase B: elicitation cards are a web-UI interaction; CUA
+            // is denied in channel sessions and IM has no card surface.
+            | AgentStreamEvent::Elicitation(_)
             | AgentStreamEvent::AcpToolCall(_)
             | AgentStreamEvent::AvailableCommands(_)
             | AgentStreamEvent::SkillSuggest(_)
@@ -354,7 +357,8 @@ impl ChannelMessageService {
             // user-facing (consumed by the conversation relay).
             | AgentStreamEvent::PermissionResolved(_)
             | AgentStreamEvent::AskResolved(_)
-            | AgentStreamEvent::PlanApprovalResolved(_) => None,
+            | AgentStreamEvent::PlanApprovalResolved(_)
+            | AgentStreamEvent::ElicitationResolved(_) => None,
         }
     }
 

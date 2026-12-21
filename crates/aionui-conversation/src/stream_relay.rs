@@ -585,6 +585,7 @@ impl StreamRelay {
                             | AgentStreamEvent::PermissionResolved(_)
                             | AgentStreamEvent::AskResolved(_)
                             | AgentStreamEvent::PlanApprovalResolved(_)
+                            | AgentStreamEvent::ElicitationResolved(_)
                     ) {
                         if let Some(tracker) = tracker.as_mut() {
                             tracker.observe(&event);
@@ -986,7 +987,11 @@ impl StreamRelay {
                         // Plan approval rides the same lane: a submitted plan
                         // blocks the turn on the user's decision and must reach
                         // the ws live for the plan card to pop mid-turn.
-                        | AgentStreamEvent::PlanApproval(_) => {
+                        | AgentStreamEvent::PlanApproval(_)
+                        // REQ-052 Phase B: an MCP elicitation request blocks
+                        // the turn on the user's answer and must reach the ws
+                        // live for the elicitation card to pop mid-turn.
+                        | AgentStreamEvent::Elicitation(_) => {
                             attempt.saw_tool_or_side_effect = true;
                             self.forward_to_websocket(&event);
                         }
@@ -1010,6 +1015,13 @@ impl StreamRelay {
                             self.apply_activity_resolution(&mut tracker, &mut activity_db, &data.request_id, data.decision).await;
                             // BUG-174: same removal contract as AskResolved —
                             // the HTTP decision route broadcasts on user
+                            // submit; stop/cancel resolves via `Unknown` here.
+                            self.broadcast_confirmation_removed(&data.request_id);
+                        }
+                        AgentStreamEvent::ElicitationResolved(data) => {
+                            self.apply_activity_resolution(&mut tracker, &mut activity_db, &data.request_id, data.decision).await;
+                            // REQ-052 Phase B: same BUG-174 removal contract as
+                            // Ask/PlanApproval — the answer route broadcasts on
                             // submit; stop/cancel resolves via `Unknown` here.
                             self.broadcast_confirmation_removed(&data.request_id);
                         }
@@ -1205,9 +1217,11 @@ impl StreamRelay {
             AgentStreamEvent::AcpPermission(_) => "AcpPermission",
             AgentStreamEvent::Ask(_) => "Ask",
             AgentStreamEvent::PlanApproval(_) => "PlanApproval",
+            AgentStreamEvent::Elicitation(_) => "Elicitation",
             AgentStreamEvent::PermissionResolved(_) => "PermissionResolved",
             AgentStreamEvent::AskResolved(_) => "AskResolved",
             AgentStreamEvent::PlanApprovalResolved(_) => "PlanApprovalResolved",
+            AgentStreamEvent::ElicitationResolved(_) => "ElicitationResolved",
             AgentStreamEvent::SkillSuggest(_) => "SkillSuggest",
             AgentStreamEvent::CronTrigger(_) => "CronTrigger",
             AgentStreamEvent::AcpModelInfo(_) => "AcpModelInfo",

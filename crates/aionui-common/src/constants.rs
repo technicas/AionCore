@@ -161,6 +161,18 @@ pub const REMOTE_IMAGE_MAX_REDIRECTS: u32 = 5;
 /// seeds the MCP row under this name and AionCore filters it out for IM
 /// channel sessions.
 pub const CUA_MCP_SERVER_NAME: &str = "aionui-cua";
+
+/// REQ-052 Phase B: upper bound for an MCP elicitation server prompt. Longer
+/// prompts are truncated (chars) before they reach the wire/confirmation.
+pub const MAX_ELICITATION_MESSAGE_CHARS: usize = 2_000;
+
+/// REQ-052 Phase B: upper bound for the serialized `requested_schema` JSON.
+/// Requests exceeding it are auto-declined (never rendered) and logged.
+pub const MAX_ELICITATION_SCHEMA_BYTES: usize = 64 * 1024;
+
+/// REQ-052 Phase B: defensive upper bound for the MCP server name shown on an
+/// elicitation card.
+pub const MAX_ELICITATION_SERVER_CHARS: usize = 256;
 /// Tool names exposed by the built-in CUA MCP server (`dsh --profile cua-mcp`).
 pub const CUA_TOOL_GET_API_REFERENCE: &str = "cua_get_api_reference";
 pub const CUA_TOOL_RUN_CODE: &str = "cua_run_code";

@@ -1785,6 +1785,7 @@ impl SessionAgentTask {
                             params: None,
                         })
                         .collect(),
+                    elicitation: None,
                 }
             })
             .collect()

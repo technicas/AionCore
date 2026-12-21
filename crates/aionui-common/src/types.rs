@@ -71,6 +71,13 @@ pub struct Confirmation {
     /// approvals and questions; skipped on the wire when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<serde_json::Value>,
+    /// Elicitation recovery (REQ-052 Phase B): `{server, message,
+    /// requested_schema}` when this pending confirmation is an MCP elicitation
+    /// request, so the REST `/confirmations` recovery path can rebuild the
+    /// elicitation card. `id == call_id == request_id`. `None` for all other
+    /// confirmations; skipped on the wire when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elicitation: Option<serde_json::Value>,
 }
 
 /// A single option within a confirmation dialog.
@@ -163,6 +170,7 @@ mod tests {
                 value: serde_json::json!(true),
                 params: None,
             }],
+            elicitation: None,
         };
         let json = serde_json::to_value(&c).unwrap();
         assert_eq!(json["call_id"], "call1");
@@ -189,6 +197,7 @@ mod tests {
             questions: None,
             plan: Some(serde_json::json!({ "plan": "# Plan\n- step", "plan_path": "p.md" })),
             options: Vec::new(),
+            elicitation: None,
         };
         let json = serde_json::to_value(&c).unwrap();
         assert_eq!(json["plan"]["plan"], "# Plan\n- step");

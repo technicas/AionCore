@@ -652,6 +652,7 @@ fn ask_confirmation(call_id: &str) -> aionui_common::Confirmation {
         plan: None,
         command_type: Some("info".to_owned()),
         options: Vec::new(),
+        elicitation: None,
     }
 }
 
@@ -845,6 +846,7 @@ fn plan_confirmation(call_id: &str) -> aionui_common::Confirmation {
         plan: Some(serde_json::json!({ "plan": "# Implementation plan\n- step 1" })),
         command_type: Some("info".to_owned()),
         options: Vec::new(),
+        elicitation: None,
     }
 }
 
@@ -1423,4 +1425,212 @@ async fn aionrs_manager_registers_apply_patch_and_read_tools() {
             "{tool} must be registered in the embedded aionrs v0.2.23 bootstrap: {names:?}"
         );
     }
+}
+
+// ── REQ-052 Phase B: MCP elicitation host answers / shutdown / YOLO CUA ─────
+
+fn elicitation_confirmation(call_id: &str) -> aionui_common::Confirmation {
+    aionui_common::Confirmation {
+        id: call_id.to_owned(),
+        call_id: call_id.to_owned(),
+        title: Some("Elicitation".to_owned()),
+        action: Some("Elicitation".to_owned()),
+        description: "Allow desktop control?".to_owned(),
+        questions: None,
+        plan: None,
+        elicitation: Some(serde_json::json!({
+            "server": "aionui-cua",
+            "message": "Allow desktop control?",
+            "requested_schema": { "type": "object", "properties": { "allow": { "type": "boolean" } } }
+        })),
+        command_type: Some("info".to_owned()),
+        options: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn aionrs_manager_answer_elicitation_accept_delivers_content_and_emits_allow() {
+    let agent = AionrsAgentManager::new("conv-elicit-accept".into(), "/project".into(), make_test_config(), None)
+        .await
+        .unwrap();
+    let mut rx = agent.subscribe();
+    let (request_id, outcome_rx) = agent.elicitation_manager.request_outcome();
+    agent
+        .confirmations
+        .write()
+        .unwrap()
+        .push(elicitation_confirmation(&request_id));
+
+    agent
+        .answer_elicitation(
+            &request_id,
+            aionui_api_types::ElicitationAction::Accept,
+            Some(serde_json::json!({ "allow": true })),
+        )
+        .expect("accept should be delivered");
+
+    assert_eq!(
+        outcome_rx.await.unwrap(),
+        ElicitationOutcome::accept(serde_json::json!({ "allow": true }))
+    );
+    assert!(
+        agent.get_confirmations().is_empty(),
+        "elicitation confirmation must be removed"
+    );
+    match rx.try_recv().expect("ElicitationResolved event") {
+        AgentStreamEvent::ElicitationResolved(data) => {
+            assert_eq!(data.request_id, request_id);
+            assert_eq!(data.decision, aionui_session::ResolutionDecision::Allow);
+        }
+        other => panic!("expected ElicitationResolved, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn aionrs_manager_answer_elicitation_decline_ignores_content_and_emits_deny() {
+    let agent = AionrsAgentManager::new(
+        "conv-elicit-decline".into(),
+        "/project".into(),
+        make_test_config(),
+        None,
+    )
+    .await
+    .unwrap();
+    let mut rx = agent.subscribe();
+    let (request_id, outcome_rx) = agent.elicitation_manager.request_outcome();
+    agent
+        .confirmations
+        .write()
+        .unwrap()
+        .push(elicitation_confirmation(&request_id));
+
+    agent
+        .answer_elicitation(
+            &request_id,
+            aionui_api_types::ElicitationAction::Decline,
+            Some(serde_json::json!({ "must": "be ignored" })),
+        )
+        .expect("decline should be delivered");
+
+    assert_eq!(outcome_rx.await.unwrap(), ElicitationOutcome::decline());
+    assert!(agent.get_confirmations().is_empty());
+    match rx.try_recv().expect("ElicitationResolved event") {
+        AgentStreamEvent::ElicitationResolved(data) => {
+            assert_eq!(data.request_id, request_id);
+            assert_eq!(data.decision, aionui_session::ResolutionDecision::Deny);
+        }
+        other => panic!("expected ElicitationResolved, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn aionrs_manager_answer_elicitation_cancel_maps_deny_and_unknown_is_not_found() {
+    let agent = AionrsAgentManager::new("conv-elicit-cancel".into(), "/project".into(), make_test_config(), None)
+        .await
+        .unwrap();
+    let mut rx = agent.subscribe();
+    let (request_id, outcome_rx) = agent.elicitation_manager.request_outcome();
+    agent
+        .answer_elicitation(&request_id, aionui_api_types::ElicitationAction::Cancel, None)
+        .expect("cancel should be delivered");
+    assert_eq!(outcome_rx.await.unwrap(), ElicitationOutcome::cancel());
+    match rx.try_recv().expect("ElicitationResolved event") {
+        AgentStreamEvent::ElicitationResolved(data) => {
+            assert_eq!(data.decision, aionui_session::ResolutionDecision::Deny);
+        }
+        other => panic!("expected ElicitationResolved, got {other:?}"),
+    }
+
+    // Unknown or already-answered ids map to NotFound (route → 404).
+    let err = agent
+        .answer_elicitation(&request_id, aionui_api_types::ElicitationAction::Accept, None)
+        .unwrap_err();
+    assert!(
+        matches!(err, AgentError::NotFound(_)),
+        "unknown elicitation must be NotFound, got {err:?}"
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "failed answer must not emit ElicitationResolved"
+    );
+}
+
+#[tokio::test]
+async fn aionrs_manager_stop_cancels_pending_elicitation_and_resolves_unknown() {
+    let agent = AionrsAgentManager::new("conv-elicit-stop".into(), "/project".into(), make_test_config(), None)
+        .await
+        .unwrap();
+    let mut rx = agent.subscribe();
+    let (request_id, outcome_rx) = agent.elicitation_manager.request_outcome();
+    agent
+        .confirmations
+        .write()
+        .unwrap()
+        .push(elicitation_confirmation(&request_id));
+    agent.runtime.reset_for_new_turn(ConversationStatus::Running);
+
+    agent.cancel().await.unwrap();
+
+    assert_eq!(outcome_rx.await.unwrap(), ElicitationOutcome::cancel());
+    assert!(agent.get_confirmations().is_empty());
+    let mut resolved_unknown = false;
+    while let Ok(event) = rx.try_recv() {
+        if let AgentStreamEvent::ElicitationResolved(data) = event {
+            assert_eq!(data.request_id, request_id);
+            assert_eq!(data.decision, aionui_session::ResolutionDecision::Unknown);
+            resolved_unknown = true;
+        }
+    }
+    assert!(
+        resolved_unknown,
+        "stop must emit ElicitationResolved(Unknown) for pending elicitation"
+    );
+    assert!(!agent.elicitation_manager.has_pending(&request_id));
+}
+
+#[tokio::test]
+async fn aionrs_agent_check_approval_never_auto_approves_cua_under_yolo() {
+    let mut config = make_test_config();
+    config.session_mode = Some("yolo".to_owned());
+    let agent = AionrsAgentManager::new("conv-cua-yolo".into(), "/project".into(), config, None)
+        .await
+        .unwrap();
+    // Non-CUA categories stay auto-approved under YOLO.
+    assert!(
+        agent.check_approval("mcp", None),
+        "ordinary mcp tools are still auto-approved"
+    );
+    assert!(agent.check_approval("Write", None));
+    // CUA tools are force-prompted by aionrs under YOLO, so the check endpoint
+    // must never claim they are auto-approved.
+    for action in ["cua_run_code", "cua_get_api_reference", "mcp__aionui-cua_cua_run_code"] {
+        assert!(
+            !agent.check_approval(action, None),
+            "{action} must not be reported auto-approved under YOLO"
+        );
+    }
+}
+
+#[tokio::test]
+async fn aionrs_agent_kill_is_idempotent_for_mcp_shutdown_guard() {
+    let agent = AionrsAgentManager::new("conv-mcp-shutdown".into(), "/project".into(), make_test_config(), None)
+        .await
+        .unwrap();
+    assert!(!agent.mcp_shutdown_done.load(Ordering::Acquire));
+    // cancel() only stops the current turn: the conversation stays alive, so
+    // MCP transports must NOT be shut down.
+    agent.cancel().await.unwrap();
+    assert!(
+        !agent.mcp_shutdown_done.load(Ordering::Acquire),
+        "cancel must not shut down MCP"
+    );
+
+    // kill() arms the one-shot guard; a repeated kill_and_wait is a no-op.
+    agent.kill(None).unwrap();
+    assert!(
+        agent.mcp_shutdown_done.load(Ordering::Acquire),
+        "kill arms the shutdown guard"
+    );
+    agent.kill_and_wait(None).await;
+    assert!(agent.mcp_shutdown_done.load(Ordering::Acquire));
 }

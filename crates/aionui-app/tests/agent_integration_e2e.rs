@@ -534,6 +534,7 @@ async fn confirm_and_check_approval() {
         description: String::new(),
         command_type: None,
         options: vec![],
+        elicitation: None,
     });
 
     // Confirm a call with alwaysAllow=true

@@ -1582,6 +1582,7 @@ fn confirmations_factory(count: usize) -> AgentFactory {
                 questions: None,
                 plan: None,
                 options: vec![],
+                elicitation: None,
             })
             .collect::<Vec<_>>();
         async move {

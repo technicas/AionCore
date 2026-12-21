@@ -61,6 +61,12 @@ pub enum AgentStreamEvent {
     /// `{ session_id, request_id, plan, plan_path? }`; wire tag
     /// `plan_approval`. Answered through the dedicated plan-approval route.
     PlanApproval(serde_json::Value),
+    /// REQ-052 Phase B: MCP server elicitation request (aionrs
+    /// `ProtocolEvent::ElicitationRequest`). Its own frame with wire tag
+    /// `elicitation`, payload `{ session_id, request_id, server, message,
+    /// requested_schema }`; answered through the dedicated elicitation route.
+    /// Never persisted (live card + `/confirmations` recovery).
+    Elicitation(serde_json::Value),
     SkillSuggest(SkillSuggestEventData),
     CronTrigger(CronTriggerEventData),
     AcpModelInfo(serde_json::Value),
@@ -144,6 +150,11 @@ pub enum AgentStreamEvent {
     /// as [`Self::AskResolved`]: consumed by StreamRelay to resolve the
     /// TurnActivity permission block; never forwarded, never persisted.
     PlanApprovalResolved(AskResolvedEventData),
+    /// Internal-only: explicit accept/decline/cancel for a pending MCP
+    /// elicitation. Same internal-only contract as [`Self::AskResolved`]:
+    /// consumed by StreamRelay to resolve the TurnActivity permission block
+    /// and remove the live card; never forwarded, never persisted.
+    ElicitationResolved(AskResolvedEventData),
     /// Internal-only signal: the tolerant transport layer absorbed a CodeBuddy
     /// dialect notification (`session_end` / `compact-maxtoken`) that the stock
     /// ACP schema hard-rejects as `-32602`. Consumed by the empty-turn judgment

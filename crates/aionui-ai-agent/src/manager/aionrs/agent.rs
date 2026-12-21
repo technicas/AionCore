@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use aion_agent::bootstrap::AgentBootstrap;
 use aion_agent::context_usage::ContextUsageSource;
+use aion_agent::elicitation::EmitterElicitationHandler;
 use aion_agent::engine::AgentEngine;
 use aion_agent::output::OutputSink;
 use aion_agent::session::Session;
@@ -15,8 +16,12 @@ use aion_agent::subagent::SubagentManager;
 use aion_config::compat::ProviderCompat;
 use aion_config::config::{CliArgs, Config, McpServerConfig, ProviderType};
 use aion_config::hooks::HooksConfig;
+use aion_mcp::elicitation::ElicitationHandler;
 use aion_mcp::manager::McpManager;
 use aion_protocol::commands::{ApprovalScope, SessionMode};
+use aion_protocol::elicitation::{
+    ElicitationAction as ProtocolElicitationAction, ElicitationManager, ElicitationOutcome,
+};
 use aion_protocol::{
     PlanApprovalManager, PlanDecision, QuestionAnswer, QuestionManager, ToolApprovalManager, ToolApprovalResult,
 };
@@ -146,6 +151,8 @@ pub struct AionrsAgentManager {
     ask_manager: Arc<QuestionManager>,
     /// REQ-048: host approval channel for `ExitPlanMode` plan submissions.
     plan_approval_manager: Arc<PlanApprovalManager>,
+    /// REQ-052 Phase B: host waiters for MCP elicitation requests.
+    elicitation_manager: Arc<ElicitationManager>,
     /// Whether the applied tool policy advertises `AskUserQuestion`
     /// (false for IM channel sessions; the aionrs engine filters the tool
     /// surface by this policy).
@@ -173,6 +180,9 @@ pub struct AionrsAgentManager {
     session_start_source: &'static str,
     /// REQ-050: one-shot `stop` hooks guard shared with spawned hook tasks.
     stop_hooks_done: Arc<AtomicBool>,
+    /// REQ-052 Phase B: one-shot MCP shutdown guard shared with kill_and_wait's
+    /// future and the sync kill/drop background task.
+    mcp_shutdown_done: Arc<AtomicBool>,
 }
 
 impl Drop for AionrsAgentManager {
@@ -193,11 +203,11 @@ impl Drop for AionrsAgentManager {
         // REQ-049: signal every running sub-agent to close even if the manager
         // was not torn down through request_stop/kill_and_wait.
         self.subagent_manager.close_all();
-        // McpManagers are held alive by the `mcp_managers` field specifically
-        // so they outlive the agent's event loop. No explicit cleanup is needed
-        // here — the Arc drop path releases each McpManager's underlying MCP
-        // connection. This impl exists to document the intentional Drop-order
-        // semantics rather than as a lint escape hatch.
+        // REQ-052 Phase B: best-effort graceful MCP shutdown when the manager
+        // is dropped without kill/kill_and_wait. The guard makes this a no-op
+        // after either explicit path; without a runtime the pinned aionrs
+        // containment still kills the process trees on Arc drop.
+        self.spawn_shutdown_mcp_managers();
     }
 }
 
@@ -238,6 +248,19 @@ impl AionrsAgentManager {
             runtime.event_sender(),
             Arc::clone(&background_tasks),
             Arc::clone(&subagent_bridge),
+        ));
+        // REQ-052 Phase B: the protocol sink and elicitation manager must exist
+        // BEFORE AgentBootstrap::build(), because build() connects MCP servers
+        // and installs the EmitterElicitationHandler on each transport.
+        let confirmations: Arc<RwLock<Vec<Confirmation>>> = Arc::new(RwLock::new(Vec::new()));
+        let elicitation_manager = Arc::new(ElicitationManager::new());
+        let protocol_sink = Arc::new(
+            BackendProtocolSink::new(runtime.event_sender(), confirmations.clone(), conversation_id.clone())
+                .with_elicitation_manager(Arc::clone(&elicitation_manager)),
+        );
+        let elicitation_handler: Arc<dyn ElicitationHandler> = Arc::new(EmitterElicitationHandler::new(
+            Arc::clone(&elicitation_manager),
+            protocol_sink.clone(),
         ));
         let runtime_env = config_extra.runtime_env.clone();
         let image_input_override = config_extra.compat_overrides.image_input;
@@ -364,7 +387,8 @@ impl AionrsAgentManager {
             .runtime_env(runtime_env)
             .tool_policy(tool_policy)
             .ask_manager(ask_manager.clone())
-            .plan_approval_manager(plan_approval_manager.clone());
+            .plan_approval_manager(plan_approval_manager.clone())
+            .elicitation_handler(elicitation_handler);
         if let Some(session) = resume_session {
             info!(
                 conversation_id = %conversation_id,
@@ -402,11 +426,8 @@ impl AionrsAgentManager {
             );
         }
 
-        let confirmations = Arc::new(RwLock::new(Vec::new()));
-        let protocol_sink =
-            BackendProtocolSink::new(runtime.event_sender(), confirmations.clone(), conversation_id.clone());
         engine.set_approval_manager(approval_manager.clone());
-        engine.set_protocol_writer(Arc::new(protocol_sink));
+        engine.set_protocol_writer(protocol_sink);
         let slash_commands = engine
             .slash_command_list()
             .into_iter()
@@ -429,6 +450,7 @@ impl AionrsAgentManager {
             approval_manager,
             ask_manager,
             plan_approval_manager,
+            elicitation_manager,
             ask_tool_enabled,
             confirmations,
             final_input_dump,
@@ -441,6 +463,7 @@ impl AionrsAgentManager {
             session_start_done: AtomicBool::new(false),
             session_start_source,
             stop_hooks_done: Arc::new(AtomicBool::new(false)),
+            mcp_shutdown_done: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -517,6 +540,18 @@ impl AionrsAgentManager {
                     .collect()
             })
             .unwrap_or_default();
+        // REQ-052 Phase B: same teardown for pending MCP elicitations.
+        let pending_elicitation_ids: Vec<String> = self
+            .confirmations
+            .read()
+            .map(|confs| {
+                confs
+                    .iter()
+                    .filter(|c| c.elicitation.is_some() || c.action.as_deref() == Some("Elicitation"))
+                    .map(|c| c.call_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
 
         if let Ok(mut confs) = self.confirmations.write() {
             confs.clear();
@@ -562,6 +597,26 @@ impl AionrsAgentManager {
             );
         } else {
             self.plan_approval_manager.cancel_all();
+        }
+
+        if !pending_elicitation_ids.is_empty() {
+            self.elicitation_manager.cancel_all();
+            for request_id in &pending_elicitation_ids {
+                let _ = self
+                    .runtime
+                    .event_sender()
+                    .send(AgentStreamEvent::ElicitationResolved(AskResolvedEventData {
+                        request_id: request_id.clone(),
+                        decision: aionui_session::ResolutionDecision::Unknown,
+                    }));
+            }
+            info!(
+                conversation_id = %self.runtime.conversation_id(),
+                pending_elicitations = pending_elicitation_ids.len(),
+                "Aionrs pending elicitations cancelled by stop"
+            );
+        } else {
+            self.elicitation_manager.cancel_all();
         }
 
         if was_running {
@@ -828,11 +883,47 @@ impl IAgentTask for AionrsAgentManager {
         self.settle_background_tasks(CardStatus::Cancelled);
         self.request_stop(reason, "kill");
         self.spawn_stop_hooks();
+        // REQ-052 Phase B: sync kill (idle eviction / conversation delete)
+        // spawns the graceful MCP shutdown; the guard keeps it idempotent.
+        self.spawn_shutdown_mcp_managers();
         Ok(())
     }
 }
 
 impl AionrsAgentManager {
+    /// REQ-052 Phase B: close every MCP transport in the background (sync kill
+    /// cannot await). The shared guard makes this run at most once across
+    /// kill/kill_and_wait/Drop.
+    fn spawn_shutdown_mcp_managers(&self) {
+        if self.mcp_shutdown_done.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let conversation_id = self.runtime.conversation_id().to_owned();
+        let managers = self.mcp_managers.clone();
+        if managers.is_empty() {
+            debug!(conversation_id, "No aionrs MCP managers to shut down");
+            return;
+        }
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                info!(
+                    conversation_id,
+                    mcp_managers = managers.len(),
+                    "Shutting down aionrs MCP managers (background)"
+                );
+                handle.spawn(async move {
+                    for manager in managers {
+                        manager.shutdown().await;
+                    }
+                });
+            }
+            Err(_) => warn!(
+                conversation_id,
+                "No tokio runtime available; aionrs MCP shutdown skipped (transports still close on drop)"
+            ),
+        }
+    }
+
     pub fn kill_and_wait(&self, reason: Option<AgentKillReason>) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         self.settle_background_tasks(CardStatus::Cancelled);
         let was_running = self.request_stop(reason, "kill");
@@ -842,6 +933,8 @@ impl AionrsAgentManager {
         let subagent_manager = Arc::clone(&self.subagent_manager);
         let engine = Arc::clone(&self.engine);
         let stop_hooks_done = Arc::clone(&self.stop_hooks_done);
+        let mcp_managers = self.mcp_managers.clone();
+        let mcp_shutdown_done = Arc::clone(&self.mcp_shutdown_done);
 
         Box::pin(async move {
             if was_running
@@ -867,6 +960,22 @@ impl AionrsAgentManager {
                 let engine = engine.lock().await;
                 engine.run_stop_hooks().await;
                 info!(conversation_id = %conversation_id, "Aionrs stop hooks completed");
+            }
+            // REQ-052 Phase B: graceful MCP shutdown after the turn stopped and
+            // stop hooks finished; idempotent via the shared guard.
+            if !mcp_shutdown_done.swap(true, Ordering::AcqRel) {
+                if mcp_managers.is_empty() {
+                    debug!(conversation_id, "No aionrs MCP managers to shut down");
+                } else {
+                    info!(
+                        conversation_id,
+                        mcp_managers = mcp_managers.len(),
+                        "Shutting down aionrs MCP managers"
+                    );
+                    for manager in mcp_managers {
+                        manager.shutdown().await;
+                    }
+                }
             }
         })
     }
@@ -1042,7 +1151,83 @@ impl AionrsAgentManager {
         Ok(())
     }
 
+    /// REQ-052 Phase B: deliver an accept/decline/cancel answer to the pending
+    /// MCP elicitation wait in the embedded aionrs engine.
+    ///
+    /// Unknown or already-answered ids map to `AgentError::NotFound` (the
+    /// route surfaces 404 — the frontend's expired state). Removes the
+    /// recovery confirmation and emits `ElicitationResolved` so the
+    /// turn-activity permission block closes. Logs never include the message
+    /// or the submitted content body.
+    pub fn answer_elicitation(
+        &self,
+        request_id: &str,
+        action: aionui_api_types::ElicitationAction,
+        content: Option<Value>,
+    ) -> Result<(), AgentError> {
+        let protocol_action = match action {
+            aionui_api_types::ElicitationAction::Accept => ProtocolElicitationAction::Accept,
+            aionui_api_types::ElicitationAction::Decline => ProtocolElicitationAction::Decline,
+            aionui_api_types::ElicitationAction::Cancel => ProtocolElicitationAction::Cancel,
+        };
+        // decline/cancel ignore any content (same as aionrs from_action).
+        let content = match protocol_action {
+            ProtocolElicitationAction::Accept => content,
+            _ => None,
+        };
+        let content_bytes = content
+            .as_ref()
+            .map(|value| serde_json::to_string(value).map(|raw| raw.len()).unwrap_or(0))
+            .unwrap_or(0);
+        let outcome = ElicitationOutcome::from_action(protocol_action, content);
+        if !self.elicitation_manager.answer(request_id, outcome) {
+            return Err(AgentError::not_found(format!(
+                "no pending elicitation for request_id '{request_id}'"
+            )));
+        }
+
+        if let Ok(mut confs) = self.confirmations.write() {
+            confs.retain(|c| c.call_id != request_id);
+        }
+
+        let decision = if protocol_action == ProtocolElicitationAction::Accept {
+            aionui_session::ResolutionDecision::Allow
+        } else {
+            aionui_session::ResolutionDecision::Deny
+        };
+        if self
+            .runtime
+            .event_sender()
+            .send(AgentStreamEvent::ElicitationResolved(AskResolvedEventData {
+                request_id: request_id.to_owned(),
+                decision,
+            }))
+            .is_err()
+        {
+            debug!(
+                conversation_id = %self.runtime.conversation_id(),
+                request_id,
+                "Aionrs elicitation resolved with no stream receivers"
+            );
+        }
+
+        info!(
+            conversation_id = %self.runtime.conversation_id(),
+            request_id,
+            action = ?protocol_action,
+            content_bytes,
+            "Aionrs elicitation answer delivered"
+        );
+        Ok(())
+    }
+
     pub fn check_approval(&self, action: &str, _command_type: Option<&str>) -> bool {
+        // REQ-052 Phase B: aionrs force-prompts CUA tools under every mode
+        // (YOLO/AutoEdit included), so this endpoint must never report a CUA
+        // tool as auto-approved.
+        if aionui_common::constants::is_cua_tool_name(action) {
+            return false;
+        }
         self.approval_manager.is_auto_approved(action)
     }
 

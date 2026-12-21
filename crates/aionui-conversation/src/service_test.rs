@@ -4491,6 +4491,7 @@ async fn midturn_send_during_pending_confirmation_stays_409() {
         questions: None,
         plan: None,
         options: vec![],
+        elicitation: None,
     }];
     let task_mgr = Arc::new(MockTaskManager::new());
     task_mgr.insert_agent(&conv.id, AgentInstance::Mock(agent.clone()));
@@ -4712,6 +4713,7 @@ async fn try_steer_team_turn_with_pending_confirmation_requires_action() {
         questions: None,
         plan: None,
         options: vec![],
+        elicitation: None,
     }];
     task_mgr.insert_agent(&conv.id, AgentInstance::Mock(agent.clone()));
 
@@ -8105,6 +8107,7 @@ fn make_test_confirmations() -> Vec<Confirmation> {
             questions: None,
             plan: None,
             options: vec![],
+            elicitation: None,
         },
         Confirmation {
             id: "c2".into(),
@@ -8116,6 +8119,7 @@ fn make_test_confirmations() -> Vec<Confirmation> {
             questions: None,
             plan: None,
             options: vec![],
+            elicitation: None,
         },
     ]
 }

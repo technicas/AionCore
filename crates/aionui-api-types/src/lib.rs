@@ -18,6 +18,7 @@ mod conversation;
 mod conversation_tools;
 mod cron;
 mod custom_agent;
+mod elicitation;
 mod extension;
 mod file;
 mod lifecycle;
@@ -127,6 +128,7 @@ pub use custom_agent::{
     AgentOverridesResponse, CustomAgentAdvancedOverrides, CustomAgentUpsertRequest, DeleteCustomAgentResponse,
     SetAgentOverridesRequest, SetEnabledRequest,
 };
+pub use elicitation::{ElicitationAction, ElicitationAnswerRequest};
 pub use extension::{
     DisableExtensionRequest, EnableExtensionRequest, ExtensionSummaryResponse, GetI18nRequest, GetPermissionsRequest,
     GetRiskLevelRequest, HubExtensionListItem, HubExtensionListResponse, HubOperationResponse, HubUpdateInfo,

@@ -132,6 +132,7 @@ impl AcpPermissionRequestData {
                     params: None,
                 })
                 .collect(),
+            elicitation: None,
         }
     }
 }

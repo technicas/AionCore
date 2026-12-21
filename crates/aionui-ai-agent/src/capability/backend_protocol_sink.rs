@@ -1,12 +1,15 @@
 use std::sync::{Arc, RwLock};
 
+use aion_protocol::elicitation::{ElicitationManager, ElicitationOutcome};
 use aion_protocol::events::{ProtocolEvent, ToolCategory};
 use aion_protocol::writer::ProtocolEmitter;
-use aionui_common::constants::is_cua_tool_name;
+use aionui_common::constants::{
+    MAX_ELICITATION_MESSAGE_CHARS, MAX_ELICITATION_SCHEMA_BYTES, MAX_ELICITATION_SERVER_CHARS, is_cua_tool_name,
+};
 use aionui_common::{Confirmation, ConfirmationOption, generate_id};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
-use tracing::debug;
+use tracing::{debug, info, warn};
 
 use crate::protocol::events::{AcpPermissionEventData, AgentStreamEvent, ToolCallEventData, ToolCallStatus};
 
@@ -21,6 +24,10 @@ pub struct BackendProtocolSink {
     confirmations: Arc<RwLock<Vec<Confirmation>>>,
     /// Conversation id stamped into the `ask` frame (`session_id`).
     conversation_id: String,
+    /// REQ-052 Phase B: the same manager the EmitterElicitationHandler awaits,
+    /// used to auto-decline oversized elicitation schemas (a protocol sink
+    /// alone cannot otherwise answer a request it refuses to surface).
+    elicitation_manager: Option<Arc<ElicitationManager>>,
 }
 
 impl BackendProtocolSink {
@@ -33,7 +40,15 @@ impl BackendProtocolSink {
             event_tx,
             confirmations,
             conversation_id: conversation_id.into(),
+            elicitation_manager: None,
         }
+    }
+
+    /// Wire the shared elicitation manager so an oversized request can be
+    /// auto-declined instead of left pending (REQ-052 Phase B).
+    pub fn with_elicitation_manager(mut self, elicitation_manager: Arc<ElicitationManager>) -> Self {
+        self.elicitation_manager = Some(elicitation_manager);
+        self
     }
 
     /// Build the recovery `Confirmation` for an `AskUserQuestion` event.
@@ -75,6 +90,7 @@ impl BackendProtocolSink {
             plan: None,
             command_type: Some("info".to_owned()),
             options,
+            elicitation: None,
         }
     }
 
@@ -115,6 +131,36 @@ impl BackendProtocolSink {
                     params: None,
                 },
             ],
+            elicitation: None,
+        }
+    }
+
+    /// Build the recovery `Confirmation` for an MCP elicitation request
+    /// (REQ-052 Phase B). `id == call_id == request_id` matches the Ask/Plan
+    /// contract so `/confirmations` recovery, `confirmation.remove` and the
+    /// turn-activity block all key on the same id. `options` is empty: the
+    /// elicitation card renders its own accept/decline/cancel actions.
+    fn build_elicitation_confirmation(
+        request_id: &str,
+        server: &str,
+        message: &str,
+        requested_schema: &Value,
+    ) -> Confirmation {
+        Confirmation {
+            id: request_id.to_owned(),
+            call_id: request_id.to_owned(),
+            title: Some("Elicitation".to_owned()),
+            action: Some("Elicitation".to_owned()),
+            description: truncate_chars(message, 200),
+            questions: None,
+            plan: None,
+            elicitation: Some(json!({
+                "server": server,
+                "message": message,
+                "requested_schema": requested_schema,
+            })),
+            command_type: Some("info".to_owned()),
+            options: Vec::new(),
         }
     }
 
@@ -153,6 +199,7 @@ impl BackendProtocolSink {
             plan: None,
             command_type,
             options,
+            elicitation: None,
         }
     }
 }
@@ -250,6 +297,77 @@ impl ProtocolEmitter for BackendProtocolSink {
                 );
             }
 
+            ProtocolEvent::ElicitationRequest {
+                request_id,
+                server,
+                message,
+                requested_schema,
+            } => {
+                // REQ-052 Phase B: bounded passthrough of untrusted MCP server
+                // text. Missing/null schemas normalize to an empty object.
+                let requested_schema = if requested_schema.is_null() {
+                    json!({})
+                } else {
+                    requested_schema.clone()
+                };
+                let schema_bytes = serde_json::to_string(&requested_schema)
+                    .map(|raw| raw.len())
+                    .unwrap_or(usize::MAX);
+                if schema_bytes > MAX_ELICITATION_SCHEMA_BYTES {
+                    warn!(
+                        conversation_id = %self.conversation_id,
+                        request_id = %request_id,
+                        server = %truncate_to_limit_chars(server, MAX_ELICITATION_SERVER_CHARS),
+                        schema_bytes,
+                        limit = MAX_ELICITATION_SCHEMA_BYTES,
+                        "BackendProtocolSink: auto-declining elicitation with oversized requested_schema"
+                    );
+                    match self.elicitation_manager.as_ref() {
+                        Some(manager) => {
+                            if !manager.answer(request_id, ElicitationOutcome::decline()) {
+                                debug!(
+                                    request_id = %request_id,
+                                    "BackendProtocolSink: oversized elicitation was already resolved"
+                                );
+                            }
+                        }
+                        None => {
+                            warn!(
+                                request_id = %request_id,
+                                "BackendProtocolSink: no elicitation manager wired to decline oversized request"
+                            );
+                        }
+                    }
+                    return Ok(());
+                }
+                let server = truncate_to_limit_chars(server, MAX_ELICITATION_SERVER_CHARS);
+                let message = truncate_to_limit_chars(message, MAX_ELICITATION_MESSAGE_CHARS);
+                let confirmation =
+                    Self::build_elicitation_confirmation(request_id, &server, &message, &requested_schema);
+                if let Ok(mut confs) = self.confirmations.write() {
+                    confs.retain(|c| c.call_id != *request_id);
+                    confs.push(confirmation);
+                }
+                let payload = json!({
+                    "session_id": self.conversation_id.clone(),
+                    "request_id": request_id,
+                    "server": server,
+                    "message": message,
+                    "requested_schema": requested_schema,
+                });
+                if self.event_tx.send(AgentStreamEvent::Elicitation(payload)).is_err() {
+                    debug!(request_id = %request_id, "BackendProtocolSink: no receivers for Elicitation event");
+                }
+                info!(
+                    conversation_id = %self.conversation_id,
+                    request_id = %request_id,
+                    server = %server,
+                    message_chars = message.chars().count(),
+                    schema_bytes,
+                    "BackendProtocolSink: emitted elicitation request"
+                );
+            }
+
             _ => {}
         }
         Ok(())
@@ -262,6 +380,20 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     }
     let mut truncated: String = text.chars().take(max_chars).collect();
     truncated.push_str("...");
+    truncated
+}
+
+/// Truncate to AT MOST `max_chars` characters (the ellipsis is inside the
+/// budget), used for the bounded elicitation message/server fields.
+fn truncate_to_limit_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut truncated: String = text.chars().take(max_chars - 1).collect();
+    truncated.push('…');
     truncated
 }
 
@@ -616,5 +748,182 @@ mod tests {
         })
         .unwrap();
         assert_eq!(confs.read().unwrap()[0].description, "");
+    }
+
+    // ── REQ-052 Phase B: MCP elicitation requests ──────────────────────
+
+    struct ElicitationSinkRig {
+        sink: BackendProtocolSink,
+        rx: broadcast::Receiver<AgentStreamEvent>,
+        confs: Arc<RwLock<Vec<Confirmation>>>,
+        manager: Arc<ElicitationManager>,
+    }
+
+    fn make_sink_with_elicitation() -> ElicitationSinkRig {
+        let (tx, rx) = broadcast::channel(16);
+        let confs = Arc::new(RwLock::new(Vec::new()));
+        let manager = Arc::new(ElicitationManager::new());
+        let sink =
+            BackendProtocolSink::new(tx, confs.clone(), "conv-test").with_elicitation_manager(Arc::clone(&manager));
+        ElicitationSinkRig {
+            sink,
+            rx,
+            confs,
+            manager,
+        }
+    }
+
+    fn elicitation_event(request_id: &str, message: &str, schema: Value) -> ProtocolEvent {
+        ProtocolEvent::ElicitationRequest {
+            request_id: request_id.to_owned(),
+            server: "aionui-cua".to_owned(),
+            message: message.to_owned(),
+            requested_schema: schema,
+        }
+    }
+
+    #[test]
+    fn elicitation_request_emits_frame_and_matching_confirmation() {
+        let ElicitationSinkRig {
+            sink,
+            mut rx,
+            confs,
+            manager: _,
+        } = make_sink_with_elicitation();
+        let schema = json!({
+            "type": "object",
+            "properties": { "allow": { "type": "boolean" } },
+            "required": ["allow"]
+        });
+        sink.emit(&elicitation_event("elicit-1", "Allow desktop control?", schema.clone()))
+            .unwrap();
+
+        let event = rx.try_recv().expect("Elicitation event");
+        match event {
+            AgentStreamEvent::Elicitation(payload) => {
+                assert_eq!(payload["session_id"], "conv-test");
+                assert_eq!(payload["request_id"], "elicit-1");
+                assert_eq!(payload["server"], "aionui-cua");
+                assert_eq!(payload["message"], "Allow desktop control?");
+                assert_eq!(payload["requested_schema"], schema);
+            }
+            other => panic!("expected Elicitation, got {other:?}"),
+        }
+
+        let stored = confs.read().unwrap();
+        assert_eq!(stored.len(), 1, "one recovery confirmation");
+        let conf = &stored[0];
+        assert_eq!(conf.id, "elicit-1");
+        assert_eq!(conf.call_id, "elicit-1");
+        assert_eq!(conf.action.as_deref(), Some("Elicitation"));
+        assert!(conf.options.is_empty(), "elicitation card renders its own actions");
+        assert!(conf.questions.is_none());
+        assert!(conf.plan.is_none());
+        let elicitation = conf.elicitation.as_ref().expect("confirmation.elicitation payload");
+        assert_eq!(elicitation["server"], "aionui-cua");
+        assert_eq!(elicitation["message"], "Allow desktop control?");
+        assert_eq!(elicitation["requested_schema"], schema);
+
+        // Wire shape: optionals omitted, never null; elicitation carried.
+        let serialized = serde_json::to_value(conf).unwrap();
+        assert!(serialized.get("questions").is_none());
+        assert!(serialized.get("plan").is_none());
+        assert_eq!(serialized["elicitation"]["server"], "aionui-cua");
+        assert!(!serde_json::to_string(conf).unwrap().contains("null"));
+    }
+
+    #[test]
+    fn elicitation_duplicate_request_id_replaces_confirmation() {
+        let ElicitationSinkRig {
+            sink,
+            mut rx,
+            confs,
+            manager: _,
+        } = make_sink_with_elicitation();
+        sink.emit(&elicitation_event("elicit-dup", "first", json!({}))).unwrap();
+        let _ = rx.try_recv().unwrap();
+        sink.emit(&elicitation_event("elicit-dup", "second", json!({})))
+            .unwrap();
+        let _ = rx.try_recv().unwrap();
+        let stored = confs.read().unwrap();
+        assert_eq!(stored.len(), 1, "same request_id replaces the prior confirmation");
+        assert_eq!(stored[0].elicitation.as_ref().unwrap()["message"], "second");
+    }
+
+    #[test]
+    fn elicitation_null_schema_normalizes_to_empty_object() {
+        let ElicitationSinkRig {
+            sink,
+            mut rx,
+            confs,
+            manager: _,
+        } = make_sink_with_elicitation();
+        sink.emit(&elicitation_event("elicit-null", "hi", Value::Null)).unwrap();
+        let AgentStreamEvent::Elicitation(payload) = rx.try_recv().unwrap() else {
+            panic!("expected Elicitation");
+        };
+        assert_eq!(payload["requested_schema"], json!({}));
+        assert_eq!(
+            confs.read().unwrap()[0].elicitation.as_ref().unwrap()["requested_schema"],
+            json!({})
+        );
+    }
+
+    #[test]
+    fn elicitation_message_and_server_are_bounded() {
+        let ElicitationSinkRig {
+            sink,
+            mut rx,
+            confs,
+            manager: _,
+        } = make_sink_with_elicitation();
+        let long_message = "m".repeat(MAX_ELICITATION_MESSAGE_CHARS + 500);
+        let mut event = elicitation_event("elicit-long", &long_message, json!({}));
+        if let ProtocolEvent::ElicitationRequest { server, .. } = &mut event {
+            *server = "s".repeat(MAX_ELICITATION_SERVER_CHARS + 50);
+        }
+        sink.emit(&event).unwrap();
+        let AgentStreamEvent::Elicitation(payload) = rx.try_recv().unwrap() else {
+            panic!("expected Elicitation");
+        };
+        let message = payload["message"].as_str().unwrap();
+        assert_eq!(message.chars().count(), MAX_ELICITATION_MESSAGE_CHARS);
+        assert!(message.ends_with('…'));
+        let server = payload["server"].as_str().unwrap();
+        assert_eq!(server.chars().count(), MAX_ELICITATION_SERVER_CHARS);
+        assert!(server.ends_with('…'));
+        let conf = &confs.read().unwrap()[0];
+        assert_eq!(
+            conf.elicitation.as_ref().unwrap()["message"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count(),
+            MAX_ELICITATION_MESSAGE_CHARS
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_elicitation_schema_is_auto_declined_and_not_surfaced() {
+        let ElicitationSinkRig {
+            sink,
+            mut rx,
+            confs,
+            manager,
+        } = make_sink_with_elicitation();
+        let (request_id, outcome_rx) = manager.request_outcome();
+        let mut huge = String::with_capacity(MAX_ELICITATION_SCHEMA_BYTES + 64);
+        huge.push_str("{\"type\":\"object\",\"description\":\"");
+        huge.push_str(&"x".repeat(MAX_ELICITATION_SCHEMA_BYTES));
+        huge.push_str("\"}");
+        let schema: Value = serde_json::from_str(&huge).unwrap();
+        sink.emit(&elicitation_event(&request_id, "too big", schema)).unwrap();
+
+        assert!(rx.try_recv().is_err(), "oversized request must not reach the UI");
+        assert!(
+            confs.read().unwrap().is_empty(),
+            "no recovery card for a declined request"
+        );
+        assert_eq!(outcome_rx.await.unwrap(), ElicitationOutcome::decline());
     }
 }

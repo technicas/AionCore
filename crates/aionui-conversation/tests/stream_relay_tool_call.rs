@@ -729,3 +729,130 @@ async fn file_changes_survive_live_ws_and_persistence_for_tool_group_item() {
     assert_eq!(frame[0]["file_changes"]["result"], "applied");
     assert!(frame[1].get("file_changes").is_none());
 }
+
+// ── REQ-052 Phase B: MCP elicitation frames ───────────────────────────────
+
+#[tokio::test]
+async fn elicitation_frame_is_forwarded_to_ws_and_not_persisted() {
+    let (repo, _db) = setup_repo().await;
+    let bus = Arc::new(BroadcastEventBus::new(64));
+    let mut ws_rx = bus.subscribe();
+    let (tx, _) = broadcast::channel(64);
+    let relay = StreamRelay::new(
+        "conv-1".into(),
+        "asst-1".into(),
+        "turn-1".into(),
+        "system_default_user".into(),
+        repo.clone(),
+        bus,
+    );
+    let rx = tx.subscribe();
+    tx.send(AgentStreamEvent::Elicitation(json!({
+        "session_id": "conv-1",
+        "request_id": "elicit-1",
+        "server": "aionui-cua",
+        "message": "Allow desktop control?",
+        "requested_schema": { "type": "object", "properties": { "allow": { "type": "boolean" } } }
+    })))
+    .unwrap();
+    tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+
+    relay.consume(rx).await;
+
+    let mut frames = Vec::new();
+    while let Ok(evt) = ws_rx.try_recv() {
+        if evt.name == "message.stream" && evt.data["type"] == "elicitation" {
+            frames.push(evt.data["data"].clone());
+        }
+    }
+    assert_eq!(frames.len(), 1, "one live elicitation frame");
+    assert_eq!(frames[0]["session_id"], "conv-1");
+    assert_eq!(frames[0]["request_id"], "elicit-1");
+    assert_eq!(frames[0]["server"], "aionui-cua");
+    assert_eq!(frames[0]["message"], "Allow desktop control?");
+    assert_eq!(frames[0]["requested_schema"]["properties"]["allow"]["type"], "boolean");
+
+    let messages = repo
+        .list_messages_page(
+            "system_default_user",
+            "conv-1",
+            &MessagePageParams {
+                limit: 100,
+                direction: MessagePageDirection::InitialLatest,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        messages.items.iter().all(|row| !row.content.contains("elicit-1")),
+        "elicitation frames are live-only and never persisted"
+    );
+}
+
+#[tokio::test]
+async fn elicitation_resolved_broadcasts_confirmation_remove_and_closes_activity_block() {
+    use aionui_ai_agent::protocol::events::AskResolvedEventData;
+    use aionui_session::ResolutionDecision;
+
+    let (repo, _db) = setup_repo().await;
+    let bus = Arc::new(BroadcastEventBus::new(256));
+    let mut ws_rx = bus.subscribe();
+    let (tx, _) = broadcast::channel(64);
+    let relay = StreamRelay::new(
+        "conv-1".into(),
+        "asst-1".into(),
+        "turn-1".into(),
+        "system_default_user".into(),
+        repo.clone(),
+        bus,
+    )
+    .with_turn_activity_enabled(true);
+    let rx = tx.subscribe();
+    tx.send(AgentStreamEvent::Elicitation(json!({
+        "session_id": "conv-1",
+        "request_id": "elicit-9",
+        "server": "aionui-cua",
+        "message": "Allow?",
+        "requested_schema": { "type": "object" }
+    })))
+    .unwrap();
+    tx.send(AgentStreamEvent::ElicitationResolved(AskResolvedEventData {
+        request_id: "elicit-9".into(),
+        decision: ResolutionDecision::Allow,
+    }))
+    .unwrap();
+    tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+
+    relay.consume(rx).await;
+
+    let mut removed_ids = Vec::new();
+    let mut resolved_block_status: Option<String> = None;
+    let mut saw_internal_resolved_frame = false;
+    while let Ok(evt) = ws_rx.try_recv() {
+        if evt.name == "confirmation.remove" {
+            removed_ids.push(evt.data["id"].as_str().unwrap_or("").to_owned());
+        }
+        if evt.name == "message.stream" && evt.data["type"] == "elicitation_resolved" {
+            saw_internal_resolved_frame = true;
+        }
+        if evt.name == "message.turnActivity"
+            && let Some(blocks) = evt.data["activity"]["blocks"].as_array()
+            && let Some(block) = blocks.iter().find(|block| block["id"] == "perm:elicit-9")
+        {
+            resolved_block_status = block["status"].as_str().map(str::to_owned);
+        }
+    }
+    assert!(
+        removed_ids.iter().any(|id| id == "elicit-9"),
+        "confirmation.remove must carry id == request_id (expireElicitationMessage keys on it): {removed_ids:?}"
+    );
+    assert!(
+        !saw_internal_resolved_frame,
+        "ElicitationResolved is internal-only and never forwarded to the WS"
+    );
+    assert_eq!(
+        resolved_block_status.as_deref(),
+        Some("done"),
+        "turn activity permission block resolves to done after an accept"
+    );
+}

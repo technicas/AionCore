@@ -227,6 +227,7 @@ impl TurnActivityTracker {
                 AgentStreamEvent::AcpPermission(data) => self.on_acp_permission(data, now),
                 AgentStreamEvent::Ask(value) => self.on_ask(value, now),
                 AgentStreamEvent::PlanApproval(value) => self.on_plan_approval(value, now),
+                AgentStreamEvent::Elicitation(value) => self.on_elicitation(value, now),
                 AgentStreamEvent::AgentStatus(data) => self.on_agent_status(data, now),
                 AgentStreamEvent::Tips(data) => self.on_tips(data, now),
                 AgentStreamEvent::Error(data) => self.on_error(data, now),
@@ -917,6 +918,23 @@ impl TurnActivityTracker {
             .and_then(serde_json::Value::as_str)
             .and_then(|plan| plan.lines().map(str::trim).find(|line| !line.is_empty()))
             .map(|line| truncate_chars(line, MAX_HEADER_TITLE_TEXT));
+        self.add_permission(&request_id, title, now);
+    }
+
+    /// REQ-052 Phase B: an MCP elicitation request is a blocking
+    /// permission-style block keyed by the same `perm:{request_id}` id so
+    /// `ElicitationResolved` resolves it; the title takes the server message.
+    fn on_elicitation(&mut self, value: &serde_json::Value, now: i64) {
+        let request_id = value
+            .get("request_id")
+            .or_else(|| value.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("n{}", self.next_seq));
+        let title = value
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .map(|message| truncate_chars(message.trim(), MAX_HEADER_TITLE_TEXT));
         self.add_permission(&request_id, title, now);
     }
 
@@ -2834,6 +2852,7 @@ mod tests {
             questions: None,
             plan: None,
             options: Vec::new(),
+            elicitation: None,
         };
         let snap = observe_and_poll(
             &mut tracker,
@@ -3628,5 +3647,46 @@ mod tests {
         let text = serde_json::to_string(&snap).unwrap();
         assert!(!text.contains(":null"), "snapshot must not serialize null: {text}");
         assert!(!text.contains("raw_tool_name"), "None optionals skipped: {text}");
+    }
+
+    #[test]
+    fn elicitation_event_opens_permission_block_and_resolves() {
+        let mut tracker = new_tracker();
+        let snap = observe_and_poll(
+            &mut tracker,
+            AgentStreamEvent::Elicitation(serde_json::json!({
+                "session_id": "conv-1",
+                "request_id": "elicit-1",
+                "server": "aionui-cua",
+                "message": "Allow desktop control?",
+                "requested_schema": { "type": "object" }
+            })),
+        )
+        .unwrap();
+        assert_eq!(snap.status, TurnActivityStatus::Blocked);
+        assert_eq!(snap.blocks[0].id, "perm:elicit-1");
+        assert_eq!(snap.blocks[0].kind, TurnActivityBlockKind::Permission);
+        assert_eq!(snap.blocks[0].status, TurnActivityBlockStatus::Blocked);
+        assert_eq!(snap.blocks[0].title_text.as_deref(), Some("Allow desktop control?"));
+
+        tracker.resolve_permission("elicit-1", true);
+        let snap = tracker.poll().unwrap();
+        assert_eq!(snap.blocks[0].status, TurnActivityBlockStatus::Done);
+        assert!(snap.blocks[0].ended_at_ms.is_some());
+        assert_eq!(snap.status, TurnActivityStatus::Running);
+
+        let mut denied = new_tracker();
+        let _ = observe_and_poll(
+            &mut denied,
+            AgentStreamEvent::Elicitation(serde_json::json!({
+                "request_id": "elicit-2",
+                "server": "aionui-cua",
+                "message": "Allow?"
+            })),
+        )
+        .unwrap();
+        denied.resolve_permission("elicit-2", false);
+        let snap = denied.poll().unwrap();
+        assert_eq!(snap.blocks[0].status, TurnActivityBlockStatus::Denied);
     }
 }

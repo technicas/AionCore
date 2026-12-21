@@ -430,6 +430,98 @@ async fn answer_plan_approval_rejects_missing_approved_field() {
     );
 }
 
+// ── REQ-052 Phase B: elicitation answer route ──────────────────────
+
+#[tokio::test]
+async fn answer_elicitation_no_task_is_404() {
+    let (mut app, services) = build_app().await;
+    let (token, csrf) = setup_and_login(&mut app, &services, "user1", "pass123").await;
+    let conv_id = create_conversation(&mut app, &token, &csrf, "Elicitation Test", "aionrs").await;
+
+    let req = json_with_token(
+        "POST",
+        &format!("/api/conversations/{conv_id}/elicitations/elicit-1/answer"),
+        json!({ "action": "accept", "content": { "allow": true } }),
+        &token,
+        &csrf,
+    );
+    let resp = app.oneshot(req).await.unwrap();
+    // No active agent behind the conversation → unknown/expired (404, never 400).
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn answer_elicitation_decline_body_is_accepted_and_missing_task_is_404() {
+    for action in ["decline", "cancel"] {
+        let (mut app, services) = build_app().await;
+        let (token, csrf) = setup_and_login(&mut app, &services, "user1", "pass123").await;
+        let conv_id = create_conversation(&mut app, &token, &csrf, "Elicitation Test", "aionrs").await;
+        let req = json_with_token(
+            "POST",
+            &format!("/api/conversations/{conv_id}/elicitations/elicit-1/answer"),
+            json!({ "action": action }),
+            &token,
+            &csrf,
+        );
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "{action} body must parse and reach the service (404), not fail validation"
+        );
+    }
+}
+
+#[tokio::test]
+async fn answer_elicitation_rejects_invalid_action_as_400() {
+    let (mut app, services) = build_app().await;
+    let (token, csrf) = setup_and_login(&mut app, &services, "user1", "pass123").await;
+    let conv_id = create_conversation(&mut app, &token, &csrf, "Elicitation Test", "aionrs").await;
+
+    let req = json_with_token(
+        "POST",
+        &format!("/api/conversations/{conv_id}/elicitations/elicit-1/answer"),
+        json!({ "action": "approve" }),
+        &token,
+        &csrf,
+    );
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn answer_elicitation_accept_rejects_non_object_content() {
+    let (mut app, services) = build_app().await;
+    let (token, csrf) = setup_and_login(&mut app, &services, "user1", "pass123").await;
+    let conv_id = create_conversation(&mut app, &token, &csrf, "Elicitation Test", "aionrs").await;
+
+    let req = json_with_token(
+        "POST",
+        &format!("/api/conversations/{conv_id}/elicitations/elicit-1/answer"),
+        json!({ "action": "accept", "content": "not-an-object" }),
+        &token,
+        &csrf,
+    );
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn answer_elicitation_unknown_conversation_is_404() {
+    let (mut app, services) = build_app().await;
+    let (token, csrf) = setup_and_login(&mut app, &services, "user1", "pass123").await;
+
+    let req = json_with_token(
+        "POST",
+        "/api/conversations/conv-does-not-exist/elicitations/elicit-1/answer",
+        json!({ "action": "decline" }),
+        &token,
+        &csrf,
+    );
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
 #[tokio::test]
 async fn check_approval_no_task() {
     let (mut app, services) = build_app().await;

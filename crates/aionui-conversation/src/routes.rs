@@ -10,10 +10,11 @@ use aionui_api_types::{
     ActiveCountResponse, ApiResponse, ApprovalCheckQuery, ApprovalCheckResponse, CancelConversationRequest,
     CancelConversationResponse, CloneConversationRequest, ConfirmRequest, ConfirmationListResponse,
     ConversationArtifactListResponse, ConversationArtifactResponse, ConversationAssistantRulesStatusResponse,
-    ConversationListResponse, ConversationResponse, CreateConversationRequest, EnsureConversationRuntimeResponse,
-    ForkConversationRequest, ListConversationsQuery, ListMessagesQuery, MAX_PLAN_APPROVAL_FEEDBACK_CHARS,
-    MessageListResponse, MessageResponse, MessageSearchResponse, PlanApprovalDecisionRequest, SearchMessagesQuery,
-    SendMessageRequest, SendMessageResponse, UpdateConversationArtifactRequest, UpdateConversationRequest,
+    ConversationListResponse, ConversationResponse, CreateConversationRequest, ElicitationAction,
+    ElicitationAnswerRequest, EnsureConversationRuntimeResponse, ForkConversationRequest, ListConversationsQuery,
+    ListMessagesQuery, MAX_PLAN_APPROVAL_FEEDBACK_CHARS, MessageListResponse, MessageResponse, MessageSearchResponse,
+    PlanApprovalDecisionRequest, SearchMessagesQuery, SendMessageRequest, SendMessageResponse,
+    UpdateConversationArtifactRequest, UpdateConversationRequest,
 };
 use aionui_auth::CurrentUser;
 use aionui_common::ApiError;
@@ -156,6 +157,10 @@ pub fn conversation_routes(state: ConversationRouterState) -> Router {
         .route(
             "/api/conversations/{id}/plan-approvals/{requestId}/decision",
             post(answer_plan_approval),
+        )
+        .route(
+            "/api/conversations/{id}/elicitations/{requestId}/answer",
+            post(answer_elicitation),
         )
         .route("/api/conversations/{id}/approvals/check", get(check_approval))
         .route("/api/conversations/active-count", get(active_count))
@@ -626,6 +631,52 @@ async fn answer_plan_approval(
             &params.request_id,
             req.approved,
             feedback,
+            &state.task_manager,
+        )
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(ApiResponse::success()))
+}
+
+#[derive(serde::Deserialize)]
+struct ElicitationPathParams {
+    id: String,
+    #[serde(rename = "requestId")]
+    request_id: String,
+}
+
+/// Dedicated answer channel for an MCP elicitation request (REQ-052 Phase B,
+/// aionrs). Body: `{action: "accept", content: {...}}` or
+/// `{action: "decline" | "cancel"}`. `decline`/`cancel` ignore any content;
+/// an `accept` content that is not a JSON object is rejected as 400.
+async fn answer_elicitation(
+    State(state): State<ConversationRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(params): Path<ElicitationPathParams>,
+    body: Result<Json<ElicitationAnswerRequest>, JsonRejection>,
+) -> Result<Json<ApiResponse<()>>, ApiError> {
+    let Json(req) = body.map_err(ApiError::from)?;
+    let content = match req.action {
+        ElicitationAction::Accept => match req.content {
+            Some(value) if value.is_object() => Some(value),
+            Some(_) => {
+                return Err(ApiError::BadRequest(
+                    "content must be a JSON object when action is accept".into(),
+                ));
+            }
+            None => None,
+        },
+        // decline/cancel ignore any content (matches aionrs from_action).
+        ElicitationAction::Decline | ElicitationAction::Cancel => None,
+    };
+    state
+        .service
+        .answer_elicitation(
+            &user.id,
+            &params.id,
+            &params.request_id,
+            req.action,
+            content,
             &state.task_manager,
         )
         .await

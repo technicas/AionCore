@@ -3991,6 +3991,56 @@ impl ConversationService {
         Ok(())
     }
 
+    /// Answer a pending MCP elicitation request over its DEDICATED channel
+    /// (REQ-052 Phase B, aionrs). Unknown/expired request ids surface as
+    /// `NotFound` (route → 404, the frontend's expired state); an agent that
+    /// does not support elicitation maps to `BadRequest`.
+    ///
+    /// The `confirmation.remove` id is the confirmation's `id` — which equals
+    /// `call_id == request_id` for elicitation confirmations, and falls back
+    /// to `request_id` so the live card is always expired on success.
+    pub async fn answer_elicitation(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        request_id: &str,
+        action: aionui_api_types::ElicitationAction,
+        content: Option<serde_json::Value>,
+        task_manager: &Arc<dyn IWorkerTaskManager>,
+    ) -> Result<(), ConversationError> {
+        self.conversation_repo
+            .get(user_id, conversation_id)
+            .await?
+            .ok_or_else(|| ConversationError::NotFound {
+                id: conversation_id.to_owned(),
+            })?;
+
+        let agent = task_manager
+            .get_task(conversation_id)
+            .ok_or_else(|| ConversationError::ActiveAgentNotFound {
+                conversation_id: conversation_id.to_owned(),
+            })?;
+
+        let conf_id = agent
+            .get_confirmations()
+            .iter()
+            .find(|c| c.call_id == request_id)
+            .map(|c| c.id.clone())
+            .unwrap_or_else(|| request_id.to_owned());
+
+        agent.answer_elicitation(request_id, action, content)?;
+
+        let payload = serde_json::json!({
+            "user_id": user_id,
+            "conversation_id": conversation_id,
+            "id": conf_id,
+        });
+        let msg = WebSocketMessage::new("confirmation.remove", payload);
+        self.broadcaster.broadcast(msg);
+
+        Ok(())
+    }
+
     /// Check whether an action has been auto-approved in the current session.
     pub async fn check_approval(
         &self,

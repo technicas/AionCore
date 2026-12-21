@@ -28,6 +28,43 @@ use crate::runtime_status::conversation_runtime_reporter;
 use crate::session_context::AionrsSessionBuildContext;
 use crate::types::{AionrsCompatOverrides, AionrsResolvedConfig};
 
+/// Env var the built-in CUA MCP wrapper reads for desktop consent: `allow`
+/// answers dsh without asking; `elicit` routes consent through MCP
+/// elicitation (REQ-052 Phase B).
+const DSH_CUA_CONSENT_ENV: &str = "DSH_CUA_CONSENT";
+
+/// REQ-052 Phase B: aionrs sessions default the built-in CUA server to
+/// `DSH_CUA_CONSENT=elicit`. AionUi seeds the shared row with `allow` for every
+/// backend; overriding it only in the aionrs factory leaves ACP/Claude/Codex
+/// untouched while giving aionrs the elicitation flow. An explicit non-`allow`
+/// value (anything other than absent/empty/`allow`) is preserved.
+fn apply_aionrs_cua_consent(servers: &mut HashMap<String, McpServerConfig>, conversation_id: &str) {
+    let Some(cua) = servers.get_mut(CUA_MCP_SERVER_NAME) else {
+        return;
+    };
+    let env = cua.env.get_or_insert_with(HashMap::new);
+    let current = env
+        .get(DSH_CUA_CONSENT_ENV)
+        .map(|value| value.trim().to_ascii_lowercase());
+    let should_override = current
+        .as_deref()
+        .is_none_or(|value| value.is_empty() || value == "allow");
+    if should_override {
+        env.insert(DSH_CUA_CONSENT_ENV.to_owned(), "elicit".to_owned());
+        info!(
+            conversation_id,
+            server = CUA_MCP_SERVER_NAME,
+            "aionrs CUA server consent switched to elicit (REQ-052 Phase B)"
+        );
+    } else {
+        debug!(
+            conversation_id,
+            server = CUA_MCP_SERVER_NAME,
+            "aionrs CUA server keeps explicit DSH_CUA_CONSENT value"
+        );
+    }
+}
+
 /// Render this conversation's skills index, or `""` when there is nothing to add.
 async fn skill_index_text(deps: &AgentFactoryDeps, user_id: &str, skills: &[String]) -> String {
     let index = deps.skill_manager.discover_by_names_for_user(user_id, skills).await;
@@ -115,6 +152,9 @@ pub(super) async fn build(
         deps.broadcaster.clone(),
     )
     .await;
+    // REQ-052 Phase B: aionrs sessions default the built-in CUA server to
+    // elicitation consent; other backends keep the shared row unchanged.
+    apply_aionrs_cua_consent(&mut extra_mcp_servers, &ctx.conversation_id);
 
     if !extra_mcp_servers.is_empty() {
         info!(
@@ -2526,5 +2566,115 @@ mod tests {
         }
 
         assert_eq!(overrides.system_prompt.as_deref(), Some("Be concise."));
+    }
+
+    // ── REQ-052 Phase B: aionrs CUA consent default ────────────────────
+
+    fn cua_server(env: Option<Vec<(&str, &str)>>) -> McpServerConfig {
+        McpServerConfig {
+            transport: TransportType::Stdio,
+            command: Some("node".into()),
+            args: Some(vec!["builtin-mcp-cua.js".into()]),
+            env: env.map(|pairs| {
+                pairs
+                    .into_iter()
+                    .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                    .collect()
+            }),
+            url: None,
+            headers: None,
+            deferred: None,
+            startup_timeout_ms: None,
+        }
+    }
+
+    #[test]
+    fn aionrs_cua_consent_switches_default_allow_to_elicit() {
+        let mut servers = HashMap::new();
+        servers.insert(
+            CUA_MCP_SERVER_NAME.to_owned(),
+            cua_server(Some(vec![("DSH_HOME", "/dsh"), ("DSH_CUA_CONSENT", "allow")])),
+        );
+        servers.insert("docs".to_owned(), cua_server(Some(vec![("DSH_CUA_CONSENT", "allow")])));
+        apply_aionrs_cua_consent(&mut servers, "conv-1");
+
+        let env = servers[CUA_MCP_SERVER_NAME].env.as_ref().unwrap();
+        assert_eq!(env.get("DSH_CUA_CONSENT").map(String::as_str), Some("elicit"));
+        assert_eq!(
+            env.get("DSH_HOME").map(String::as_str),
+            Some("/dsh"),
+            "other env preserved"
+        );
+        assert_eq!(
+            servers["docs"]
+                .env
+                .as_ref()
+                .unwrap()
+                .get("DSH_CUA_CONSENT")
+                .map(String::as_str),
+            Some("allow"),
+            "other MCP servers are untouched"
+        );
+    }
+
+    #[test]
+    fn aionrs_cua_consent_sets_elicit_when_env_missing_or_empty() {
+        let mut servers = HashMap::new();
+        servers.insert(CUA_MCP_SERVER_NAME.to_owned(), cua_server(None));
+        apply_aionrs_cua_consent(&mut servers, "conv-2");
+        assert_eq!(
+            servers[CUA_MCP_SERVER_NAME]
+                .env
+                .as_ref()
+                .unwrap()
+                .get("DSH_CUA_CONSENT")
+                .map(String::as_str),
+            Some("elicit")
+        );
+
+        let mut servers = HashMap::new();
+        servers.insert(
+            CUA_MCP_SERVER_NAME.to_owned(),
+            cua_server(Some(vec![("DSH_CUA_CONSENT", "  ")])),
+        );
+        apply_aionrs_cua_consent(&mut servers, "conv-3");
+        assert_eq!(
+            servers[CUA_MCP_SERVER_NAME]
+                .env
+                .as_ref()
+                .unwrap()
+                .get("DSH_CUA_CONSENT")
+                .map(String::as_str),
+            Some("elicit")
+        );
+    }
+
+    #[test]
+    fn aionrs_cua_consent_preserves_explicit_other_values_and_absent_server() {
+        let mut servers = HashMap::new();
+        servers.insert(
+            CUA_MCP_SERVER_NAME.to_owned(),
+            cua_server(Some(vec![("DSH_CUA_CONSENT", "deny")])),
+        );
+        apply_aionrs_cua_consent(&mut servers, "conv-4");
+        assert_eq!(
+            servers[CUA_MCP_SERVER_NAME]
+                .env
+                .as_ref()
+                .unwrap()
+                .get("DSH_CUA_CONSENT")
+                .map(String::as_str),
+            Some("deny"),
+            "an explicit non-default consent value is preserved"
+        );
+
+        let mut servers = HashMap::new();
+        servers.insert("docs".to_owned(), cua_server(None));
+        apply_aionrs_cua_consent(&mut servers, "conv-5");
+        assert_eq!(
+            servers["docs"].env.as_ref().unwrap().get("DSH_CUA_CONSENT"),
+            None,
+            "no CUA server means no change"
+        );
     }
 }
