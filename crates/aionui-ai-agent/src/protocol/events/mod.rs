@@ -50,6 +50,12 @@ pub enum AgentStreamEvent {
     /// Answered via the confirm channel with the FULL per-question answer set;
     /// wire tag `ask`.
     Ask(serde_json::Value),
+    /// Structured plan-approval card (REQ-048 aionrs `ExitPlanMode` —
+    /// `ProtocolEvent::PlanSubmitted`). Its own frame, NOT an
+    /// `AcpPermission`: approving a plan is a product decision. Payload:
+    /// `{ session_id, request_id, plan, plan_path? }`; wire tag
+    /// `plan_approval`. Answered through the dedicated plan-approval route.
+    PlanApproval(serde_json::Value),
     SkillSuggest(SkillSuggestEventData),
     CronTrigger(CronTriggerEventData),
     AcpModelInfo(serde_json::Value),
@@ -128,6 +134,11 @@ pub enum AgentStreamEvent {
     /// Internal-only: explicit answer/decline for a pending structured question
     /// (`SessionEvent::AskResolved`). Same internal-only contract as above.
     AskResolved(AskResolvedEventData),
+    /// Internal-only: explicit approve/reject decision for a pending plan
+    /// approval (`ProtocolEvent::PlanSubmitted`). Same internal-only contract
+    /// as [`Self::AskResolved`]: consumed by StreamRelay to resolve the
+    /// TurnActivity permission block; never forwarded, never persisted.
+    PlanApprovalResolved(AskResolvedEventData),
     /// Internal-only signal: the tolerant transport layer absorbed a CodeBuddy
     /// dialect notification (`session_end` / `compact-maxtoken`) that the stock
     /// ACP schema hard-rejects as `-32602`. Consumed by the empty-turn judgment

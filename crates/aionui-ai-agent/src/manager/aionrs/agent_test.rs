@@ -648,6 +648,7 @@ fn ask_confirmation(call_id: &str) -> aionui_common::Confirmation {
         action: Some("AskUserQuestion".to_owned()),
         description: "Which database?".to_owned(),
         questions: Some(serde_json::json!([{ "question": "Which database?", "multiSelect": false }])),
+        plan: None,
         command_type: Some("info".to_owned()),
         options: Vec::new(),
     }
@@ -792,6 +793,148 @@ async fn aionrs_manager_stop_cancels_pending_ask_and_resolves_unknown() {
     }
     assert!(resolved_unknown, "stop must emit AskResolved(Unknown) for pending ask");
     assert!(!agent.ask_manager.has_pending("ask-stop"));
+}
+
+// ── REQ-048 plan approval ──────────────────────────────────────────────────
+
+use aion_protocol::PlanDecision;
+
+fn plan_confirmation(call_id: &str) -> aionui_common::Confirmation {
+    aionui_common::Confirmation {
+        id: call_id.to_owned(),
+        call_id: call_id.to_owned(),
+        title: Some("ExitPlanMode".to_owned()),
+        action: Some("PlanApproval".to_owned()),
+        description: "# Implementation plan".to_owned(),
+        questions: None,
+        plan: Some(serde_json::json!({ "plan": "# Implementation plan\n- step 1" })),
+        command_type: Some("info".to_owned()),
+        options: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn aionrs_manager_plan_approval_manager_is_injected_on_bootstrap() {
+    let agent = AionrsAgentManager::new("conv-plan-inject".into(), "/project".into(), make_test_config(), None)
+        .await
+        .unwrap();
+    let engine = agent.engine.lock().await;
+    let names = engine.tool_names();
+    assert!(
+        names.iter().any(|name| name == "ExitPlanMode"),
+        "ExitPlanMode must stay registered for plan approval: {names:?}"
+    );
+    assert!(
+        names.iter().any(|name| name == "EnterPlanMode"),
+        "EnterPlanMode must stay registered: {names:?}"
+    );
+}
+
+#[tokio::test]
+async fn aionrs_manager_answer_plan_approval_approve_delivers_and_emits_allow() {
+    let agent = AionrsAgentManager::new("conv-plan-approve".into(), "/project".into(), make_test_config(), None)
+        .await
+        .unwrap();
+    let mut rx = agent.subscribe();
+    let plan_rx = agent.plan_approval_manager.request_decision("plan-1");
+    agent.confirmations.write().unwrap().push(plan_confirmation("plan-1"));
+
+    agent
+        .answer_plan_approval("plan-1", true, None)
+        .expect("approval should be delivered");
+
+    assert_eq!(plan_rx.await.unwrap(), PlanDecision::Approved);
+    assert!(
+        agent.get_confirmations().is_empty(),
+        "plan confirmation must be removed"
+    );
+    match rx.try_recv().expect("PlanApprovalResolved event") {
+        AgentStreamEvent::PlanApprovalResolved(data) => {
+            assert_eq!(data.request_id, "plan-1");
+            assert_eq!(data.decision, aionui_session::ResolutionDecision::Allow);
+        }
+        other => panic!("expected PlanApprovalResolved, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn aionrs_manager_answer_plan_approval_reject_delivers_feedback_and_emits_deny() {
+    let agent = AionrsAgentManager::new("conv-plan-reject".into(), "/project".into(), make_test_config(), None)
+        .await
+        .unwrap();
+    let mut rx = agent.subscribe();
+    let plan_rx = agent.plan_approval_manager.request_decision("plan-reject");
+    agent
+        .confirmations
+        .write()
+        .unwrap()
+        .push(plan_confirmation("plan-reject"));
+
+    agent
+        .answer_plan_approval("plan-reject", false, Some("add tests".into()))
+        .expect("rejection should be delivered");
+
+    assert_eq!(
+        plan_rx.await.unwrap(),
+        PlanDecision::Rejected {
+            feedback: Some("add tests".into())
+        }
+    );
+    assert!(agent.get_confirmations().is_empty());
+    match rx.try_recv().expect("PlanApprovalResolved event") {
+        AgentStreamEvent::PlanApprovalResolved(data) => {
+            assert_eq!(data.request_id, "plan-reject");
+            assert_eq!(data.decision, aionui_session::ResolutionDecision::Deny);
+        }
+        other => panic!("expected PlanApprovalResolved, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn aionrs_manager_answer_plan_approval_unknown_request_id_is_bad_request() {
+    let agent = AionrsAgentManager::new("conv-plan-unknown".into(), "/project".into(), make_test_config(), None)
+        .await
+        .unwrap();
+    let mut rx = agent.subscribe();
+    let err = agent.answer_plan_approval("missing-plan", true, None).unwrap_err();
+    assert!(err.to_string().contains("no pending plan approval"), "{err}");
+    assert!(
+        rx.try_recv().is_err(),
+        "failed plan decision must not emit PlanApprovalResolved"
+    );
+}
+
+#[tokio::test]
+async fn aionrs_manager_stop_cancels_pending_plan_approval_and_resolves_unknown() {
+    let agent = AionrsAgentManager::new("conv-plan-stop".into(), "/project".into(), make_test_config(), None)
+        .await
+        .unwrap();
+    let mut rx = agent.subscribe();
+    let plan_rx = agent.plan_approval_manager.request_decision("plan-stop");
+    agent
+        .confirmations
+        .write()
+        .unwrap()
+        .push(plan_confirmation("plan-stop"));
+    agent.runtime.reset_for_new_turn(ConversationStatus::Running);
+
+    agent.cancel().await.unwrap();
+
+    assert_eq!(plan_rx.await.unwrap(), PlanDecision::Cancelled);
+    assert!(agent.get_confirmations().is_empty());
+    let mut resolved_unknown = false;
+    while let Ok(event) = rx.try_recv() {
+        if let AgentStreamEvent::PlanApprovalResolved(data) = event {
+            assert_eq!(data.request_id, "plan-stop");
+            assert_eq!(data.decision, aionui_session::ResolutionDecision::Unknown);
+            resolved_unknown = true;
+        }
+    }
+    assert!(
+        resolved_unknown,
+        "stop must emit PlanApprovalResolved(Unknown) for pending plan approval"
+    );
+    assert!(!agent.plan_approval_manager.has_pending("plan-stop"));
 }
 
 #[tokio::test]

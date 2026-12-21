@@ -12,6 +12,20 @@ pub struct ConfirmRequest {
     pub always_allow: bool,
 }
 
+/// Body for `POST /api/conversations/:id/plan-approvals/:requestId/decision`
+/// (REQ-048 plan approval). `feedback` is only accepted when rejecting and is
+/// capped at `MAX_PLAN_APPROVAL_FEEDBACK_CHARS` characters (matches aionrs
+/// `MAX_PLAN_FEEDBACK_CHARS`).
+#[derive(Debug, Deserialize)]
+pub struct PlanApprovalDecisionRequest {
+    pub approved: bool,
+    #[serde(default)]
+    pub feedback: Option<String>,
+}
+
+/// Maximum rejection feedback length accepted by the plan-approval route.
+pub const MAX_PLAN_APPROVAL_FEEDBACK_CHARS: usize = 2_000;
+
 // ── Query types ────────────────────────────────────────────────────
 
 /// Query parameters for `GET /api/conversations/:id/approvals/check`.
@@ -102,6 +116,23 @@ mod tests {
     }
 
     #[test]
+    fn deserialize_plan_approval_decision_request() {
+        let approve: PlanApprovalDecisionRequest = serde_json::from_value(json!({ "approved": true })).unwrap();
+        assert!(approve.approved);
+        assert!(approve.feedback.is_none());
+
+        let reject: PlanApprovalDecisionRequest = serde_json::from_value(json!({
+            "approved": false,
+            "feedback": "add tests"
+        }))
+        .unwrap();
+        assert!(!reject.approved);
+        assert_eq!(reject.feedback.as_deref(), Some("add tests"));
+
+        assert!(serde_json::from_value::<PlanApprovalDecisionRequest>(json!({})).is_err());
+    }
+
+    #[test]
     fn serialize_approval_check_response() {
         let resp = ApprovalCheckResponse { approved: true };
         let json = serde_json::to_value(&resp).unwrap();
@@ -112,6 +143,7 @@ mod tests {
     fn confirmation_list_response_is_vec() {
         let list: ConfirmationListResponse = vec![Confirmation {
             questions: None,
+            plan: None,
             id: "c1".into(),
             call_id: "call-1".into(),
             title: Some("Test".into()),

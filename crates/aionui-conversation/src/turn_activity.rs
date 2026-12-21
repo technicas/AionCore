@@ -226,6 +226,7 @@ impl TurnActivityTracker {
                 AgentStreamEvent::Permission(value) => self.on_permission_value(value, now),
                 AgentStreamEvent::AcpPermission(data) => self.on_acp_permission(data, now),
                 AgentStreamEvent::Ask(value) => self.on_ask(value, now),
+                AgentStreamEvent::PlanApproval(value) => self.on_plan_approval(value, now),
                 AgentStreamEvent::AgentStatus(data) => self.on_agent_status(data, now),
                 AgentStreamEvent::Tips(data) => self.on_tips(data, now),
                 AgentStreamEvent::Error(data) => self.on_error(data, now),
@@ -892,6 +893,23 @@ impl TurnActivityTracker {
             .and_then(|q| q.get("question"))
             .and_then(serde_json::Value::as_str)
             .map(|t| truncate_chars(t.trim(), MAX_HEADER_TITLE_TEXT));
+        self.add_permission(&request_id, title, now);
+    }
+
+    /// REQ-048: a submitted plan is a blocking permission-style block keyed by
+    /// the same `perm:{request_id}` id so `PlanApprovalResolved` resolves it.
+    fn on_plan_approval(&mut self, value: &serde_json::Value, now: i64) {
+        let request_id = value
+            .get("request_id")
+            .or_else(|| value.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("n{}", self.next_seq));
+        let title = value
+            .get("plan")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|plan| plan.lines().map(str::trim).find(|line| !line.is_empty()))
+            .map(|line| truncate_chars(line, MAX_HEADER_TITLE_TEXT));
         self.add_permission(&request_id, title, now);
     }
 
@@ -2625,6 +2643,7 @@ mod tests {
             description: "run".into(),
             command_type: Some("Bash".into()),
             questions: None,
+            plan: None,
             options: Vec::new(),
         };
         let snap = observe_and_poll(
@@ -2716,6 +2735,44 @@ mod tests {
         assert_eq!(snap.header.title_kind, HeaderTitleKind::Failed);
         assert_eq!(snap.blocks.last().unwrap().kind, TurnActivityBlockKind::Error);
         assert_eq!(snap.blocks.last().unwrap().description.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn plan_approval_block_is_keyed_like_permission_and_resolves() {
+        let mut tracker = new_tracker();
+        let snap = observe_and_poll(
+            &mut tracker,
+            AgentStreamEvent::PlanApproval(serde_json::json!({
+                "request_id": "plan-1",
+                "plan": "# Implementation plan\n- step 1",
+                "plan_path": "/plan.md"
+            })),
+        )
+        .unwrap();
+        assert_eq!(snap.blocks[0].id, "perm:plan-1");
+        assert_eq!(snap.blocks[0].kind, TurnActivityBlockKind::Permission);
+        assert_eq!(snap.blocks[0].title_text.as_deref(), Some("# Implementation plan"));
+        assert_eq!(snap.blocks[0].status, TurnActivityBlockStatus::Blocked);
+        assert_eq!(snap.status, TurnActivityStatus::Blocked);
+        assert_eq!(snap.header.counts.blocked, 1);
+
+        tracker.resolve_permission("plan-1", true);
+        let snap = tracker.poll().unwrap();
+        assert_eq!(snap.blocks[0].status, TurnActivityBlockStatus::Done);
+        assert_eq!(snap.status, TurnActivityStatus::Running);
+
+        let mut rejected = new_tracker();
+        observe_and_poll(
+            &mut rejected,
+            AgentStreamEvent::PlanApproval(serde_json::json!({
+                "request_id": "plan-2",
+                "plan": "second plan"
+            })),
+        );
+        rejected.resolve_permission("plan-2", false);
+        let snap = rejected.poll().unwrap();
+        assert_eq!(snap.blocks[0].status, TurnActivityBlockStatus::Denied);
+        assert_eq!(snap.header.counts.denied, 1);
     }
 
     #[test]

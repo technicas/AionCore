@@ -306,6 +306,9 @@ impl ChannelMessageService {
             // IM channels have no interactive question card; the ask stays
             // pending in the app UI (same treatment as Permission).
             | AgentStreamEvent::Ask(_)
+            // REQ-048: plan approvals are a web-UI card; channel sessions deny
+            // EnterPlanMode/ExitPlanMode so this frame never fires there.
+            | AgentStreamEvent::PlanApproval(_)
             | AgentStreamEvent::AcpToolCall(_)
             | AgentStreamEvent::AvailableCommands(_)
             | AgentStreamEvent::SkillSuggest(_)
@@ -338,7 +341,8 @@ impl ChannelMessageService {
             // REQ-037 internal-only permission/ask resolution frames; never
             // user-facing (consumed by the conversation relay).
             | AgentStreamEvent::PermissionResolved(_)
-            | AgentStreamEvent::AskResolved(_) => None,
+            | AgentStreamEvent::AskResolved(_)
+            | AgentStreamEvent::PlanApprovalResolved(_) => None,
         }
     }
 

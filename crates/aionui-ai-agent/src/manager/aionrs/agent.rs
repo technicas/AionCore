@@ -14,7 +14,9 @@ use aion_config::compat::ProviderCompat;
 use aion_config::config::{CliArgs, Config, McpServerConfig, ProviderType};
 use aion_mcp::manager::McpManager;
 use aion_protocol::commands::{ApprovalScope, SessionMode};
-use aion_protocol::{QuestionAnswer, QuestionManager, ToolApprovalManager, ToolApprovalResult};
+use aion_protocol::{
+    PlanApprovalManager, PlanDecision, QuestionAnswer, QuestionManager, ToolApprovalManager, ToolApprovalResult,
+};
 use aionui_api_types::{
     AcpConfigOptionDto, AcpConfigSelectOptionDto, AgentModeResponse, ConfigOptionConfirmation,
     GetConfigOptionsResponse, SetConfigOptionResponse, SlashCommandItem,
@@ -124,6 +126,8 @@ pub struct AionrsAgentManager {
     approval_manager: Arc<ToolApprovalManager>,
     /// REQ-045: host question channel for `AskUserQuestion`.
     ask_manager: Arc<QuestionManager>,
+    /// REQ-048: host approval channel for `ExitPlanMode` plan submissions.
+    plan_approval_manager: Arc<PlanApprovalManager>,
     /// Whether the applied tool policy advertises `AskUserQuestion`
     /// (false for IM channel sessions; the aionrs engine filters the tool
     /// surface by this policy).
@@ -273,10 +277,12 @@ impl AionrsAgentManager {
             "Aionrs bootstrap tool policy applied"
         );
         let ask_manager = Arc::new(QuestionManager::new());
+        let plan_approval_manager = Arc::new(PlanApprovalManager::new());
         let mut bootstrap = AgentBootstrap::new(config, &workspace, sink)
             .runtime_env(runtime_env)
             .tool_policy(tool_policy)
-            .ask_manager(ask_manager.clone());
+            .ask_manager(ask_manager.clone())
+            .plan_approval_manager(plan_approval_manager.clone());
         if let Some(session) = resume_session {
             info!(
                 conversation_id = %conversation_id,
@@ -339,6 +345,7 @@ impl AionrsAgentManager {
             mcp_managers: result.mcp_managers,
             approval_manager,
             ask_manager,
+            plan_approval_manager,
             ask_tool_enabled,
             confirmations,
             final_input_dump,
@@ -385,6 +392,18 @@ impl AionrsAgentManager {
                     .collect()
             })
             .unwrap_or_default();
+        // REQ-048: same teardown for pending plan approvals.
+        let pending_plan_ids: Vec<String> = self
+            .confirmations
+            .read()
+            .map(|confs| {
+                confs
+                    .iter()
+                    .filter(|c| c.plan.is_some() || c.action.as_deref() == Some("PlanApproval"))
+                    .map(|c| c.call_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
 
         if let Ok(mut confs) = self.confirmations.write() {
             confs.clear();
@@ -410,6 +429,26 @@ impl AionrsAgentManager {
             // No pending ask reported via confirmations (e.g. registration
             // raced ahead of the confirmation push); still clear the map.
             self.ask_manager.cancel_all();
+        }
+
+        if !pending_plan_ids.is_empty() {
+            self.plan_approval_manager.cancel_all();
+            for request_id in &pending_plan_ids {
+                let _ =
+                    self.runtime
+                        .event_sender()
+                        .send(AgentStreamEvent::PlanApprovalResolved(AskResolvedEventData {
+                            request_id: request_id.clone(),
+                            decision: aionui_session::ResolutionDecision::Unknown,
+                        }));
+            }
+            info!(
+                conversation_id = %self.runtime.conversation_id(),
+                pending_plan_approvals = pending_plan_ids.len(),
+                "Aionrs pending plan approvals cancelled by stop"
+            );
+        } else {
+            self.plan_approval_manager.cancel_all();
         }
 
         if was_running {
@@ -799,6 +838,62 @@ impl AionrsAgentManager {
             request_id,
             declined,
             "Aionrs ask answer delivered"
+        );
+        Ok(())
+    }
+
+    /// REQ-048: deliver an approve/reject decision to the pending
+    /// `ExitPlanMode` wait in the embedded aionrs engine.
+    ///
+    /// Removes the recovery confirmation and emits `PlanApprovalResolved` so
+    /// the turn-activity permission block closes.
+    pub fn answer_plan_approval(
+        &self,
+        request_id: &str,
+        approved: bool,
+        feedback: Option<String>,
+    ) -> Result<(), AgentError> {
+        let decision = if approved {
+            PlanDecision::Approved
+        } else {
+            PlanDecision::Rejected { feedback }
+        };
+        if !self.plan_approval_manager.decide(request_id, decision) {
+            return Err(AgentError::bad_request(format!(
+                "no pending plan approval for request_id '{request_id}'"
+            )));
+        }
+
+        if let Ok(mut confs) = self.confirmations.write() {
+            confs.retain(|c| c.call_id != request_id);
+        }
+
+        let resolution = if approved {
+            aionui_session::ResolutionDecision::Allow
+        } else {
+            aionui_session::ResolutionDecision::Deny
+        };
+        if self
+            .runtime
+            .event_sender()
+            .send(AgentStreamEvent::PlanApprovalResolved(AskResolvedEventData {
+                request_id: request_id.to_owned(),
+                decision: resolution,
+            }))
+            .is_err()
+        {
+            debug!(
+                conversation_id = %self.runtime.conversation_id(),
+                request_id,
+                "Aionrs plan approval resolved with no stream receivers"
+            );
+        }
+
+        info!(
+            conversation_id = %self.runtime.conversation_id(),
+            request_id,
+            approved,
+            "Aionrs plan approval delivered"
         );
         Ok(())
     }

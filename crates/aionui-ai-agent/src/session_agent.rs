@@ -1667,6 +1667,7 @@ impl SessionAgentTask {
                     // recovery rebuilds the REAL question card; the flattened
                     // options above stay as the fallback for older frontends.
                     questions: if is_ask { p.questions.clone() } else { None },
+                    plan: None,
                     options: options
                         .into_iter()
                         .map(|o| aionui_common::ConfirmationOption {

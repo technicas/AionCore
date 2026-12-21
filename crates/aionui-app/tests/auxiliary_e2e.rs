@@ -355,6 +355,81 @@ async fn answer_ask_rejects_decline_with_answers() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
+// ── Plan-approval decision route (REQ-048) ─────────────────────────
+
+#[tokio::test]
+async fn answer_plan_approval_no_task_is_404() {
+    let (mut app, services) = build_app().await;
+    let (token, csrf) = setup_and_login(&mut app, &services, "user1", "pass123").await;
+    let conv_id = create_conversation(&mut app, &token, &csrf, "Plan Test", "acp").await;
+
+    let req = json_with_token(
+        "POST",
+        &format!("/api/conversations/{conv_id}/plan-approvals/plan-1/decision"),
+        json!({ "approved": true }),
+        &token,
+        &csrf,
+    );
+    let resp = app.oneshot(req).await.unwrap();
+    // No active agent behind the conversation → the plan cannot be decided.
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn answer_plan_approval_rejects_feedback_when_approved() {
+    let (mut app, services) = build_app().await;
+    let (token, csrf) = setup_and_login(&mut app, &services, "user1", "pass123").await;
+    let conv_id = create_conversation(&mut app, &token, &csrf, "Plan Test", "acp").await;
+
+    let req = json_with_token(
+        "POST",
+        &format!("/api/conversations/{conv_id}/plan-approvals/plan-1/decision"),
+        json!({ "approved": true, "feedback": "looks good" }),
+        &token,
+        &csrf,
+    );
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn answer_plan_approval_rejects_oversized_feedback() {
+    let (mut app, services) = build_app().await;
+    let (token, csrf) = setup_and_login(&mut app, &services, "user1", "pass123").await;
+    let conv_id = create_conversation(&mut app, &token, &csrf, "Plan Test", "acp").await;
+
+    let req = json_with_token(
+        "POST",
+        &format!("/api/conversations/{conv_id}/plan-approvals/plan-1/decision"),
+        json!({ "approved": false, "feedback": "x".repeat(2_001) }),
+        &token,
+        &csrf,
+    );
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn answer_plan_approval_rejects_missing_approved_field() {
+    let (mut app, services) = build_app().await;
+    let (token, csrf) = setup_and_login(&mut app, &services, "user1", "pass123").await;
+    let conv_id = create_conversation(&mut app, &token, &csrf, "Plan Test", "acp").await;
+
+    let req = json_with_token(
+        "POST",
+        &format!("/api/conversations/{conv_id}/plan-approvals/plan-1/decision"),
+        json!({ "feedback": "no verdict" }),
+        &token,
+        &csrf,
+    );
+    let resp = app.oneshot(req).await.unwrap();
+    assert!(
+        resp.status().is_client_error(),
+        "missing approved must be rejected: {}",
+        resp.status()
+    );
+}
+
 #[tokio::test]
 async fn check_approval_no_task() {
     let (mut app, services) = build_app().await;

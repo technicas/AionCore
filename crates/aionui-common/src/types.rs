@@ -65,6 +65,12 @@ pub struct Confirmation {
     /// `None` for ordinary tool approvals; skipped on the wire when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub questions: Option<serde_json::Value>,
+    /// Plan-approval recovery (ExitPlanMode): `{ plan, plan_path? }` when this
+    /// pending confirmation is a plan approval, so the REST `/confirmations`
+    /// recovery path can rebuild the plan card. `None` for ordinary tool
+    /// approvals and questions; skipped on the wire when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<serde_json::Value>,
 }
 
 /// A single option within a confirmation dialog.
@@ -151,6 +157,7 @@ mod tests {
             description: "Execute shell command".into(),
             command_type: Some("bash".into()),
             questions: None,
+            plan: None,
             options: vec![ConfirmationOption {
                 label: "Allow".into(),
                 value: serde_json::json!(true),
@@ -164,6 +171,29 @@ mod tests {
             json.get("questions").is_none(),
             "an ordinary approval must not put a null questions key on the wire"
         );
+        assert!(
+            json.get("plan").is_none(),
+            "an ordinary approval must not put a null plan key on the wire"
+        );
+    }
+
+    #[test]
+    fn test_confirmation_plan_serde() {
+        let c = Confirmation {
+            id: "call-plan".into(),
+            call_id: "call-plan".into(),
+            title: Some("ExitPlanMode".into()),
+            action: Some("PlanApproval".into()),
+            description: "# Plan".into(),
+            command_type: Some("info".into()),
+            questions: None,
+            plan: Some(serde_json::json!({ "plan": "# Plan\n- step", "plan_path": "p.md" })),
+            options: Vec::new(),
+        };
+        let json = serde_json::to_value(&c).unwrap();
+        assert_eq!(json["plan"]["plan"], "# Plan\n- step");
+        assert_eq!(json["plan"]["plan_path"], "p.md");
+        assert!(json.get("questions").is_none());
     }
 
     #[test]

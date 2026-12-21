@@ -122,6 +122,7 @@ impl AcpPermissionRequestData {
                     })
                 })
                 .cloned(),
+            plan: None,
             options: self
                 .options
                 .iter()

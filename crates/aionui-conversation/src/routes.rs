@@ -11,9 +11,9 @@ use aionui_api_types::{
     CancelConversationResponse, CloneConversationRequest, ConfirmRequest, ConfirmationListResponse,
     ConversationArtifactListResponse, ConversationArtifactResponse, ConversationAssistantRulesStatusResponse,
     ConversationListResponse, ConversationResponse, CreateConversationRequest, EnsureConversationRuntimeResponse,
-    ForkConversationRequest, ListConversationsQuery, ListMessagesQuery, MessageListResponse, MessageResponse,
-    MessageSearchResponse, SearchMessagesQuery, SendMessageRequest, SendMessageResponse,
-    UpdateConversationArtifactRequest, UpdateConversationRequest,
+    ForkConversationRequest, ListConversationsQuery, ListMessagesQuery, MAX_PLAN_APPROVAL_FEEDBACK_CHARS,
+    MessageListResponse, MessageResponse, MessageSearchResponse, PlanApprovalDecisionRequest, SearchMessagesQuery,
+    SendMessageRequest, SendMessageResponse, UpdateConversationArtifactRequest, UpdateConversationRequest,
 };
 use aionui_auth::CurrentUser;
 use aionui_common::ApiError;
@@ -153,6 +153,10 @@ pub fn conversation_routes(state: ConversationRouterState) -> Router {
         .route("/api/conversations/{id}/confirmations", get(list_confirmations))
         .route("/api/conversations/{id}/confirmations/{callId}/confirm", post(confirm))
         .route("/api/conversations/{id}/asks/{requestId}/answer", post(answer_ask))
+        .route(
+            "/api/conversations/{id}/plan-approvals/{requestId}/decision",
+            post(answer_plan_approval),
+        )
         .route("/api/conversations/{id}/approvals/check", get(check_approval))
         .route("/api/conversations/active-count", get(active_count))
         .route("/api/conversations/clone", post(clone))
@@ -575,6 +579,55 @@ async fn answer_ask(
     state
         .service
         .answer_ask(&user.id, &params.id, &params.request_id, answers, &state.task_manager)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(ApiResponse::success()))
+}
+
+#[derive(serde::Deserialize)]
+struct PlanApprovalPathParams {
+    id: String,
+    #[serde(rename = "requestId")]
+    request_id: String,
+}
+
+/// Dedicated decision channel for the plan-approval card (REQ-048
+/// ExitPlanMode). Body: `{approved: bool, feedback?: string}`. `feedback` is
+/// only accepted when rejecting and is bounded to
+/// [`MAX_PLAN_APPROVAL_FEEDBACK_CHARS`] characters.
+async fn answer_plan_approval(
+    State(state): State<ConversationRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(params): Path<PlanApprovalPathParams>,
+    body: Result<Json<PlanApprovalDecisionRequest>, JsonRejection>,
+) -> Result<Json<ApiResponse<()>>, ApiError> {
+    let Json(req) = body.map_err(ApiError::from)?;
+    let feedback = req
+        .feedback
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty());
+    if let Some(feedback) = feedback.as_deref() {
+        if req.approved {
+            return Err(ApiError::BadRequest(
+                "feedback is only accepted when approved is false".into(),
+            ));
+        }
+        if feedback.chars().count() > MAX_PLAN_APPROVAL_FEEDBACK_CHARS {
+            return Err(ApiError::BadRequest(format!(
+                "feedback must be at most {MAX_PLAN_APPROVAL_FEEDBACK_CHARS} characters"
+            )));
+        }
+    }
+    state
+        .service
+        .answer_plan_approval(
+            &user.id,
+            &params.id,
+            &params.request_id,
+            req.approved,
+            feedback,
+            &state.task_manager,
+        )
         .await
         .map_err(ApiError::from)?;
     Ok(Json(ApiResponse::success()))

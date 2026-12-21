@@ -441,6 +441,7 @@ impl Ctx {
             command_type: None,
             options: Vec::new(),
             questions: None,
+            plan: None,
         }));
         self.stub_task_manager.insert(id, AgentInstance::Mock(agent.clone()));
         (claim, agent)

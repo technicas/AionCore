@@ -98,6 +98,7 @@ impl BackgroundStreamWatcher {
                 | AgentStreamEvent::Permission(_)
                 | AgentStreamEvent::AcpPermission(_)
                 | AgentStreamEvent::Ask(_)
+                | AgentStreamEvent::PlanApproval(_)
                 | AgentStreamEvent::Error(_)
         )
         // Deliberately absent: Tips. Tips are OUR pump-side diagnostics, never
@@ -624,6 +625,7 @@ fn frame_kind(ev: &AgentStreamEvent) -> &'static str {
         AgentStreamEvent::Permission(_) => "permission",
         AgentStreamEvent::AcpPermission(_) => "acp_permission",
         AgentStreamEvent::Ask(_) => "ask",
+        AgentStreamEvent::PlanApproval(_) => "plan_approval",
         AgentStreamEvent::Tips(_) => "tips",
         AgentStreamEvent::Error(_) => "error",
         _ => "other",

@@ -71,8 +71,49 @@ impl BackendProtocolSink {
             action: Some("AskUserQuestion".to_owned()),
             description,
             questions: Some(questions.clone()),
+            plan: None,
             command_type: Some("info".to_owned()),
             options,
+        }
+    }
+
+    /// Build the recovery `Confirmation` for an `ExitPlanMode` plan approval
+    /// (REQ-048). `id == call_id == request_id` matches the Ask contract so
+    /// `/confirmations` recovery, `confirmation.remove` and the turn-activity
+    /// block all key on the same id.
+    fn build_plan_confirmation(call_id: &str, plan: &str, plan_path: Option<&str>) -> Confirmation {
+        let description = plan
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(|line| truncate_chars(line, 200))
+            .unwrap_or_default();
+        let mut plan_payload = serde_json::Map::new();
+        plan_payload.insert("plan".to_owned(), json!(plan));
+        if let Some(path) = plan_path {
+            plan_payload.insert("plan_path".to_owned(), json!(path));
+        }
+        Confirmation {
+            id: call_id.to_owned(),
+            call_id: call_id.to_owned(),
+            title: Some("ExitPlanMode".to_owned()),
+            action: Some("PlanApproval".to_owned()),
+            description,
+            questions: None,
+            plan: Some(Value::Object(plan_payload)),
+            command_type: Some("info".to_owned()),
+            options: vec![
+                ConfirmationOption {
+                    label: "Approve".to_owned(),
+                    value: json!("approve"),
+                    params: None,
+                },
+                ConfirmationOption {
+                    label: "Reject".to_owned(),
+                    value: json!("reject"),
+                    params: None,
+                },
+            ],
         }
     }
 
@@ -87,6 +128,7 @@ impl BackendProtocolSink {
             action: Some(tool_name.to_string()),
             description: description.to_string(),
             questions: None,
+            plan: None,
             command_type,
             options: vec![
                 ConfirmationOption {
@@ -168,6 +210,36 @@ impl ProtocolEmitter for BackendProtocolSink {
                 debug!(
                     call_id,
                     "BackendProtocolSink: emitted AgentStreamEvent::Ask for AskUserQuestion"
+                );
+            }
+
+            ProtocolEvent::PlanSubmitted {
+                call_id,
+                plan,
+                plan_path,
+                ..
+            } => {
+                let confirmation = Self::build_plan_confirmation(call_id, plan, plan_path.as_deref());
+                if let Ok(mut confs) = self.confirmations.write() {
+                    confs.retain(|c| c.call_id != *call_id);
+                    confs.push(confirmation);
+                }
+
+                let mut payload = json!({
+                    "session_id": self.conversation_id.clone(),
+                    "request_id": call_id,
+                    "plan": plan,
+                });
+                if let Some(path) = plan_path {
+                    payload["plan_path"] = json!(path);
+                }
+                if self.event_tx.send(AgentStreamEvent::PlanApproval(payload)).is_err() {
+                    debug!(call_id, "BackendProtocolSink: no receivers for PlanApproval event");
+                }
+
+                debug!(
+                    call_id,
+                    "BackendProtocolSink: emitted AgentStreamEvent::PlanApproval for PlanSubmitted"
                 );
             }
 
@@ -419,5 +491,94 @@ mod tests {
         .unwrap();
 
         assert!(confs.read().unwrap().is_empty());
+    }
+
+    // ── REQ-048: plan approval ───────────────────────────────────────────
+
+    fn plan_submitted_event(call_id: &str, plan_path: Option<&str>) -> ProtocolEvent {
+        ProtocolEvent::PlanSubmitted {
+            msg_id: "m1".into(),
+            call_id: call_id.into(),
+            plan: "# Implementation plan\n- step 1\n- step 2".into(),
+            plan_path: plan_path.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn plan_submitted_emits_plan_approval_frame_and_recovery_confirmation() {
+        let (sink, mut rx, confs) = make_sink();
+
+        sink.emit(&plan_submitted_event("plan_1", Some("/plan.md"))).unwrap();
+
+        let received = rx.try_recv().expect("plan_approval frame");
+        match received {
+            AgentStreamEvent::PlanApproval(payload) => {
+                assert_eq!(payload["session_id"], "conv-test");
+                assert_eq!(payload["request_id"], "plan_1");
+                assert_eq!(payload["plan"], "# Implementation plan\n- step 1\n- step 2");
+                assert_eq!(payload["plan_path"], "/plan.md");
+            }
+            other => panic!("Expected AgentStreamEvent::PlanApproval, got {other:?}"),
+        }
+        assert!(rx.try_recv().is_err(), "no second event may be emitted");
+
+        let stored = confs.read().unwrap();
+        assert_eq!(stored.len(), 1);
+        let conf = &stored[0];
+        assert_eq!(conf.id, "plan_1");
+        assert_eq!(conf.call_id, "plan_1");
+        assert_eq!(conf.title.as_deref(), Some("ExitPlanMode"));
+        assert_eq!(conf.action.as_deref(), Some("PlanApproval"));
+        assert_eq!(conf.description, "# Implementation plan");
+        assert_eq!(conf.command_type.as_deref(), Some("info"));
+        assert!(conf.questions.is_none());
+        let plan = conf.plan.as_ref().expect("plan payload must be present");
+        assert_eq!(plan["plan"], "# Implementation plan\n- step 1\n- step 2");
+        assert_eq!(plan["plan_path"], "/plan.md");
+        assert_eq!(conf.options.len(), 2);
+        assert_eq!(conf.options[0].value, json!("approve"));
+        assert_eq!(conf.options[1].value, json!("reject"));
+    }
+
+    #[test]
+    fn plan_submitted_without_plan_path_omits_plan_path() {
+        let (sink, mut rx, confs) = make_sink();
+
+        sink.emit(&plan_submitted_event("plan_no_path", None)).unwrap();
+
+        match rx.try_recv().expect("plan_approval frame") {
+            AgentStreamEvent::PlanApproval(payload) => {
+                assert!(
+                    payload.get("plan_path").is_none(),
+                    "plan_path must be absent, got {payload}"
+                );
+            }
+            other => panic!("Expected PlanApproval, got {other:?}"),
+        }
+        let stored = confs.read().unwrap();
+        let plan = stored[0].plan.as_ref().unwrap();
+        assert!(plan.get("plan_path").is_none());
+        assert_eq!(plan["plan"], "# Implementation plan\n- step 1\n- step 2");
+    }
+
+    #[test]
+    fn plan_submitted_twice_for_same_call_id_replaces_confirmation() {
+        let (sink, _rx, confs) = make_sink();
+        sink.emit(&plan_submitted_event("plan_dup", None)).unwrap();
+        sink.emit(&plan_submitted_event("plan_dup", None)).unwrap();
+        assert_eq!(confs.read().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn plan_submitted_empty_plan_has_empty_description() {
+        let (sink, _rx, confs) = make_sink();
+        sink.emit(&ProtocolEvent::PlanSubmitted {
+            msg_id: "m1".into(),
+            call_id: "plan_empty".into(),
+            plan: "   \n\n".into(),
+            plan_path: None,
+        })
+        .unwrap();
+        assert_eq!(confs.read().unwrap()[0].description, "");
     }
 }

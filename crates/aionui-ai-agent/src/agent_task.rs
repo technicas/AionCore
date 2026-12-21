@@ -139,6 +139,18 @@ pub trait IMockAgent: IAgentTask {
             "answer_ask is not supported by this agent".into(),
         ))
     }
+    /// Deliver an approve/reject decision for a pending plan approval
+    /// (REQ-048 ExitPlanMode). Default: not a plan-approval-capable agent.
+    fn answer_plan_approval(
+        &self,
+        _request_id: &str,
+        _approved: bool,
+        _feedback: Option<String>,
+    ) -> Result<(), AgentError> {
+        Err(AgentError::BadRequest(
+            "answer_plan_approval is not supported by this agent".into(),
+        ))
+    }
     fn get_session_key(&self) -> Option<String> {
         None
     }
@@ -381,6 +393,24 @@ impl AgentInstance {
             Self::Session(m) => m.answer_ask(request_id, answers),
             #[cfg(any(test, feature = "test-support"))]
             Self::Mock(m) => m.answer_ask(request_id, answers),
+        }
+    }
+
+    /// Deliver an approve/reject decision for a pending plan approval
+    /// (REQ-048 ExitPlanMode) via the dedicated plan-approval channel.
+    pub fn answer_plan_approval(
+        &self,
+        request_id: &str,
+        approved: bool,
+        feedback: Option<String>,
+    ) -> Result<(), AgentError> {
+        match self {
+            Self::Aionrs(m) => m.answer_plan_approval(request_id, approved, feedback),
+            Self::Acp(_) | Self::Session(_) => Err(AgentError::BadRequest(
+                "answer_plan_approval is not supported by this agent".into(),
+            )),
+            #[cfg(any(test, feature = "test-support"))]
+            Self::Mock(m) => m.answer_plan_approval(request_id, approved, feedback),
         }
     }
 

@@ -26,7 +26,10 @@ pub(crate) fn aionrs_embedded_tool_policy_for_source(source: Option<&str>) -> To
     let source = source.map(str::trim).filter(|value| !value.is_empty());
     let is_channel_session = source.is_some_and(|value| !value.eq_ignore_ascii_case("aionui"));
     if is_channel_session {
-        ToolPolicy::deny(["Skill", "AskUserQuestion"])
+        // REQ-048: IM channel sessions have no plan-approval card either;
+        // denying Enter/ExitPlanMode avoids a turn that waits forever for a
+        // decision nobody can give.
+        ToolPolicy::deny(["Skill", "AskUserQuestion", "EnterPlanMode", "ExitPlanMode"])
     } else {
         ToolPolicy::deny(["Skill"])
     }
@@ -61,6 +64,9 @@ mod tests {
             let policy = aionrs_embedded_tool_policy_for_source(Some(source));
             assert!(!policy.allows("Skill"), "source={source}");
             assert!(!policy.allows("AskUserQuestion"), "source={source}");
+            // REQ-048: no plan approval card in IM channels.
+            assert!(!policy.allows("EnterPlanMode"), "source={source}");
+            assert!(!policy.allows("ExitPlanMode"), "source={source}");
             assert!(policy.allows("Memory"), "source={source}");
             assert!(policy.allows("Read"), "source={source}");
         }
@@ -72,6 +78,9 @@ mod tests {
             let policy = aionrs_embedded_tool_policy_for_source(source);
             assert!(policy.allows("AskUserQuestion"), "source={source:?}");
             assert!(!policy.allows("Skill"), "source={source:?}");
+            // REQ-048: plan tools stay available for interactive aionui sessions.
+            assert!(policy.allows("EnterPlanMode"), "source={source:?}");
+            assert!(policy.allows("ExitPlanMode"), "source={source:?}");
         }
     }
 }

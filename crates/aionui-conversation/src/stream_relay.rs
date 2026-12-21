@@ -584,6 +584,7 @@ impl StreamRelay {
                             | AgentStreamEvent::Thinking(_)
                             | AgentStreamEvent::PermissionResolved(_)
                             | AgentStreamEvent::AskResolved(_)
+                            | AgentStreamEvent::PlanApprovalResolved(_)
                     ) {
                         if let Some(tracker) = tracker.as_mut() {
                             tracker.observe(&event);
@@ -981,7 +982,11 @@ impl StreamRelay {
                         // Ask rides the permission lane: a raised question is a
                         // side-effect (blocks auto-replay) and must reach the ws
                         // live for the card to pop mid-turn.
-                        | AgentStreamEvent::Ask(_) => {
+                        | AgentStreamEvent::Ask(_)
+                        // Plan approval rides the same lane: a submitted plan
+                        // blocks the turn on the user's decision and must reach
+                        // the ws live for the plan card to pop mid-turn.
+                        | AgentStreamEvent::PlanApproval(_) => {
                             attempt.saw_tool_or_side_effect = true;
                             self.forward_to_websocket(&event);
                         }
@@ -989,6 +994,9 @@ impl StreamRelay {
                             self.apply_activity_resolution(&mut tracker, &mut activity_db, &data.request_id, data.decision).await;
                         }
                         AgentStreamEvent::AskResolved(data) => {
+                            self.apply_activity_resolution(&mut tracker, &mut activity_db, &data.request_id, data.decision).await;
+                        }
+                        AgentStreamEvent::PlanApprovalResolved(data) => {
                             self.apply_activity_resolution(&mut tracker, &mut activity_db, &data.request_id, data.decision).await;
                         }
                         AgentStreamEvent::MessageLifecycle(_) => {
@@ -1182,8 +1190,10 @@ impl StreamRelay {
             AgentStreamEvent::Permission(_) => "Permission",
             AgentStreamEvent::AcpPermission(_) => "AcpPermission",
             AgentStreamEvent::Ask(_) => "Ask",
+            AgentStreamEvent::PlanApproval(_) => "PlanApproval",
             AgentStreamEvent::PermissionResolved(_) => "PermissionResolved",
             AgentStreamEvent::AskResolved(_) => "AskResolved",
+            AgentStreamEvent::PlanApprovalResolved(_) => "PlanApprovalResolved",
             AgentStreamEvent::SkillSuggest(_) => "SkillSuggest",
             AgentStreamEvent::CronTrigger(_) => "CronTrigger",
             AgentStreamEvent::AcpModelInfo(_) => "AcpModelInfo",

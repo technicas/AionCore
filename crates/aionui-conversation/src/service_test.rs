@@ -4416,6 +4416,7 @@ async fn midturn_send_during_pending_confirmation_stays_409() {
         description: "Edit main.rs".into(),
         command_type: Some("bash".into()),
         questions: None,
+        plan: None,
         options: vec![],
     }];
     let task_mgr = Arc::new(MockTaskManager::new());
@@ -4636,6 +4637,7 @@ async fn try_steer_team_turn_with_pending_confirmation_requires_action() {
         description: "Edit main.rs".into(),
         command_type: Some("bash".into()),
         questions: None,
+        plan: None,
         options: vec![],
     }];
     task_mgr.insert_agent(&conv.id, AgentInstance::Mock(agent.clone()));
@@ -8019,6 +8021,7 @@ fn make_test_confirmations() -> Vec<Confirmation> {
             description: "Edit main.rs".into(),
             command_type: Some("bash".into()),
             questions: None,
+            plan: None,
             options: vec![],
         },
         Confirmation {
@@ -8029,6 +8032,7 @@ fn make_test_confirmations() -> Vec<Confirmation> {
             description: "Read config.toml".into(),
             command_type: None,
             questions: None,
+            plan: None,
             options: vec![],
         },
     ]
