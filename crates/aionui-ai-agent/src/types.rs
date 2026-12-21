@@ -178,9 +178,12 @@ impl RuntimeCapabilities {
         if !context_ok {
             return false;
         }
-        let rules_diff = requested.assistant_rules_revision.is_some()
-            && self.assistant_rules_revision != requested.assistant_rules_revision;
-        let skills_diff = requested.skills_revision.is_some() && self.skills_revision != requested.skills_revision;
+        let rules_diff = requested
+            .assistant_rules_revision
+            .is_some_and(|revision| self.assistant_rules_revision.is_none_or(|actual| actual < revision));
+        let skills_diff = requested
+            .skills_revision
+            .is_some_and(|revision| self.skills_revision.is_none_or(|actual| actual < revision));
         rules_diff || skills_diff
     }
 }

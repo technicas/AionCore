@@ -30,6 +30,8 @@ const PARENT_SCOPED: &[(&str, &str, &str)] = &[
     // conversation row, cascade with it.
     ("turn_activities", "conversation_id", "conversations"),
     ("team_tasks", "team_id", "teams"),
+    // REQ-036 team skill requests (migration 047): owned via the team row.
+    ("team_skill_requests", "team_id", "teams"),
 ];
 
 /// Deliberately machine-global tables — adoption must NOT touch them.

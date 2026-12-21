@@ -545,7 +545,7 @@ mod tests {
     #[test]
     fn audit_append_caps_entries_at_limit() {
         let mut obj = Map::new();
-        for index in 0..MAX_SKILL_ASSIGNMENT_AUDIT {
+        for index in 0..=MAX_SKILL_ASSIGNMENT_AUDIT {
             let added = vec![format!("skill-{index}")];
             append_assignment_audit(
                 &mut obj,
@@ -561,5 +561,9 @@ mod tests {
         let audit = obj["team_skill_assignments"].as_array().unwrap();
         assert_eq!(audit.len(), MAX_SKILL_ASSIGNMENT_AUDIT);
         assert_eq!(audit[0]["skill"], json!("skill-1"));
+        assert_eq!(
+            audit[MAX_SKILL_ASSIGNMENT_AUDIT - 1]["skill"],
+            json!(format!("skill-{MAX_SKILL_ASSIGNMENT_AUDIT}"))
+        );
     }
 }
