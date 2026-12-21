@@ -995,9 +995,23 @@ impl StreamRelay {
                         }
                         AgentStreamEvent::AskResolved(data) => {
                             self.apply_activity_resolution(&mut tracker, &mut activity_db, &data.request_id, data.decision).await;
+                            // BUG-174: AskResolved is internal-only (never a
+                            // `message.stream` frame, and the frontend has no
+                            // listener for it). The live ask card is removed
+                            // by `confirmation.remove`; the HTTP answer route
+                            // broadcasts it on user submit, but a stop/cancel
+                            // resolves the wait via `Unknown` with no HTTP
+                            // call. Broadcast the same removal here so the
+                            // card disappears in the live UI (idempotent with
+                            // the route's broadcast on normal answers).
+                            self.broadcast_confirmation_removed(&data.request_id);
                         }
                         AgentStreamEvent::PlanApprovalResolved(data) => {
                             self.apply_activity_resolution(&mut tracker, &mut activity_db, &data.request_id, data.decision).await;
+                            // BUG-174: same removal contract as AskResolved —
+                            // the HTTP decision route broadcasts on user
+                            // submit; stop/cancel resolves via `Unknown` here.
+                            self.broadcast_confirmation_removed(&data.request_id);
                         }
                         AgentStreamEvent::MessageLifecycle(_) => {
                             // Internal-only correlation frame (mid-turn interjection
@@ -1354,6 +1368,24 @@ impl StreamRelay {
         });
 
         self.broadcast_stream_payload(payload);
+    }
+
+    /// BUG-174: broadcast `confirmation.remove` for a resolved internal
+    /// confirmation (Ask / PlanApproval) so live cards and the sidebar waiting
+    /// badge clear even when the resolution did not come from the HTTP answer
+    /// route (e.g. stop/cancel emits `ResolutionDecision::Unknown`).
+    ///
+    /// `id == call_id == request_id` for these cards; the payload matches the
+    /// service routes' `confirmation.remove` shape and only broadcasts; no
+    /// `message.stream` frame is emitted (resolution frames stay internal).
+    fn broadcast_confirmation_removed(&self, request_id: &str) {
+        let payload = serde_json::json!({
+            "user_id": self.user_id.clone(),
+            "conversation_id": self.conversation_id.clone(),
+            "id": request_id,
+        });
+        self.broadcaster
+            .broadcast(WebSocketMessage::new("confirmation.remove", payload));
     }
 
     /// Push already-filtered visible text through the normal WS + persistence
@@ -4273,6 +4305,77 @@ mod tests {
             }
         }
         assert!(saw_activity);
+    }
+
+    #[tokio::test]
+    async fn ask_and_plan_resolution_broadcast_confirmation_remove() {
+        use aionui_ai_agent::protocol::events::{AskResolvedEventData, ResolutionDecision};
+        let repo = Arc::new(RecordingRepo::new());
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(128));
+        let mut ws_rx = bus.subscribe();
+        let (tx, _) = broadcast::channel(64);
+        let relay = base_relay(repo, bus).with_turn_activity_enabled(true);
+        let rx = tx.subscribe();
+
+        tx.send(AgentStreamEvent::Ask(serde_json::json!({
+            "session_id": "conv-1",
+            "request_id": "ask-stop",
+            "questions": [{"question": "停止测试", "options": []}]
+        })))
+        .unwrap();
+        tx.send(AgentStreamEvent::AskResolved(AskResolvedEventData {
+            request_id: "ask-stop".into(),
+            decision: ResolutionDecision::Unknown,
+        }))
+        .unwrap();
+        tx.send(AgentStreamEvent::PlanApproval(serde_json::json!({
+            "session_id": "conv-1",
+            "request_id": "plan-stop",
+            "plan": "# plan"
+        })))
+        .unwrap();
+        tx.send(AgentStreamEvent::PlanApprovalResolved(AskResolvedEventData {
+            request_id: "plan-stop".into(),
+            decision: ResolutionDecision::Unknown,
+        }))
+        .unwrap();
+        tx.send(AgentStreamEvent::AskResolved(AskResolvedEventData {
+            request_id: "ask-allow".into(),
+            decision: ResolutionDecision::Allow,
+        }))
+        .unwrap();
+        tx.send(AgentStreamEvent::PlanApprovalResolved(AskResolvedEventData {
+            request_id: "plan-deny".into(),
+            decision: ResolutionDecision::Deny,
+        }))
+        .unwrap();
+        tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+
+        let _ = relay.consume(rx).await;
+
+        let mut removed = Vec::new();
+        while let Ok(msg) = ws_rx.try_recv() {
+            if msg.name == "confirmation.remove" {
+                assert_eq!(msg.data["user_id"], "user-1");
+                assert_eq!(msg.data["conversation_id"], "conv-1");
+                removed.push(msg.data["id"].as_str().unwrap_or_default().to_owned());
+            }
+            if msg.name == "message.stream" {
+                let ty = msg.data["type"].as_str().unwrap_or_default();
+                assert_ne!(ty, "ask_resolved");
+                assert_ne!(ty, "plan_approval_resolved");
+            }
+        }
+        assert_eq!(
+            removed,
+            vec![
+                "ask-stop".to_owned(),
+                "plan-stop".to_owned(),
+                "ask-allow".to_owned(),
+                "plan-deny".to_owned()
+            ],
+            "each Ask/PlanApproval resolution must broadcast confirmation.remove keyed by request_id"
+        );
     }
 
     #[derive(Default)]
