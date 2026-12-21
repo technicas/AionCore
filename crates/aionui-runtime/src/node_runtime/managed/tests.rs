@@ -1,4 +1,5 @@
 use super::*;
+use crate::managed_resources_contract::ManagedNpmTreeExpectation;
 use std::cell::Cell;
 use std::io::{Error as IoError, ErrorKind};
 
@@ -52,7 +53,7 @@ fn write_bundled_node_source_with_flaky_npm(bundled_root: &Path, directory_name:
     };
 
     write_script(bin.join("node"), "#!/bin/sh\necho v24.11.0\n".to_string());
-    write_script(bin.join("npx"), "#!/bin/sh\necho 11.6.2\n".to_string());
+    write_script(bin.join("npx"), "#!/bin/sh\necho 11.6.1\n".to_string());
     // `attempts` is read-modify-written per invocation; the probe is sequential
     // (one command at a time in validate_runtime) so no locking is needed.
     write_script(
@@ -66,7 +67,7 @@ fn write_bundled_node_source_with_flaky_npm(bundled_root: &Path, directory_name:
              if [ \"$attempts\" -le {fail_times} ]; then\n\
              \x20 exit 7\n\
              fi\n\
-             echo 11.6.2\n",
+             echo 11.6.1\n",
             counter = counter.display(),
             fail_times = fail_times,
         ),
@@ -217,6 +218,74 @@ async fn persistent_npm_version_failure_still_reports_bundled_resource_invalid()
             .iter()
             .map(|update| (update.phase, update.failure_kind))
             .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn probe_runtime_root_accepts_complete_npm_tree_with_injected_expectation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("node-v24.11.0-test");
+    let layout = current_managed_node_archive_layout();
+    let (npm_dir_relative, node_file, npm_file, npx_file) = match layout {
+        ManagedNodeArchiveLayout::Windows => (
+            "node_modules/npm",
+            root.join("node.exe"),
+            root.join("npm.cmd"),
+            root.join("npx.cmd"),
+        ),
+        ManagedNodeArchiveLayout::Unix => (
+            "lib/node_modules/npm",
+            root.join("bin").join("node"),
+            root.join("bin").join("npm"),
+            root.join("bin").join("npx"),
+        ),
+    };
+    write_file(&node_file);
+    write_file(&npm_file);
+    write_file(&npx_file);
+    let npm_dir = root.join(npm_dir_relative);
+    std::fs::create_dir_all(npm_dir.join("bin")).unwrap();
+    std::fs::write(npm_dir.join("package.json"), r#"{"name":"npm","version":"11.6.1"}"#).unwrap();
+    write_file(&npm_dir.join("bin").join("npm-cli.js"));
+    write_file(&npm_dir.join("bin").join("npx-cli.js"));
+
+    static KEY_FILES: [&str; 3] = ["package.json", "bin/npm-cli.js", "bin/npx-cli.js"];
+    let expectation = ManagedNpmTreeExpectation {
+        npm_dir_relative,
+        expected_version: "11.6.1",
+        expected_file_count: Some(3),
+        key_files: &KEY_FILES,
+    };
+
+    let runtime = probe_runtime_root_with_expectation(&root, ResolvedNodeSource::Bundled, layout, &expectation)
+        .expect("a complete npm tree should pass the probe");
+
+    assert_eq!(runtime.root, root);
+}
+
+#[tokio::test]
+async fn probe_runtime_root_rejects_incomplete_npm_tree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("node-v24.11.0-test");
+    if cfg!(windows) {
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("node.exe"), b"").unwrap();
+        std::fs::write(root.join("npm.cmd"), b"").unwrap();
+        std::fs::write(root.join("npx.cmd"), b"").unwrap();
+    } else {
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        write_file(&bin.join("node"));
+        write_file(&bin.join("npm"));
+        write_file(&bin.join("npx"));
+    }
+
+    let error = probe_runtime_root(&root, ResolvedNodeSource::Bundled)
+        .expect_err("a runtime without its npm tree must be rejected by the probe");
+
+    assert!(
+        error.to_string().contains("npm tree"),
+        "probe error must name the npm tree defect: {error}"
     );
 }
 

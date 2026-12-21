@@ -2,9 +2,33 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use walkdir::WalkDir;
 
 pub const MANAGED_RESOURCES_CONTRACT_FILE: &str = "manifest.json";
 pub const MANAGED_RESOURCES_CONTRACT_SCHEMA_VERSION: u8 = 2;
+/// npm shipped with the managed Node runtime (BUG-068: upstream 2.2.2 bundled
+/// a truncated npm tree and `npx` failed with MODULE_NOT_FOUND).
+pub const MANAGED_NPM_VERSION: &str = "11.6.1";
+/// File count under the managed npm package directory, verified against the
+/// official `node-v24.11.0-win-x64.zip` tree (2115 files). Kept aligned with
+/// AionUi `scripts/verify-fork-pack.ps1` §5b.
+pub const MANAGED_NPM_TREE_FILE_COUNT: usize = 2115;
+/// npm tree entries that were missing in the truncated upstream bundle; paths
+/// are relative to the npm package directory. Mirrored in AionUi
+/// `scripts/verify-fork-pack.ps1` §5b.
+pub const MANAGED_NPM_KEY_FILES: [&str; 9] = [
+    "package.json",
+    "index.js",
+    "lib/cli.js",
+    "bin/npm-cli.js",
+    "bin/npx-cli.js",
+    "bin/npm-prefix.js",
+    "node_modules/@sigstore/protobuf-specs/dist/__generated__/google/protobuf/timestamp.js",
+    "node_modules/@tufjs/models/node_modules/minimatch/dist/commonjs/assert-valid-pattern.js",
+    "node_modules/spdx-expression-parse/package.json",
+];
+pub(crate) const WINDOWS_NPM_DIR_RELATIVE: &str = "node_modules/npm";
+pub(crate) const UNIX_NPM_DIR_RELATIVE: &str = "lib/node_modules/npm";
 const SUPPORTED_RUNTIME_KEYS: [&str; 6] = [
     "win32-x64",
     "win32-arm64",
@@ -71,6 +95,48 @@ pub struct ManagedCliResourceContract {
     pub required_directories: Vec<String>,
 }
 
+/// Expected shape of the npm package tree inside a managed Node runtime.
+/// Parameterized so tests can validate small fixtures without creating the
+/// full 2115-file tree.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ManagedNpmTreeExpectation<'a> {
+    pub npm_dir_relative: &'a str,
+    pub expected_version: &'a str,
+    /// `None` skips the recursive file count. The 2115 baseline is verified for
+    /// the win-x64 archive; Unix tarballs have not been counted, so Unix checks
+    /// the key files and package.json version only.
+    pub expected_file_count: Option<usize>,
+    pub key_files: &'a [&'a str],
+}
+
+impl ManagedNpmTreeExpectation<'static> {
+    pub(crate) fn windows() -> Self {
+        Self {
+            npm_dir_relative: WINDOWS_NPM_DIR_RELATIVE,
+            expected_version: MANAGED_NPM_VERSION,
+            expected_file_count: Some(MANAGED_NPM_TREE_FILE_COUNT),
+            key_files: &MANAGED_NPM_KEY_FILES,
+        }
+    }
+
+    pub(crate) fn unix() -> Self {
+        Self {
+            npm_dir_relative: UNIX_NPM_DIR_RELATIVE,
+            expected_version: MANAGED_NPM_VERSION,
+            expected_file_count: None,
+            key_files: &MANAGED_NPM_KEY_FILES,
+        }
+    }
+
+    pub(crate) fn for_runtime_key(runtime_key: &str) -> Self {
+        if runtime_key.starts_with("win32-") {
+            Self::windows()
+        } else {
+            Self::unix()
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
 pub struct ManagedResourcesContractError {
@@ -93,10 +159,22 @@ pub fn validate_contract(
     root: &Path,
     contract: &ManagedResourcesContract,
 ) -> Result<(), ManagedResourcesContractError> {
+    validate_contract_with_npm_expectation(
+        root,
+        contract,
+        &ManagedNpmTreeExpectation::for_runtime_key(&contract.runtime_key),
+    )
+}
+
+fn validate_contract_with_npm_expectation(
+    root: &Path,
+    contract: &ManagedResourcesContract,
+    npm_expectation: &ManagedNpmTreeExpectation<'_>,
+) -> Result<(), ManagedResourcesContractError> {
     validate_schema(contract)?;
     validate_node_schema(&contract.node)?;
     validate_clis_schema(contract)?;
-    validate_node_paths(root, &contract.node)?;
+    validate_node_paths(root, &contract.node, npm_expectation)?;
     for cli in &contract.clis {
         validate_cli_paths(root, cli)?;
     }
@@ -194,7 +272,11 @@ fn validate_clis_schema(contract: &ManagedResourcesContract) -> Result<(), Manag
     Ok(())
 }
 
-fn validate_node_paths(root: &Path, node: &ManagedNodeResourceContract) -> Result<(), ManagedResourcesContractError> {
+fn validate_node_paths(
+    root: &Path,
+    node: &ManagedNodeResourceContract,
+    npm_expectation: &ManagedNpmTreeExpectation<'_>,
+) -> Result<(), ManagedResourcesContractError> {
     let node_root = root.join(&node.root);
     if !node_root.is_dir() {
         return Err(ManagedResourcesContractError::invalid(format!(
@@ -209,7 +291,97 @@ fn validate_node_paths(root: &Path, node: &ManagedNodeResourceContract) -> Resul
             executable.display()
         )));
     }
+    validate_node_npm_tree(&node_root, npm_expectation)?;
     Ok(())
+}
+
+/// Validate the managed npm package tree under `node_root` (BUG-068): the npm
+/// directory must exist, `package.json` must name npm at the expected version,
+/// every key file must be present, and where a baseline is known the recursive
+/// file count must match exactly.
+pub(crate) fn validate_node_npm_tree(
+    node_root: &Path,
+    expectation: &ManagedNpmTreeExpectation<'_>,
+) -> Result<(), ManagedResourcesContractError> {
+    let npm_dir = node_root.join(expectation.npm_dir_relative);
+    if !npm_dir.is_dir() {
+        return Err(ManagedResourcesContractError::invalid(format!(
+            "npm tree directory missing: {}",
+            npm_dir.display()
+        )));
+    }
+
+    let package_json_path = npm_dir.join("package.json");
+    if !package_json_path.is_file() {
+        return Err(ManagedResourcesContractError::invalid(format!(
+            "npm tree key file missing: {}",
+            package_json_path.display()
+        )));
+    }
+    let package_json = fs::read_to_string(&package_json_path)
+        .map_err(|error| ManagedResourcesContractError::io("read npm package.json", &package_json_path, error))?;
+    let package: serde_json::Value = serde_json::from_str(&package_json).map_err(|error| {
+        ManagedResourcesContractError::invalid(format!(
+            "npm package.json is invalid at {}: {error}",
+            package_json_path.display()
+        ))
+    })?;
+    let name = package
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    if name != "npm" {
+        return Err(ManagedResourcesContractError::invalid(format!(
+            "npm package.json name is {name:?}, expected \"npm\""
+        )));
+    }
+    let version = package
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    if version != expectation.expected_version {
+        return Err(ManagedResourcesContractError::invalid(format!(
+            "npm package.json version is {version:?}, expected {:?}",
+            expectation.expected_version
+        )));
+    }
+
+    for key_file in expectation.key_files {
+        if *key_file == "package.json" {
+            continue;
+        }
+        let path = npm_dir.join(key_file);
+        if !path.is_file() {
+            return Err(ManagedResourcesContractError::invalid(format!(
+                "npm tree key file missing: {}",
+                path.display()
+            )));
+        }
+    }
+
+    if let Some(expected_file_count) = expectation.expected_file_count {
+        let actual_file_count = count_files_recursive(&npm_dir)
+            .map_err(|error| ManagedResourcesContractError::io("enumerate npm tree", &npm_dir, error))?;
+        if actual_file_count != expected_file_count {
+            return Err(ManagedResourcesContractError::invalid(format!(
+                "npm tree file count is {actual_file_count}, expected {expected_file_count} under {}",
+                npm_dir.display()
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+fn count_files_recursive(root: &Path) -> std::io::Result<usize> {
+    let mut count = 0usize;
+    for entry in WalkDir::new(root) {
+        let entry = entry.map_err(std::io::Error::other)?;
+        if entry.file_type().is_file() {
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 fn validate_cli_paths(root: &Path, cli: &ManagedCliResourceContract) -> Result<(), ManagedResourcesContractError> {
@@ -343,6 +515,34 @@ mod tests {
         assert!(error.to_string().contains("duplicate clis name claude"));
     }
 
+    static SMALL_NPM_KEY_FILES: [&str; 2] = ["package.json", "bin/npm-cli.js"];
+
+    fn small_npm_expectation() -> ManagedNpmTreeExpectation<'static> {
+        ManagedNpmTreeExpectation {
+            npm_dir_relative: WINDOWS_NPM_DIR_RELATIVE,
+            expected_version: MANAGED_NPM_VERSION,
+            expected_file_count: Some(2),
+            key_files: &SMALL_NPM_KEY_FILES,
+        }
+    }
+
+    fn write_npm_tree(npm_dir: &Path, package_json: &str) {
+        std::fs::create_dir_all(npm_dir.join("bin")).expect("create npm tree");
+        std::fs::write(npm_dir.join("package.json"), package_json).expect("write npm package.json");
+        std::fs::write(npm_dir.join("bin").join("npm-cli.js"), b"").expect("write npm cli");
+    }
+
+    fn write_default_npm_key_files(npm_dir: &Path) {
+        for key_file in MANAGED_NPM_KEY_FILES {
+            if key_file == "package.json" {
+                continue;
+            }
+            let path = npm_dir.join(key_file);
+            std::fs::create_dir_all(path.parent().expect("key file parent")).expect("create key file parent");
+            std::fs::write(&path, b"").expect("write key file");
+        }
+    }
+
     /// The app bundles no agent CLI, so a contract that declares none is the
     /// normal shape — not a defect. This is the assertion that would have caught
     /// the packaging failure: the bundling was removed while this validator
@@ -358,8 +558,197 @@ mod tests {
         let node_root = temp.path().join("node").join("node-v24.11.0-win-x64");
         std::fs::create_dir_all(&node_root).expect("create node root");
         std::fs::write(node_root.join("node.exe"), b"").expect("create node executable");
+        write_npm_tree(
+            &node_root.join(WINDOWS_NPM_DIR_RELATIVE),
+            r#"{"name":"npm","version":"11.6.1"}"#,
+        );
 
-        validate_contract(temp.path(), &contract).expect("a bundle with no agent CLI is valid");
+        validate_contract_with_npm_expectation(temp.path(), &contract, &small_npm_expectation())
+            .expect("a bundle with no agent CLI is valid");
+    }
+
+    #[test]
+    fn validate_node_npm_tree_accepts_matching_fixture() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let node_root = temp.path().join("node-v24.11.0-win-x64");
+        write_npm_tree(
+            &node_root.join(WINDOWS_NPM_DIR_RELATIVE),
+            r#"{"name":"npm","version":"11.6.1"}"#,
+        );
+
+        validate_node_npm_tree(&node_root, &small_npm_expectation()).expect("complete small npm tree should pass");
+    }
+
+    #[test]
+    fn validate_node_npm_tree_rejects_missing_key_file() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let node_root = temp.path().join("node-v24.11.0-win-x64");
+        let npm_dir = node_root.join(WINDOWS_NPM_DIR_RELATIVE);
+        write_npm_tree(&npm_dir, r#"{"name":"npm","version":"11.6.1"}"#);
+        std::fs::remove_file(npm_dir.join("bin").join("npm-cli.js")).expect("remove key file");
+
+        let error = validate_node_npm_tree(&node_root, &small_npm_expectation()).expect_err("missing key file fails");
+
+        assert!(error.to_string().contains("npm tree key file missing"), "got: {error}");
+        assert!(error.to_string().contains("npm-cli.js"), "got: {error}");
+    }
+
+    #[test]
+    fn validate_node_npm_tree_rejects_package_name_mismatch() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let node_root = temp.path().join("node-v24.11.0-win-x64");
+        write_npm_tree(
+            &node_root.join(WINDOWS_NPM_DIR_RELATIVE),
+            r#"{"name":"not-npm","version":"11.6.1"}"#,
+        );
+
+        let error = validate_node_npm_tree(&node_root, &small_npm_expectation()).expect_err("wrong name fails");
+
+        assert!(error.to_string().contains("npm package.json name"), "got: {error}");
+    }
+
+    #[test]
+    fn validate_node_npm_tree_rejects_package_version_mismatch() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let node_root = temp.path().join("node-v24.11.0-win-x64");
+        write_npm_tree(
+            &node_root.join(WINDOWS_NPM_DIR_RELATIVE),
+            r#"{"name":"npm","version":"10.9.0"}"#,
+        );
+
+        let error = validate_node_npm_tree(&node_root, &small_npm_expectation()).expect_err("wrong version fails");
+
+        assert!(error.to_string().contains("npm package.json version"), "got: {error}");
+        assert!(error.to_string().contains("expected \"11.6.1\""), "got: {error}");
+    }
+
+    #[test]
+    fn validate_node_npm_tree_rejects_file_count_mismatch() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let node_root = temp.path().join("node-v24.11.0-win-x64");
+        let npm_dir = node_root.join(WINDOWS_NPM_DIR_RELATIVE);
+        write_npm_tree(&npm_dir, r#"{"name":"npm","version":"11.6.1"}"#);
+        std::fs::write(npm_dir.join("extra.js"), b"").expect("write extra file");
+
+        let error = validate_node_npm_tree(&node_root, &small_npm_expectation()).expect_err("count mismatch fails");
+
+        assert!(
+            error.to_string().contains("npm tree file count is 3, expected 2"),
+            "got: {error}"
+        );
+    }
+
+    #[test]
+    fn validate_node_npm_tree_uses_unix_layout_without_count_gate() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let node_root = temp.path().join("node-v24.11.0-darwin-arm64");
+        let npm_dir = node_root.join(UNIX_NPM_DIR_RELATIVE);
+        std::fs::create_dir_all(&npm_dir).expect("create npm tree");
+        std::fs::write(npm_dir.join("package.json"), r#"{"name":"npm","version":"11.6.1"}"#)
+            .expect("write npm package.json");
+        write_default_npm_key_files(&npm_dir);
+
+        validate_node_npm_tree(&node_root, &ManagedNpmTreeExpectation::unix())
+            .expect("unix npm tree with key files and version should pass");
+    }
+
+    #[test]
+    fn validate_contract_rejects_missing_npm_tree_directory() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut contract = example_contract("win32-x64");
+        contract.clis.clear();
+        let node_root = temp.path().join("node").join("node-v24.11.0-win-x64");
+        std::fs::create_dir_all(&node_root).expect("create node root");
+        std::fs::write(node_root.join("node.exe"), b"").expect("create node executable");
+
+        let error = validate_contract(temp.path(), &contract).expect_err("missing npm directory fails");
+
+        assert!(error.to_string().contains("npm tree directory missing"), "got: {error}");
+    }
+
+    #[test]
+    fn write_contract_refuses_to_persist_manifest_for_incomplete_npm_tree() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut contract = example_contract("win32-x64");
+        contract.clis.clear();
+        let node_root = temp.path().join("node").join("node-v24.11.0-win-x64");
+        std::fs::create_dir_all(&node_root).expect("create node root");
+        std::fs::write(node_root.join("node.exe"), b"").expect("create node executable");
+
+        let error = write_contract(temp.path(), &contract).expect_err("incomplete npm tree must not be written");
+
+        assert!(error.to_string().contains("npm tree directory missing"), "got: {error}");
+        assert!(!temp.path().join(MANAGED_RESOURCES_CONTRACT_FILE).exists());
+    }
+
+    #[test]
+    fn validate_contract_rejects_default_npm_version_mismatch() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut contract = example_contract("win32-x64");
+        contract.clis.clear();
+        let node_root = temp.path().join("node").join("node-v24.11.0-win-x64");
+        std::fs::create_dir_all(node_root.join(WINDOWS_NPM_DIR_RELATIVE)).expect("create npm dir");
+        std::fs::write(node_root.join("node.exe"), b"").expect("create node executable");
+        std::fs::write(
+            node_root.join(WINDOWS_NPM_DIR_RELATIVE).join("package.json"),
+            r#"{"name":"npm","version":"11.6.0"}"#,
+        )
+        .expect("write package.json");
+
+        let error = validate_contract(temp.path(), &contract).expect_err("npm version mismatch fails");
+
+        assert!(error.to_string().contains("expected \"11.6.1\""), "got: {error}");
+    }
+
+    #[test]
+    fn validate_contract_rejects_default_npm_tree_file_count_mismatch() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut contract = example_contract("win32-x64");
+        contract.clis.clear();
+        let node_root = temp.path().join("node").join("node-v24.11.0-win-x64");
+        let npm_dir = node_root.join(WINDOWS_NPM_DIR_RELATIVE);
+        std::fs::create_dir_all(&npm_dir).expect("create npm dir");
+        std::fs::write(node_root.join("node.exe"), b"").expect("create node executable");
+        std::fs::write(npm_dir.join("package.json"), r#"{"name":"npm","version":"11.6.1"}"#)
+            .expect("write package.json");
+        write_default_npm_key_files(&npm_dir);
+
+        let error = validate_contract(temp.path(), &contract).expect_err("npm file count mismatch fails");
+
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("expected {MANAGED_NPM_TREE_FILE_COUNT}")),
+            "got: {error}"
+        );
+    }
+
+    #[test]
+    fn default_npm_tree_expectations_match_bug_068_baseline() {
+        assert_eq!(MANAGED_NPM_VERSION, "11.6.1");
+        assert_eq!(MANAGED_NPM_TREE_FILE_COUNT, 2115);
+        assert_eq!(MANAGED_NPM_KEY_FILES.len(), 9);
+        for expected in [
+            "package.json",
+            "index.js",
+            "lib/cli.js",
+            "bin/npm-cli.js",
+            "bin/npx-cli.js",
+            "bin/npm-prefix.js",
+            "node_modules/@sigstore/protobuf-specs/dist/__generated__/google/protobuf/timestamp.js",
+            "node_modules/@tufjs/models/node_modules/minimatch/dist/commonjs/assert-valid-pattern.js",
+            "node_modules/spdx-expression-parse/package.json",
+        ] {
+            assert!(MANAGED_NPM_KEY_FILES.contains(&expected), "missing key file {expected}");
+        }
+
+        let windows = ManagedNpmTreeExpectation::for_runtime_key("win32-x64");
+        assert_eq!(windows.npm_dir_relative, "node_modules/npm");
+        assert_eq!(windows.expected_file_count, Some(2115));
+
+        let unix = ManagedNpmTreeExpectation::for_runtime_key("darwin-arm64");
+        assert_eq!(unix.npm_dir_relative, "lib/node_modules/npm");
+        assert_eq!(unix.expected_file_count, None);
     }
 
     /// Dropping the requirement must not drop the validation: an entry that IS
@@ -400,6 +789,19 @@ mod tests {
                 .to_string()
                 .contains("platformDirectory linux-x64 does not match runtimeKey win32-x64")
         );
+    }
+
+    #[test]
+    fn validate_contract_rejects_incomplete_npm_tree() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut contract = example_contract("win32-x64");
+        contract.clis.clear();
+        let node_root = temp.path().join("node").join("node-v24.11.0-win-x64");
+        std::fs::create_dir_all(&node_root).expect("create node root");
+        std::fs::write(node_root.join("node.exe"), b"").expect("create node executable");
+
+        let error = validate_contract(temp.path(), &contract).expect_err("a node runtime with no npm tree must fail");
+        assert!(error.to_string().contains("npm tree"), "got: {error}");
     }
 
     #[test]

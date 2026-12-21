@@ -12,7 +12,9 @@ use tracing::{info, warn};
 use crate::cache;
 use crate::http_client;
 use crate::managed_resources::{self, ManagedResourceSourceKind};
-use crate::managed_resources_contract::{ManagedNodeResourceContract, relative_contract_path};
+use crate::managed_resources_contract::{
+    ManagedNodeResourceContract, ManagedNpmTreeExpectation, relative_contract_path, validate_node_npm_tree,
+};
 
 use super::types::{
     NodeRuntimeError, NodeRuntimeFailureKind, NodeRuntimeProgress, NodeRuntimeProgressReporter, NodeRuntimeSupport,
@@ -101,8 +103,17 @@ pub(crate) fn probe_preferred_local_runtime() -> Option<ResolvedNodeRuntime> {
     let source = managed_resources::node_sources(&spec.directory_name())
         .into_iter()
         .next()?;
-    let runtime = probe_runtime_root(&source.root, map_source_kind(source.kind)).ok()?;
-    Some(runtime)
+    match probe_runtime_root(&source.root, map_source_kind(source.kind)) {
+        Ok(runtime) => Some(runtime),
+        Err(error) => {
+            warn!(
+                root = %source.root.display(),
+                error = %error,
+                "managed node runtime probe rejected local runtime"
+            );
+            None
+        }
+    }
 }
 
 pub async fn install_and_validate() -> Result<ResolvedNodeRuntime, NodeRuntimeError> {
@@ -550,7 +561,24 @@ fn resolve_managed_entrypoint(
     )))
 }
 
+fn npm_tree_expectation_for_layout(layout: ManagedNodeArchiveLayout) -> ManagedNpmTreeExpectation<'static> {
+    match layout {
+        ManagedNodeArchiveLayout::Windows => ManagedNpmTreeExpectation::windows(),
+        ManagedNodeArchiveLayout::Unix => ManagedNpmTreeExpectation::unix(),
+    }
+}
+
 fn probe_runtime_root(root: &Path, source: ResolvedNodeSource) -> Result<ResolvedNodeRuntime, NodeRuntimeError> {
+    let layout = current_managed_node_archive_layout();
+    probe_runtime_root_with_expectation(root, source, layout, &npm_tree_expectation_for_layout(layout))
+}
+
+fn probe_runtime_root_with_expectation(
+    root: &Path,
+    source: ResolvedNodeSource,
+    layout: ManagedNodeArchiveLayout,
+    npm_expectation: &ManagedNpmTreeExpectation<'_>,
+) -> Result<ResolvedNodeRuntime, NodeRuntimeError> {
     if !root.is_dir() {
         return Err(NodeRuntimeError::managed_invalid(format!(
             "managed node runtime directory missing: {}",
@@ -558,7 +586,6 @@ fn probe_runtime_root(root: &Path, source: ResolvedNodeSource) -> Result<Resolve
         )));
     }
 
-    let layout = current_managed_node_archive_layout();
     let node_path = managed_node_path_for_layout(root, layout);
     if !node_path.is_file() {
         return Err(NodeRuntimeError::managed_invalid(format!(
@@ -569,6 +596,12 @@ fn probe_runtime_root(root: &Path, source: ResolvedNodeSource) -> Result<Resolve
 
     let (npm_path, npm_args_prefix) = resolve_managed_entrypoint(root, &node_path, layout, "npm")?;
     let (npx_path, npx_args_prefix) = resolve_managed_entrypoint(root, &node_path, layout, "npx")?;
+    validate_node_npm_tree(root, npm_expectation).map_err(|error| {
+        NodeRuntimeError::managed_invalid(format!(
+            "managed node runtime npm tree validation failed under {}: {error}",
+            root.display()
+        ))
+    })?;
 
     Ok(ResolvedNodeRuntime {
         source,

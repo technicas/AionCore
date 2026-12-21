@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use tracing::{debug, info, warn};
 
+use crate::managed_resources_contract::MANAGED_NPM_VERSION;
+
 pub use managed::{
     install_and_validate as install_managed_runtime, managed_node_contract_for_export,
     probe_support as probe_node_runtime_supported,
@@ -236,8 +238,18 @@ async fn validate_runtime(
         )));
     }
 
-    let _ = command_version(runtime.npm_command(), "npm").await?;
-    let _ = command_version(runtime.npx_command(), "npx").await?;
+    let npm_version = command_version(runtime.npm_command(), "npm").await?;
+    if npm_version.to_string() != MANAGED_NPM_VERSION {
+        return Err(NodeRuntimeError::managed_invalid(format!(
+            "npm validation failed: version {npm_version} does not match expected {MANAGED_NPM_VERSION}"
+        )));
+    }
+    let npx_version = command_version(runtime.npx_command(), "npx").await?;
+    if npx_version.to_string() != MANAGED_NPM_VERSION {
+        return Err(NodeRuntimeError::managed_invalid(format!(
+            "npx validation failed: version {npx_version} does not match expected {MANAGED_NPM_VERSION}"
+        )));
+    }
     runtime.version = node_version;
     Ok(runtime)
 }
@@ -481,6 +493,14 @@ mod tests {
     }
 
     fn fake_managed_runtime(root: &std::path::Path) -> ResolvedNodeRuntime {
+        fake_managed_runtime_with_versions(root, "11.6.1", "11.6.1")
+    }
+
+    fn fake_managed_runtime_with_versions(
+        root: &std::path::Path,
+        npm_version: &str,
+        npx_version: &str,
+    ) -> ResolvedNodeRuntime {
         // Managed layout is platform-specific. Windows validation executes the
         // binaries, so it needs a real PE `node.exe` (copied from PATH) and
         // `.cmd` version stubs; a `#!/bin/sh` fixture cannot run there.
@@ -494,8 +514,8 @@ mod tests {
                 )
             });
             fs::copy(&node_source, root.join("node.exe")).expect("copy node.exe");
-            fs::write(root.join("npm.cmd"), "@echo off\r\necho 24.11.0\r\n").expect("npm stub");
-            fs::write(root.join("npx.cmd"), "@echo off\r\necho 24.11.0\r\n").expect("npx stub");
+            fs::write(root.join("npm.cmd"), format!("@echo off\r\necho {npm_version}\r\n")).expect("npm stub");
+            fs::write(root.join("npx.cmd"), format!("@echo off\r\necho {npx_version}\r\n")).expect("npx stub");
 
             ResolvedNodeRuntime {
                 source: ResolvedNodeSource::Managed,
@@ -514,8 +534,8 @@ mod tests {
             let bin = root.join("bin");
             fs::create_dir_all(&bin).expect("create runtime bin");
             write_executable(&bin.join("node"), "#!/bin/sh\necho v24.11.0\n");
-            write_executable(&bin.join("npm"), "#!/bin/sh\necho 24.11.0\n");
-            write_executable(&bin.join("npx"), "#!/bin/sh\necho 24.11.0\n");
+            write_executable(&bin.join("npm"), &format!("#!/bin/sh\necho {npm_version}\n"));
+            write_executable(&bin.join("npx"), &format!("#!/bin/sh\necho {npx_version}\n"));
 
             ResolvedNodeRuntime {
                 source: ResolvedNodeSource::Managed,
@@ -529,6 +549,42 @@ mod tests {
                 env: vec![],
             }
         }
+    }
+
+    #[tokio::test]
+    async fn managed_runtime_validation_rejects_unexpected_npm_version() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("node-v24.11.0-test");
+        fake_managed_runtime_with_versions(&root, "10.9.0", "11.6.1");
+
+        let error = managed::validate_managed_runtime(&root, None)
+            .await
+            .expect_err("npm version drift must fail managed runtime validation");
+
+        assert!(
+            error
+                .to_string()
+                .contains("npm validation failed: version 10.9.0 does not match expected 11.6.1"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_runtime_validation_rejects_unexpected_npx_version() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("node-v24.11.0-test");
+        fake_managed_runtime_with_versions(&root, "11.6.1", "10.9.0");
+
+        let error = managed::validate_managed_runtime(&root, None)
+            .await
+            .expect_err("npx version drift must fail managed runtime validation");
+
+        assert!(
+            error
+                .to_string()
+                .contains("npx validation failed: version 10.9.0 does not match expected 11.6.1"),
+            "unexpected error: {error}"
+        );
     }
 
     fn test_managed_runtime_cache_lock() -> &'static tokio::sync::Mutex<()> {

@@ -835,7 +835,8 @@ mod tests {
 
         for tool in ["node", "npm", "npx"] {
             let path = bin.join(tool);
-            std::fs::write(&path, "#!/bin/sh\necho v24.11.0\n").expect("write tool");
+            let version = if tool == "node" { "v24.11.0" } else { "11.6.1" };
+            std::fs::write(&path, format!("#!/bin/sh\necho {version}\n")).expect("write tool");
             let mut perms = std::fs::metadata(&path).expect("metadata").permissions();
             perms.set_mode(0o755);
             std::fs::set_permissions(&path, perms).expect("chmod");
