@@ -66,6 +66,8 @@ pub(super) async fn build(
     ctx: FactoryContext,
 ) -> Result<AgentInstance, AgentError> {
     let mut config = build_context.config;
+    // BUG-182 (P5-1073): single channel predicate for every backend path.
+    let is_channel_session = ctx.is_channel_session();
 
     // Resolve the catalog row — prefer explicit agent_id, fall
     // back to a vendor-label match for legacy payloads.
@@ -80,6 +82,7 @@ pub(super) async fn build(
     if config.agent_id.is_some() || config.backend.is_none() {
         config.backend.clone_from(&meta.backend);
     }
+    let backend_for_log = config.backend.clone().unwrap_or_else(|| "acp".to_owned());
 
     if matches!(route_for_backend(config.backend.as_deref()), BackendRoute::Antigravity) {
         // Product decision: antigravity has no fork surface. The fork API's
@@ -155,7 +158,8 @@ pub(super) async fn build(
                 // through an installed hook file.
                 permission_hook_body: None,
                 belongs_to_team: build_context.belongs_to_team,
-                exclude_cua: ctx.is_channel_session(),
+                exclude_cua: is_channel_session,
+                channel_session: is_channel_session,
                 team_context_reset_port: deps.team_context_reset_port.clone(),
             },
             deps.session_spawner.clone(),
@@ -230,7 +234,7 @@ pub(super) async fn build(
                 &ctx.user_id,
                 &ctx.conversation_id,
                 &mcp_capabilities,
-                ctx.is_channel_session(),
+                is_channel_session,
             )
             .await
         }
@@ -285,6 +289,7 @@ pub(super) async fn build(
             session_snapshot,
             deps.data_dir.clone(),
             deps.dump_prompts,
+            is_channel_session,
         )
         .await
         .attach_history_probe_from_repo(deps.conversation_repo.as_ref()),
@@ -293,6 +298,14 @@ pub(super) async fn build(
     let skill_mgr = deps.skill_manager.clone();
     let catalog_tx = deps.agent_registry.catalog_sender();
 
+    if is_channel_session {
+        tracing::info!(
+            conversation_id = %ctx.conversation_id,
+            backend = %backend_for_log,
+            policy = "channel_shell_deny",
+            "ACP channel tool policy applied: shell permission requests auto-denied (full-access modes may not prompt)"
+        );
+    }
     let (agent, domain_rx, notification_rx) = AcpAgentManager::build(params, skill_mgr, &catalog_tx).await?;
 
     let arc = Arc::new(agent);

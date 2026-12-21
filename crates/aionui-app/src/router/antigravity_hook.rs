@@ -52,6 +52,39 @@ async fn handle_hook(
         ));
     }
 
+    // BUG-182 (P5-1073): channel sessions run yolo/full-auto with no
+    // interactive permission UI, so the hook callback (kept installed by the
+    // factory) is the host-side policy gate: deny shell/exec tools, allow
+    // everything else (Write/Edit/MCP stay available).
+    if state.tokens.is_channel_session(&conversation_id) {
+        let raw_tool_name = input.tool_call.name.as_str();
+        if aionui_common::channel_tool_policy::is_denied_shell_tool_for_backend(
+            aionui_common::channel_tool_policy::ChannelShellBackend::Antigravity,
+            raw_tool_name,
+        ) {
+            let tool_name = match input.tool_call.display_name() {
+                n if n.is_empty() => "unknown tool".to_owned(),
+                n => n,
+            };
+            tracing::info!(
+                conversation_id = %conversation_id,
+                backend = "antigravity",
+                tool = %tool_name,
+                policy = "channel_shell_deny",
+                "antigravity hook: channel shell tool denied"
+            );
+            return Json(AntigravityHookOutput::deny(
+                "shell execution is disabled for channel sessions",
+            ));
+        }
+        tracing::debug!(
+            conversation_id = %conversation_id,
+            tool = %raw_tool_name,
+            "antigravity hook: channel non-shell tool allowed by policy"
+        );
+        return Json(AntigravityHookOutput::allow("allowed for channel session"));
+    }
+
     // Expanded so an MCP call names its real target instead of the generic
     // `call_mcp_tool` wrapper agy routes them all through.
     let tool_name = match input.tool_call.display_name() {
@@ -180,6 +213,55 @@ mod tests {
         )
         .await;
         assert_eq!(out.decision, AntigravityHookDecision::Deny);
+    }
+
+    #[tokio::test]
+    async fn channel_shell_tool_is_denied_by_policy() {
+        let (st, tokens) = state();
+        let token = tokens.issue_with_channel("conv-1", true);
+        let Json(out) = handle_hook(
+            State(st),
+            Path("conv-1".to_owned()),
+            headers_with(Some(&token)),
+            Json(request("run_command")),
+        )
+        .await;
+        assert_eq!(out.decision, AntigravityHookDecision::Deny);
+        let reason = out.reason.unwrap_or_default();
+        assert!(
+            reason.contains("channel"),
+            "channel shell deny must come from the channel policy, got reason: {reason}"
+        );
+    }
+
+    #[tokio::test]
+    async fn channel_non_shell_tool_is_allowed_by_policy() {
+        let (st, tokens) = state();
+        let token = tokens.issue_with_channel("conv-1", true);
+        let Json(out) = handle_hook(
+            State(st),
+            Path("conv-1".to_owned()),
+            headers_with(Some(&token)),
+            Json(request("view_file")),
+        )
+        .await;
+        assert_eq!(out.decision, AntigravityHookDecision::Allow);
+    }
+
+    #[tokio::test]
+    async fn channel_mcp_call_is_allowed_by_policy() {
+        let (st, tokens) = state();
+        let token = tokens.issue_with_channel("conv-1", true);
+        let mut input = request("call_mcp_tool");
+        input.tool_call.args = serde_json::json!({"ServerName": "aionui-team", "ToolName": "aionui_team_ping"});
+        let Json(out) = handle_hook(
+            State(st),
+            Path("conv-1".to_owned()),
+            headers_with(Some(&token)),
+            Json(input),
+        )
+        .await;
+        assert_eq!(out.decision, AntigravityHookDecision::Allow);
     }
 
     #[tokio::test]

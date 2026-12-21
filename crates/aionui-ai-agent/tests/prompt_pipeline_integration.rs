@@ -75,6 +75,7 @@ async fn fixture_params(
             None,
             std::env::temp_dir(),
             false,
+            false,
         )
         .await,
     )

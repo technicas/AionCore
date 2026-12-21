@@ -9,7 +9,7 @@
 //!
 //! See target.md §6.1 / §6.4 SM1. Stage 7 of the refactor plan.
 
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use tokio::sync::broadcast;
@@ -25,6 +25,9 @@ pub struct AgentRuntime {
     workspace: Arc<str>,
     status: Arc<RwLock<Option<ConversationStatus>>>,
     last_activity: Arc<AtomicI64>,
+    /// BUG-182 (P5-1073): this runtime belongs to an IM channel session. The
+    /// ACP permission router denies shell/exec permission requests for it.
+    channel_session: Arc<AtomicBool>,
     event_tx: broadcast::Sender<AgentStreamEvent>,
 }
 
@@ -41,6 +44,7 @@ impl AgentRuntime {
             workspace: Arc::from(workspace.into()),
             status: Arc::new(RwLock::new(None)),
             last_activity: Arc::new(AtomicI64::new(now_ms())),
+            channel_session: Arc::new(AtomicBool::new(false)),
             event_tx,
         }
     }
@@ -61,6 +65,15 @@ impl AgentRuntime {
 
     pub fn last_activity_at(&self) -> TimestampMs {
         self.last_activity.load(Ordering::Relaxed)
+    }
+
+    /// Mark this runtime as belonging to an IM channel session (BUG-182).
+    pub fn set_channel_session(&self, channel_session: bool) {
+        self.channel_session.store(channel_session, Ordering::Release);
+    }
+
+    pub fn is_channel_session(&self) -> bool {
+        self.channel_session.load(Ordering::Acquire)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<AgentStreamEvent> {

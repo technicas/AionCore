@@ -117,6 +117,7 @@ async fn make_mock_agent(script: &str, backend: &str) -> (Arc<AcpAgentManager>, 
             None,
             std::env::temp_dir(),
             false,
+            false,
         )
         .await,
     );

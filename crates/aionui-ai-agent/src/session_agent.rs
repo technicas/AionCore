@@ -2689,6 +2689,11 @@ pub struct SessionBuildInputs<'a> {
     /// server, even when an old persisted `mcp_server_ids` snapshot still
     /// lists its row id.
     pub exclude_cua: bool,
+    /// BUG-182: channel session (P5-1073). Channel sessions run in
+    /// yolo/full-auto and have no confirmation UI, so host-level backend
+    /// shell/exec deny applies. Derived by the factory from the single
+    /// `is_channel_conversation(source, channel_chat_id)` predicate.
+    pub channel_session: bool,
     /// REQ-034: optional host port for the team context-clear offer/reset.
     pub team_context_reset_port: Option<Arc<dyn crate::team_context_reset::TeamContextResetPort>>,
 }
@@ -2898,6 +2903,7 @@ pub async fn build_antigravity_instance(
         // old prompt/behavior untouched.
         belongs_to_team: _,
         exclude_cua,
+        channel_session: _,
         team_context_reset_port: _,
     } = inputs;
 
@@ -3032,6 +3038,7 @@ pub async fn build_session_instance(
         permission_hook_body: _,
         belongs_to_team,
         exclude_cua,
+        channel_session,
         team_context_reset_port,
     } = inputs;
 
@@ -3186,6 +3193,36 @@ pub async fn build_session_instance(
             .extra_args
             .extend(["--prompt-suggestions".to_string(), "true".to_string()]);
         tracing::info!(conv_id = %conversation_id, "claude: prompt suggestions enabled");
+    }
+
+    // P5-1073 (BUG-182): channel sessions run in yolo/full-auto with no
+    // interactive confirmation UI, so host-level shell deny is applied here.
+    // Claude: `--disallowed-tools` is a hard deny — live-probed on claude
+    // 2.1.347, `--permission-mode bypassPermissions --disallowed-tools
+    // Bash,PowerShell` drops both tools from the session's `tools[]` list and
+    // the model cannot invoke them (ToolSearch finds nothing). Appended after
+    // the init flags: `claude_conn` prepends init args before extra_args.
+    if backend_label == "claude" && channel_session {
+        let denied = aionui_common::channel_tool_policy::claude_channel_disallowed_tools_value();
+        session_config
+            .extra_args
+            .extend(["--disallowed-tools".to_string(), denied.clone()]);
+        tracing::info!(
+            conv_id = %conversation_id,
+            backend = "claude",
+            denied_tools = %denied,
+            "channel tool policy applied: shell tools denied via --disallowed-tools"
+        );
+    }
+    // Codex has no verified tools-level deny surface (no local codex binary or
+    // schema sample; see P5-1073 design §1.2). Residual risk is recorded, not
+    // claimed closed.
+    if backend_label == "codex" && channel_session {
+        tracing::warn!(
+            conv_id = %conversation_id,
+            backend = "codex",
+            "channel tool policy cannot deny shell for codex (no verified CLI/schema control); residual risk (BUG-182)"
+        );
     }
 
     // Spawn env (legacy spawn-surface parity, claude AND codex).
@@ -6874,6 +6911,7 @@ mod build_mapping_tests {
                 permission_hook_body: None,
                 belongs_to_team: false,
                 exclude_cua: false,
+                channel_session: false,
                 team_context_reset_port: None,
             },
             spawner.clone(),
@@ -6901,6 +6939,82 @@ mod build_mapping_tests {
             servers[TEAM_MCP_SERVER_NAME]["command"],
             serde_json::json!("/usr/bin/team-coordinator"),
             "the coordination MCP must survive both repo and inline reserved-name collisions"
+        );
+    }
+
+    async fn capture_direct_claude_args(channel_session: bool) -> Vec<String> {
+        let executable = std::env::current_exe()
+            .expect("current test executable")
+            .to_string_lossy()
+            .into_owned();
+        let config = AcpBuildExtra {
+            backend: Some("claude".into()),
+            ..Default::default()
+        };
+        let metadata = test_metadata(Some("claude"), None);
+        let broadcaster: Arc<dyn EventBroadcaster> = Arc::new(aionui_realtime::BroadcastEventBus::new(16));
+        let spawner = Arc::new(RecordingFailSpawner::default());
+        let result = build_session_instance(
+            "claude",
+            SessionBuildInputs {
+                conversation_id: "conv-direct-claude-policy".into(),
+                user_id: "user-1".into(),
+                workspace: std::env::current_dir()
+                    .expect("current directory")
+                    .to_string_lossy()
+                    .into_owned(),
+                config: &config,
+                metadata: &metadata,
+                skill_delivery: Default::default(),
+                session_snapshot: None,
+                backend_session_id: None,
+                mcp_server_repo: None,
+                runtime_env: &[],
+                broadcaster,
+                catalog_writeback: None,
+                acp_session_repo: None,
+                prompt_dump_dir: None,
+                permission_hook_body: None,
+                belongs_to_team: false,
+                exclude_cua: channel_session,
+                channel_session,
+                team_context_reset_port: None,
+            },
+            spawner.clone(),
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "RecordingFailSpawner deliberately fails after recording"
+        );
+        let _ = executable;
+        spawner
+            .last_command()
+            .expect("direct claude backend must reach spawn")
+            .args
+    }
+
+    #[tokio::test]
+    async fn direct_claude_channel_spawn_appends_disallowed_tools_after_init_flags() {
+        let args = capture_direct_claude_args(true).await;
+        let disallowed = args
+            .iter()
+            .position(|arg| arg == "--disallowed-tools")
+            .expect("channel claude spawn must carry --disallowed-tools");
+        assert_eq!(args.get(disallowed + 1).map(String::as_str), Some("Bash,PowerShell"));
+        let mode = args
+            .iter()
+            .position(|arg| arg == "--permission-mode")
+            .expect("init --permission-mode must still be present");
+        assert!(mode < disallowed, "--disallowed-tools must follow init flags: {args:?}");
+    }
+
+    #[tokio::test]
+    async fn direct_claude_desktop_spawn_has_no_disallowed_tools_flag() {
+        let args = capture_direct_claude_args(false).await;
+        assert!(
+            !args.iter().any(|arg| arg == "--disallowed-tools"),
+            "desktop claude spawn must keep shell tools: {args:?}"
         );
     }
 

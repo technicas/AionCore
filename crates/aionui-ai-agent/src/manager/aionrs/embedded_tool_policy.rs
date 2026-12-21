@@ -54,16 +54,14 @@ pub(crate) fn aionrs_embedded_tool_policy_for_conversation(
         // not be available there. The background-task tools only operate on
         // commands launched by ExecCommand(run_in_background=true), so they
         // are denied with it.
-        let mut denied = vec![
-            "Skill",
-            "AskUserQuestion",
-            "EnterPlanMode",
-            "ExitPlanMode",
-            "ExecCommand",
-            "BashOutput",
-            "KillShell",
-            "ListBackgroundTasks",
-        ];
+        let mut denied = vec!["Skill", "AskUserQuestion", "EnterPlanMode", "ExitPlanMode"];
+        // Single-source channel shell deny list (P5-1071, shared with the
+        // other backends' channel policy in `aionui_common::channel_tool_policy`).
+        denied.extend(
+            aionui_common::channel_tool_policy::CHANNEL_DENIED_SHELL_TOOLS_AIONRS
+                .iter()
+                .copied(),
+        );
         denied.extend(CUA_TOOL_NAMES);
         ToolPolicy::deny(denied)
     } else {

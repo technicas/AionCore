@@ -15,9 +15,18 @@ use aionui_api_types::AntigravityHookConfig;
 /// is minted when the session is built and checked when the hook calls back —
 /// without it any local process could approve tool execution on the user's
 /// behalf.
+#[derive(Debug, Clone)]
+struct HookTokenEntry {
+    token: String,
+    /// BUG-182 (P5-1073): this conversation is an IM channel session, so the
+    /// hook callback enforces the host-side channel shell-deny policy instead
+    /// of opening a permission card.
+    channel_session: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct HookTokenRegistry {
-    tokens: Mutex<HashMap<String, String>>,
+    tokens: Mutex<HashMap<String, HookTokenEntry>>,
 }
 
 impl HookTokenRegistry {
@@ -25,13 +34,26 @@ impl HookTokenRegistry {
         Self::default()
     }
 
-    /// Mint (or replace) the token for a conversation. Replacing matters: a
-    /// rebuilt session must invalidate the previous session's hooks, so a stale
-    /// hook process cannot answer for the new one.
+    /// Mint (or replace) the token for a desktop conversation. Replacing
+    /// matters: a rebuilt session must invalidate the previous session's
+    /// hooks, so a stale hook process cannot answer for the new one.
     pub fn issue(&self, conversation_id: &str) -> String {
+        self.issue_with_channel(conversation_id, false)
+    }
+
+    /// Mint (or replace) the token and record whether the conversation is an
+    /// IM channel session (BUG-182, P5-1073). The callback reads the flag to
+    /// decide policy instead of raising an interactive permission card.
+    pub fn issue_with_channel(&self, conversation_id: &str, channel_session: bool) -> String {
         let token = uuid::Uuid::now_v7().to_string();
         if let Ok(mut map) = self.tokens.lock() {
-            map.insert(conversation_id.to_owned(), token.clone());
+            map.insert(
+                conversation_id.to_owned(),
+                HookTokenEntry {
+                    token: token.clone(),
+                    channel_session,
+                },
+            );
         }
         token
     }
@@ -43,7 +65,17 @@ impl HookTokenRegistry {
             return false;
         };
         map.get(conversation_id)
-            .is_some_and(|expected| expected.as_bytes() == presented.as_bytes())
+            .is_some_and(|entry| entry.token.as_bytes() == presented.as_bytes())
+    }
+
+    /// Whether the conversation's current hook token was minted for a channel
+    /// session. Unknown/revoked conversations return false; callers only use
+    /// this after `verify` succeeded.
+    pub fn is_channel_session(&self, conversation_id: &str) -> bool {
+        let Ok(map) = self.tokens.lock() else {
+            return false;
+        };
+        map.get(conversation_id).is_some_and(|entry| entry.channel_session)
     }
 
     pub fn revoke(&self, conversation_id: &str) {
@@ -484,5 +516,42 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         remove_hooks_json(dir.path());
         assert!(!dir.path().join(".agents/hooks.json").exists());
+    }
+}
+
+#[cfg(test)]
+mod hook_token_registry_tests {
+    use super::HookTokenRegistry;
+
+    #[test]
+    fn issue_defaults_to_desktop() {
+        let registry = HookTokenRegistry::new();
+        let token = registry.issue("conv-desktop");
+        assert!(registry.verify("conv-desktop", &token));
+        assert!(!registry.is_channel_session("conv-desktop"));
+    }
+
+    #[test]
+    fn issue_with_channel_records_channel_and_reissue_replaces_it() {
+        let registry = HookTokenRegistry::new();
+        let token = registry.issue_with_channel("conv-1", true);
+        assert!(registry.verify("conv-1", &token));
+        assert!(registry.is_channel_session("conv-1"));
+
+        // Rebuilding as a desktop session must clear the channel flag.
+        let desktop_token = registry.issue_with_channel("conv-1", false);
+        assert!(registry.verify("conv-1", &desktop_token));
+        assert!(!registry.verify("conv-1", &token));
+        assert!(!registry.is_channel_session("conv-1"));
+    }
+
+    #[test]
+    fn revoked_or_unknown_conversations_are_not_channel() {
+        let registry = HookTokenRegistry::new();
+        let token = registry.issue_with_channel("conv-1", true);
+        registry.revoke("conv-1");
+        assert!(!registry.verify("conv-1", &token));
+        assert!(!registry.is_channel_session("conv-1"));
+        assert!(!registry.is_channel_session("conv-unknown"));
     }
 }

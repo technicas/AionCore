@@ -663,6 +663,7 @@ impl AcpAgentManager {
         // events that were broadcast for the UI (e.g. from emit_snapshot_events).
         let (domain_event_tx, domain_event_rx) = mpsc::channel(256);
         let runtime = AgentRuntime::new(params.conversation_id.clone(), params.workspace.path.clone(), 256);
+        runtime.set_channel_session(params.is_channel_session);
 
         let startup = spawn_and_connect_acp(&params, &runtime).await?;
         let AcpStartupConnection {

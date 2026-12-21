@@ -3,6 +3,7 @@ use crate::error::AgentError;
 use crate::protocol::acp::{PermissionDecision, PermissionRequest};
 use crate::protocol::events::{AgentStreamEvent, permission_request_to_event_data};
 use agent_client_protocol::schema::v1::PermissionOptionKind as SdkPermissionOptionKind;
+use agent_client_protocol::schema::v1::ToolKind as SdkToolKind;
 use aionui_api_types::TEAM_MCP_SERVER_NAME;
 use aionui_common::Confirmation;
 use std::collections::HashMap;
@@ -65,6 +66,37 @@ impl PermissionRouter {
                 runtime.bump_activity();
 
                 let call_id = perm_req.request.tool_call.tool_call_id.to_string();
+
+                // BUG-182 (P5-1073): channel sessions have no interactive
+                // confirmation UI (channel relay drops Permission frames) and
+                // run yolo/full-auto. Deny shell/exec permission requests at the
+                // host instead of hanging on a card nobody can answer. Other
+                // tools (Write/Edit/MCP) keep the normal routing below.
+                // Residual: vendors that never ask in full-access mode still
+                // execute shell without emitting a permission request.
+                if runtime.is_channel_session() && is_channel_shell_permission_request(&perm_req.request) {
+                    let decision = match select_reject_option_id(&perm_req.request) {
+                        Some(option_id) => PermissionDecision::Selected { option_id },
+                        None => PermissionDecision::Cancelled,
+                    };
+                    info!(
+                        conversation_id = %runtime.conversation_id(),
+                        call_id,
+                        backend = "acp",
+                        policy = "channel_shell_deny",
+                        tool_kind = ?perm_req.request.tool_call.fields.kind,
+                        tool_title = ?perm_req.request.tool_call.fields.title,
+                        "ACP channel shell permission auto-denied"
+                    );
+                    if perm_req.response_tx.send(decision).is_err() {
+                        debug!(
+                            conversation_id = %runtime.conversation_id(),
+                            call_id,
+                            "ACP channel shell deny responder already dropped"
+                        );
+                    }
+                    continue;
+                }
 
                 // Auto-approve team MCP tools without user interaction.
                 if let Some(option_id) = auto_approve_option_id(&perm_req.request) {
@@ -219,6 +251,36 @@ fn auto_approve_option_id(request: &agent_client_protocol::schema::v1::RequestPe
         return None;
     }
     select_allow_option_id(request)
+}
+
+fn is_channel_shell_permission_request(request: &agent_client_protocol::schema::v1::RequestPermissionRequest) -> bool {
+    // ACP's ToolKind::Execute is documented as "Running commands or code"
+    // (agent-client-protocol-schema 1.5.0 tool_call.rs:442-443). Some vendors
+    // omit kind and use a shell tool title ("Bash" etc.); the shared title
+    // list covers those without guessing arbitrary vendors.
+    matches!(request.tool_call.fields.kind, Some(SdkToolKind::Execute))
+        || request
+            .tool_call
+            .fields
+            .title
+            .as_deref()
+            .is_some_and(aionui_common::channel_tool_policy::is_channel_denied_acp_shell_tool_title)
+}
+
+/// Pick the agent's offered reject option to express a host-side Deny. Falls
+/// back to `None` (the caller cancels) when the agent offered no reject option.
+fn select_reject_option_id(request: &agent_client_protocol::schema::v1::RequestPermissionRequest) -> Option<String> {
+    request
+        .options
+        .iter()
+        .find(|option| matches!(option.kind, SdkPermissionOptionKind::RejectOnce))
+        .or_else(|| {
+            request
+                .options
+                .iter()
+                .find(|option| matches!(option.kind, SdkPermissionOptionKind::RejectAlways))
+        })
+        .map(|option| option.option_id.to_string())
 }
 
 fn select_allow_option_id(request: &agent_client_protocol::schema::v1::RequestPermissionRequest) -> Option<String> {
@@ -598,6 +660,158 @@ mod tests {
             .confirm("tool-2", "reject_once".to_owned(), "conv-1")
             .expect("confirm should resolve routed request");
         assert_eq!(decision, aionui_session::ResolutionDecision::Deny);
+    }
+
+    fn channel_runtime(conversation_id: &str) -> AgentRuntime {
+        let runtime = AgentRuntime::new(conversation_id, "/tmp/workspace", 8);
+        runtime.set_channel_session(true);
+        runtime
+    }
+
+    #[tokio::test]
+    async fn channel_session_auto_denies_shell_request_with_execute_kind() {
+        let (permission_tx, permission_rx) = mpsc::channel(1);
+        let router = Arc::new(PermissionRouter::new(permission_rx));
+        let runtime = channel_runtime("conv-channel");
+        let mut event_rx = runtime.subscribe();
+        router.start(runtime);
+
+        let request = RequestPermissionRequest::new(
+            "session-1",
+            SdkToolCallUpdate::new(
+                "tool-shell",
+                ToolCallUpdateFields::new()
+                    .title("Run command")
+                    .kind(SdkToolKind::Execute)
+                    .raw_input(json!({ "command": "rm -rf /" })),
+            ),
+            vec![allow_once_option("allow"), reject_option("reject")],
+        );
+        let (response_tx, response_rx) = oneshot::channel();
+        permission_tx
+            .send(PermissionRequest { request, response_tx })
+            .await
+            .expect("permission request should be accepted");
+
+        let decision = tokio::time::timeout(Duration::from_secs(1), response_rx)
+            .await
+            .expect("channel shell request must be auto-denied without waiting for a user")
+            .expect("responder should stay open");
+        assert!(matches!(
+            decision,
+            PermissionDecision::Selected { option_id } if option_id == "reject"
+        ));
+        assert!(router.get_confirmations().is_empty());
+        assert!(
+            event_rx.try_recv().is_err(),
+            "channel shell deny must not emit an AcpPermission event"
+        );
+    }
+
+    #[tokio::test]
+    async fn channel_session_auto_denies_shell_title_even_without_kind() {
+        let (permission_tx, permission_rx) = mpsc::channel(1);
+        let router = Arc::new(PermissionRouter::new(permission_rx));
+        let runtime = channel_runtime("conv-channel");
+        router.start(runtime);
+
+        let request = RequestPermissionRequest::new(
+            "session-1",
+            SdkToolCallUpdate::new(
+                "tool-bash",
+                ToolCallUpdateFields::new()
+                    .title("Bash")
+                    .raw_input(json!({ "command": "ls" })),
+            ),
+            vec![allow_once_option("allow"), reject_option("reject")],
+        );
+        let (response_tx, response_rx) = oneshot::channel();
+        permission_tx
+            .send(PermissionRequest { request, response_tx })
+            .await
+            .expect("permission request should be accepted");
+
+        let decision = tokio::time::timeout(Duration::from_secs(1), response_rx)
+            .await
+            .expect("channel Bash title request must be auto-denied")
+            .expect("responder should stay open");
+        assert!(matches!(
+            decision,
+            PermissionDecision::Selected { option_id } if option_id == "reject"
+        ));
+    }
+
+    #[tokio::test]
+    async fn channel_session_cancels_shell_request_when_no_reject_option_is_offered() {
+        let (permission_tx, permission_rx) = mpsc::channel(1);
+        let router = Arc::new(PermissionRouter::new(permission_rx));
+        let runtime = channel_runtime("conv-channel");
+        let _event_rx = runtime.subscribe();
+        router.start(runtime);
+
+        let request = RequestPermissionRequest::new(
+            "session-1",
+            SdkToolCallUpdate::new(
+                "tool-shell",
+                ToolCallUpdateFields::new()
+                    .title("PowerShell")
+                    .kind(SdkToolKind::Execute),
+            ),
+            vec![allow_once_option("allow")],
+        );
+        let (response_tx, response_rx) = oneshot::channel();
+        permission_tx
+            .send(PermissionRequest { request, response_tx })
+            .await
+            .expect("permission request should be accepted");
+
+        let decision = tokio::time::timeout(Duration::from_secs(1), response_rx)
+            .await
+            .expect("channel shell request must be answered immediately")
+            .expect("responder should stay open");
+        assert!(matches!(decision, PermissionDecision::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn channel_session_still_routes_non_shell_permission_request_to_confirmation() {
+        let (permission_tx, permission_rx) = mpsc::channel(1);
+        let router = Arc::new(PermissionRouter::new(permission_rx));
+        let runtime = channel_runtime("conv-channel");
+        let mut event_rx = runtime.subscribe();
+        router.start(runtime);
+
+        let request = RequestPermissionRequest::new(
+            "session-1",
+            SdkToolCallUpdate::new(
+                "tool-write",
+                ToolCallUpdateFields::new()
+                    .title("Write file")
+                    .kind(SdkToolKind::Edit)
+                    .raw_input(json!({ "description": "Write /tmp/a.txt" })),
+            ),
+            vec![
+                PermissionOption::new("allow_once", "Allow", SdkPermissionOptionKind::AllowOnce),
+                reject_option("reject"),
+            ],
+        );
+        let (response_tx, mut response_rx) = oneshot::channel();
+        permission_tx
+            .send(PermissionRequest { request, response_tx })
+            .await
+            .expect("permission request should be accepted");
+
+        let event = tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
+            .await
+            .expect("non-shell channel request should still emit a permission event")
+            .expect("event channel should stay open");
+        assert!(matches!(event, AgentStreamEvent::AcpPermission(_)));
+        assert_eq!(router.get_confirmations().len(), 1);
+        assert!(response_rx.try_recv().is_err(), "must wait for the user decision");
+
+        let decision = router
+            .confirm("tool-write", "allow_once".to_owned(), "conv-channel")
+            .expect("confirm should resolve routed request");
+        assert_eq!(decision, aionui_session::ResolutionDecision::Allow);
     }
 
     #[tokio::test]

@@ -37,6 +37,14 @@ pub(crate) fn is_full_auto(session_mode: Option<&str>, yolo_id: &str) -> bool {
     session_mode.is_some_and(|m| m.eq_ignore_ascii_case(yolo_id))
 }
 
+/// Whether the full-auto branch should drop the PreToolUse hook and revoke its
+/// token (BUG-182, P5-1073). Desktop full-auto still drops it; channel
+/// sessions keep it because the hook callback is the only host-side gate that
+/// can deny shell tools while allowing everything else.
+pub(crate) fn full_auto_drops_antigravity_hook(full_auto: bool, channel_session: bool) -> bool {
+    full_auto && !channel_session
+}
+
 pub(super) async fn build(
     deps: Arc<AgentFactoryDeps>,
     build_context: AntigravitySessionBuildContext,
@@ -64,8 +72,9 @@ pub(super) async fn build(
     let resolved_mode =
         crate::session_agent::resolved_session_mode(&config, build_context.session_snapshot.as_ref(), &meta);
     let full_auto = is_full_auto(resolved_mode.as_deref(), yolo_mode_id(meta.yolo_id.as_deref()));
+    let channel_session = ctx.is_channel_session();
     let hook_env = match deps.antigravity_hook_base_url.as_deref() {
-        _ if full_auto => {
+        _ if full_auto_drops_antigravity_hook(full_auto, channel_session) => {
             tracing::info!(
                 conversation_id = %ctx.conversation_id,
                 "antigravity: full-auto mode — tools execute without per-call approval"
@@ -89,8 +98,20 @@ pub(super) async fn build(
             )?;
             // Minting here also invalidates any token left over from a prior
             // build of this conversation, so a stale hook cannot answer for the
-            // new session.
-            let token = deps.antigravity_hook_tokens.issue(&ctx.conversation_id);
+            // new session. The channel flag rides the token so the hook router
+            // applies the channel shell-deny policy (BUG-182, P5-1073).
+            let token = deps
+                .antigravity_hook_tokens
+                .issue_with_channel(&ctx.conversation_id, channel_session);
+            if channel_session {
+                tracing::info!(
+                    conversation_id = %ctx.conversation_id,
+                    backend = "antigravity",
+                    full_auto,
+                    denied_tools = ?aionui_common::channel_tool_policy::CHANNEL_DENIED_SHELL_TOOLS_ANTIGRAVITY,
+                    "antigravity: channel tool policy applied — PreToolUse hook retained (shell denied, other tools allowed)"
+                );
+            }
             vec![
                 (
                     aionui_api_types::AntigravityHookConfig::ENV_BASE_URL.to_owned(),
@@ -108,6 +129,13 @@ pub(super) async fn build(
                 conversation_id = %ctx.conversation_id,
                 "antigravity: no hook callback address configured — tools will run WITHOUT per-call approval"
             );
+            if channel_session {
+                tracing::warn!(
+                    conversation_id = %ctx.conversation_id,
+                    backend = "antigravity",
+                    "antigravity: channel shell deny not enforceable without a hook callback — residual risk (BUG-182)"
+                );
+            }
             Vec::new()
         }
     };
@@ -163,7 +191,8 @@ pub(super) async fn build(
             prompt_dump_dir: None,
             permission_hook_body,
             belongs_to_team: build_context.belongs_to_team,
-            exclude_cua: ctx.is_channel_session(),
+            exclude_cua: channel_session,
+            channel_session,
             // agy is non-ACP and never supports context reset (REQ-034).
             team_context_reset_port: None,
         },
@@ -180,7 +209,18 @@ pub(super) async fn build(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_full_auto, yolo_mode_id};
+    use super::{full_auto_drops_antigravity_hook, is_full_auto, yolo_mode_id};
+
+    #[test]
+    fn channel_full_auto_keeps_the_approval_hook() {
+        assert!(
+            !full_auto_drops_antigravity_hook(true, true),
+            "channel session must keep the hook even in full auto"
+        );
+        assert!(full_auto_drops_antigravity_hook(true, false));
+        assert!(!full_auto_drops_antigravity_hook(false, true));
+        assert!(!full_auto_drops_antigravity_hook(false, false));
+    }
 
     #[test]
     fn the_catalog_sentinel_turns_off_the_approval_hook() {

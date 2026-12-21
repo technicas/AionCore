@@ -61,6 +61,9 @@ pub struct AcpSessionParams {
     /// BUG-119: runtime-only history probe for the empty-history reset gate.
     /// `None` fails closed (no reset allowed).
     pub history_probe: Option<Arc<dyn ConversationHistoryProbe>>,
+    /// BUG-182 (P5-1073): IM channel session. The permission router
+    /// auto-denies shell/exec permission requests for it.
+    pub is_channel_session: bool,
 }
 
 impl std::fmt::Debug for AcpSessionParams {
@@ -78,6 +81,7 @@ impl std::fmt::Debug for AcpSessionParams {
             .field("data_dir", &self.data_dir)
             .field("dump_prompts", &self.dump_prompts)
             .field("history_probe", &self.history_probe.as_ref().map(|_| "configured"))
+            .field("is_channel_session", &self.is_channel_session)
             .finish()
     }
 }
@@ -129,6 +133,7 @@ pub async fn assemble_acp_params(
     session_snapshot: Option<PersistedSessionState>,
     data_dir: PathBuf,
     dump_prompts: bool,
+    is_channel_session: bool,
 ) -> AcpSessionParams {
     let mcp_servers = resolve_mcp_servers(&config, user_mcp_servers);
     let preset_context = compose_preset_context(config.preset_context.as_deref());
@@ -146,6 +151,7 @@ pub async fn assemble_acp_params(
         data_dir,
         dump_prompts,
         history_probe: None,
+        is_channel_session,
     }
 }
 
@@ -277,6 +283,7 @@ mod tests {
             None,
             PathBuf::from("/tmp/data"),
             true,
+            false,
         )
         .await;
 
@@ -358,6 +365,7 @@ mod tests {
             vec![user_stdio("mcp-docs"), user_stdio("chrome-devtools")],
             None,
             PathBuf::from("/tmp/data"),
+            false,
             false,
         )
         .await;
