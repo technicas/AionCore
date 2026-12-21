@@ -1,5 +1,13 @@
 use std::time::Duration;
 
+/// Conversation `extra` key holding the originating channel platform
+/// (`telegram` / `lark` / `dingtalk` / `weixin` / `slack` / `discord`).
+///
+/// BUG-179: Slack/Discord persist `source = "aionui"` because the
+/// `ConversationSource` enum has no variants for them; the external-turn
+/// delivery path uses this key to resolve the channel binding.
+pub(crate) const CHANNEL_PLATFORM_EXTRA_KEY: &str = "channel_platform";
+
 // ---------------------------------------------------------------------------
 // Pairing
 // ---------------------------------------------------------------------------

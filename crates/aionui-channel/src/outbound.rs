@@ -23,9 +23,10 @@ use aionui_conversation::turn_delivery::{ExternalTurnDeliveryPort, SendOrigin, T
 use aionui_db::IConversationRepository;
 use async_trait::async_trait;
 use dashmap::DashMap;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use crate::attachment::{AttachmentDeliveryTarget, AttachmentResolver, deliver_attachments};
+use crate::constants::CHANNEL_PLATFORM_EXTRA_KEY;
 use crate::error::ChannelError;
 use crate::formatter::format_text_for_platform;
 use crate::stream_relay::ChannelSender;
@@ -135,26 +136,51 @@ impl Drop for OutboundGuard {
     }
 }
 
+fn plugin_type_from_source(source: &str) -> Option<PluginType> {
+    match source {
+        "telegram" => Some(PluginType::Telegram),
+        "lark" => Some(PluginType::Lark),
+        "dingtalk" => Some(PluginType::Dingtalk),
+        "weixin" => Some(PluginType::Weixin),
+        _ => None,
+    }
+}
+
+fn channel_platform_from_extra(extra: Option<&str>) -> Option<PluginType> {
+    let value: serde_json::Value = serde_json::from_str(extra?).ok()?;
+    let raw = value.get(CHANNEL_PLATFORM_EXTRA_KEY)?.as_str()?.trim();
+    PluginType::from_str_opt(raw)
+}
+
 /// Resolve the channel binding of a conversation.
 ///
-/// The binding is persisted on the conversation row: `source` names the
-/// platform and `channel_chat_id` the chat. Team-internal conversations carry
-/// no channel binding (their source is `aionui`/absent), which is what keeps
-/// team traffic out of the channel — deliberately explicit so the rule is
-/// testable instead of an implicit "source check".
-pub(crate) fn channel_binding(source: Option<&str>, channel_chat_id: Option<&str>) -> Option<(PluginType, String)> {
-    let platform = match source? {
-        "telegram" => PluginType::Telegram,
-        "lark" => PluginType::Lark,
-        "dingtalk" => PluginType::Dingtalk,
-        "weixin" => PluginType::Weixin,
-        // `aionui`, team conversations and unknown sources are not channels.
-        _ => return None,
-    };
+/// `source` names the platform for the four original channels. Slack/Discord
+/// conversations are stored with `source = "aionui"` (the `ConversationSource`
+/// enum has no variants for them) plus a non-empty `channel_chat_id`; for
+/// those the platform is recorded in `extra.channel_platform` at creation
+/// (BUG-179). Rows without that key (created before BUG-179) cannot be
+/// resolved without guessing, so they stay undelivered.
+///
+/// Team-internal conversations carry no binding (their source is `aionui`/
+/// absent, no chat id and no channel platform), which keeps team traffic out
+/// of the channel.
+pub(crate) fn channel_binding(
+    source: Option<&str>,
+    channel_chat_id: Option<&str>,
+    extra: Option<&str>,
+) -> Option<(PluginType, String)> {
+    let source = source?;
     let chat_id = channel_chat_id?.trim();
     if chat_id.is_empty() {
         return None;
     }
+    let platform = if let Some(platform) = plugin_type_from_source(source) {
+        platform
+    } else if source == "aionui" {
+        channel_platform_from_extra(extra)?
+    } else {
+        return None;
+    };
     Some((platform, chat_id.to_owned()))
 }
 
@@ -393,15 +419,20 @@ impl ExternalTurnDeliveryPort for ChannelTurnDelivery {
                 return;
             }
         };
-        let Some((platform, chat_id)) = channel_binding(row.source.as_deref(), row.channel_chat_id.as_deref()) else {
-            // Team-internal conversations live here: no channel binding, so
-            // their traffic must never reach an IM chat. Normal cross-session
-            // traffic between app conversations also lands here — debug, not
-            // info, so production logs stay quiet.
-            debug!(
+        let Some((platform, chat_id)) = channel_binding(
+            row.source.as_deref(),
+            row.channel_chat_id.as_deref(),
+            Some(row.extra.as_str()),
+        ) else {
+            // Team-internal conversations and unbound app conversations land
+            // here. Warn (not debug) so a misconfigured channel binding —
+            // including legacy Slack/Discord rows without
+            // extra.channel_platform — is visible in production logs (BUG-179).
+            warn!(
                 conversation_id = %delivery.conversation_id,
                 turn_id = %delivery.turn_id,
                 source = ?row.source,
+                has_channel_chat_id = row.channel_chat_id.as_deref().is_some_and(|v| !v.trim().is_empty()),
                 "external turn not delivered: conversation is not channel-bound"
             );
             return;
@@ -545,20 +576,72 @@ mod tests {
     #[test]
     fn channel_binding_requires_platform_and_chat() {
         assert_eq!(
-            channel_binding(Some("lark"), Some("oc_1")),
+            channel_binding(Some("lark"), Some("oc_1"), None),
             Some((PluginType::Lark, "oc_1".to_owned()))
         );
-        assert!(
-            channel_binding(Some("aionui"), Some("oc_1")).is_none(),
-            "app conversations are not channels"
+        assert_eq!(
+            channel_binding(
+                Some("telegram"),
+                Some("chat_9"),
+                Some(r#"{"channel_platform":"slack"}"#)
+            ),
+            Some((PluginType::Telegram, "chat_9".to_owned())),
+            "a known source keeps its platform even if extra disagrees"
         );
         assert!(
-            channel_binding(None, Some("oc_1")).is_none(),
+            channel_binding(Some("aionui"), Some("oc_1"), None).is_none(),
+            "app conversations without a channel platform are not channels"
+        );
+        assert!(
+            channel_binding(Some("aionui"), Some("oc_1"), Some("{}")).is_none(),
+            "legacy rows without channel_platform stay unresolved"
+        );
+        assert!(
+            channel_binding(Some("aionui"), Some("oc_1"), Some(r#"{"channel_platform":"teams"}"#)).is_none(),
+            "unknown platform values are ignored"
+        );
+        assert!(
+            channel_binding(Some("aionui"), Some("oc_1"), Some("not-json")).is_none(),
+            "malformed extra is ignored"
+        );
+        assert!(channel_binding(Some("lark"), None, None).is_none(), "missing chat id");
+        assert!(
+            channel_binding(Some("lark"), Some("  "), None).is_none(),
+            "blank chat id"
+        );
+        assert!(channel_binding(Some("unknown"), Some("oc_1"), None).is_none());
+        assert!(
+            channel_binding(None, Some("oc_1"), Some(r#"{"channel_platform":"slack"}"#)).is_none(),
             "team/internal conversations have no source"
         );
-        assert!(channel_binding(Some("lark"), None).is_none(), "missing chat id");
-        assert!(channel_binding(Some("lark"), Some("  ")).is_none(), "blank chat id");
-        assert!(channel_binding(Some("unknown"), Some("oc_1")).is_none());
+    }
+
+    #[test]
+    fn channel_binding_resolves_slack_and_discord_from_extra_platform() {
+        assert_eq!(
+            channel_binding(
+                Some("aionui"),
+                Some("C123"),
+                Some(r#"{"session_mode":"yolo","channel_platform":"slack"}"#)
+            ),
+            Some((PluginType::Slack, "C123".to_owned()))
+        );
+        assert_eq!(
+            channel_binding(
+                Some("aionui"),
+                Some(" 987654321 "),
+                Some(r#"{"channel_platform":"discord"}"#)
+            ),
+            Some((PluginType::Discord, "987654321".to_owned()))
+        );
+        assert!(
+            channel_binding(Some("aionui"), None, Some(r#"{"channel_platform":"slack"}"#)).is_none(),
+            "a platform without a chat id has no binding"
+        );
+        assert!(
+            channel_binding(Some("aionui"), Some("  "), Some(r#"{"channel_platform":"slack"}"#)).is_none(),
+            "a blank chat id has no binding"
+        );
     }
 
     fn target<'a>(deduper: &'a SegmentDeduper, turn_id: &'a str) -> DeliveryTarget<'a> {
@@ -1043,6 +1126,123 @@ mod tests {
         assert!(
             sender.take_sends().is_empty(),
             "an unbound conversation must never reach a channel"
+        );
+    }
+
+    // ── BUG-179: Slack/Discord channel conversations use extra.channel_platform ──
+
+    #[derive(Default)]
+    struct RoutingRecorder {
+        sends: std::sync::Mutex<Vec<(String, String, String)>>,
+    }
+
+    impl RoutingRecorder {
+        fn sends(&self) -> Vec<(String, String, String)> {
+            self.sends.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl ChannelSender for RoutingRecorder {
+        async fn send_message(
+            &self,
+            _owner_user_id: &str,
+            plugin_id: &str,
+            chat_id: &str,
+            message: UnifiedOutgoingMessage,
+        ) -> Result<String, ChannelError> {
+            self.sends.lock().unwrap().push((
+                plugin_id.to_owned(),
+                chat_id.to_owned(),
+                message.text.unwrap_or_default(),
+            ));
+            Ok("msg-1".into())
+        }
+
+        async fn edit_message(
+            &self,
+            _owner_user_id: &str,
+            _plugin_id: &str,
+            _chat_id: &str,
+            _message_id: &str,
+            _message: UnifiedOutgoingMessage,
+        ) -> Result<(), ChannelError> {
+            Ok(())
+        }
+    }
+
+    async fn deliver_slack_or_discord(
+        conversation_id: &str,
+        platform: &str,
+        chat_id: &str,
+        origin: SendOrigin,
+    ) -> Vec<(String, String, String)> {
+        let extra = format!(r#"{{"session_mode":"yolo","channel_platform":"{platform}"}}"#);
+        let (repo, user_id) = repo_with_conversation(conversation_id, Some("aionui"), Some(chat_id), &extra).await;
+        let sender = Arc::new(RoutingRecorder::default());
+        let port = ChannelTurnDelivery::new(
+            repo,
+            sender.clone() as Arc<dyn ChannelSender>,
+            OutboundRegistry::default(),
+        );
+        let mut d = delivery(&user_id, conversation_id);
+        d.origin = origin;
+        port.deliver_turn_output(d).await;
+        sender.sends()
+    }
+
+    #[tokio::test]
+    async fn slack_channel_external_turn_delivers_to_slack() {
+        let sends = deliver_slack_or_discord("conv-slack-ext", "slack", "C123", SendOrigin::External).await;
+        assert_eq!(
+            sends,
+            vec![("slack".to_owned(), "C123".to_owned(), "report body".to_owned())]
+        );
+    }
+
+    #[tokio::test]
+    async fn slack_channel_rest_turn_delivers_to_slack() {
+        let sends = deliver_slack_or_discord("conv-slack-rest", "slack", "C456", SendOrigin::Rest).await;
+        assert_eq!(
+            sends,
+            vec![("slack".to_owned(), "C456".to_owned(), "report body".to_owned())]
+        );
+    }
+
+    #[tokio::test]
+    async fn discord_channel_external_turn_delivers_to_discord() {
+        let sends = deliver_slack_or_discord("conv-discord-ext", "discord", "987654321", SendOrigin::External).await;
+        assert_eq!(
+            sends,
+            vec![("discord".to_owned(), "987654321".to_owned(), "report body".to_owned())]
+        );
+    }
+
+    #[tokio::test]
+    async fn discord_channel_rest_turn_delivers_to_discord() {
+        let sends = deliver_slack_or_discord("conv-discord-rest", "discord", "555555555", SendOrigin::Rest).await;
+        assert_eq!(
+            sends,
+            vec![("discord".to_owned(), "555555555".to_owned(), "report body".to_owned())]
+        );
+    }
+
+    // Old Slack/Discord rows created before BUG-179 have no
+    // extra.channel_platform; the platform cannot be inferred from
+    // source=aionui, so delivery stays off rather than guessing.
+    #[tokio::test]
+    async fn legacy_aionui_channel_row_without_platform_stays_undelivered() {
+        let (repo, user_id) = repo_with_conversation("conv-legacy-slack", Some("aionui"), Some("C123"), "{}").await;
+        let sender = Arc::new(RoutingRecorder::default());
+        let port = ChannelTurnDelivery::new(
+            repo,
+            sender.clone() as Arc<dyn ChannelSender>,
+            OutboundRegistry::default(),
+        );
+        port.deliver_turn_output(delivery(&user_id, "conv-legacy-slack")).await;
+        assert!(
+            sender.sends().is_empty(),
+            "without extra.channel_platform the binding must not guess a platform"
         );
     }
 

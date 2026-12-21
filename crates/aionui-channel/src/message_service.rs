@@ -9,7 +9,7 @@ use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 
 use crate::channel_settings::{ChannelSettingsService, resolved_model_to_provider};
-use crate::constants::{STREAM_THROTTLE_INTERVAL, TOOL_CONFIRM_TIMEOUT};
+use crate::constants::{CHANNEL_PLATFORM_EXTRA_KEY, STREAM_THROTTLE_INTERVAL, TOOL_CONFIRM_TIMEOUT};
 use crate::error::ChannelError;
 use crate::types::{ActionButton, OutgoingMessageType, PluginType, UnifiedOutgoingMessage, capabilities_for_platform};
 
@@ -184,6 +184,7 @@ impl ChannelMessageService {
         } else {
             agent_config.backend.as_deref()
         });
+        Self::inject_channel_platform(&mut extra, platform);
         Self::inject_capability_skills(&mut extra, platform);
         let name = assistant_name.unwrap_or_else(|| {
             channel_conversation_name(
@@ -240,6 +241,19 @@ impl ChannelMessageService {
             obj.insert(
                 "preset_enabled_skills".to_owned(),
                 serde_json::json!([CHANNEL_FILE_SEND_SKILL]),
+            );
+        }
+    }
+
+    /// Record the originating channel platform in the conversation's extra.
+    /// External-turn delivery reads `extra.channel_platform` to bind
+    /// Slack/Discord conversations, which persist `source = "aionui"`
+    /// (BUG-179).
+    pub fn inject_channel_platform(extra: &mut serde_json::Value, platform: PluginType) {
+        if let Some(obj) = extra.as_object_mut() {
+            obj.insert(
+                CHANNEL_PLATFORM_EXTRA_KEY.to_owned(),
+                serde_json::Value::String(platform.to_string()),
             );
         }
     }
@@ -782,6 +796,36 @@ mod tests {
         let extra = ChannelMessageService::build_channel_extra(None);
         assert_eq!(extra["session_mode"], "yolo");
         assert!(extra.get("backend").is_none());
+    }
+
+    #[test]
+    fn build_channel_extra_records_platform_for_every_plugin_type() {
+        for (platform, expected) in [
+            (PluginType::Telegram, "telegram"),
+            (PluginType::Lark, "lark"),
+            (PluginType::Dingtalk, "dingtalk"),
+            (PluginType::Weixin, "weixin"),
+            (PluginType::Slack, "slack"),
+            (PluginType::Discord, "discord"),
+        ] {
+            let mut extra = ChannelMessageService::build_channel_extra(None);
+            ChannelMessageService::inject_channel_platform(&mut extra, platform);
+            assert_eq!(extra["channel_platform"], serde_json::json!(expected));
+            assert_eq!(extra["session_mode"], serde_json::json!("yolo"));
+        }
+    }
+
+    #[test]
+    fn create_extra_carries_channel_platform_for_slack_and_discord() {
+        for (platform, expected) in [(PluginType::Slack, "slack"), (PluginType::Discord, "discord")] {
+            let mut extra = ChannelMessageService::build_channel_extra(Some("claude"));
+            ChannelMessageService::inject_channel_platform(&mut extra, platform);
+            ChannelMessageService::inject_capability_skills(&mut extra, platform);
+            assert_eq!(extra["channel_platform"], serde_json::json!(expected));
+            assert_eq!(extra["session_mode"], serde_json::json!("yolo"));
+            assert_eq!(extra["backend"], serde_json::json!("claude"));
+            assert!(extra.get("preset_enabled_skills").is_none());
+        }
     }
 
     #[test]
