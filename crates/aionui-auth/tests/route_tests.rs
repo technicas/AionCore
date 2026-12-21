@@ -2407,3 +2407,240 @@ async fn t8b_14_change_username_passwordless_user_401() {
     let user = ctx.user_repo.find_by_id("system_default_user").await.unwrap().unwrap();
     assert_eq!(user.username.as_deref(), Some("admin"));
 }
+
+// ===========================================================================
+// T11b. Authenticated QR token generation (POST /api/auth/generate-qr-token)
+// ===========================================================================
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+#[tokio::test]
+async fn t11b_1_generate_qr_token_success_and_consumable() {
+    let (mut app, ctx) = test_app().await;
+    create_test_user(&ctx, "admin", "OldP@ssword1").await;
+    let (token, user_id) = login(&mut app, "admin", "OldP@ssword1").await;
+
+    let resp = app
+        .clone()
+        .oneshot(json_post_with_token(
+            "/api/auth/generate-qr-token",
+            r#"{"current_password":"OldP@ssword1"}"#,
+            &token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp).await;
+    assert_eq!(json["success"], true);
+    let qr = json["data"]["token"].as_str().unwrap().to_owned();
+    assert_eq!(qr.len(), 64);
+    assert!(qr.chars().all(|c| c.is_ascii_hexdigit()));
+    let expires_at_ms = json["data"]["expires_at_ms"].as_i64().unwrap();
+    // TTL is 5 minutes from creation.
+    let delta = expires_at_ms - now_ms();
+    assert!(
+        (280_000..=305_000).contains(&delta),
+        "expires_at_ms should be ~now + 5min, delta={delta}"
+    );
+    assert_eq!(ctx.qr_token_store.token_count(), 1);
+
+    // The generated token can be exchanged for a session through the existing
+    // /api/auth/qr-login consumer, and the resulting access token works.
+    let body = format!(r#"{{"qr_token":"{qr}"}}"#);
+    let resp = app
+        .clone()
+        .oneshot(json_post("/api/auth/qr-login", &body))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp).await;
+    assert_eq!(json["success"], true);
+    assert_eq!(json["user"]["id"], user_id);
+    assert_eq!(json["user"]["username"], "admin");
+    let access = json["token"].as_str().unwrap().to_owned();
+
+    let resp = app
+        .clone()
+        .oneshot(get_with_token("/api/auth/user", &access))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp).await;
+    assert_eq!(json["user"]["id"], user_id);
+    assert_eq!(json["user"]["username"], "admin");
+
+    // One-time: replaying the same QR token is rejected.
+    let resp = app.oneshot(json_post("/api/auth/qr-login", &body)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(body_json(resp).await["code"], "UNAUTHORIZED");
+}
+
+#[tokio::test]
+async fn t11b_2_generate_qr_token_wrong_password_401() {
+    let (mut app, ctx) = test_app().await;
+    create_test_user(&ctx, "admin", "OldP@ssword1").await;
+    let (token, _) = login(&mut app, "admin", "OldP@ssword1").await;
+
+    let resp = app
+        .oneshot(json_post_with_token(
+            "/api/auth/generate-qr-token",
+            r#"{"current_password":"WrongP@ssword1"}"#,
+            &token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(body_json(resp).await["code"], "UNAUTHORIZED");
+    assert_eq!(ctx.qr_token_store.token_count(), 0);
+}
+
+#[tokio::test]
+async fn t11b_3_generate_qr_token_missing_empty_or_oversized_password_400() {
+    let (mut app, ctx) = test_app().await;
+    create_test_user(&ctx, "admin", "OldP@ssword1").await;
+    let (token, _) = login(&mut app, "admin", "OldP@ssword1").await;
+
+    let long_password = "a".repeat(129);
+    let long_body = format!(r#"{{"current_password":"{long_password}"}}"#);
+    let cases: [&str; 3] = ["{}", r#"{"current_password":""}"#, long_body.as_str()];
+    for body in cases {
+        let resp = app
+            .clone()
+            .oneshot(json_post_with_token("/api/auth/generate-qr-token", body, &token))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "body: {body}");
+        assert_eq!(body_json(resp).await["code"], "BAD_REQUEST");
+    }
+    assert_eq!(ctx.qr_token_store.token_count(), 0);
+}
+
+#[tokio::test]
+async fn t11b_4_generate_qr_token_unauthenticated_401() {
+    let (app, ctx) = test_app().await;
+    create_test_user(&ctx, "admin", "OldP@ssword1").await;
+
+    let resp = app
+        .oneshot(json_post(
+            "/api/auth/generate-qr-token",
+            r#"{"current_password":"OldP@ssword1"}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(body_json(resp).await["code"], "UNAUTHORIZED");
+    assert_eq!(ctx.qr_token_store.token_count(), 0);
+}
+
+#[tokio::test]
+async fn t11b_5_generate_qr_token_verifies_current_users_password_only() {
+    let (mut app, ctx) = test_app().await;
+    create_test_user(&ctx, "admin", "OldP@ssword1").await;
+    create_test_user(&ctx, "bobby", "BobP@ssword1").await;
+    let (bob_token, bob_id) = login(&mut app, "bobby", "BobP@ssword1").await;
+
+    // Another account's password must not authorize bob's token.
+    let resp = app
+        .clone()
+        .oneshot(json_post_with_token(
+            "/api/auth/generate-qr-token",
+            r#"{"current_password":"OldP@ssword1"}"#,
+            &bob_token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(ctx.qr_token_store.token_count(), 0);
+
+    // Bob's own password succeeds.
+    let resp = app
+        .clone()
+        .oneshot(json_post_with_token(
+            "/api/auth/generate-qr-token",
+            r#"{"current_password":"BobP@ssword1"}"#,
+            &bob_token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp).await;
+    let qr = json["data"]["token"].as_str().unwrap().to_owned();
+
+    // Existing /api/auth/qr-login consumer semantics (unchanged): the QR token
+    // is not bound to its generator; scanning it always signs in the primary
+    // WebUI user (system_default_user here, not bob).
+    let body = format!(r#"{{"qr_token":"{qr}"}}"#);
+    let resp = app.oneshot(json_post("/api/auth/qr-login", &body)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp).await;
+    assert_ne!(json["user"]["id"], bob_id);
+    assert_eq!(json["user"]["id"], "system_default_user");
+}
+
+#[tokio::test]
+async fn t11b_6_generate_qr_token_rejects_non_local_account_403() {
+    let (app, ctx) = test_app_with_options(false, Some("bootstrap-secret")).await;
+
+    let provision = app
+        .clone()
+        .oneshot(json_put_with_bootstrap_secret(
+            "/api/auth/internal/external-users/pro-qr",
+            r#"{"user_type":"aionpro","username":"Pro QR"}"#,
+            "bootstrap-secret",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(provision.status(), StatusCode::OK);
+
+    let session = app
+        .clone()
+        .oneshot(json_post_with_bootstrap_secret(
+            "/api/auth/internal/external-sessions",
+            r#"{"user_type":"aionpro","external_user_id":"pro-qr"}"#,
+            "bootstrap-secret",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(session.status(), StatusCode::OK);
+    let token = extract_session_token(&session).unwrap();
+
+    let resp = app
+        .oneshot(json_post_with_token(
+            "/api/auth/generate-qr-token",
+            r#"{"current_password":"whatever"}"#,
+            &token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(body_json(resp).await["code"], "FORBIDDEN");
+    assert_eq!(ctx.qr_token_store.token_count(), 0);
+}
+
+#[tokio::test]
+async fn t11b_7_generate_qr_token_passwordless_user_401() {
+    // Seeded system user has an empty password hash: a token minted for it
+    // must get 401 on the password check, never a 500 from bcrypt.
+    let (app, ctx) = test_app().await;
+    let token = ctx
+        .jwt_service
+        .sign_with_session_generation("system_default_user", "admin", 0)
+        .unwrap();
+
+    let resp = app
+        .oneshot(json_post_with_token(
+            "/api/auth/generate-qr-token",
+            r#"{"current_password":"whatever"}"#,
+            &token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(body_json(resp).await["code"], "UNAUTHORIZED");
+    assert_eq!(ctx.qr_token_store.token_count(), 0);
+}

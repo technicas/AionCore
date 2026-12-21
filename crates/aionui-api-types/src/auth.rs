@@ -62,6 +62,15 @@ pub struct ChangeUsernameResponse {
     pub username: String,
 }
 
+/// Request body for `POST /api/auth/generate-qr-token`.
+///
+/// Authenticated endpoint: the caller re-proves its identity with its current
+/// password before a one-time QR login token is minted.
+#[derive(Debug, Deserialize)]
+pub struct GenerateQrTokenRequest {
+    pub current_password: String,
+}
+
 /// QR code login request body for `POST /api/auth/qr-login`.
 #[derive(Debug, Deserialize)]
 pub struct QrLoginRequest {
@@ -217,7 +226,8 @@ pub struct WebuiResetPasswordResponse {
     pub username: Option<String>,
 }
 
-/// Response for `POST /api/webui/generate-qr-token`.
+/// Response for `POST /api/webui/generate-qr-token` and
+/// `POST /api/auth/generate-qr-token`.
 ///
 /// Only the token and expiry are returned. URL assembly (host + port) is the
 /// caller's responsibility, since only the Electron main process knows which

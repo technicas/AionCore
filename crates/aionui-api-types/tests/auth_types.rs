@@ -1,8 +1,8 @@
 //! Black-box tests for auth DTO serialization/deserialization.
 
 use aionui_api_types::{
-    AuthStatusResponse, ChangePasswordRequest, ChangeUsernameRequest, ChangeUsernameResponse, LoginRequest,
-    LoginResponse, PublicUser, QrLoginRequest, RefreshTokenRequest,
+    AuthStatusResponse, ChangePasswordRequest, ChangeUsernameRequest, ChangeUsernameResponse, GenerateQrTokenRequest,
+    LoginRequest, LoginResponse, PublicUser, QrLoginRequest, RefreshTokenRequest, WebuiGenerateQrTokenResponse,
 };
 
 // --- LoginRequest ---
@@ -111,6 +111,37 @@ fn change_username_response_serializes_username() {
     })
     .unwrap();
     assert_eq!(json["username"], "renamed");
+}
+
+// --- GenerateQrTokenRequest / WebuiGenerateQrTokenResponse ---
+
+#[test]
+fn generate_qr_token_request_snake_case() {
+    let json = r#"{"current_password":"OldP@ssword1"}"#;
+    let req: GenerateQrTokenRequest = serde_json::from_str(json).unwrap();
+    assert_eq!(req.current_password, "OldP@ssword1");
+}
+
+#[test]
+fn generate_qr_token_request_rejects_camel_case() {
+    let json = r#"{"currentPassword":"OldP@ssword1"}"#;
+    assert!(serde_json::from_str::<GenerateQrTokenRequest>(json).is_err());
+}
+
+#[test]
+fn generate_qr_token_request_missing_field() {
+    assert!(serde_json::from_str::<GenerateQrTokenRequest>("{}").is_err());
+}
+
+#[test]
+fn webui_generate_qr_token_response_serializes_token_and_expiry() {
+    let json = serde_json::to_value(WebuiGenerateQrTokenResponse {
+        token: "abc123".into(),
+        expires_at_ms: 1_700_000_000_000,
+    })
+    .unwrap();
+    assert_eq!(json["token"], "abc123");
+    assert_eq!(json["expires_at_ms"], 1_700_000_000_000i64);
 }
 
 // --- QrLoginRequest ---

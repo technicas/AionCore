@@ -14,10 +14,11 @@ use serde::{Deserialize, Serialize};
 
 use aionui_api_types::{
     ApiResponse, AuthStatusResponse, ChangePasswordRequest, ChangeUsernameRequest, ChangeUsernameResponse,
-    EnsureExternalSessionRequest, EnsureExternalUserRequest, EnsureExternalUserResponse, LoginRequest, LoginResponse,
-    PublicUser, QrLoginRequest, RefreshResponse, RefreshTokenRequest, RevokeExternalSessionRequest,
-    RevokeExternalSessionResponse, UserInfoResponse, WebuiChangePasswordRequest, WebuiChangeUsernameRequest,
-    WebuiChangeUsernameResponse, WebuiGenerateQrTokenResponse, WebuiResetPasswordResponse, WsTokenResponse,
+    EnsureExternalSessionRequest, EnsureExternalUserRequest, EnsureExternalUserResponse, GenerateQrTokenRequest,
+    LoginRequest, LoginResponse, PublicUser, QrLoginRequest, RefreshResponse, RefreshTokenRequest,
+    RevokeExternalSessionRequest, RevokeExternalSessionResponse, UserInfoResponse, WebuiChangePasswordRequest,
+    WebuiChangeUsernameRequest, WebuiChangeUsernameResponse, WebuiGenerateQrTokenResponse, WebuiResetPasswordResponse,
+    WsTokenResponse,
 };
 use aionui_common::ApiError;
 use aionui_common::constants::{COOKIE_MAX_AGE_DAYS, REFRESH_COOKIE_NAME};
@@ -266,6 +267,7 @@ fn user_context_required() -> ApiError {
 /// - `GET /api/auth/user`
 /// - `POST /api/auth/change-password`
 /// - `POST /api/auth/change-username`
+/// - `POST /api/auth/generate-qr-token`
 /// - `POST /api/auth/refresh`
 /// - `GET /api/ws-token`
 /// - `POST /api/auth/qr-login`
@@ -370,6 +372,7 @@ pub fn auth_routes(state: AuthRouterState) -> Router {
         .route("/api/auth/user", get(user_handler))
         .route("/api/auth/change-password", post(change_password_handler))
         .route("/api/auth/change-username", post(change_username_handler))
+        .route("/api/auth/generate-qr-token", post(generate_qr_token_handler))
         .route("/api/ws-token", get(ws_token_handler))
         .route_layer(from_fn_with_state(
             action_limiter.clone(),
@@ -996,6 +999,75 @@ async fn change_username_handler(
     tracing::info!(user_id = %user.id, "username changed; prior sessions revoked");
 
     Ok(Json(ApiResponse::ok(ChangeUsernameResponse { username: trimmed })))
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/auth/generate-qr-token
+// ---------------------------------------------------------------------------
+
+/// Generate a one-time QR login token for the authenticated WebUI user.
+///
+/// Authenticated counterpart of the local-only `/api/webui/generate-qr-token`,
+/// gated by the caller's current password. Only local accounts may mint tokens:
+/// the `/api/auth/qr-login` consumer always signs in the primary WebUI user (a
+/// local account), so an external (AionPro) caller could otherwise mint a
+/// session for an account it does not own. The token plaintext is never logged.
+async fn generate_qr_token_handler(
+    State(state): State<AuthRouterState>,
+    Extension(current_user): Extension<CurrentUser>,
+    body: Result<Json<GenerateQrTokenRequest>, JsonRejection>,
+) -> Result<Json<ApiResponse<WebuiGenerateQrTokenResponse>>, ApiError> {
+    let Json(req) = body.map_err(ApiError::from)?;
+
+    if req.current_password.is_empty() {
+        return Err(ApiError::BadRequest("Current password is required".into()));
+    }
+    if req.current_password.len() > 128 {
+        return Err(ApiError::BadRequest("Password must not exceed 128 characters".into()));
+    }
+
+    let user = state
+        .user_repo
+        .find_by_id(&current_user.id)
+        .await
+        .map_err(|e| ApiError::Internal(format!("Database error: {e}")))?
+        .ok_or_else(|| ApiError::NotFound("User not found".into()))?;
+
+    if user.user_type != UserType::Local {
+        return Err(ApiError::Forbidden(
+            "QR login tokens can only be generated for local accounts".into(),
+        ));
+    }
+
+    // Verify the current password. Missing/empty hashes (seeded first-run
+    // user) run a dummy verification so timing matches and bcrypt never sees
+    // an empty hash.
+    let valid = match user.password_hash.as_deref().filter(|hash| !hash.trim().is_empty()) {
+        Some(password_hash) => match verify_password_timed(&req.current_password, password_hash).await {
+            Ok(valid) => valid,
+            Err(error) => {
+                tracing::warn!(error = %error, "generate-qr-token password verification failed");
+                false
+            }
+        },
+        None => {
+            if let Err(error) = verify_password_timed(&req.current_password, dummy_password_hash()).await {
+                tracing::warn!(error = %error, "generate-qr-token dummy verification failed");
+            }
+            false
+        }
+    };
+    if !valid {
+        return Err(ApiError::Unauthorized("Current password is incorrect".into()));
+    }
+
+    let (token, expires_at_ms) = state.qr_token_store.generate_with_expiry();
+    tracing::info!(user_id = %user.id, expires_at_ms, "QR login token generated");
+
+    Ok(Json(ApiResponse::ok(WebuiGenerateQrTokenResponse {
+        token,
+        expires_at_ms,
+    })))
 }
 
 // ---------------------------------------------------------------------------
