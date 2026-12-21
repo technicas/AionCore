@@ -88,6 +88,20 @@ mod tests {
     }
 
     #[test]
+    fn grep_glob_and_mcp_resource_tools_are_allowed_by_policy() {
+        // REQ-051: new Grep/Glob parameters and the MCP resource tools ride the
+        // ordinary ToolPolicy (phase B adds no channel-specific deny).
+        for policy in [
+            aionrs_embedded_tool_policy(),
+            aionrs_embedded_tool_policy_for_source(Some("lark")),
+        ] {
+            for tool in ["Grep", "Glob", "ListMcpResources", "ReadMcpResource"] {
+                assert!(policy.allows(tool), "{tool} must stay allowed by the embedded policy");
+            }
+        }
+    }
+
+    #[test]
     fn aionui_and_missing_sources_allow_ask_user_question() {
         for source in [None, Some(""), Some("aionui"), Some("AionUI")] {
             let policy = aionrs_embedded_tool_policy_for_source(source);
