@@ -528,3 +528,85 @@ async fn detect_protocol_with_custom_timeout() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json["data"]["protocol"], "openai");
 }
+
+// ---------------------------------------------------------------------------
+// BUG-094 extra headers propagation
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn detect_protocol_sends_extra_headers_to_probe() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/models"))
+        .and(header("X-Custom", "abc"))
+        .and(header("Authorization", "Bearer sk-test-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{"id": "gpt-4"}]
+        })))
+        .mount(&mock_server)
+        .await;
+
+    let router = setup().await;
+    let (status, json) = detect(
+        &router,
+        json!({
+            "base_url": mock_server.uri(),
+            "api_key": "sk-test-key",
+            "extra_headers": {"X-Custom": "abc"}
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json["data"]["protocol"], "openai");
+    assert!(json["data"]["models"].as_array().unwrap().contains(&json!("gpt-4")));
+}
+
+#[tokio::test]
+async fn detect_protocol_test_all_keys_carries_extra_headers() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/models"))
+        .and(header("X-Custom", "abc"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{"id": "gpt-4"}]
+        })))
+        .mount(&mock_server)
+        .await;
+
+    let router = setup().await;
+    let (status, json) = detect(
+        &router,
+        json!({
+            "base_url": mock_server.uri(),
+            "api_key": "sk-key-1\nsk-key-2",
+            "test_all_keys": true,
+            "extra_headers": {"X-Custom": "abc"}
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json["data"]["protocol"], "openai");
+    assert_eq!(json["data"]["multi_key_result"]["total"], 2);
+    assert_eq!(
+        json["data"]["multi_key_result"]["valid"], 2,
+        "both keys were probed with the custom header"
+    );
+}
+
+#[tokio::test]
+async fn detect_protocol_rejects_reserved_extra_header() {
+    let router = setup().await;
+    let (status, json) = detect(
+        &router,
+        json!({
+            "base_url": "https://example.com",
+            "api_key": "sk-test",
+            "extra_headers": {"Content-Type": "text/plain"}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!json["success"].as_bool().unwrap());
+}

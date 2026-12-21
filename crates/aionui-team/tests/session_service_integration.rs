@@ -1708,6 +1708,7 @@ fn default_test_provider() -> aionui_db::models::Provider {
         model_health: None,
         model_settings: "{}".into(),
         bedrock_config: None,
+        extra_headers_encrypted: None,
         is_full_url: false,
         created_at: 0,
         updated_at: 0,

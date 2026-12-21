@@ -5432,21 +5432,27 @@ b9"
         let inserts = repo.take_inserts();
         assert_eq!(inserts.len(), 1, "only the primary segment row is inserted");
         assert_eq!(inserts[0].id, "asst-1");
-        let content: serde_json::Value = serde_json::from_str(&inserts[0].content).unwrap();
-        assert_eq!(
-            content["content"], "partial streamed answer",
-            "the persisted row must carry the reconciled complete text"
-        );
+        // The segment is first inserted with the streamed partial buffer, then
+        // rewritten in place with the reconciled complete text.
         let updates = repo.take_updates();
-        assert!(
-            updates.iter().any(|(id, update)| {
+        let rewritten = updates
+            .iter()
+            .find(|(id, update)| {
                 id == "asst-1"
                     && update
                         .content
                         .as_deref()
-                        .is_some_and(|content| content.contains("partial streamed answer"))
-            }),
-            "the primary segment must be rewritten with the authoritative text: {updates:?}"
+                        .and_then(|content| serde_json::from_str::<serde_json::Value>(content).ok())
+                        .and_then(|value| value["content"].as_str().map(str::to_owned))
+                        .as_deref()
+                        == Some("partial streamed answer")
+            })
+            .expect("the primary segment must be rewritten with the authoritative text");
+        let rewritten_content: serde_json::Value =
+            serde_json::from_str(rewritten.1.content.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            rewritten_content["content"], "partial streamed answer",
+            "the persisted row must carry the reconciled complete text"
         );
 
         let mut frames: Vec<serde_json::Value> = Vec::new();

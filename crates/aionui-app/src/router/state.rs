@@ -1782,11 +1782,14 @@ mod tests {
         assert_eq!(conversation.r#type, AgentType::Aionrs.serde_name());
         assert_eq!(conversation.name, "Weixin Aionrs");
         let weixin_extra: serde_json::Value = serde_json::from_str(&conversation.extra).unwrap();
+        // BUG-087: Weixin supports file/image delivery, so a Weixin channel
+        // conversation receives `channel-file-send` just like Lark. Text-only
+        // platforms (Telegram/Discord/Slack/Dingtalk) stay without it.
         assert!(
-            !weixin_extra["skills"]
+            weixin_extra["skills"]
                 .as_array()
                 .is_some_and(|skills| skills.iter().any(|s| s.as_str() == Some("channel-file-send"))),
-            "non-Lark channel must not receive channel-file-send: {weixin_extra}"
+            "Weixin channel must receive channel-file-send (BUG-087): {weixin_extra}"
         );
 
         let second_session = AssistantSessionRow {

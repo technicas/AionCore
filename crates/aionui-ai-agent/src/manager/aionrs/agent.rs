@@ -353,6 +353,10 @@ impl AionrsAgentManager {
         if let Some(path) = config_extra.compat_overrides.api_path {
             config.compat.transport.api_path = Some(path);
         }
+        // BUG-094: provider-level custom headers (Anthropic/OpenAI-compatible
+        // transports apply them after the default headers; Gemini/Bedrock/
+        // Vertex ignore them). `None` keeps any user config.toml value.
+        apply_provider_extra_headers(&mut config, config_extra.compat_overrides.extra_headers.as_ref());
 
         if !config_extra.extra_mcp_servers.is_empty() {
             config.mcp.servers.extend(config_extra.extra_mcp_servers.clone());
@@ -1391,6 +1395,19 @@ fn latch_terminal_context_usage(
         recorded = update.accepted,
         "Aionrs context usage latched"
     );
+}
+
+/// BUG-094: copy provider-level custom headers onto the resolved aionrs config.
+///
+/// An absent or empty map leaves any value from the user's `config.toml`
+/// untouched (provider values are applied only when explicitly configured).
+pub(crate) fn apply_provider_extra_headers(
+    config: &mut aion_config::config::Config,
+    extra_headers: Option<&std::collections::BTreeMap<String, String>>,
+) {
+    if let Some(extra_headers) = extra_headers.filter(|headers| !headers.is_empty()) {
+        config.compat.transport.extra_headers = Some(extra_headers.clone());
+    }
 }
 
 /// BUG-069 H1/H2: Build the authoritative final-text candidate handed to the

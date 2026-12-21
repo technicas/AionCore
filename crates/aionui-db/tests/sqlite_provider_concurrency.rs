@@ -35,6 +35,7 @@ async fn init_provider_db() -> (
             model_health: None,
             model_settings: "{}",
             bedrock_config: None,
+            extra_headers_encrypted: None,
             is_full_url: false,
         })
         .await
@@ -133,6 +134,7 @@ async fn provider_update_nullable_fields_distinguish_omit_clear_and_set() {
                 model_health: Some(Some(r#"{"m1":"ok"}"#)),
                 model_settings: Some(r#"{"m1":{"temperature":0.2}}"#),
                 bedrock_config: Some(Some(r#"{"region":"us-east-1"}"#)),
+                extra_headers_encrypted: Some(Some("synthetic-headers")),
                 is_full_url: Some(true),
             },
         )
@@ -154,6 +156,7 @@ async fn provider_update_nullable_fields_distinguish_omit_clear_and_set() {
     assert_eq!(set.model_health.as_deref(), Some(r#"{"m1":"ok"}"#));
     assert_eq!(set.model_settings, r#"{"m1":{"temperature":0.2}}"#);
     assert_eq!(set.bedrock_config.as_deref(), Some(r#"{"region":"us-east-1"}"#));
+    assert_eq!(set.extra_headers_encrypted.as_deref(), Some("synthetic-headers"));
     assert!(set.is_full_url);
     assert_eq!(set.created_at, provider.created_at);
     assert!(set.updated_at >= provider.updated_at);
@@ -177,6 +180,7 @@ async fn provider_update_nullable_fields_distinguish_omit_clear_and_set() {
     assert_eq!(kept.model_enabled.as_deref(), Some(r#"{"m1":true}"#));
     assert_eq!(kept.model_health.as_deref(), Some(r#"{"m1":"ok"}"#));
     assert_eq!(kept.bedrock_config.as_deref(), Some(r#"{"region":"us-east-1"}"#));
+    assert_eq!(kept.extra_headers_encrypted.as_deref(), Some("synthetic-headers"));
     assert_eq!(kept.models, "[\"m1\"]");
     assert!(!kept.enabled);
     assert!(kept.is_full_url);
@@ -192,6 +196,7 @@ async fn provider_update_nullable_fields_distinguish_omit_clear_and_set() {
                 model_enabled: Some(None),
                 model_health: Some(None),
                 bedrock_config: Some(None),
+                extra_headers_encrypted: Some(None),
                 ..Default::default()
             },
         )
@@ -202,6 +207,7 @@ async fn provider_update_nullable_fields_distinguish_omit_clear_and_set() {
     assert_eq!(cleared.model_enabled, None);
     assert_eq!(cleared.model_health, None);
     assert_eq!(cleared.bedrock_config, None);
+    assert_eq!(cleared.extra_headers_encrypted, None);
     // Non-nullable fields are untouched by the clear.
     assert_eq!(cleared.name, "renamed-again");
     assert_eq!(cleared.models, "[\"m1\"]");

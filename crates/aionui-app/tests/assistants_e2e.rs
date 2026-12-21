@@ -311,6 +311,7 @@ async fn fixture() -> Fixture {
             model_health: None,
             model_settings: "{}",
             bedrock_config: None,
+            extra_headers_encrypted: None,
             is_full_url: false,
         })
         .await

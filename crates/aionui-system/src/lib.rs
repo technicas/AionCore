@@ -5,6 +5,7 @@ pub mod bedrock_probe;
 pub mod client_pref;
 pub mod diagnostics;
 pub mod error;
+mod extra_headers;
 pub mod keep_awake;
 pub mod model_fetcher;
 pub mod protocol;

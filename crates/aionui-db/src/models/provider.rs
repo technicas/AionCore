@@ -30,6 +30,8 @@ pub struct Provider {
     pub model_settings: String,
     /// JSON object: Bedrock-specific configuration.
     pub bedrock_config: Option<String>,
+    /// Encrypted JSON object: provider-level custom HTTP headers (BUG-094).
+    pub extra_headers_encrypted: Option<String>,
     /// When true, base_url is treated as a complete endpoint URL.
     /// The system will NOT append paths like /v1/chat/completions.
     pub is_full_url: bool,

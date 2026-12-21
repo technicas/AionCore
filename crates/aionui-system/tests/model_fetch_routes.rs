@@ -84,6 +84,7 @@ async fn create_provider(db: &aionui_db::Database, platform: &str, base_url: &st
             model_health: None,
             model_settings: "{}",
             bedrock_config: None,
+            extra_headers_encrypted: None,
             is_full_url: false,
         })
         .await
@@ -559,5 +560,113 @@ async fn fetch_models_route_literal_segment_beats_id_shadowing() {
     // Missing "platform" / "base_url" / "api_key" — anonymous handler
     // rejects with 400 via JSON deserialization failure, not 404 from the
     // by-id handler.
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+// ---------------------------------------------------------------------------
+// Tests: BUG-094 extra headers propagation
+// ---------------------------------------------------------------------------
+
+async fn create_provider_with_headers(
+    db: &aionui_db::Database,
+    platform: &str,
+    base_url: &str,
+    api_key: &str,
+    headers: &std::collections::BTreeMap<String, String>,
+) -> String {
+    let repo = SqliteProviderRepository::new(db.pool().clone());
+    let encrypted = encrypt_string(api_key, &TEST_KEY).unwrap();
+    let encrypted_headers = aionui_common::extra_headers::encrypt_extra_headers(headers, &TEST_KEY).unwrap();
+    let row = repo
+        .create(CreateProviderParams {
+            user_id: TEST_USER_ID,
+            id: None,
+            platform,
+            name: "Test Provider",
+            base_url,
+            api_key_encrypted: &encrypted,
+            models: "[]",
+            enabled: true,
+            capabilities: "[]",
+            context_limit: None,
+            model_protocols: None,
+            model_enabled: None,
+            model_health: None,
+            model_settings: "{}",
+            bedrock_config: None,
+            extra_headers_encrypted: Some(&encrypted_headers),
+            is_full_url: false,
+        })
+        .await
+        .unwrap();
+    row.id
+}
+
+#[tokio::test]
+async fn fetch_models_anonymous_sends_extra_headers() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/models"))
+        .and(header("X-Custom", "abc"))
+        .and(header("Authorization", "Bearer test-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{"id": "gpt-4o"}]
+        })))
+        .mount(&mock_server)
+        .await;
+
+    let (router, _db) = setup().await;
+    let req = post_request(
+        "/api/providers/fetch-models",
+        json!({
+            "platform": "openai",
+            "base_url": mock_server.uri(),
+            "api_key": "test-key",
+            "extra_headers": {"X-Custom": "abc"}
+        }),
+    );
+    let resp = router.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp).await;
+    assert_eq!(json["data"]["models"][0], "gpt-4o");
+}
+
+#[tokio::test]
+async fn fetch_models_by_id_sends_stored_extra_headers() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(header("X-Proxy-Token", "proxy-secret"))
+        .and(header("x-api-key", "sk-ant-test"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{"id": "claude-sonnet-4-20250514"}]
+        })))
+        .mount(&mock_server)
+        .await;
+
+    let (router, db) = setup().await;
+    let headers = std::collections::BTreeMap::from([("X-Proxy-Token".to_owned(), "proxy-secret".to_owned())]);
+    let id = create_provider_with_headers(&db, "anthropic", &mock_server.uri(), "sk-ant-test", &headers).await;
+
+    let req = post_request(&format!("/api/providers/{id}/models"), json!({"try_fix": false}));
+    let resp = router.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp).await;
+    assert_eq!(json["data"]["models"][0], "claude-sonnet-4-20250514");
+}
+
+#[tokio::test]
+async fn fetch_models_anonymous_rejects_reserved_extra_header() {
+    let (router, _db) = setup().await;
+    let req = post_request(
+        "/api/providers/fetch-models",
+        json!({
+            "platform": "openai",
+            "base_url": "https://api.openai.com",
+            "api_key": "test-key",
+            "extra_headers": {"Host": "evil.example"}
+        }),
+    );
+    let resp = router.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }

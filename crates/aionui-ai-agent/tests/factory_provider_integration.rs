@@ -58,6 +58,7 @@ async fn insert_test_provider(repo: &dyn IProviderRepository, id: &str, platform
         model_health: None,
         model_settings: "{}",
         bedrock_config: None,
+        extra_headers_encrypted: None,
         is_full_url: false,
     })
     .await

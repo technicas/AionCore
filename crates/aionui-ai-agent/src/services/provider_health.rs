@@ -18,7 +18,7 @@ use tracing::{info, warn};
 
 use crate::factory::aionrs::{
     map_aionrs_provider, resolve_aionrs_url_and_compat_with_mode, resolve_bedrock_config,
-    resolve_model_compat_overrides,
+    resolve_model_compat_overrides, resolve_provider_extra_headers,
 };
 use crate::manager::aionrs::aionrs_embedded_tool_policy;
 use crate::types::AionrsResolvedConfig;
@@ -82,6 +82,8 @@ impl ProviderHealthCheckService {
             model_overrides.openai_api_mode,
         );
         compat_overrides.image_input = model_overrides.image_input;
+        // BUG-094: health checks must carry the provider's custom headers.
+        compat_overrides.extra_headers = resolve_provider_extra_headers(row, &self.encryption_key);
         let bedrock_config = if row.platform == "bedrock" {
             resolve_bedrock_config(row.bedrock_config.as_deref())
         } else {
@@ -245,6 +247,11 @@ async fn build_probe_engine(config_extra: AionrsResolvedConfig) -> Result<AgentE
     if let Some(path) = config_extra.compat_overrides.api_path {
         config.compat.transport.api_path = Some(path);
     }
+    // BUG-094: apply provider-level custom headers on the health-check engine too.
+    crate::manager::aionrs::agent::apply_provider_extra_headers(
+        &mut config,
+        config_extra.compat_overrides.extra_headers.as_ref(),
+    );
 
     AgentBootstrap::new(config, workspace, sink)
         .runtime_env(config_extra.runtime_env)
@@ -402,6 +409,7 @@ mod tests {
             model_health: None,
             model_settings: "{}".into(),
             bedrock_config: None,
+            extra_headers_encrypted: None,
             is_full_url: false,
             created_at: 0,
             updated_at: 0,
@@ -491,6 +499,37 @@ mod tests {
         assert!(
             names.iter().any(|name| name == "Read"),
             "probe engine must keep built-in tools: {names:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_probe_config_carries_extra_headers_and_degrades_on_garbage() {
+        let headers = std::collections::BTreeMap::from([("X-Probe".to_owned(), "1".to_owned())]);
+        let encrypted = aionui_common::extra_headers::encrypt_extra_headers(&headers, &TEST_KEY).unwrap();
+        let mut row = test_provider();
+        row.extra_headers_encrypted = Some(encrypted);
+        let config = test_service()
+            .resolve_probe_config(&row, "claude-sonnet-4-20250514")
+            .unwrap();
+        assert_eq!(
+            config
+                .compat_overrides
+                .extra_headers
+                .as_ref()
+                .and_then(|map| map.get("X-Probe"))
+                .map(String::as_str),
+            Some("1"),
+            "health-check probe config must carry provider extra headers"
+        );
+
+        let mut bad = test_provider();
+        bad.extra_headers_encrypted = Some("AAAAgarbage-not-decryptable".into());
+        let config = test_service()
+            .resolve_probe_config(&bad, "claude-sonnet-4-20250514")
+            .unwrap();
+        assert!(
+            config.compat_overrides.extra_headers.is_none(),
+            "undecryptable headers degrade to none instead of failing the probe"
         );
     }
 }

@@ -829,13 +829,34 @@ mod tests {
             move || SharedBuf(Arc::clone(&buffer))
         };
 
+        // Keep a second thread-local dispatch registered for the duration of
+        // the capture. With only ONE registered dispatcher, tracing-core takes
+        // a fast path that assumes it is the global default; a concurrent test
+        // thread with no subscriber hitting a not-yet-registered callsite then
+        // caches `Interest::never` globally and silently drops our event. With
+        // two registered dispatchers the callsite interest is the intersection
+        // of the live subscribers, so the capture stays deterministic.
+        let _second_dispatch = tracing::Dispatch::new(
+            fmt::Subscriber::builder()
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer(std::io::sink)
+                .with_ansi(false)
+                .finish(),
+        );
+
         let subscriber = fmt::Subscriber::builder()
             .with_max_level(max_level)
             .with_writer(make_writer)
             .with_ansi(false)
             .finish();
 
-        tracing::subscriber::with_default(subscriber, f);
+        tracing::subscriber::with_default(subscriber, || {
+            // Rebuild the callsite interest cache now that the capturing
+            // subscriber is active, so an earlier registration by a
+            // subscriber-less thread cannot leave callsites cached `never`.
+            tracing::callsite::rebuild_interest_cache();
+            f()
+        });
 
         String::from_utf8(buffer.lock().unwrap().clone()).unwrap()
     }

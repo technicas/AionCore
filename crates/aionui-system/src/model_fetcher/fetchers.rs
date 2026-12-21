@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use aionui_api_types::ModelInfo;
@@ -5,6 +6,7 @@ use serde::Deserialize;
 use tracing::warn;
 
 use crate::error::SystemError;
+use crate::extra_headers::apply_extra_headers;
 
 use super::FetchConfig;
 
@@ -15,15 +17,16 @@ pub(crate) async fn fetch_for_platform(
     client: &reqwest::Client,
     config: &FetchConfig,
 ) -> Result<Vec<ModelInfo>, SystemError> {
+    let extra_headers = config.extra_headers.as_ref();
     match config.platform.as_str() {
-        "anthropic" | "claude" => fetch_anthropic(client, &config.base_url, &config.api_key).await,
-        "gemini" => fetch_gemini(client, &config.base_url, &config.api_key).await,
+        "anthropic" | "claude" => fetch_anthropic(client, &config.base_url, &config.api_key, extra_headers).await,
+        "gemini" => fetch_gemini(client, &config.base_url, &config.api_key, extra_headers).await,
         "bedrock" => fetch_bedrock(config).await,
         "vertex-ai" => Ok(vertex_ai_models()),
-        "new-api" => fetch_new_api(client, &config.base_url, &config.api_key).await,
+        "new-api" => fetch_new_api(client, &config.base_url, &config.api_key, extra_headers).await,
         "minimax" => Ok(minimax_models()),
-        "dashscope-coding" => fetch_dashscope_coding(client, &config.base_url, &config.api_key).await,
-        _ => fetch_openai_compatible(client, &config.base_url, &config.api_key).await,
+        "dashscope-coding" => fetch_dashscope_coding(client, &config.base_url, &config.api_key, extra_headers).await,
+        _ => fetch_openai_compatible(client, &config.base_url, &config.api_key, extra_headers).await,
     }
 }
 
@@ -47,15 +50,17 @@ pub(super) async fn fetch_openai_compatible(
     client: &reqwest::Client,
     base_url: &str,
     api_key: &str,
+    extra_headers: Option<&BTreeMap<String, String>>,
 ) -> Result<Vec<ModelInfo>, SystemError> {
     let url = format!("{}/models", base_url.trim_end_matches('/'));
-    let resp = client
-        .get(&url)
-        .header("Authorization", format!("Bearer {api_key}"))
-        .timeout(REQUEST_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| remote_error(&e))?;
+    let request = apply_extra_headers(
+        client
+            .get(&url)
+            .header("Authorization", format!("Bearer {api_key}"))
+            .timeout(REQUEST_TIMEOUT),
+        extra_headers,
+    );
+    let resp = request.send().await.map_err(|e| remote_error(&e))?;
 
     check_response_status(&resp)?;
 
@@ -92,15 +97,19 @@ async fn fetch_anthropic(
     client: &reqwest::Client,
     base_url: &str,
     api_key: &str,
+    extra_headers: Option<&BTreeMap<String, String>>,
 ) -> Result<Vec<ModelInfo>, SystemError> {
     let url = format!("{}/v1/models", base_url.trim_end_matches('/'));
-    let result = client
-        .get(&url)
-        .header("x-api-key", api_key)
-        .header("anthropic-version", "2023-06-01")
-        .timeout(REQUEST_TIMEOUT)
-        .send()
-        .await;
+    let result = apply_extra_headers(
+        client
+            .get(&url)
+            .header("x-api-key", api_key)
+            .header("anthropic-version", "2023-06-01")
+            .timeout(REQUEST_TIMEOUT),
+        extra_headers,
+    )
+    .send()
+    .await;
 
     match result {
         Ok(resp) if resp.status().is_success() => {
@@ -140,9 +149,16 @@ struct GeminiModel {
 
 const GEMINI_FALLBACK_MODELS: &[&str] = &["gemini-2.5-pro", "gemini-2.5-flash"];
 
-async fn fetch_gemini(client: &reqwest::Client, base_url: &str, api_key: &str) -> Result<Vec<ModelInfo>, SystemError> {
+async fn fetch_gemini(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+    extra_headers: Option<&BTreeMap<String, String>>,
+) -> Result<Vec<ModelInfo>, SystemError> {
     let url = format!("{}/v1beta/models?key={api_key}", base_url.trim_end_matches('/'));
-    let result = client.get(&url).timeout(REQUEST_TIMEOUT).send().await;
+    let result = apply_extra_headers(client.get(&url).timeout(REQUEST_TIMEOUT), extra_headers)
+        .send()
+        .await;
 
     match result {
         Ok(resp) if resp.status().is_success() => {
@@ -260,9 +276,14 @@ fn minimax_models() -> Vec<ModelInfo> {
 // new-api (OpenAI-compatible with /v1 enforcement)
 // ---------------------------------------------------------------------------
 
-async fn fetch_new_api(client: &reqwest::Client, base_url: &str, api_key: &str) -> Result<Vec<ModelInfo>, SystemError> {
+async fn fetch_new_api(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+    extra_headers: Option<&BTreeMap<String, String>>,
+) -> Result<Vec<ModelInfo>, SystemError> {
     let normalized = ensure_v1_path(base_url);
-    fetch_openai_compatible(client, &normalized, api_key).await
+    fetch_openai_compatible(client, &normalized, api_key, extra_headers).await
 }
 
 /// Ensure the URL path ends with `/v1`.
@@ -285,6 +306,7 @@ async fn fetch_dashscope_coding(
     client: &reqwest::Client,
     base_url: &str,
     api_key: &str,
+    extra_headers: Option<&BTreeMap<String, String>>,
 ) -> Result<Vec<ModelInfo>, SystemError> {
     // Validate key by sending a minimal chat completion request
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
@@ -294,14 +316,15 @@ async fn fetch_dashscope_coding(
         "max_tokens": 1
     });
 
-    let resp = client
-        .post(&url)
-        .header("Authorization", format!("Bearer {api_key}"))
-        .json(&body)
-        .timeout(REQUEST_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| remote_error(&e))?;
+    let request = apply_extra_headers(
+        client
+            .post(&url)
+            .header("Authorization", format!("Bearer {api_key}"))
+            .json(&body)
+            .timeout(REQUEST_TIMEOUT),
+        extra_headers,
+    );
+    let resp = request.send().await.map_err(|e| remote_error(&e))?;
 
     if resp.status().is_client_error() {
         return Err(SystemError::BadGateway(format!(

@@ -1,6 +1,7 @@
 mod fetchers;
 mod url_fixer;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use aionui_api_types::{BedrockConfig, FetchModelsAnonymousRequest, FetchModelsRequest, FetchModelsResponse};
@@ -8,6 +9,9 @@ use aionui_common::decrypt_string;
 use aionui_db::IProviderRepository;
 
 use crate::error::SystemError;
+use crate::extra_headers::{
+    decode_provider_extra_headers, normalize_optional_extra_headers, validate_optional_extra_headers,
+};
 use crate::provider::deserialize_opt;
 
 /// Internal configuration extracted from a provider row for model fetching.
@@ -17,6 +21,8 @@ pub(crate) struct FetchConfig {
     pub base_url: String,
     pub api_key: String,
     pub bedrock_config: Option<BedrockConfig>,
+    /// BUG-094: provider-level custom HTTP headers applied to the request.
+    pub extra_headers: Option<BTreeMap<String, String>>,
 }
 
 /// When api_key contains multiple keys separated by newlines (the official
@@ -70,6 +76,7 @@ impl ModelFetchService {
             base_url: req.base_url.clone(),
             api_key: extract_first_key(&req.api_key),
             bedrock_config: req.bedrock_config.clone(),
+            extra_headers: normalize_optional_extra_headers(&req.extra_headers),
         };
         self.fetch_with_config(&config, req.try_fix).await
     }
@@ -103,12 +110,19 @@ impl ModelFetchService {
         }
 
         let bedrock_config: Option<BedrockConfig> = deserialize_opt(&row.bedrock_config, "bedrock_config")?;
+        let extra_headers = decode_provider_extra_headers(
+            &row.id,
+            &row.name,
+            row.extra_headers_encrypted.as_deref(),
+            &self.encryption_key,
+        );
 
         Ok(FetchConfig {
             platform: row.platform,
             base_url: row.base_url,
             api_key: extract_first_key(&api_key),
             bedrock_config,
+            extra_headers,
         })
     }
 }
@@ -126,6 +140,7 @@ fn validate_anonymous_request(req: &FetchModelsAnonymousRequest) -> Result<(), S
     if req.platform != "bedrock" && req.api_key.trim().is_empty() {
         return Err(SystemError::BadRequest("apiKey is required".into()));
     }
+    validate_optional_extra_headers(&req.extra_headers)?;
     Ok(())
 }
 
@@ -182,6 +197,7 @@ mod tests {
                 model_health: None,
                 model_settings: "{}",
                 bedrock_config: None,
+                extra_headers_encrypted: None,
                 is_full_url: false,
             })
             .await
@@ -268,6 +284,7 @@ mod tests {
             base_url: "https://unused".into(),
             api_key: "fake-key".into(),
             bedrock_config: None,
+            extra_headers: None,
             try_fix: false,
         };
         let resp = svc.fetch_models_anonymous(&req).await.unwrap();
@@ -283,6 +300,7 @@ mod tests {
             base_url: "https://api.openai.com".into(),
             api_key: "   ".into(),
             bedrock_config: None,
+            extra_headers: None,
             try_fix: false,
         };
         let err = svc.fetch_models_anonymous(&req).await.unwrap_err();
@@ -297,6 +315,7 @@ mod tests {
             base_url: "https://api.openai.com".into(),
             api_key: "sk-test".into(),
             bedrock_config: None,
+            extra_headers: None,
             try_fix: false,
         };
         let err = svc.fetch_models_anonymous(&req).await.unwrap_err();
@@ -314,6 +333,7 @@ mod tests {
             base_url: "https://bedrock.example".into(),
             api_key: "".into(),
             bedrock_config: None,
+            extra_headers: None,
             try_fix: false,
         };
         assert!(validate_anonymous_request(&req).is_ok());
@@ -355,6 +375,7 @@ mod tests {
             base_url: "https://unused".into(),
             api_key: "fake-key\nanother-key".into(),
             bedrock_config: None,
+            extra_headers: None,
             try_fix: false,
         };
         let resp = svc.fetch_models_anonymous(&req).await.unwrap();
@@ -369,5 +390,69 @@ mod tests {
         let config = svc.load_provider_config(TEST_USER_ID, &id).await.unwrap();
         // Must extract only the first key for model fetching
         assert_eq!(config.api_key, "sk-key1");
+    }
+
+    #[tokio::test]
+    async fn load_config_decodes_stored_extra_headers_and_degrades_on_garbage() {
+        let (svc, db) = setup().await;
+        let repo = SqliteProviderRepository::new(db.pool().clone());
+        let encrypted_key = encrypt_string("sk-key", &TEST_KEY).unwrap();
+        let headers = BTreeMap::from([("X-Custom".to_owned(), "abc".to_owned())]);
+        let encrypted_headers = aionui_common::extra_headers::encrypt_extra_headers(&headers, &TEST_KEY).unwrap();
+        let row = repo
+            .create(CreateProviderParams {
+                id: Some("prov-headers"),
+                user_id: TEST_USER_ID,
+                platform: "openai",
+                name: "With Headers",
+                base_url: "https://api.openai.com",
+                api_key_encrypted: &encrypted_key,
+                models: "[]",
+                enabled: true,
+                capabilities: "[]",
+                context_limit: None,
+                model_protocols: None,
+                model_enabled: None,
+                model_health: None,
+                model_settings: "{}",
+                bedrock_config: None,
+                extra_headers_encrypted: Some(&encrypted_headers),
+                is_full_url: false,
+            })
+            .await
+            .unwrap();
+        let config = svc.load_provider_config(TEST_USER_ID, &row.id).await.unwrap();
+        assert_eq!(
+            config
+                .extra_headers
+                .as_ref()
+                .and_then(|m| m.get("X-Custom"))
+                .map(String::as_str),
+            Some("abc")
+        );
+
+        // Corrupt the ciphertext: load degrades to no custom headers, not an error.
+        sqlx::query("UPDATE providers SET extra_headers_encrypted = 'AAAAgarbage' WHERE id = ?")
+            .bind(&row.id)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let config = svc.load_provider_config(TEST_USER_ID, &row.id).await.unwrap();
+        assert!(config.extra_headers.is_none());
+    }
+
+    #[tokio::test]
+    async fn fetch_models_anonymous_rejects_invalid_extra_headers() {
+        let (svc, _db) = setup().await;
+        let req = FetchModelsAnonymousRequest {
+            platform: "minimax".into(),
+            base_url: "https://unused".into(),
+            api_key: "fake-key".into(),
+            bedrock_config: None,
+            extra_headers: Some(BTreeMap::from([("Host".into(), "evil".into())])),
+            try_fix: false,
+        };
+        let err = svc.fetch_models_anonymous(&req).await.unwrap_err();
+        assert!(matches!(err, SystemError::BadRequest(_)));
     }
 }

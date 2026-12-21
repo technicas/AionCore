@@ -49,8 +49,8 @@ impl IProviderRepository for SqliteProviderRepository {
             "INSERT INTO providers \
                 (id, user_id, platform, name, base_url, api_key_encrypted, models, enabled, \
                  capabilities, context_limit, model_protocols, model_enabled, \
-                 model_health, model_settings, bedrock_config, is_full_url, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 model_health, model_settings, bedrock_config, extra_headers_encrypted, is_full_url, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(params.user_id)
@@ -67,6 +67,7 @@ impl IProviderRepository for SqliteProviderRepository {
         .bind(params.model_health)
         .bind(params.model_settings)
         .bind(params.bedrock_config)
+        .bind(params.extra_headers_encrypted)
         .bind(params.is_full_url)
         .bind(now)
         .bind(now)
@@ -95,6 +96,7 @@ impl IProviderRepository for SqliteProviderRepository {
             model_health: params.model_health.map(String::from),
             model_settings: params.model_settings.to_string(),
             bedrock_config: params.bedrock_config.map(String::from),
+            extra_headers_encrypted: params.extra_headers_encrypted.map(String::from),
             is_full_url: params.is_full_url,
             created_at: now,
             updated_at: now,
@@ -116,6 +118,7 @@ impl IProviderRepository for SqliteProviderRepository {
                 model_health = CASE WHEN ? THEN ? ELSE model_health END, \
                 model_settings = COALESCE(?, model_settings), \
                 bedrock_config = CASE WHEN ? THEN ? ELSE bedrock_config END, \
+                extra_headers_encrypted = CASE WHEN ? THEN ? ELSE extra_headers_encrypted END, \
                 is_full_url = COALESCE(?, is_full_url), updated_at = ? \
              WHERE user_id = ? AND id = ? RETURNING *",
         )
@@ -137,6 +140,8 @@ impl IProviderRepository for SqliteProviderRepository {
         .bind(params.model_settings)
         .bind(params.bedrock_config.is_some())
         .bind(params.bedrock_config.flatten())
+        .bind(params.extra_headers_encrypted.is_some())
+        .bind(params.extra_headers_encrypted.flatten())
         .bind(params.is_full_url)
         .bind(aionui_common::now_ms())
         .bind(user_id)
@@ -206,6 +211,7 @@ mod tests {
             model_health: None,
             model_settings: "{}",
             bedrock_config: None,
+            extra_headers_encrypted: None,
             is_full_url: false,
         }
     }
@@ -405,6 +411,70 @@ mod tests {
         assert!(cleared.model_protocols.is_none());
         // bedrock_config should still be set
         assert!(cleared.bedrock_config.is_some());
+    }
+
+    #[tokio::test]
+    async fn update_extra_headers_encrypted_set_keep_clear() {
+        let (repo, _db) = setup().await;
+        let created = repo.create(sample_params()).await.unwrap();
+        assert!(created.extra_headers_encrypted.is_none());
+
+        // Create with an encrypted payload persists and reads back.
+        let with_headers = repo
+            .create(CreateProviderParams {
+                id: Some("with-headers"),
+                extra_headers_encrypted: Some("initial-cipher"),
+                ..sample_params()
+            })
+            .await
+            .unwrap();
+        assert_eq!(with_headers.extra_headers_encrypted.as_deref(), Some("initial-cipher"));
+        let stored = repo.find_by_id(USER_A, "with-headers").await.unwrap().unwrap();
+        assert_eq!(stored.extra_headers_encrypted.as_deref(), Some("initial-cipher"));
+
+        // Set on update.
+        let set = repo
+            .update(
+                USER_A,
+                &created.id,
+                UpdateProviderParams {
+                    extra_headers_encrypted: Some(Some("cipher-1")),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(set.extra_headers_encrypted.as_deref(), Some("cipher-1"));
+
+        // Omitted (None) keeps the stored value.
+        let kept = repo
+            .update(
+                USER_A,
+                &created.id,
+                UpdateProviderParams {
+                    name: Some("Renamed"),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(kept.extra_headers_encrypted.as_deref(), Some("cipher-1"));
+
+        // Some(None) clears it.
+        let cleared = repo
+            .update(
+                USER_A,
+                &created.id,
+                UpdateProviderParams {
+                    extra_headers_encrypted: Some(None),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(cleared.extra_headers_encrypted.is_none());
+        let found = repo.find_by_id(USER_A, &created.id).await.unwrap().unwrap();
+        assert!(found.extra_headers_encrypted.is_none());
     }
 
     #[tokio::test]

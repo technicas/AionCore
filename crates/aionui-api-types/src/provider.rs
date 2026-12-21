@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -170,6 +170,10 @@ pub struct ProviderResponse {
     pub model_settings: HashMap<String, ModelSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bedrock_config: Option<BedrockConfig>,
+    /// BUG-094: provider-level custom HTTP headers (plaintext on the wire, like
+    /// `api_key`; encrypted at rest). Omitted when no headers are configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_headers: Option<BTreeMap<String, String>>,
     #[serde(default)]
     pub is_full_url: bool,
     pub created_at: i64,
@@ -207,6 +211,9 @@ pub struct CreateProviderRequest {
     pub model_settings: HashMap<String, ModelSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bedrock_config: Option<BedrockConfig>,
+    /// BUG-094: optional provider-level custom HTTP headers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_headers: Option<BTreeMap<String, String>>,
     #[serde(default)]
     pub is_full_url: bool,
 }
@@ -233,6 +240,10 @@ pub struct UpdateProviderRequest {
     pub model_health: Option<HashMap<String, ModelHealthStatus>>,
     pub model_settings: Option<HashMap<String, ModelSettings>>,
     pub bedrock_config: Option<BedrockConfig>,
+    /// BUG-094: `None` (absent) keeps the stored headers; `Some({})` clears
+    /// them; `Some(map)` replaces them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_headers: Option<BTreeMap<String, String>>,
     pub is_full_url: Option<bool>,
 }
 
@@ -256,6 +267,9 @@ pub struct FetchModelsAnonymousRequest {
     pub api_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bedrock_config: Option<BedrockConfig>,
+    /// BUG-094: optional custom HTTP headers applied to the model-list request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_headers: Option<BTreeMap<String, String>>,
     #[serde(default)]
     pub try_fix: bool,
 }
@@ -289,6 +303,9 @@ pub struct DetectProtocolRequest {
     pub test_all_keys: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preferred_protocol: Option<ProtocolType>,
+    /// BUG-094: optional custom HTTP headers applied to every probe request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_headers: Option<BTreeMap<String, String>>,
 }
 
 /// Suggestion type for protocol detection results.
@@ -504,6 +521,7 @@ mod tests {
             model_health: None,
             model_settings: HashMap::new(),
             bedrock_config: None,
+            extra_headers: None,
             is_full_url: false,
             created_at: 1712345678000,
             updated_at: 1712345678000,
@@ -538,6 +556,7 @@ mod tests {
             model_health: None,
             model_settings: HashMap::new(),
             bedrock_config: None,
+            extra_headers: None,
             is_full_url: false,
             created_at: 0,
             updated_at: 0,
@@ -660,6 +679,7 @@ mod tests {
             model_health: None,
             model_settings: HashMap::new(),
             bedrock_config: None,
+            extra_headers: None,
             is_full_url: false,
         };
         let json = serde_json::to_value(&req).unwrap();
@@ -993,5 +1013,116 @@ mod tests {
         assert_eq!(json["error_kind"], "unauthorized");
         assert_eq!(json["http_status"], 401);
         assert!(json.get("timeout_stage").is_none());
+    }
+
+    // -- BUG-094 extra_headers DTO semantics --
+
+    #[test]
+    fn create_provider_request_extra_headers_deserializes() {
+        let json = r#"{
+            "platform": "anthropic",
+            "name": "Anthropic",
+            "base_url": "https://api.anthropic.com",
+            "api_key": "sk-test",
+            "extra_headers": {"X-Custom": "v1", "X-Trace": "abc"}
+        }"#;
+        let req: CreateProviderRequest = serde_json::from_str(json).unwrap();
+        let headers = req.extra_headers.expect("extra_headers parsed");
+        assert_eq!(headers.get("X-Custom").map(String::as_str), Some("v1"));
+        assert_eq!(headers.get("X-Trace").map(String::as_str), Some("abc"));
+    }
+
+    #[test]
+    fn create_provider_request_extra_headers_absent_is_none() {
+        let json = r#"{
+            "platform": "anthropic",
+            "name": "Anthropic",
+            "base_url": "https://api.anthropic.com",
+            "api_key": "sk-test"
+        }"#;
+        let req: CreateProviderRequest = serde_json::from_str(json).unwrap();
+        assert!(req.extra_headers.is_none());
+    }
+
+    #[test]
+    fn update_provider_request_distinguishes_absent_and_clear() {
+        let absent: UpdateProviderRequest = serde_json::from_str(r#"{"name":"n"}"#).unwrap();
+        assert!(absent.extra_headers.is_none(), "absent keeps stored headers");
+
+        let clear: UpdateProviderRequest = serde_json::from_str(r#"{"extra_headers":{}}"#).unwrap();
+        assert_eq!(
+            clear.extra_headers,
+            Some(BTreeMap::new()),
+            "{{}} is Some(empty) and clears stored headers"
+        );
+
+        let set: UpdateProviderRequest =
+            serde_json::from_str(r#"{"extra_headers":{"X-Api-Version":"2024-01"}}"#).unwrap();
+        assert_eq!(
+            set.extra_headers
+                .as_ref()
+                .and_then(|map| map.get("X-Api-Version"))
+                .map(String::as_str),
+            Some("2024-01")
+        );
+    }
+
+    #[test]
+    fn provider_response_extra_headers_omitted_when_none() {
+        let resp = ProviderResponse {
+            id: "p1".into(),
+            platform: "anthropic".into(),
+            name: "Anthropic".into(),
+            base_url: "https://api.anthropic.com".into(),
+            api_key: "sk".into(),
+            models: vec![],
+            enabled: true,
+            capabilities: vec![],
+            context_limit: None,
+            model_protocols: None,
+            model_enabled: None,
+            model_health: None,
+            model_settings: HashMap::new(),
+            bedrock_config: None,
+            extra_headers: None,
+            is_full_url: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let json = serde_json::to_value(&resp).unwrap();
+        assert!(json.get("extra_headers").is_none());
+    }
+
+    #[test]
+    fn fetch_models_anonymous_and_detect_protocol_accept_extra_headers() {
+        let anonymous: FetchModelsAnonymousRequest = serde_json::from_str(
+            r#"{"platform":"openai","base_url":"https://api.example.com","api_key":"sk","extra_headers":{"X-Custom":"v"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            anonymous
+                .extra_headers
+                .as_ref()
+                .and_then(|map| map.get("X-Custom"))
+                .map(String::as_str),
+            Some("v")
+        );
+
+        let detect: DetectProtocolRequest = serde_json::from_str(
+            r#"{"base_url":"https://api.example.com","api_key":"sk","extra_headers":{"X-Custom":"v"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            detect
+                .extra_headers
+                .as_ref()
+                .and_then(|map| map.get("X-Custom"))
+                .map(String::as_str),
+            Some("v")
+        );
+
+        let detect_absent: DetectProtocolRequest =
+            serde_json::from_str(r#"{"base_url":"https://api.example.com","api_key":"sk"}"#).unwrap();
+        assert!(detect_absent.extra_headers.is_none());
     }
 }

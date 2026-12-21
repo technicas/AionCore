@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use aion_config::compat::OpenAiApiMode;
@@ -195,6 +195,9 @@ pub struct AionrsCompatOverrides {
     pub(crate) image_input: Option<ImageInputCapability>,
     pub max_tokens_field: Option<String>,
     pub api_path: Option<String>,
+    /// BUG-094: provider-level custom HTTP headers mapped onto aionrs
+    /// `compat.transport.extra_headers` (Anthropic/OpenAI-compatible transports).
+    pub extra_headers: Option<BTreeMap<String, String>>,
 }
 
 /// Fully resolved Aionrs configuration passed to the agent manager.

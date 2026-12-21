@@ -348,6 +348,7 @@ async fn provider_repo_with(models_by_provider: &[(&str, &str, bool)]) -> Arc<dy
             model_health: None,
             model_settings: "{}",
             bedrock_config: None,
+            extra_headers_encrypted: None,
             is_full_url: false,
         })
         .await

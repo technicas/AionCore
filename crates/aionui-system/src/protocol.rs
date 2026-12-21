@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -6,11 +7,13 @@ use aionui_api_types::{
     SuggestionType,
 };
 use aionui_common::ProtocolType;
+use aionui_common::extra_headers::trim_extra_headers;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tracing::debug;
 
 use crate::error::SystemError;
+use crate::extra_headers::{apply_extra_headers, validate_optional_extra_headers};
 
 const DEFAULT_TIMEOUT_MS: u64 = 10_000;
 const MAX_CONCURRENT_KEY_TESTS: usize = 5;
@@ -107,6 +110,12 @@ impl ProtocolDetectionService {
         let url_inferred = infer_from_url(&req.base_url);
         let key_inferred = infer_from_key(primary_key);
         let test_order = build_test_order(req.preferred_protocol, url_inferred, key_inferred);
+        // BUG-094: optional provider-level custom headers applied to every probe.
+        let extra_headers = req
+            .extra_headers
+            .as_ref()
+            .map(trim_extra_headers)
+            .filter(|headers| !headers.is_empty());
 
         debug!(
             ?url_inferred,
@@ -120,7 +129,7 @@ impl ProtocolDetectionService {
 
         for protocol in &test_order {
             match self
-                .probe_protocol(*protocol, &req.base_url, primary_key, timeout)
+                .probe_protocol(*protocol, &req.base_url, primary_key, timeout, extra_headers.as_ref())
                 .await
             {
                 Ok(ProbeOutcome::Success {
@@ -131,7 +140,10 @@ impl ProtocolDetectionService {
                     let suggestion = success_suggestion(*protocol, req.preferred_protocol);
                     let multi_key_result = if req.test_all_keys && keys.len() > 1 {
                         let effective = fixed_base_url.as_deref().unwrap_or(&req.base_url);
-                        Some(self.test_all_keys(&keys, *protocol, effective, timeout).await)
+                        Some(
+                            self.test_all_keys(&keys, *protocol, effective, timeout, extra_headers.as_ref())
+                                .await,
+                        )
                     } else {
                         None
                     };
@@ -159,7 +171,10 @@ impl ProtocolDetectionService {
         if let Some((protocol, fixed_base_url)) = auth_failure {
             let multi_key_result = if req.test_all_keys && keys.len() > 1 {
                 let effective = fixed_base_url.as_deref().unwrap_or(&req.base_url);
-                Some(self.test_all_keys(&keys, protocol, effective, timeout).await)
+                Some(
+                    self.test_all_keys(&keys, protocol, effective, timeout, extra_headers.as_ref())
+                        .await,
+                )
             } else {
                 None
             };
@@ -192,17 +207,24 @@ impl ProtocolDetectionService {
         base_url: &str,
         api_key: &str,
         timeout: Duration,
+        extra_headers: Option<&BTreeMap<String, String>>,
     ) -> Result<ProbeOutcome, SystemError> {
         let base = base_url.trim_end_matches('/');
         match protocol {
-            ProtocolType::OpenAI => self.probe_openai(base, api_key, timeout).await,
-            ProtocolType::Anthropic => self.probe_anthropic(base, api_key, timeout).await,
-            ProtocolType::Gemini => self.probe_gemini(base, api_key, timeout).await,
+            ProtocolType::OpenAI => self.probe_openai(base, api_key, timeout, extra_headers).await,
+            ProtocolType::Anthropic => self.probe_anthropic(base, api_key, timeout, extra_headers).await,
+            ProtocolType::Gemini => self.probe_gemini(base, api_key, timeout, extra_headers).await,
             ProtocolType::Unknown => Err(SystemError::Internal("Cannot probe unknown".into())),
         }
     }
 
-    async fn probe_openai(&self, base: &str, api_key: &str, timeout: Duration) -> Result<ProbeOutcome, SystemError> {
+    async fn probe_openai(
+        &self,
+        base: &str,
+        api_key: &str,
+        timeout: Duration,
+        extra_headers: Option<&BTreeMap<String, String>>,
+    ) -> Result<ProbeOutcome, SystemError> {
         let urls = [
             (format!("{base}/models"), None),
             (format!("{base}/v1/models"), Some(format!("{base}/v1"))),
@@ -211,13 +233,15 @@ impl ProtocolDetectionService {
         let mut last_auth_failure: Option<Option<String>> = None;
 
         for (url, fixed) in &urls {
-            let resp = self
-                .http_client
-                .get(url)
-                .header("Authorization", format!("Bearer {api_key}"))
-                .timeout(timeout)
-                .send()
-                .await;
+            let resp = apply_extra_headers(
+                self.http_client
+                    .get(url)
+                    .header("Authorization", format!("Bearer {api_key}"))
+                    .timeout(timeout),
+                extra_headers,
+            )
+            .send()
+            .await;
 
             match resp {
                 Ok(r) if r.status().is_success() => {
@@ -246,17 +270,25 @@ impl ProtocolDetectionService {
         Err(SystemError::BadGateway("OpenAI probe failed".into()))
     }
 
-    async fn probe_anthropic(&self, base: &str, api_key: &str, timeout: Duration) -> Result<ProbeOutcome, SystemError> {
+    async fn probe_anthropic(
+        &self,
+        base: &str,
+        api_key: &str,
+        timeout: Duration,
+        extra_headers: Option<&BTreeMap<String, String>>,
+    ) -> Result<ProbeOutcome, SystemError> {
         let url = format!("{base}/v1/models");
-        let resp = self
-            .http_client
-            .get(&url)
-            .header("x-api-key", api_key)
-            .header("anthropic-version", "2023-06-01")
-            .timeout(timeout)
-            .send()
-            .await
-            .map_err(|e| SystemError::BadGateway(format!("Anthropic probe failed: {e}")))?;
+        let resp = apply_extra_headers(
+            self.http_client
+                .get(&url)
+                .header("x-api-key", api_key)
+                .header("anthropic-version", "2023-06-01")
+                .timeout(timeout),
+            extra_headers,
+        )
+        .send()
+        .await
+        .map_err(|e| SystemError::BadGateway(format!("Anthropic probe failed: {e}")))?;
 
         if resp.status().is_success() {
             let body: DataResponse = resp
@@ -277,12 +309,15 @@ impl ProtocolDetectionService {
         Err(SystemError::BadGateway(format!("Anthropic returned {}", resp.status())))
     }
 
-    async fn probe_gemini(&self, base: &str, api_key: &str, timeout: Duration) -> Result<ProbeOutcome, SystemError> {
+    async fn probe_gemini(
+        &self,
+        base: &str,
+        api_key: &str,
+        timeout: Duration,
+        extra_headers: Option<&BTreeMap<String, String>>,
+    ) -> Result<ProbeOutcome, SystemError> {
         let url = format!("{base}/v1beta/models?key={api_key}");
-        let resp = self
-            .http_client
-            .get(&url)
-            .timeout(timeout)
+        let resp = apply_extra_headers(self.http_client.get(&url).timeout(timeout), extra_headers)
             .send()
             .await
             .map_err(|e| SystemError::BadGateway(format!("Gemini probe failed: {e}")))?;
@@ -319,6 +354,7 @@ impl ProtocolDetectionService {
         protocol: ProtocolType,
         effective_base: &str,
         timeout: Duration,
+        extra_headers: Option<&BTreeMap<String, String>>,
     ) -> MultiKeyResult {
         let base = effective_base.trim_end_matches('/').to_owned();
         let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_KEY_TESTS));
@@ -329,11 +365,12 @@ impl ProtocolDetectionService {
             let key = key.clone();
             let base = base.clone();
             let sem = sem.clone();
+            let extra_headers = extra_headers.cloned();
 
             set.spawn(async move {
                 let _permit = sem.acquire().await;
                 let start = Instant::now();
-                let ok = test_single_key(&client, protocol, &base, &key, timeout).await;
+                let ok = test_single_key(&client, protocol, &base, &key, timeout, extra_headers.as_ref()).await;
                 let latency = start.elapsed().as_millis() as i64;
 
                 KeyTestResult {
@@ -375,6 +412,7 @@ fn validate_request(req: &DetectProtocolRequest) -> Result<(), SystemError> {
     if req.api_key.trim().is_empty() {
         return Err(SystemError::BadRequest("apiKey is required".into()));
     }
+    validate_optional_extra_headers(&req.extra_headers)?;
     Ok(())
 }
 
@@ -480,6 +518,7 @@ async fn test_single_key(
     base: &str,
     api_key: &str,
     timeout: Duration,
+    extra_headers: Option<&BTreeMap<String, String>>,
 ) -> Result<(), SystemError> {
     let (url, headers) = match protocol {
         ProtocolType::OpenAI => (
@@ -503,6 +542,7 @@ async fn test_single_key(
     for (k, v) in &headers {
         req = req.header(*k, v);
     }
+    let req = apply_extra_headers(req, extra_headers);
 
     let resp = req
         .send()
@@ -683,6 +723,7 @@ mod tests {
             timeout: None,
             test_all_keys: false,
             preferred_protocol: None,
+            extra_headers: None,
         };
         assert!(validate_request(&req).is_err());
     }
@@ -695,6 +736,7 @@ mod tests {
             timeout: None,
             test_all_keys: false,
             preferred_protocol: None,
+            extra_headers: None,
         };
         assert!(validate_request(&req).is_err());
     }
@@ -707,6 +749,7 @@ mod tests {
             timeout: None,
             test_all_keys: false,
             preferred_protocol: None,
+            extra_headers: None,
         };
         assert!(validate_request(&req).is_ok());
     }

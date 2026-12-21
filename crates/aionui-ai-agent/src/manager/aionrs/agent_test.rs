@@ -520,13 +520,28 @@ fn capture_logs(max_level: tracing::Level, f: impl FnOnce()) -> String {
         move || SharedBuf(Arc::clone(&buffer))
     };
 
+    // Keep a second thread-local dispatch registered for the duration of the
+    // capture: with only one registered dispatcher, tracing-core takes a fast
+    // path that assumes it is the global default, so a concurrent
+    // subscriber-less thread registering a callsite can cache
+    // `Interest::never` globally and drop our event.
+    let _second_dispatch = tracing::Dispatch::new(
+        fmt::Subscriber::builder()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(std::io::sink)
+            .with_ansi(false)
+            .finish(),
+    );
     let subscriber = fmt::Subscriber::builder()
         .with_max_level(max_level)
         .with_writer(make_writer)
         .with_ansi(false)
         .finish();
 
-    tracing::subscriber::with_default(subscriber, f);
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::callsite::rebuild_interest_cache();
+        f()
+    });
 
     String::from_utf8(buffer.lock().unwrap().clone()).unwrap()
 }
@@ -1679,4 +1694,36 @@ fn final_text_candidate_skips_finalization_fallback() {
 #[test]
 fn final_text_candidate_skips_empty_text() {
     assert!(final_text_candidate_for(&test_agent_result("", None)).is_none());
+}
+
+// ── BUG-094: provider custom headers reach aionrs transport compat ─────────
+
+#[test]
+fn apply_provider_extra_headers_sets_transport_headers_and_preserves_existing() {
+    let project = tempfile::tempdir().unwrap();
+    let cli_args = make_cli_args(project.path().to_path_buf(), "openai", "gpt-test");
+    let mut config = resolve_aionui_config(&cli_args).unwrap();
+    assert!(config.compat.transport.extra_headers.is_none());
+
+    let headers = std::collections::BTreeMap::from([("X-Custom".to_owned(), "v1".to_owned())]);
+    apply_provider_extra_headers(&mut config, Some(&headers));
+    assert_eq!(
+        config
+            .compat
+            .transport
+            .extra_headers
+            .as_ref()
+            .and_then(|map| map.get("X-Custom"))
+            .map(String::as_str),
+        Some("v1")
+    );
+
+    // Absent provider headers keep the existing transport value (config.toml).
+    apply_provider_extra_headers(&mut config, None);
+    assert!(config.compat.transport.extra_headers.is_some());
+
+    // An explicitly empty provider map also keeps the existing value.
+    let empty = std::collections::BTreeMap::new();
+    apply_provider_extra_headers(&mut config, Some(&empty));
+    assert!(config.compat.transport.extra_headers.is_some());
 }

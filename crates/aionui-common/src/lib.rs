@@ -4,6 +4,7 @@
 pub mod channel_send;
 pub mod channel_tool_policy;
 pub mod constants;
+pub mod extra_headers;
 pub mod feature_flags;
 pub mod user_paths;
 

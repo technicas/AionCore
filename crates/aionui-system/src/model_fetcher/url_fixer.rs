@@ -38,8 +38,9 @@ pub(crate) async fn try_fix_url(
     for candidate in candidates {
         let client = client.clone();
         let api_key = config.api_key.clone();
+        let extra_headers = config.extra_headers.clone();
         set.spawn(async move {
-            let models = fetch_openai_compatible(&client, &candidate, &api_key).await?;
+            let models = fetch_openai_compatible(&client, &candidate, &api_key, extra_headers.as_ref()).await?;
             Ok::<(Vec<ModelInfo>, String), SystemError>((models, candidate))
         });
     }

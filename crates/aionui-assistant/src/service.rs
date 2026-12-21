@@ -4020,6 +4020,7 @@ mod tests {
             model_health: None,
             model_settings: "{}",
             bedrock_config: None,
+            extra_headers_encrypted: None,
             is_full_url: false,
         })
         .await
@@ -7366,6 +7367,7 @@ mod tests {
                 model_health: None,
                 model_settings: "{}",
                 bedrock_config: None,
+                extra_headers_encrypted: None,
                 is_full_url: false,
             })
             .await

@@ -1,7 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use aionui_api_types::{CreateProviderRequest, ProviderResponse, UpdateProviderRequest};
+use aionui_common::extra_headers::{
+    decrypt_extra_headers, encrypt_extra_headers, trim_extra_headers, validate_extra_headers,
+};
 use aionui_common::{decrypt_string, encrypt_string};
 use aionui_db::{CreateProviderParams, IProviderRepository, UpdateProviderParams, models::Provider};
 use serde::de::DeserializeOwned;
@@ -43,6 +46,14 @@ impl ProviderService {
         let model_health_json = serialize_opt(&req.model_health, "model_health")?;
         let model_settings_json = serialize_json(&req.model_settings, "model_settings")?;
         let bedrock_json = serialize_opt(&req.bedrock_config, "bedrock_config")?;
+        // BUG-094: normalize + validate custom headers, then encrypt the JSON
+        // map like the API key. `None` / `{}` store NULL (no configured headers).
+        let extra_headers_normalized = prepare_extra_headers(&req.extra_headers)?;
+        let extra_headers_encrypted = extra_headers_normalized
+            .as_ref()
+            .filter(|headers| !headers.is_empty())
+            .map(|headers| encrypt_extra_headers(headers, &self.encryption_key))
+            .transpose()?;
         let trimmed_id = req.id.as_deref().map(str::trim);
 
         let params = CreateProviderParams {
@@ -61,6 +72,7 @@ impl ProviderService {
             model_health: model_health_json.as_deref(),
             model_settings: &model_settings_json,
             bedrock_config: bedrock_json.as_deref(),
+            extra_headers_encrypted: extra_headers_encrypted.as_deref(),
             is_full_url: req.is_full_url,
         };
 
@@ -89,6 +101,13 @@ impl ProviderService {
         let model_health_json = serialize_opt(&req.model_health, "model_health")?;
         let model_settings_json = serialize_opt(&req.model_settings, "model_settings")?;
         let bedrock_json = serialize_opt(&req.bedrock_config, "bedrock_config")?;
+        // BUG-094: absent (`None`) keeps stored headers; `Some({})` clears;
+        // `Some(map)` replaces with the encrypted JSON.
+        let extra_headers_encrypted: Option<Option<String>> = match prepare_extra_headers(&req.extra_headers)? {
+            None => None,
+            Some(headers) if headers.is_empty() => Some(None),
+            Some(headers) => Some(Some(encrypt_extra_headers(&headers, &self.encryption_key)?)),
+        };
 
         let params = UpdateProviderParams {
             platform: req.platform.as_deref(),
@@ -104,6 +123,7 @@ impl ProviderService {
             model_health: model_health_json.as_ref().map(|s| Some(s.as_str())),
             model_settings: model_settings_json.as_deref(),
             bedrock_config: bedrock_json.as_ref().map(|s| Some(s.as_str())),
+            extra_headers_encrypted: extra_headers_encrypted.as_ref().map(|value| value.as_deref()),
             is_full_url: req.is_full_url,
         };
 
@@ -158,6 +178,27 @@ impl ProviderService {
         let model_settings = serde_json::from_str(&row.model_settings)
             .map_err(|e| SystemError::Internal(format!("Failed to parse model_settings JSON: {e}")))?;
         let bedrock_config = deserialize_opt(&row.bedrock_config, "bedrock_config")?;
+        // Lenient like the API key: an undecryptable / unparseable header
+        // payload must not take the provider list down; warn with ids only
+        // (never the ciphertext or header values).
+        let extra_headers = match row.extra_headers_encrypted.as_deref() {
+            Some(encrypted) if !encrypted.trim().is_empty() => {
+                match decrypt_extra_headers(encrypted, &self.encryption_key) {
+                    Ok(headers) if headers.is_empty() => None,
+                    Ok(headers) => Some(headers),
+                    Err(error) => {
+                        tracing::warn!(
+                            provider_id = %row.id,
+                            provider_name = %row.name,
+                            %error,
+                            "provider extra_headers failed to decrypt or parse; ignoring stored headers"
+                        );
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
 
         Ok(ProviderResponse {
             id: row.id,
@@ -174,6 +215,7 @@ impl ProviderService {
             model_health,
             model_settings,
             bedrock_config,
+            extra_headers,
             is_full_url: row.is_full_url,
             created_at: row.created_at,
             updated_at: row.updated_at,
@@ -213,6 +255,29 @@ pub(crate) fn deserialize_opt<T: DeserializeOwned>(
 // Validation helpers
 // ---------------------------------------------------------------------------
 
+/// Validate a request's optional `extra_headers` (50/128/4096 limits, RFC 7230
+/// names, reserved headers, case-insensitive duplicates, raw-value ASCII).
+fn validate_request_extra_headers(headers: &Option<BTreeMap<String, String>>) -> Result<(), SystemError> {
+    let Some(headers) = headers else {
+        return Ok(());
+    };
+    validate_extra_headers(headers).map_err(SystemError::BadRequest)
+}
+
+/// Normalize (trim) and validate `extra_headers` for persistence. Validation
+/// runs on the RAW request map first so a CR/LF in a value is rejected rather
+/// than trimmed away. Returns the trimmed map (possibly empty) or `None` when
+/// the request did not carry it.
+fn prepare_extra_headers(
+    headers: &Option<BTreeMap<String, String>>,
+) -> Result<Option<BTreeMap<String, String>>, SystemError> {
+    let Some(headers) = headers else {
+        return Ok(None);
+    };
+    validate_extra_headers(headers).map_err(SystemError::BadRequest)?;
+    Ok(Some(trim_extra_headers(headers)))
+}
+
 fn validate_create_request(req: &CreateProviderRequest) -> Result<(), SystemError> {
     if let Some(ref id) = req.id {
         validate_id(id)?;
@@ -223,6 +288,7 @@ fn validate_create_request(req: &CreateProviderRequest) -> Result<(), SystemErro
     if req.name.trim().is_empty() {
         return Err(SystemError::BadRequest("name is required".into()));
     }
+    validate_request_extra_headers(&req.extra_headers)?;
     // Bedrock auths via bedrock_config (IAM profile / static keys) rather than
     // an HTTP endpoint + bearer key, so baseUrl and apiKey may be empty.
     if req.platform == "bedrock" {
@@ -283,6 +349,7 @@ fn validate_update_request(req: &UpdateProviderRequest) -> Result<(), SystemErro
     {
         validate_base_url(url)?;
     }
+    validate_request_extra_headers(&req.extra_headers)?;
     Ok(())
 }
 
@@ -340,6 +407,7 @@ mod tests {
             model_health: None,
             model_settings: HashMap::new(),
             bedrock_config: None,
+            extra_headers: None,
             is_full_url: false,
         }
     }
@@ -741,6 +809,7 @@ mod undecryptable_row_tests {
                     model_health: None,
                     model_settings: HashMap::new(),
                     bedrock_config: None,
+                    extra_headers: None,
                     is_full_url: false,
                 },
             )
@@ -764,6 +833,7 @@ mod undecryptable_row_tests {
                     model_health: None,
                     model_settings: HashMap::new(),
                     bedrock_config: None,
+                    extra_headers: None,
                     is_full_url: false,
                 },
             )
@@ -784,5 +854,242 @@ mod undecryptable_row_tests {
         let bad_row = list.iter().find(|p| p.id == bad.id).unwrap();
         assert_eq!(good_row.api_key, "sk-good", "healthy rows keep decrypting");
         assert_eq!(bad_row.api_key, "", "undecryptable row degrades to an empty key");
+    }
+}
+
+#[cfg(test)]
+mod extra_headers_tests {
+    use super::*;
+    use aionui_db::{SqliteProviderRepository, init_database_memory};
+
+    const KEY: [u8; 32] = [0x42; 32];
+    const USER: &str = "user-1";
+
+    async fn setup_with_pool() -> (ProviderService, sqlx::SqlitePool) {
+        let db = init_database_memory().await.unwrap();
+        let pool = db.pool().clone();
+        sqlx::query(
+            "INSERT INTO users (id, user_type, username, password_hash, status, session_generation, created_at, updated_at) \
+             VALUES (?, 'local', ?, '', 'active', 0, 1, 1)",
+        )
+        .bind(USER)
+        .bind(USER)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let repo = Arc::new(SqliteProviderRepository::new(pool.clone()));
+        std::mem::forget(db);
+        (ProviderService::new(repo, KEY), pool)
+    }
+
+    fn extra(pairs: &[(&str, &str)]) -> Option<BTreeMap<String, String>> {
+        Some(pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect())
+    }
+
+    fn create_request(headers: Option<BTreeMap<String, String>>) -> CreateProviderRequest {
+        CreateProviderRequest {
+            id: Some("prov-x".into()),
+            platform: "anthropic".into(),
+            name: "Anthropic".into(),
+            base_url: "https://api.anthropic.com".into(),
+            api_key: "sk-ant-test".into(),
+            models: vec![],
+            enabled: true,
+            capabilities: vec![],
+            context_limit: None,
+            model_protocols: None,
+            model_enabled: None,
+            model_health: None,
+            model_settings: HashMap::new(),
+            bedrock_config: None,
+            extra_headers: headers,
+            is_full_url: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn create_persists_encrypted_headers_and_echoes_plaintext() {
+        let (svc, pool) = setup_with_pool().await;
+        let req = create_request(extra(&[("X-Api-Version", "2024-01"), ("X-Trace", "trace-123")]));
+        let created = svc.create(USER, req).await.unwrap();
+        let headers = created.extra_headers.as_ref().expect("response echoes extra_headers");
+        assert_eq!(headers.get("X-Api-Version").map(String::as_str), Some("2024-01"));
+        assert_eq!(headers.get("X-Trace").map(String::as_str), Some("trace-123"));
+
+        // DB column is encrypted: neither header name nor value appears in clear.
+        let raw: Option<String> = sqlx::query_scalar("SELECT extra_headers_encrypted FROM providers WHERE id = ?")
+            .bind(&created.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let raw = raw.expect("extra_headers_encrypted stored");
+        assert!(!raw.contains("X-Api-Version"));
+        assert!(!raw.contains("2024-01"));
+        assert!(!raw.contains("trace-123"));
+
+        // Fresh list read decrypts back.
+        let all = svc.list(USER).await.unwrap();
+        assert_eq!(all[0].extra_headers, created.extra_headers);
+    }
+
+    #[tokio::test]
+    async fn create_with_empty_or_absent_headers_stores_null() {
+        let (svc, pool) = setup_with_pool().await;
+        let empty = svc.create(USER, create_request(extra(&[]))).await.unwrap();
+        assert!(empty.extra_headers.is_none());
+        let raw: Option<String> = sqlx::query_scalar("SELECT extra_headers_encrypted FROM providers WHERE id = ?")
+            .bind(&empty.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(raw.is_none());
+
+        let absent = svc
+            .create(
+                USER,
+                CreateProviderRequest {
+                    id: Some("prov-y".into()),
+                    extra_headers: None,
+                    ..create_request(None)
+                },
+            )
+            .await
+            .unwrap();
+        assert!(absent.extra_headers.is_none());
+    }
+
+    #[tokio::test]
+    async fn update_absent_keeps_empty_clears_and_nonempty_replaces() {
+        let (svc, _pool) = setup_with_pool().await;
+        let created = svc.create(USER, create_request(extra(&[("X-A", "1")]))).await.unwrap();
+
+        // Absent extra_headers → keep stored.
+        let kept = svc
+            .update(
+                USER,
+                &created.id,
+                UpdateProviderRequest {
+                    name: Some("Renamed".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            kept.extra_headers
+                .as_ref()
+                .and_then(|m| m.get("X-A"))
+                .map(String::as_str),
+            Some("1")
+        );
+
+        // {} → clear.
+        let cleared = svc
+            .update(
+                USER,
+                &created.id,
+                UpdateProviderRequest {
+                    extra_headers: Some(BTreeMap::new()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(cleared.extra_headers.is_none());
+        let all = svc.list(USER).await.unwrap();
+        assert!(all[0].extra_headers.is_none());
+
+        // Non-empty → replace.
+        let replaced = svc
+            .update(
+                USER,
+                &created.id,
+                UpdateProviderRequest {
+                    extra_headers: extra(&[("X-B", "2")]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let headers = replaced.extra_headers.expect("headers replaced");
+        assert_eq!(headers.get("X-B").map(String::as_str), Some("2"));
+        assert!(!headers.contains_key("X-A"));
+    }
+
+    #[tokio::test]
+    async fn headers_are_trimmed_on_write() {
+        let (svc, _pool) = setup_with_pool().await;
+        let created = svc
+            .create(USER, create_request(extra(&[("  X-Trim  ", "  value  ")])))
+            .await
+            .unwrap();
+        let headers = created.extra_headers.expect("headers stored");
+        assert_eq!(headers.get("X-Trim").map(String::as_str), Some("value"));
+    }
+
+    #[tokio::test]
+    async fn create_and_update_reject_invalid_headers_without_leaking_values() {
+        let (svc, _pool) = setup_with_pool().await;
+        let marker = "TOP-SECRET-HEADER-VALUE";
+        let cases = [
+            extra(&[("X-Bad", &format!("{marker}\r\ninjected: 1"))]),
+            extra(&[("Host", marker)]),
+            extra(&[("Content-Type", marker)]),
+            extra(&[("Bad Name", marker)]),
+            extra(&[("X-Dup", "one"), ("x-dup", "two")]),
+            extra(&[("", marker)]),
+            extra(&[("X-Empty", "   ")]),
+            extra(&[(&"a".repeat(129), marker)]),
+            extra(&[("X-Long", &"v".repeat(4097))]),
+        ];
+        for (i, headers) in cases.into_iter().enumerate() {
+            let err = svc.create(USER, create_request(headers)).await.unwrap_err();
+            match err {
+                SystemError::BadRequest(message) => {
+                    assert!(!message.contains(marker), "case {i} leaked value: {message}")
+                }
+                other => panic!("case {i}: expected BadRequest, got {other:?}"),
+            }
+        }
+        // 51 entries rejected.
+        let mut too_many = BTreeMap::new();
+        for i in 0..=50 {
+            too_many.insert(format!("x-h-{i}"), "v".to_owned());
+        }
+        let err = svc.create(USER, create_request(Some(too_many))).await.unwrap_err();
+        assert!(matches!(err, SystemError::BadRequest(ref m) if m.contains("at most 50")));
+
+        // Update rejects the same way.
+        let created = svc.create(USER, create_request(extra(&[("X-Ok", "1")]))).await.unwrap();
+        let err = svc
+            .update(
+                USER,
+                &created.id,
+                UpdateProviderRequest {
+                    extra_headers: extra(&[("X-Bad", &format!("{marker}\n"))]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SystemError::BadRequest(ref m) if !m.contains(marker)));
+    }
+
+    #[tokio::test]
+    async fn undecryptable_headers_degrade_to_none_instead_of_failing_the_list() {
+        let (svc, pool) = setup_with_pool().await;
+        let created = svc.create(USER, create_request(extra(&[("X-A", "1")]))).await.unwrap();
+        sqlx::query("UPDATE providers SET extra_headers_encrypted = 'AAAAgarbage-not-decryptable' WHERE id = ?")
+            .bind(&created.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let list = svc
+            .list(USER)
+            .await
+            .expect("undecryptable headers must not fail the list");
+        assert_eq!(list.len(), 1);
+        assert!(list[0].extra_headers.is_none());
+        assert_eq!(list[0].api_key, "sk-ant-test", "api_key still decrypts");
     }
 }

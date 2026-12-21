@@ -28,6 +28,34 @@ use crate::runtime_status::conversation_runtime_reporter;
 use crate::session_context::AionrsSessionBuildContext;
 use crate::types::{AionrsCompatOverrides, AionrsResolvedConfig};
 
+/// BUG-094: decrypt a provider row's `extra_headers_encrypted` column.
+///
+/// Lenient like the API key: an undecryptable or unparseable payload degrades
+/// to `None` with a warn naming only the provider id/name (never the
+/// ciphertext or header values). An empty stored map means "no headers".
+pub(crate) fn resolve_provider_extra_headers(
+    row: &aionui_db::models::Provider,
+    encryption_key: &[u8; 32],
+) -> Option<std::collections::BTreeMap<String, String>> {
+    let encrypted = row.extra_headers_encrypted.as_deref()?.trim();
+    if encrypted.is_empty() {
+        return None;
+    }
+    match aionui_common::extra_headers::decrypt_extra_headers(encrypted, encryption_key) {
+        Ok(headers) if headers.is_empty() => None,
+        Ok(headers) => Some(headers),
+        Err(error) => {
+            warn!(
+                provider_id = %row.id,
+                provider_name = %row.name,
+                %error,
+                "provider extra_headers failed to decrypt or parse; ignoring stored headers"
+            );
+            None
+        }
+    }
+}
+
 /// Env var the built-in CUA MCP wrapper reads for desktop consent: `allow`
 /// answers dsh without asking; `elicit` routes consent through MCP
 /// elicitation (REQ-052 Phase B).
@@ -195,6 +223,10 @@ pub(super) async fn build(
         model_overrides.openai_api_mode,
     );
     compat_overrides.image_input = model_overrides.image_input;
+    // BUG-094: assign AFTER resolve so the `is_full_url` early-return branches
+    // carry the custom headers too (the helper itself never sees the row's
+    // header map).
+    compat_overrides.extra_headers = resolve_provider_extra_headers(&row, &deps.encryption_key);
 
     if provider == "openai" {
         info!(
@@ -205,6 +237,7 @@ pub(super) async fn build(
             is_full_url = row.is_full_url,
             api_mode = ?compat_overrides.openai_api_mode.unwrap_or_default(),
             api_mode_source = if model_overrides.openai_api_mode.is_some() { "user" } else { "automatic" },
+            extra_header_count = compat_overrides.extra_headers.as_ref().map_or(0, std::collections::BTreeMap::len),
             "Resolved Aionrs OpenAI transport"
         );
     }
@@ -2676,5 +2709,65 @@ mod tests {
             servers["docs"].env.is_none(),
             "no CUA server means no change (env left untouched)"
         );
+    }
+
+    // ── BUG-094: provider extra headers mapping ──────────────────────────────
+
+    #[test]
+    fn provider_extra_headers_decrypt_and_survive_full_url_early_return() {
+        let key = [0x5Au8; 32];
+        let headers = std::collections::BTreeMap::from([("X-Proxy".to_owned(), "abc".to_owned())]);
+        let encrypted = aionui_common::extra_headers::encrypt_extra_headers(&headers, &key).unwrap();
+        let row = aionui_db::models::Provider {
+            id: "prov-1".into(),
+            user_id: TEST_USER_ID.into(),
+            platform: "custom".into(),
+            name: "Proxy".into(),
+            base_url: "https://proxy.example.com/generate".into(),
+            api_key_encrypted: "enc".into(),
+            models: "[]".into(),
+            enabled: true,
+            capabilities: "[]".into(),
+            context_limit: None,
+            model_protocols: None,
+            model_enabled: None,
+            model_health: None,
+            model_settings: "{}".into(),
+            bedrock_config: None,
+            extra_headers_encrypted: Some(encrypted),
+            is_full_url: true,
+            created_at: 0,
+            updated_at: 0,
+        };
+
+        // Mirrors the factory: resolve first (full-URL early return), then
+        // attach the headers from the row so the early return cannot drop them.
+        let (base_url, mut compat_overrides) = resolve_aionrs_url_and_compat_with_mode(
+            &row.platform,
+            &row.base_url,
+            "openai",
+            "gpt-5.6-sol",
+            row.is_full_url,
+            None,
+        );
+        compat_overrides.extra_headers = resolve_provider_extra_headers(&row, &key);
+        assert_eq!(
+            base_url.as_deref(),
+            Some("https://proxy.example.com/generate"),
+            "full-url early return keeps the unrelated configured URL"
+        );
+        assert_eq!(compat_overrides.api_path.as_deref(), Some(""));
+        assert_eq!(compat_overrides.extra_headers, Some(headers));
+
+        // Absent / empty / undecryptable stored headers all yield None.
+        let mut absent = row.clone();
+        absent.extra_headers_encrypted = None;
+        assert!(resolve_provider_extra_headers(&absent, &key).is_none());
+        let mut blank = row.clone();
+        blank.extra_headers_encrypted = Some("   ".into());
+        assert!(resolve_provider_extra_headers(&blank, &key).is_none());
+        let mut bad = row.clone();
+        bad.extra_headers_encrypted = Some("AAAAgarbage-not-decryptable".into());
+        assert!(resolve_provider_extra_headers(&bad, &key).is_none());
     }
 }

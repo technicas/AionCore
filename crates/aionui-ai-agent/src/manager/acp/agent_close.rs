@@ -173,13 +173,28 @@ mod tests {
             let buffer = Arc::clone(&buffer);
             move || SharedBuf(Arc::clone(&buffer))
         };
+        // Keep a second thread-local dispatch registered for the duration of
+        // the capture: with only one registered dispatcher, tracing-core takes
+        // a fast path that assumes it is the global default, so a concurrent
+        // subscriber-less thread registering a callsite can cache
+        // `Interest::never` globally and drop our event.
+        let _second_dispatch = tracing::Dispatch::new(
+            fmt::Subscriber::builder()
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer(std::io::sink)
+                .with_ansi(false)
+                .finish(),
+        );
         let subscriber = fmt::Subscriber::builder()
             .with_max_level(max_level)
             .with_writer(make_writer)
             .with_ansi(false)
             .finish();
 
-        tracing::subscriber::with_default(subscriber, f);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            f()
+        });
         String::from_utf8(buffer.lock().unwrap().clone()).unwrap()
     }
 
