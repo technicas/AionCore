@@ -49,7 +49,21 @@ pub(crate) fn aionrs_embedded_tool_policy_for_conversation(
         // desktop-only; IM channels have no confirmation card to gate it, so
         // its tools are denied there as a second line of defence behind the
         // conversation MCP snapshot filter.
-        let mut denied = vec!["Skill", "AskUserQuestion", "EnterPlanMode", "ExitPlanMode"];
+        // P5-1071: channel sessions are forced to session_mode=yolo and have
+        // no interactive confirmation UI, so arbitrary shell execution must
+        // not be available there. The background-task tools only operate on
+        // commands launched by ExecCommand(run_in_background=true), so they
+        // are denied with it.
+        let mut denied = vec![
+            "Skill",
+            "AskUserQuestion",
+            "EnterPlanMode",
+            "ExitPlanMode",
+            "ExecCommand",
+            "BashOutput",
+            "KillShell",
+            "ListBackgroundTasks",
+        ];
         denied.extend(CUA_TOOL_NAMES);
         ToolPolicy::deny(denied)
     } else {
@@ -175,6 +189,48 @@ mod tests {
             // REQ-048: plan tools stay available for interactive aionui sessions.
             assert!(policy.allows("EnterPlanMode"), "source={source:?}");
             assert!(policy.allows("ExitPlanMode"), "source={source:?}");
+        }
+    }
+
+    // P5-1071 (user decision): channel sessions are forced to session_mode=yolo
+    // with no interactive confirmation UI, so shell execution must be denied
+    // there. BashOutput/KillShell/ListBackgroundTasks only operate on
+    // ExecCommand(run_in_background=true) tasks, so they are denied together
+    // with ExecCommand. Desktop sessions keep all of them.
+    #[test]
+    fn channel_sessions_deny_exec_and_background_shell_tools() {
+        const SHELL_TOOLS: [&str; 4] = ["ExecCommand", "BashOutput", "KillShell", "ListBackgroundTasks"];
+
+        for source in ["lark", "weixin", "telegram", "dingtalk", "Lark"] {
+            let policy = aionrs_embedded_tool_policy_for_source(Some(source));
+            for tool in SHELL_TOOLS {
+                assert!(!policy.allows(tool), "source={source} must deny {tool}");
+            }
+            assert!(policy.allows("Read"), "source={source}");
+            assert!(policy.allows("Write"), "source={source}");
+            assert!(policy.allows("Edit"), "source={source}");
+            assert!(policy.allows("ApplyPatch"), "source={source}");
+            assert!(policy.allows("Memory"), "source={source}");
+        }
+
+        for chat_id in ["chat:1", "channel:42", "  user:123  "] {
+            let policy = aionrs_embedded_tool_policy_for_conversation(Some("aionui"), Some(chat_id));
+            for tool in SHELL_TOOLS {
+                assert!(!policy.allows(tool), "chat_id={chat_id} must deny {tool}");
+            }
+        }
+
+        for source in [None, Some(""), Some("aionui"), Some("AionUI")] {
+            let policy = aionrs_embedded_tool_policy_for_source(source);
+            for tool in SHELL_TOOLS {
+                assert!(policy.allows(tool), "source={source:?} must allow {tool}");
+            }
+        }
+        for chat_id in [None, Some(""), Some("   ")] {
+            let policy = aionrs_embedded_tool_policy_for_conversation(Some("aionui"), chat_id);
+            for tool in SHELL_TOOLS {
+                assert!(policy.allows(tool), "chat_id={chat_id:?} must allow {tool}");
+            }
         }
     }
 }

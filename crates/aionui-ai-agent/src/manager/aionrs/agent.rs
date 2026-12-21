@@ -318,6 +318,8 @@ impl AionrsAgentManager {
         // registered with an empty registry and fail every call).
         // REQ-045: IM channel sessions additionally deny AskUserQuestion
         // (no interactive question card there; the turn would wait forever).
+        // P5-1071: channel sessions are forced to yolo, so ExecCommand and the
+        // background-task tools are denied there as well.
         // Slack/Discord rows keep source=aionui, so the persisted channel chat
         // binding is part of the decision (REQ-045 channel deny boundary).
         let tool_policy = aionrs_embedded_tool_policy_for_conversation(
@@ -325,12 +327,14 @@ impl AionrsAgentManager {
             config_extra.channel_chat_id.as_deref(),
         );
         let ask_tool_enabled = tool_policy.allows("AskUserQuestion");
+        let exec_tool_enabled = tool_policy.allows("ExecCommand");
         info!(
             conversation_id = %conversation_id,
             skill_tool_enabled = false,
             skill_index_source = "system_prompt",
             skills = config_extra.skills.len(),
             ask_tool_enabled,
+            exec_tool_enabled,
             conversation_source = config_extra.conversation_source.as_deref().unwrap_or("none"),
             "Aionrs bootstrap tool policy applied"
         );
