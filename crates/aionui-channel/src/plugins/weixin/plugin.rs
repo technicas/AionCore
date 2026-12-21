@@ -7,16 +7,20 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-use crate::constants::{WEIXIN_MAX_BACKOFF, WEIXIN_POLL_TIMEOUT};
+use crate::constants::{WEIXIN_MAX_BACKOFF, WEIXIN_MAX_FILE_SIZE, WEIXIN_POLL_TIMEOUT};
 use crate::error::ChannelError;
 use crate::plugin::{ChannelPlugin, PluginCallbacks};
 use crate::types::{
-    BotInfo, MessageContentType, PluginConfig, PluginStatus, PluginType, UnifiedIncomingMessage, UnifiedMessageContent,
-    UnifiedOutgoingMessage, UnifiedUser,
+    BotInfo, ChannelCapabilities, MediaKind, MessageContentType, OutboundAttachment, PluginConfig, PluginStatus,
+    PluginType, UnifiedIncomingMessage, UnifiedMessageContent, UnifiedOutgoingMessage, UnifiedUser,
 };
 
-use super::api::WeixinApi;
-use super::types::{ITEM_TYPE_TEXT, ITEM_TYPE_VOICE, WeixinRawItem, WeixinRawMessage};
+use super::api::{OutgoingMedia, WeixinApi};
+use super::crypto;
+use super::types::{
+    GetUploadUrlRequest, ITEM_TYPE_TEXT, ITEM_TYPE_VOICE, UPLOAD_MEDIA_TYPE_FILE, UPLOAD_MEDIA_TYPE_IMAGE,
+    WeixinRawItem, WeixinRawMessage,
+};
 
 /// Default base URL for the iLink Bot API.
 const DEFAULT_BASE_URL: &str = "https://ilinkai.weixin.qq.com";
@@ -194,6 +198,105 @@ impl ChannelPlugin for WeixinPlugin {
 
     fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()
+    }
+
+    fn capabilities(&self) -> ChannelCapabilities {
+        ChannelCapabilities {
+            file_send: true,
+            image_send: true,
+        }
+    }
+
+    /// Upload one attachment (AES-128-ECB ciphertext) to the iLink CDN and send
+    /// a media item referencing it (BUG-087, legacy WeixinMonitor protocol).
+    async fn send_file(
+        &self,
+        chat_id: &str,
+        file: &OutboundAttachment,
+        uuid: Option<&str>,
+    ) -> Result<String, ChannelError> {
+        validate_attachment_size(file.bytes.len())?;
+        let api = self
+            .api
+            .as_ref()
+            .ok_or_else(|| ChannelError::PlatformApi("Plugin not initialized".into()))?;
+        let context_token = self.context_tokens.get(chat_id).map(|v| v.clone());
+
+        let aes_key = crypto::random_aes_key()?;
+        let aes_key_hex = hex::encode(aes_key);
+        let file_key = crypto::random_file_key_hex()?;
+        let upload_request =
+            build_get_upload_url_request(chat_id, file.media_kind, &file_key, &aes_key_hex, &file.bytes);
+        let upload = api.get_upload_url(&upload_request).await?;
+        let ciphertext = crypto::encrypt_aes_ecb_pkcs7(&file.bytes, &aes_key)?;
+        let encrypted_query_param = api.upload_encrypted_media(&upload, &file_key, &ciphertext).await?;
+        let message_aes_key = crypto::message_aes_key(&aes_key_hex);
+
+        let media = match file.media_kind {
+            MediaKind::Image => OutgoingMedia::Image {
+                encrypt_query_param: &encrypted_query_param,
+                aes_key: &message_aes_key,
+                mid_size: ciphertext.len() as u64,
+            },
+            MediaKind::File => OutgoingMedia::File {
+                encrypt_query_param: &encrypted_query_param,
+                aes_key: &message_aes_key,
+                file_name: &file.file_name,
+                raw_size: file.bytes.len() as u64,
+            },
+        };
+        api.send_media_message(chat_id, media, context_token.as_deref(), uuid)
+            .await?;
+
+        info!(
+            chat_id,
+            media_kind = ?file.media_kind,
+            bytes = file.bytes.len(),
+            ciphertext_bytes = ciphertext.len(),
+            "WeChat attachment sent"
+        );
+        Ok(String::new())
+    }
+}
+
+/// Reject empty / oversized attachments before any upload work starts.
+/// The app-layer attachment policy applies tighter per-kind limits
+/// (10 MB image / 20 MB file); this mirrors the plugin-level WeChat ceiling.
+fn validate_attachment_size(byte_len: usize) -> Result<(), ChannelError> {
+    if byte_len == 0 {
+        return Err(ChannelError::MessageSendFailed("attachment is empty".into()));
+    }
+    if byte_len as u64 > WEIXIN_MAX_FILE_SIZE {
+        return Err(ChannelError::MessageSendFailed(format!(
+            "attachment exceeds WeChat {} MB upload limit",
+            WEIXIN_MAX_FILE_SIZE / (1024 * 1024)
+        )));
+    }
+    Ok(())
+}
+
+/// Build the `getuploadurl` request body for one attachment.
+fn build_get_upload_url_request(
+    to_user_id: &str,
+    media_kind: MediaKind,
+    file_key: &str,
+    aes_key_hex: &str,
+    file_bytes: &[u8],
+) -> GetUploadUrlRequest {
+    let media_type = match media_kind {
+        MediaKind::Image => UPLOAD_MEDIA_TYPE_IMAGE,
+        MediaKind::File => UPLOAD_MEDIA_TYPE_FILE,
+    };
+    GetUploadUrlRequest {
+        filekey: file_key.to_owned(),
+        media_type,
+        to_user_id: to_user_id.to_owned(),
+        rawsize: file_bytes.len() as u64,
+        rawfilemd5: crypto::raw_file_md5_hex(file_bytes),
+        filesize: crypto::aes_ecb_padded_len(file_bytes.len()) as u64,
+        no_need_thumb: true,
+        aeskey: aes_key_hex.to_owned(),
+        base_info: serde_json::json!({}),
     }
 }
 
@@ -434,8 +537,13 @@ fn chrono_now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::PluginCredentials;
+    use crate::types::{ChannelCapabilities, MediaKind, OutboundAttachment, PluginCredentials};
     use std::collections::HashMap;
+
+    use aes::cipher::{BlockDecryptMut, KeyInit};
+    use reqwest::Client;
+
+    use super::super::test_support::{MockWeixinState, spawn_mock_weixin};
 
     // -- backoff_delay ---------------------------------------------------------
 
@@ -600,6 +708,222 @@ mod tests {
         let result = plugin.initialize(config, callbacks).await;
         assert!(result.is_err());
         assert_eq!(plugin.status(), PluginStatus::Error);
+    }
+
+    // -- outbound media (BUG-087) ----------------------------------------------
+
+    #[test]
+    fn capabilities_report_file_and_image_send() {
+        assert_eq!(
+            WeixinPlugin::new().capabilities(),
+            ChannelCapabilities {
+                file_send: true,
+                image_send: true,
+            }
+        );
+    }
+
+    #[test]
+    fn validate_attachment_size_boundaries() {
+        assert!(matches!(
+            validate_attachment_size(0),
+            Err(ChannelError::MessageSendFailed(message)) if message == "attachment is empty"
+        ));
+        assert!(validate_attachment_size(1).is_ok());
+        assert!(validate_attachment_size(WEIXIN_MAX_FILE_SIZE as usize).is_ok());
+        let error = validate_attachment_size(WEIXIN_MAX_FILE_SIZE as usize + 1).expect_err("oversized");
+        assert!(error.to_string().contains("200 MB"), "got: {error}");
+    }
+
+    #[test]
+    fn build_get_upload_url_request_maps_media_type_hash_and_padding() {
+        let raw = b"hello";
+        let image = build_get_upload_url_request("user_1", MediaKind::Image, "filekey", "aeskey", raw);
+        assert_eq!(image.media_type, UPLOAD_MEDIA_TYPE_IMAGE);
+        assert_eq!(image.media_type, 1);
+        assert_eq!(image.to_user_id, "user_1");
+        assert_eq!(image.filekey, "filekey");
+        assert_eq!(image.aeskey, "aeskey");
+        assert_eq!(image.rawsize, 5);
+        assert_eq!(image.filesize, 16);
+        assert_eq!(image.rawfilemd5, crypto::raw_file_md5_hex(raw));
+        assert!(image.no_need_thumb);
+
+        let file = build_get_upload_url_request("user_1", MediaKind::File, "filekey", "aeskey", raw);
+        assert_eq!(file.media_type, UPLOAD_MEDIA_TYPE_FILE);
+        assert_eq!(file.media_type, 3);
+        assert_eq!(file.rawsize, 5);
+    }
+
+    #[tokio::test]
+    async fn send_file_rejects_empty_attachment_without_initialized_api() {
+        let plugin = WeixinPlugin::new();
+        let file = OutboundAttachment {
+            file_name: "empty.txt".into(),
+            media_kind: MediaKind::File,
+            bytes: Vec::new(),
+        };
+
+        let error = plugin
+            .send_file("user_1", &file, None)
+            .await
+            .expect_err("empty rejected");
+
+        assert!(error.to_string().contains("attachment is empty"), "got: {error}");
+    }
+
+    #[tokio::test]
+    async fn send_file_requires_initialized_plugin() {
+        let plugin = WeixinPlugin::new();
+        let file = OutboundAttachment {
+            file_name: "note.txt".into(),
+            media_kind: MediaKind::File,
+            bytes: b"hello".to_vec(),
+        };
+
+        let error = plugin
+            .send_file("user_1", &file, None)
+            .await
+            .expect_err("not initialized");
+
+        assert!(error.to_string().contains("Plugin not initialized"), "got: {error}");
+    }
+
+    #[tokio::test]
+    async fn send_file_propagates_missing_upload_url() {
+        let state = MockWeixinState::new();
+        let base = spawn_mock_weixin(state.clone()).await;
+        let plugin = plugin_with_mock_api(&base);
+        let file = OutboundAttachment {
+            file_name: "note.txt".into(),
+            media_kind: MediaKind::File,
+            bytes: b"hello".to_vec(),
+        };
+
+        let error = plugin.send_file("user_1", &file, None).await.expect_err("missing url");
+
+        assert!(error.to_string().contains("missing upload url"), "got: {error}");
+        let paths: Vec<String> = state.requests().into_iter().map(|request| request.path).collect();
+        assert_eq!(paths, vec!["/ilink/bot/getuploadurl"]);
+    }
+
+    #[tokio::test]
+    async fn send_file_uploads_and_sends_image_item() {
+        let state = MockWeixinState::new();
+        let base = spawn_mock_weixin(state.clone()).await;
+        state.set_upload_full_url(format!("{base}/cdn-upload"));
+        state.set_cdn_encrypted_param("enc-image-1");
+        let plugin = plugin_with_mock_api(&base);
+        plugin.context_tokens.insert("user_1".into(), "ctx_1".into());
+        let bytes = b"\x89PNG\r\n\x1a\nfake-image-bytes".to_vec();
+        let file = OutboundAttachment {
+            file_name: "photo.png".into(),
+            media_kind: MediaKind::Image,
+            bytes: bytes.clone(),
+        };
+
+        let message_id = plugin
+            .send_file("user_1", &file, Some("att-uuid-1"))
+            .await
+            .expect("send image");
+
+        assert_eq!(message_id, "");
+        let requests = state.requests();
+        let paths: Vec<&str> = requests.iter().map(|request| request.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec!["/ilink/bot/getuploadurl", "/cdn-upload", "/ilink/bot/sendmessage"]
+        );
+
+        let upload_body: serde_json::Value = serde_json::from_slice(&requests[0].body).expect("json");
+        assert_eq!(upload_body["media_type"], 1);
+        assert_eq!(upload_body["to_user_id"], "user_1");
+        assert_eq!(upload_body["rawsize"], bytes.len());
+        assert_eq!(upload_body["rawfilemd5"], crypto::raw_file_md5_hex(&bytes));
+        assert_eq!(upload_body["filesize"], crypto::aes_ecb_padded_len(bytes.len()));
+        assert_eq!(upload_body["no_need_thumb"], true);
+        let aes_key_hex = upload_body["aeskey"].as_str().expect("aeskey").to_owned();
+        let file_key = upload_body["filekey"].as_str().expect("filekey").to_owned();
+        assert_eq!(aes_key_hex.len(), 32);
+        assert_eq!(file_key.len(), 32);
+        assert_eq!(
+            requests[0].headers.get("Authorization").and_then(|v| v.to_str().ok()),
+            Some("Bearer tok_1")
+        );
+
+        let cdn_body = &requests[1].body;
+        assert_eq!(cdn_body.len(), crypto::aes_ecb_padded_len(bytes.len()));
+        assert_eq!(
+            requests[1].headers.get("Content-Type").and_then(|v| v.to_str().ok()),
+            Some("application/octet-stream")
+        );
+        let key_bytes = hex::decode(&aes_key_hex).expect("hex key");
+        let mut buf = cdn_body.clone();
+        let decryptor = ecb::Decryptor::<aes::Aes128>::new_from_slice(&key_bytes).expect("key init");
+        let plain = decryptor
+            .decrypt_padded_mut::<aes::cipher::block_padding::Pkcs7>(&mut buf)
+            .expect("decrypt");
+        assert_eq!(plain, bytes.as_slice());
+
+        let send_body: serde_json::Value = serde_json::from_slice(&requests[2].body).expect("json");
+        assert_eq!(send_body["msg"]["to_user_id"], "user_1");
+        assert_eq!(send_body["msg"]["client_id"], "att-uuid-1");
+        assert_eq!(send_body["msg"]["context_token"], "ctx_1");
+        let item = &send_body["msg"]["item_list"][0];
+        assert_eq!(item["type"], 2);
+        assert!(item.get("text_item").is_none());
+        assert!(item.get("file_item").is_none());
+        assert_eq!(item["image_item"]["media"]["encrypt_query_param"], "enc-image-1");
+        assert_eq!(
+            item["image_item"]["media"]["aes_key"],
+            crypto::message_aes_key(&aes_key_hex)
+        );
+        assert_eq!(item["image_item"]["media"]["encrypt_type"], 1);
+        assert_eq!(item["image_item"]["mid_size"], cdn_body.len());
+    }
+
+    #[tokio::test]
+    async fn send_file_uploads_and_sends_file_item() {
+        let state = MockWeixinState::new();
+        let base = spawn_mock_weixin(state.clone()).await;
+        state.set_upload_full_url(format!("{base}/cdn-upload"));
+        state.set_cdn_encrypted_param("enc-file-1");
+        let plugin = plugin_with_mock_api(&base);
+        let bytes = b"hello wechat file".to_vec();
+        let file = OutboundAttachment {
+            file_name: "report.pdf".into(),
+            media_kind: MediaKind::File,
+            bytes: bytes.clone(),
+        };
+
+        plugin.send_file("user_2", &file, None).await.expect("send file");
+
+        let requests = state.requests();
+        assert_eq!(requests.len(), 3);
+        let upload_body: serde_json::Value = serde_json::from_slice(&requests[0].body).expect("json");
+        assert_eq!(upload_body["media_type"], 3);
+        assert_eq!(upload_body["to_user_id"], "user_2");
+        assert_eq!(upload_body["rawsize"], bytes.len());
+
+        let send_body: serde_json::Value = serde_json::from_slice(&requests[2].body).expect("json");
+        assert!(send_body["msg"].get("context_token").is_none());
+        let client_id = send_body["msg"]["client_id"].as_str().expect("client id");
+        assert!(!client_id.is_empty());
+        let item = &send_body["msg"]["item_list"][0];
+        assert_eq!(item["type"], 4);
+        assert!(item.get("text_item").is_none());
+        assert!(item.get("image_item").is_none());
+        assert_eq!(item["file_item"]["media"]["encrypt_query_param"], "enc-file-1");
+        assert_eq!(item["file_item"]["media"]["encrypt_type"], 1);
+        assert_eq!(item["file_item"]["file_name"], "report.pdf");
+        assert_eq!(item["file_item"]["len"], bytes.len().to_string());
+    }
+
+    fn plugin_with_mock_api(base_url: &str) -> WeixinPlugin {
+        let mut plugin = WeixinPlugin::new();
+        plugin.api = Some(Arc::new(WeixinApi::new(Client::new(), base_url, "tok_1")));
+        plugin.status = PluginStatus::Ready;
+        plugin
     }
 
     // -- Test helpers -----------------------------------------------------------

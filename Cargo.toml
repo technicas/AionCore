@@ -122,6 +122,10 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 jsonwebtoken = "9"
 bcrypt = "0.17"
 aes-gcm = "0.10"
+# WeChat iLink media upload: AES-128-ECB (PKCS#7) + raw-file MD5.
+aes = "0.8"
+ecb = "0.1"
+md-5 = "0.10"
 
 # UUID
 uuid = { version = "1", features = ["v7"] }

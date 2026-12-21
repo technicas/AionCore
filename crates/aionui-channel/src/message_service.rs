@@ -794,11 +794,17 @@ mod tests {
     }
 
     #[test]
-    fn non_lark_channel_extra_does_not_inject_file_send_skill() {
+    fn weixin_channel_extra_injects_channel_file_send_skill() {
+        let mut extra = ChannelMessageService::build_channel_extra(None);
+        ChannelMessageService::inject_capability_skills(&mut extra, PluginType::Weixin);
+        assert_eq!(extra["preset_enabled_skills"], serde_json::json!(["channel-file-send"]));
+    }
+
+    #[test]
+    fn text_only_channel_extra_does_not_inject_file_send_skill() {
         for platform in [
             PluginType::Telegram,
             PluginType::Dingtalk,
-            PluginType::Weixin,
             PluginType::Slack,
             PluginType::Discord,
         ] {

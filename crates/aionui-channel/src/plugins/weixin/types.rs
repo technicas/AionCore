@@ -5,11 +5,18 @@ use serde::{Deserialize, Serialize};
 // ---------------------------------------------------------------------------
 
 pub(crate) const ITEM_TYPE_TEXT: i32 = 1;
-#[allow(dead_code)]
 pub(crate) const ITEM_TYPE_IMAGE: i32 = 2;
 pub(crate) const ITEM_TYPE_VOICE: i32 = 3;
-#[allow(dead_code)]
 pub(crate) const ITEM_TYPE_FILE: i32 = 4;
+
+/// `getuploadurl` `media_type` values differ from sendmessage item types:
+/// 1 = image, 3 = file (legacy WeixinMonitor protocol).
+pub(crate) const UPLOAD_MEDIA_TYPE_IMAGE: i32 = 1;
+pub(crate) const UPLOAD_MEDIA_TYPE_FILE: i32 = 3;
+/// `encrypt_type: 1` = AES-128-ECB (PKCS#7) in media message items.
+pub(crate) const ENCRYPT_TYPE_AES_ECB: i32 = 1;
+/// CDN base used when `getuploadurl` returns only `upload_param`.
+pub(crate) const CDN_BASE_URL: &str = "https://novac2c.cdn.weixin.qq.com/c2c";
 
 // ---------------------------------------------------------------------------
 // ILinkResponse wrapper (kept for QR code endpoints that may use it)
@@ -141,6 +148,38 @@ pub(crate) struct MediaEncryptInfo {
 }
 
 // ---------------------------------------------------------------------------
+// getuploadurl
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+pub(crate) struct GetUploadUrlRequest {
+    pub filekey: String,
+    pub media_type: i32,
+    pub to_user_id: String,
+    pub rawsize: u64,
+    pub rawfilemd5: String,
+    pub filesize: u64,
+    pub no_need_thumb: bool,
+    pub aeskey: String,
+    pub base_info: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct GetUploadUrlResponse {
+    #[serde(default)]
+    pub upload_param: Option<String>,
+    #[serde(default)]
+    pub upload_full_url: Option<String>,
+    /// API status fields, surfaced in diagnostics when no upload URL is given.
+    #[serde(default)]
+    pub ret: Option<i32>,
+    #[serde(default)]
+    pub errcode: Option<i32>,
+    #[serde(default)]
+    pub errmsg: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
 // sendmessage
 // ---------------------------------------------------------------------------
 
@@ -167,11 +206,38 @@ pub(crate) struct SendMessageItem {
     pub item_type: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text_item: Option<SendTextItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_item: Option<SendImageItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_item: Option<SendFileItem>,
 }
 
 #[derive(Debug, Serialize)]
 pub(crate) struct SendTextItem {
     pub text: String,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct SendImageItem {
+    pub media: SendMediaEncrypt,
+    /// Ciphertext byte length.
+    pub mid_size: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct SendFileItem {
+    pub media: SendMediaEncrypt,
+    pub file_name: String,
+    /// Plaintext byte length as a decimal string (legacy protocol shape).
+    pub len: String,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct SendMediaEncrypt {
+    pub encrypt_query_param: String,
+    /// Base64 of the ASCII hex AES key.
+    pub aes_key: String,
+    pub encrypt_type: i32,
 }
 
 // ---------------------------------------------------------------------------
@@ -321,6 +387,8 @@ mod tests {
                 item_list: vec![SendMessageItem {
                     item_type: ITEM_TYPE_TEXT,
                     text_item: Some(SendTextItem { text: "Hello".into() }),
+                    image_item: None,
+                    file_item: None,
                 }],
                 context_token: Some("ctx_abc".into()),
             },
@@ -348,6 +416,8 @@ mod tests {
                 item_list: vec![SendMessageItem {
                     item_type: ITEM_TYPE_TEXT,
                     text_item: Some(SendTextItem { text: "Hi".into() }),
+                    image_item: None,
+                    file_item: None,
                 }],
                 context_token: None,
             },
@@ -355,6 +425,107 @@ mod tests {
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(!json.contains("context_token"));
+    }
+
+    #[test]
+    fn serialize_get_upload_url_request() {
+        let req = GetUploadUrlRequest {
+            filekey: "f".repeat(32),
+            media_type: UPLOAD_MEDIA_TYPE_FILE,
+            to_user_id: "user_1".into(),
+            rawsize: 10,
+            rawfilemd5: "md5hex".into(),
+            filesize: 16,
+            no_need_thumb: true,
+            aeskey: "k".repeat(32),
+            base_info: serde_json::json!({}),
+        };
+        let json = serde_json::to_value(&req).unwrap();
+
+        assert_eq!(json["filekey"], "f".repeat(32));
+        assert_eq!(json["media_type"], 3);
+        assert_eq!(json["to_user_id"], "user_1");
+        assert_eq!(json["rawsize"], 10);
+        assert_eq!(json["rawfilemd5"], "md5hex");
+        assert_eq!(json["filesize"], 16);
+        assert_eq!(json["no_need_thumb"], true);
+        assert_eq!(json["aeskey"], "k".repeat(32));
+    }
+
+    #[test]
+    fn serialize_send_image_item_shape() {
+        let req = SendMessageRequest {
+            msg: SendMessageMsg {
+                to_user_id: "user_1".into(),
+                client_id: "uuid".into(),
+                message_type: 2,
+                message_state: 2,
+                item_list: vec![SendMessageItem {
+                    item_type: ITEM_TYPE_IMAGE,
+                    text_item: None,
+                    image_item: Some(SendImageItem {
+                        media: SendMediaEncrypt {
+                            encrypt_query_param: "enc_param".into(),
+                            aes_key: "b64key".into(),
+                            encrypt_type: ENCRYPT_TYPE_AES_ECB,
+                        },
+                        mid_size: 4096,
+                    }),
+                    file_item: None,
+                }],
+                context_token: Some("ctx".into()),
+            },
+            base_info: serde_json::json!({}),
+        };
+        let json = serde_json::to_value(&req).unwrap();
+        let item = &json["msg"]["item_list"][0];
+
+        assert_eq!(item["type"], 2);
+        assert!(item.get("text_item").is_none());
+        assert!(item.get("file_item").is_none());
+        assert_eq!(item["image_item"]["media"]["encrypt_query_param"], "enc_param");
+        assert_eq!(item["image_item"]["media"]["aes_key"], "b64key");
+        assert_eq!(item["image_item"]["media"]["encrypt_type"], 1);
+        assert_eq!(item["image_item"]["mid_size"], 4096);
+    }
+
+    #[test]
+    fn serialize_send_file_item_shape() {
+        let req = SendMessageRequest {
+            msg: SendMessageMsg {
+                to_user_id: "user_1".into(),
+                client_id: "uuid".into(),
+                message_type: 2,
+                message_state: 2,
+                item_list: vec![SendMessageItem {
+                    item_type: ITEM_TYPE_FILE,
+                    text_item: None,
+                    image_item: None,
+                    file_item: Some(SendFileItem {
+                        media: SendMediaEncrypt {
+                            encrypt_query_param: "enc_param".into(),
+                            aes_key: "b64key".into(),
+                            encrypt_type: ENCRYPT_TYPE_AES_ECB,
+                        },
+                        file_name: "report.pdf".into(),
+                        len: "10".into(),
+                    }),
+                }],
+                context_token: None,
+            },
+            base_info: serde_json::json!({}),
+        };
+        let json = serde_json::to_value(&req).unwrap();
+        let item = &json["msg"]["item_list"][0];
+
+        assert_eq!(item["type"], 4);
+        assert!(item.get("text_item").is_none());
+        assert!(item.get("image_item").is_none());
+        assert_eq!(item["file_item"]["media"]["encrypt_query_param"], "enc_param");
+        assert_eq!(item["file_item"]["media"]["aes_key"], "b64key");
+        assert_eq!(item["file_item"]["media"]["encrypt_type"], 1);
+        assert_eq!(item["file_item"]["file_name"], "report.pdf");
+        assert_eq!(item["file_item"]["len"], "10");
     }
 
     #[test]

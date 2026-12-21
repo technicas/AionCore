@@ -61,15 +61,15 @@ pub struct ChannelCapabilities {
 
 /// Static capability table by platform, usable before a plugin instance exists
 /// (e.g. when a channel conversation is created and decides whether to inject
-/// the `channel-file-send` skill). Only Lark/Lark international supports file
-/// and image sending in this round (BUG-152).
+/// the `channel-file-send` skill). Lark and WeChat (BUG-087) support file and
+/// image sending in this round.
 pub fn capabilities_for_platform(platform: PluginType) -> ChannelCapabilities {
     match platform {
-        PluginType::Lark => ChannelCapabilities {
+        PluginType::Lark | PluginType::Weixin => ChannelCapabilities {
             file_send: true,
             image_send: true,
         },
-        PluginType::Telegram | PluginType::Dingtalk | PluginType::Weixin | PluginType::Slack | PluginType::Discord => {
+        PluginType::Telegram | PluginType::Dingtalk | PluginType::Slack | PluginType::Discord => {
             ChannelCapabilities::default()
         }
     }

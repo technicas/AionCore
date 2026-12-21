@@ -1899,16 +1899,16 @@ mod bug152_tests {
     }
 
     #[test]
-    fn capability_matrix_only_enables_lark() {
-        let lark = ChannelCapabilities {
+    fn capability_matrix_enables_lark_and_weixin() {
+        let enabled = ChannelCapabilities {
             file_send: true,
             image_send: true,
         };
-        assert_eq!(capabilities_for_platform(PluginType::Lark), lark);
+        assert_eq!(capabilities_for_platform(PluginType::Lark), enabled);
+        assert_eq!(capabilities_for_platform(PluginType::Weixin), enabled);
         for platform in [
             PluginType::Telegram,
             PluginType::Dingtalk,
-            PluginType::Weixin,
             PluginType::Slack,
             PluginType::Discord,
         ] {
@@ -1918,6 +1918,6 @@ mod bug152_tests {
                 "{platform}"
             );
         }
-        assert_eq!(LarkPlugin::new().capabilities(), lark);
+        assert_eq!(LarkPlugin::new().capabilities(), enabled);
     }
 }

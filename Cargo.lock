@@ -539,6 +539,7 @@ dependencies = [
 name = "aionui-channel"
 version = "0.2.2"
 dependencies = [
+ "aes",
  "aionui-ai-agent",
  "aionui-api-types",
  "aionui-auth",
@@ -551,8 +552,11 @@ dependencies = [
  "axum",
  "base64",
  "dashmap",
+ "ecb",
  "futures-util",
  "getrandom 0.2.17",
+ "hex",
+ "md-5",
  "prost",
  "regex",
  "reqwest",
