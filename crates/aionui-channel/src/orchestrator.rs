@@ -1,15 +1,20 @@
 use std::sync::Arc;
 
+use aionui_api_types::ChatFileRef;
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
 use crate::action::{ActionExecutor, MessageResult};
 use crate::attachment::AttachmentResolver;
+use crate::error::ChannelError;
+use crate::inbound::{InboundAttachmentError, InboundAttachmentResolver, NOTICE_NO_CONTENT};
 use crate::message_service::ChannelMessageService;
 use crate::outbound::OutboundRegistry;
 use crate::session::SessionManager;
 use crate::stream_relay::{ChannelSender, ChannelStreamRelay, RelayConfig, throttle_ms_for_platform};
-use crate::types::{ActionBehavior, OutgoingMessageType, UnifiedIncomingMessage, UnifiedOutgoingMessage};
+use crate::types::{
+    ActionBehavior, OutgoingMessageType, PluginType, UnifiedAttachment, UnifiedIncomingMessage, UnifiedOutgoingMessage,
+};
 use aionui_conversation::turn_delivery::SendOrigin;
 
 /// Orchestrates the full channel message lifecycle.
@@ -26,6 +31,9 @@ pub struct ChannelOrchestrator {
     session_manager: Arc<SessionManager>,
     sender: Arc<dyn ChannelSender>,
     attachment_resolver: Option<Arc<dyn AttachmentResolver>>,
+    /// Downloads platform media attached to incoming messages into local temp
+    /// files (BUG-189). `None` keeps text-only dispatch behaviour.
+    inbound_attachment_resolver: Option<Arc<dyn InboundAttachmentResolver>>,
     /// One delivery per chat, shared with the external-turn outlet (BUG-040).
     /// A chat maps to one channel conversation, so a second dispatch while a
     /// relay is alive must reuse it — two relays would both consume the same
@@ -48,6 +56,7 @@ impl ChannelOrchestrator {
             session_manager,
             sender,
             attachment_resolver: None,
+            inbound_attachment_resolver: None,
             outbound,
         }
     }
@@ -55,6 +64,13 @@ impl ChannelOrchestrator {
     /// Inject the app-layer attachment resolver (BUG-152).
     pub fn with_attachment_resolver(mut self, resolver: Option<Arc<dyn AttachmentResolver>>) -> Self {
         self.attachment_resolver = resolver;
+        self
+    }
+
+    /// Inject the inbound attachment resolver (BUG-189: e.g. the channel
+    /// manager, which delegates to the active plugin).
+    pub fn with_inbound_attachment_resolver(mut self, resolver: Option<Arc<dyn InboundAttachmentResolver>>) -> Self {
+        self.inbound_attachment_resolver = resolver;
         self
     }
 
@@ -85,7 +101,9 @@ impl ChannelOrchestrator {
         let platform = msg.platform;
         let chat_id = msg.chat_id.clone();
         let plugin_id = platform.to_string();
+        let message_id = msg.id.clone();
         let text = msg.content.text.clone();
+        let attachments = msg.content.attachments.clone().unwrap_or_default();
         let message_owner_user_id = msg
             .owner_user_id
             .clone()
@@ -96,6 +114,7 @@ impl ChannelOrchestrator {
         let session_mgr = Arc::clone(&self.session_manager);
         let sender = Arc::clone(&self.sender);
         let attachment_resolver = self.attachment_resolver.clone();
+        let inbound_attachment_resolver = self.inbound_attachment_resolver.clone();
         let outbound = Arc::clone(&self.outbound);
 
         tokio::spawn(async move {
@@ -117,11 +136,14 @@ impl ChannelOrchestrator {
                         &session_mgr,
                         &sender,
                         attachment_resolver,
+                        inbound_attachment_resolver,
                         &outbound,
                         &owner_user_id,
                         &session_id,
                         conversation_id.as_deref(),
+                        &message_id,
                         &text,
+                        &attachments,
                         platform,
                         &plugin_id,
                         &chat_id,
@@ -186,12 +208,15 @@ async fn handle_dispatched(
     session_mgr: &Arc<SessionManager>,
     sender: &Arc<dyn ChannelSender>,
     attachment_resolver: Option<Arc<dyn AttachmentResolver>>,
+    inbound_attachment_resolver: Option<Arc<dyn InboundAttachmentResolver>>,
     outbound: &Arc<OutboundRegistry>,
     owner_user_id: &str,
     session_id: &str,
     conversation_id: Option<&str>,
+    message_id: &str,
     text: &str,
-    platform: crate::types::PluginType,
+    attachments: &[UnifiedAttachment],
+    platform: PluginType,
     plugin_id: &str,
     chat_id: &str,
 ) {
@@ -207,14 +232,43 @@ async fn handle_dispatched(
         }
     };
 
-    let send_result = match msg_svc.send_to_agent(owner_user_id, &session, text, platform).await {
+    // BUG-189: materialize platform attachments (e.g. a Lark image) into local
+    // temp files before sending. An attachment-only message has empty text, so
+    // without a file the send would hit the empty-content validation and show
+    // an internal error card.
+    let (files, attachment_notice) = materialize_inbound_files(
+        inbound_attachment_resolver.as_deref(),
+        owner_user_id,
+        platform,
+        message_id,
+        attachments,
+    )
+    .await;
+
+    if text.trim().is_empty() && files.is_empty() {
+        let notice = attachment_notice.unwrap_or_else(|| NOTICE_NO_CONTENT.to_owned());
+        warn!(
+            platform = %platform,
+            message_id = %message_id,
+            "no deliverable text or attachment; replying with friendly notice"
+        );
+        send_text_notice(sender, owner_user_id, plugin_id, chat_id, notice).await;
+        return;
+    }
+
+    let send_result = match msg_svc
+        .send_to_agent(owner_user_id, &session, text, files, platform)
+        .await
+    {
         Ok(r) => r,
         Err(e) => {
             error!(error = %e, "failed to send to agent");
+            // Never expose the internal error text to the user; the raw error
+            // stays in the log line above.
             let err_msg = UnifiedOutgoingMessage {
                 uuid: None,
                 message_type: OutgoingMessageType::Text,
-                text: Some(format!("\u{274c} Failed to process: {e}")),
+                text: Some(user_facing_send_error(&e)),
                 parse_mode: None,
                 buttons: None,
                 keyboard: None,
@@ -288,6 +342,124 @@ async fn handle_dispatched(
     }
 }
 
+/// Materialize platform attachments into `ChatFileRef::Upload` entries.
+///
+/// Returns the successfully saved files and, when nothing was saved, the
+/// friendly notice for the first failure.
+async fn materialize_inbound_files(
+    resolver: Option<&dyn InboundAttachmentResolver>,
+    owner_user_id: &str,
+    platform: PluginType,
+    message_id: &str,
+    attachments: &[UnifiedAttachment],
+) -> (Vec<ChatFileRef>, Option<String>) {
+    let mut files = Vec::new();
+    if attachments.is_empty() {
+        return (files, None);
+    }
+    let Some(resolver) = resolver else {
+        warn!(
+            platform = %platform,
+            message_id = %message_id,
+            "inbound attachment resolver not configured; cannot materialize attachments"
+        );
+        return (files, Some(InboundAttachmentError::Unsupported.notice()));
+    };
+
+    let mut first_error: Option<InboundAttachmentError> = None;
+    for attachment in attachments {
+        match resolver
+            .materialize(owner_user_id, platform, message_id, attachment)
+            .await
+        {
+            Ok(materialized) => {
+                info!(
+                    platform = %platform,
+                    message_id = %message_id,
+                    bytes = materialized.size,
+                    mime_type = %materialized.mime_type,
+                    "inbound attachment materialized"
+                );
+                files.push(ChatFileRef::Upload {
+                    path: materialized.path.to_string_lossy().into_owned(),
+                });
+            }
+            Err(error) => {
+                warn!(
+                    platform = %platform,
+                    message_id = %message_id,
+                    error = %error,
+                    "failed to materialize inbound attachment"
+                );
+                first_error = Some(error);
+                break;
+            }
+        }
+    }
+    let notice = if files.is_empty() {
+        first_error.map(|error| error.notice())
+    } else {
+        None
+    };
+    (files, notice)
+}
+
+/// Send a plain text notice to the chat.
+async fn send_text_notice(
+    sender: &Arc<dyn ChannelSender>,
+    owner_user_id: &str,
+    plugin_id: &str,
+    chat_id: &str,
+    text: String,
+) {
+    let notice = UnifiedOutgoingMessage {
+        uuid: None,
+        message_type: OutgoingMessageType::Text,
+        text: Some(text),
+        parse_mode: None,
+        buttons: None,
+        keyboard: None,
+        image_url: None,
+        file_url: None,
+        file_name: None,
+        media_actions: None,
+        reply_to_message_id: None,
+        silent: None,
+    };
+    if let Err(error) = sender.send_message(owner_user_id, plugin_id, chat_id, notice).await {
+        warn!(error = %error, "failed to send channel notice");
+    }
+}
+
+/// Map a `send_to_agent` failure to a Chinese user-facing sentence.
+///
+/// The raw error is logged by the caller; users never see internal English
+/// error text (BUG-189).
+fn user_facing_send_error(error: &ChannelError) -> String {
+    match error {
+        ChannelError::MessageSendFailed(detail) if detail.contains("Message content must not be empty") => {
+            "⚠️ 消息内容为空，未发送，请发送文字或图片".to_owned()
+        }
+        ChannelError::MessageSendFailed(detail) if is_attachment_failure(detail) => {
+            "⚠️ 图片附件无效，未发送，请重新发送".to_owned()
+        }
+        ChannelError::Unsupported(_) => "⚠️ 当前渠道暂不支持该操作".to_owned(),
+        _ => "⚠️ 消息处理失败，请稍后重试".to_owned(),
+    }
+}
+
+fn is_attachment_failure(detail: &str) -> bool {
+    [
+        "outside the managed upload directory",
+        "attached file does not exist",
+        "local file path is not a readable file",
+        "project service unavailable",
+        "cannot resolve file attachments",
+    ]
+    .iter()
+    .any(|needle| detail.contains(needle))
+}
+
 /// Whether this dispatch may start a channel relay.
 ///
 /// `false` exactly when a channel user's message merged into a turn that the
@@ -310,7 +482,32 @@ fn handle_confirm(call_id: &str, value: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{SendOrigin, should_spawn_relay};
+    use super::{ChannelError, SendOrigin, should_spawn_relay, user_facing_send_error};
+
+    #[test]
+    fn send_errors_map_to_chinese_user_notices() {
+        let empty = user_facing_send_error(&ChannelError::MessageSendFailed(
+            "Bad request: Message content must not be empty".into(),
+        ));
+        assert!(empty.contains("消息内容为空"), "{empty}");
+        assert!(!empty.contains("Bad request"), "{empty}");
+        assert!(!empty.contains("Failed to process"), "{empty}");
+
+        let attachment = user_facing_send_error(&ChannelError::MessageSendFailed(
+            "Bad request: attached file does not exist: /tmp/x".into(),
+        ));
+        assert!(attachment.contains("图片附件无效"), "{attachment}");
+
+        let unsupported = user_facing_send_error(&ChannelError::Unsupported("nope".into()));
+        assert!(unsupported.contains("暂不支持"), "{unsupported}");
+
+        let unknown = user_facing_send_error(&ChannelError::ConnectionFailed("network down".into()));
+        assert!(unknown.contains("消息处理失败"), "{unknown}");
+        assert!(
+            !unknown.contains("network down"),
+            "raw error must stay in logs: {unknown}"
+        );
+    }
 
     // BUG-040/BUG-047 double-delivery regression: a channel user's mid-turn
     // message merged into a turn the turn-completion outlet delivers must NOT

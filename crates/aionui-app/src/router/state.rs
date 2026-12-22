@@ -805,7 +805,11 @@ pub async fn build_channel_state(
         manager.clone() as Arc<dyn aionui_channel::stream_relay::ChannelSender>,
         Arc::clone(&outbound),
     )
-    .with_attachment_resolver(Some(Arc::clone(&attachment_policy)));
+    .with_attachment_resolver(Some(Arc::clone(&attachment_policy)))
+    // BUG-189: inbound media (Lark images) are downloaded by the active plugin.
+    .with_inbound_attachment_resolver(Some(
+        manager.clone() as Arc<dyn aionui_channel::inbound::InboundAttachmentResolver>
+    ));
 
     // BUG-040: give the conversation layer a channel-side outlet for turns that
     // no inbound relay watched (cross-session reports). The port is a trait in
@@ -1756,7 +1760,7 @@ mod tests {
         };
 
         let first = message_service
-            .send_to_agent("system_default_user", &session, "hello", PluginType::Weixin)
+            .send_to_agent("system_default_user", &session, "hello", vec![], PluginType::Weixin)
             .await
             .unwrap();
 
@@ -1797,7 +1801,13 @@ mod tests {
             ..session.clone()
         };
         let second = message_service
-            .send_to_agent("system_default_user", &second_session, "again", PluginType::Weixin)
+            .send_to_agent(
+                "system_default_user",
+                &second_session,
+                "again",
+                vec![],
+                PluginType::Weixin,
+            )
             .await
             .unwrap();
         assert_eq!(second.conversation_id, first.conversation_id);
@@ -1858,7 +1868,7 @@ mod tests {
             last_activity: 1,
         };
         let first = message_service
-            .send_to_agent("system_default_user", &session, "hello", PluginType::Lark)
+            .send_to_agent("system_default_user", &session, "hello", vec![], PluginType::Lark)
             .await
             .unwrap();
 
@@ -1909,7 +1919,13 @@ mod tests {
             ..session.clone()
         };
         let _second = message_service
-            .send_to_agent("system_default_user", &second_session, "again", PluginType::Lark)
+            .send_to_agent(
+                "system_default_user",
+                &second_session,
+                "again",
+                vec![],
+                PluginType::Lark,
+            )
             .await
             .unwrap();
         let conversation = conversation_repo
@@ -1967,7 +1983,13 @@ mod tests {
             ..session.clone()
         };
         message_service
-            .send_to_agent("system_default_user", &legacy_session, "legacy hello", PluginType::Lark)
+            .send_to_agent(
+                "system_default_user",
+                &legacy_session,
+                "legacy hello",
+                vec![],
+                PluginType::Lark,
+            )
             .await
             .unwrap();
         let legacy_row = conversation_repo

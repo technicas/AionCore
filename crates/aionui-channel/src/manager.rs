@@ -11,8 +11,9 @@ use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
 use crate::error::ChannelError;
+use crate::inbound::{InboundAttachmentError, InboundAttachmentResolver, MaterializedAttachment};
 use crate::plugin::{ChannelPlugin, PluginCallbacks};
-use crate::types::{PluginConfig, PluginStatus, PluginType, UnifiedIncomingMessage};
+use crate::types::{PluginConfig, PluginStatus, PluginType, UnifiedAttachment, UnifiedIncomingMessage};
 
 /// Manages the lifecycle of channel plugins.
 ///
@@ -66,6 +67,27 @@ impl ChannelRuntimeKey {
 /// This keeps the manager decoupled from concrete plugin types —
 /// platform implementations are behind feature flags.
 pub type PluginFactory = Box<dyn Fn(PluginType) -> Option<Box<dyn ChannelPlugin>> + Send + Sync>;
+
+/// Delegates inbound attachment materialization to the active platform plugin
+/// (BUG-189). The orchestrator holds this behind a trait object so it does not
+/// depend on concrete plugin types.
+#[async_trait::async_trait]
+impl InboundAttachmentResolver for ChannelManager {
+    async fn materialize(
+        &self,
+        owner_user_id: &str,
+        platform: PluginType,
+        message_id: &str,
+        attachment: &UnifiedAttachment,
+    ) -> Result<MaterializedAttachment, InboundAttachmentError> {
+        let Some(resolver) = self.inbound_attachment_resolver(owner_user_id, platform) else {
+            return Err(InboundAttachmentError::Unsupported);
+        };
+        resolver
+            .materialize(owner_user_id, platform, message_id, attachment)
+            .await
+    }
+}
 
 /// Retry policy for startup channel plugin restore.
 ///
@@ -137,6 +159,19 @@ impl ChannelManager {
             confirm_tx,
             lifecycle: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Resolve the inbound attachment resolver of the active plugin for
+    /// `(owner_user_id, platform)` (BUG-189). `None` when the plugin is not
+    /// running or does not support inbound media.
+    pub fn inbound_attachment_resolver(
+        &self,
+        owner_user_id: &str,
+        platform: PluginType,
+    ) -> Option<Arc<dyn InboundAttachmentResolver>> {
+        self.plugins
+            .get(&Self::runtime_key(owner_user_id, &platform.to_string()))
+            .and_then(|plugin| plugin.inbound_attachment_resolver())
     }
 
     /// Returns the status of all registered plugins from the database.

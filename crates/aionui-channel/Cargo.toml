@@ -46,3 +46,6 @@ hex = { workspace = true, optional = true }
 
 [dev-dependencies]
 aionui-ai-agent = { workspace = true, features = ["test-support"] }
+# BUG-189 orchestrator integration test wires a real ProjectService so
+# `ChatFileRef::Upload` attachment resolution runs end to end.
+aionui-project.workspace = true

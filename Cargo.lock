@@ -547,6 +547,7 @@ dependencies = [
  "aionui-conversation",
  "aionui-db",
  "aionui-extension",
+ "aionui-project",
  "aionui-realtime",
  "async-trait",
  "axum",

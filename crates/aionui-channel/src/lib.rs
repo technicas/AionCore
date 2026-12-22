@@ -7,6 +7,7 @@ pub mod channel_settings;
 pub mod constants;
 pub mod error;
 pub mod formatter;
+pub mod inbound;
 pub mod manager;
 pub mod message_service;
 pub mod orchestrator;

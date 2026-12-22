@@ -53,6 +53,35 @@ impl LarkDomain {
 /// Token refresh margin — refresh 5 minutes before expiry.
 const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(5 * 60);
 
+/// Bytes downloaded from a Lark message resource (image/file).
+#[derive(Debug)]
+pub(crate) struct DownloadedResource {
+    pub bytes: Vec<u8>,
+}
+
+/// Failure classes for [`LarkApi::download_message_resource`].
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ResourceDownloadError {
+    #[error("Lark resource request failed: {0}")]
+    Request(String),
+    #[error("Lark resource exceeds {max_bytes} bytes")]
+    TooLarge { max_bytes: usize },
+    #[error("Lark resource is empty")]
+    Empty,
+    #[error("Lark resource API error (status={status}, code={code:?}): {msg}")]
+    Api {
+        status: u16,
+        code: Option<i64>,
+        msg: String,
+    },
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct LarkResourceErrorBody {
+    code: Option<i64>,
+    msg: Option<String>,
+}
+
 /// Cached tenant access token with expiry tracking.
 struct TokenCache {
     token: String,
@@ -433,6 +462,115 @@ impl LarkApi {
         self.send_message_raw(chat_id, "image", &content, uuid).await
     }
 
+    /// Download a resource attached to a message (BUG-189).
+    ///
+    /// Lark Open Platform: `GET /open-apis/im/v1/messages/{message_id}/
+    /// resources/{file_key}?type=image|file` ("获取消息中的资源文件", source:
+    /// Feishu/Lark Open Platform IM v1 resource API, verified against the
+    /// documented path shape; not exercised against a live tenant in tests).
+    /// `image_key` from an image message is the `file_key` here.
+    ///
+    /// Enforces `max_bytes` while streaming so an oversized resource never
+    /// buffers unbounded. The response body is never logged.
+    pub async fn download_message_resource(
+        &self,
+        message_id: &str,
+        file_key: &str,
+        resource_type: &str,
+        max_bytes: usize,
+    ) -> Result<DownloadedResource, ResourceDownloadError> {
+        let token = self
+            .get_token()
+            .await
+            .map_err(|e| ResourceDownloadError::Request(e.to_string()))?;
+        // Percent-encode the identifiers as path segments.
+        let mut url = reqwest::Url::parse(&format!("{}/im/v1/messages", self.open_api_base))
+            .map_err(|e| ResourceDownloadError::Request(format!("invalid open api base: {e}")))?;
+        {
+            let mut segments = url
+                .path_segments_mut()
+                .map_err(|_| ResourceDownloadError::Request("open api base cannot hold path segments".into()))?;
+            segments.push(message_id).push("resources").push(file_key);
+        }
+        url.query_pairs_mut().append_pair("type", resource_type);
+
+        let mut resp = self
+            .client
+            .get(url)
+            .timeout(Duration::from_secs(60))
+            .header("Authorization", format!("Bearer {token}"))
+            .send()
+            .await
+            .map_err(|e| ResourceDownloadError::Request(format!("Lark resource request failed: {e}")))?;
+
+        let status = resp.status();
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            let parsed: Option<LarkResourceErrorBody> = serde_json::from_str(&body).ok();
+            let code = parsed.as_ref().and_then(|p| p.code);
+            let msg = parsed
+                .as_ref()
+                .and_then(|p| p.msg.clone())
+                .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
+            return Err(ResourceDownloadError::Api {
+                status: status.as_u16(),
+                code,
+                msg,
+            });
+        }
+
+        // Lark may return an API error JSON with HTTP 200 on some endpoints.
+        if content_type
+            .as_deref()
+            .is_some_and(|ct| ct.to_ascii_lowercase().contains("json"))
+        {
+            let body = resp.text().await.unwrap_or_default();
+            let parsed: Option<LarkResourceErrorBody> = serde_json::from_str(&body).ok();
+            return Err(ResourceDownloadError::Api {
+                status: status.as_u16(),
+                code: parsed.as_ref().and_then(|p| p.code),
+                msg: parsed
+                    .and_then(|p| p.msg)
+                    .unwrap_or_else(|| "unexpected JSON response".to_owned()),
+            });
+        }
+
+        if let Some(length) = resp.content_length()
+            && length > max_bytes as u64
+        {
+            return Err(ResourceDownloadError::TooLarge { max_bytes });
+        }
+
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| ResourceDownloadError::Request(format!("Lark resource read failed: {e}")))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(ResourceDownloadError::TooLarge { max_bytes });
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.is_empty() {
+            return Err(ResourceDownloadError::Empty);
+        }
+        info!(
+            message_id,
+            resource_type,
+            bytes = bytes.len(),
+            content_type = ?content_type,
+            "Lark message resource downloaded"
+        );
+        Ok(DownloadedResource { bytes })
+    }
+
     /// Update (patch) an existing interactive card message.
     pub async fn update_card(&self, message_id: &str, card_content: &str) -> Result<(), ChannelError> {
         let token = self.get_token().await?;
@@ -729,6 +867,164 @@ mod tests {
         let content_raw = sent["content"].as_str().unwrap();
         let content: Value = serde_json::from_str(content_raw).unwrap();
         assert_eq!(content, json!({"file_key": "file_key_9"}));
+    }
+
+    // --- BUG-189: message resource download mock tests ---
+
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+
+    #[derive(Clone)]
+    struct MockResourceLark {
+        captured: Arc<Mutex<Vec<(String, String)>>>,
+        status: StatusCode,
+        content_type: Option<&'static str>,
+        body: Vec<u8>,
+    }
+
+    async fn mock_resource(
+        State(mock): State<MockResourceLark>,
+        uri: axum::http::Uri,
+        headers: HeaderMap,
+    ) -> impl IntoResponse {
+        mock.captured.lock().unwrap().push((
+            uri.to_string(),
+            headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned(),
+        ));
+        let mut response = (mock.status, mock.body.clone()).into_response();
+        if let Some(ct) = mock.content_type {
+            response
+                .headers_mut()
+                .insert("content-type", axum::http::HeaderValue::from_static(ct));
+        }
+        response
+    }
+
+    async fn spawn_resource_mock(mock: MockResourceLark) -> String {
+        let app = Router::new()
+            .route("/auth/v3/tenant_access_token/internal", post(mock_token))
+            .route("/im/v1/messages/{message_id}/resources/{file_key}", get(mock_resource))
+            .with_state(mock);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn download_message_resource_fetches_image_with_bearer_and_type() {
+        let mock = MockResourceLark {
+            captured: Arc::new(Mutex::new(Vec::new())),
+            status: StatusCode::OK,
+            content_type: Some("image/png"),
+            body: vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3],
+        };
+        let captured = Arc::clone(&mock.captured);
+        let base = spawn_resource_mock(mock).await;
+        let api = mock_api(base);
+        let resource = api
+            .download_message_resource("om_123", "img_v3_abc", "image", 1024)
+            .await
+            .unwrap();
+        assert_eq!(resource.bytes.len(), 11);
+        assert_eq!(&resource.bytes[..8], &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+
+        let captured = captured.lock().unwrap();
+        let (uri, auth) = captured.iter().find(|(uri, _)| uri.contains("/resources/")).unwrap();
+        assert_eq!(uri, "/im/v1/messages/om_123/resources/img_v3_abc?type=image");
+        assert_eq!(auth, "Bearer t-1");
+    }
+
+    #[tokio::test]
+    async fn download_message_resource_percent_encodes_path_segments() {
+        let mock = MockResourceLark {
+            captured: Arc::new(Mutex::new(Vec::new())),
+            status: StatusCode::OK,
+            content_type: Some("image/jpeg"),
+            body: vec![0xFF, 0xD8, 0xFF, 1],
+        };
+        let captured = Arc::clone(&mock.captured);
+        let base = spawn_resource_mock(mock).await;
+        let api = mock_api(base);
+        api.download_message_resource("om/1", "img 2", "image", 1024)
+            .await
+            .unwrap();
+        let captured = captured.lock().unwrap();
+        let (uri, _) = captured.iter().find(|(uri, _)| uri.contains("/resources/")).unwrap();
+        assert!(
+            uri.contains("/im/v1/messages/om%2F1/resources/img%202?type=image"),
+            "{uri}"
+        );
+    }
+
+    #[tokio::test]
+    async fn download_message_resource_rejects_too_large_before_buffering() {
+        let mock = MockResourceLark {
+            captured: Arc::new(Mutex::new(Vec::new())),
+            status: StatusCode::OK,
+            content_type: Some("image/jpeg"),
+            body: vec![0xFF; 16],
+        };
+        let base = spawn_resource_mock(mock).await;
+        let api = mock_api(base);
+        let err = api
+            .download_message_resource("om_1", "img_1", "image", 8)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ResourceDownloadError::TooLarge { max_bytes: 8 }));
+    }
+
+    #[tokio::test]
+    async fn download_message_resource_surfaces_api_error_status_and_code() {
+        let mock = MockResourceLark {
+            captured: Arc::new(Mutex::new(Vec::new())),
+            status: StatusCode::BAD_REQUEST,
+            content_type: Some("application/json"),
+            body: br#"{"code":230001,"msg":"invalid message id"}"#.to_vec(),
+        };
+        let base = spawn_resource_mock(mock).await;
+        let api = mock_api(base);
+        let err = api
+            .download_message_resource("om_1", "img_1", "image", 1024)
+            .await
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(
+            matches!(
+                err,
+                ResourceDownloadError::Api {
+                    status: 400,
+                    code: Some(230001),
+                    ..
+                }
+            ),
+            "{text}"
+        );
+        assert!(text.contains("invalid message id"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn download_message_resource_rejects_empty_body() {
+        let mock = MockResourceLark {
+            captured: Arc::new(Mutex::new(Vec::new())),
+            status: StatusCode::OK,
+            content_type: Some("image/jpeg"),
+            body: Vec::new(),
+        };
+        let base = spawn_resource_mock(mock).await;
+        let api = mock_api(base);
+        let err = api
+            .download_message_resource("om_1", "img_1", "image", 1024)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ResourceDownloadError::Empty));
     }
 
     #[tokio::test]

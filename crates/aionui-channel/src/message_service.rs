@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use aionui_ai_agent::{AgentStreamEvent, IWorkerTaskManager};
-use aionui_api_types::{AssistantConversationRequest, CreateConversationRequest, SendMessageRequest};
+use aionui_api_types::{AssistantConversationRequest, ChatFileRef, CreateConversationRequest, SendMessageRequest};
 use aionui_common::{AgentType, ConversationSource};
 use aionui_conversation::ConversationService;
 use aionui_db::models::AssistantSessionRow;
@@ -46,7 +46,8 @@ impl ChannelMessageService {
         }
     }
 
-    /// Sends a text message from a channel user to the AI agent.
+    /// Sends a user message (optionally with materialized file attachments,
+    /// BUG-189) from a channel user to the AI agent.
     ///
     /// 1. Ensures the session has a backing conversation (creates one if needed)
     /// 2. Warms up the backing agent task so stream subscription is available
@@ -60,6 +61,7 @@ impl ChannelMessageService {
         owner_user_id: &str,
         session: &AssistantSessionRow,
         text: &str,
+        files: Vec<ChatFileRef>,
         platform: PluginType,
     ) -> Result<SendResult, ChannelError> {
         // Ensure conversation exists
@@ -77,9 +79,10 @@ impl ChannelMessageService {
         // server-generated inside the service; channel plugins that need to
         // correlate the user message back to the conversation should use
         // `conversation_id` + stream events instead of a client-provided id.
+        let file_count = files.len();
         let req = SendMessageRequest {
             content: text.to_owned(),
-            files: vec![],
+            files,
             // Channel traffic has no `@@` picker, so never any session refs.
             sessions: vec![],
             inject_skills: vec![],
@@ -136,6 +139,7 @@ impl ChannelMessageService {
             session_id = %session.id,
             has_stream = true,
             delivered_midturn,
+            file_count,
             "message sent to agent"
         );
 

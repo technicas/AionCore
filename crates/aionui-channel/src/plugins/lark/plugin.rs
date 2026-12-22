@@ -9,6 +9,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::constants::{LARK_EVENT_DEDUP_TTL, LARK_MESSAGE_LIMIT};
 use crate::error::ChannelError;
+use crate::inbound::InboundAttachmentResolver;
 use crate::plugin::{ChannelPlugin, PluginCallbacks};
 use crate::types::{
     ActionCategory, ActionContext, BotInfo, ChannelCapabilities, MediaKind, MessageContentType, OutboundAttachment,
@@ -20,6 +21,7 @@ use super::api::{LarkApi, LarkDomain};
 use super::frame::{
     METHOD_CONTROL, METHOD_DATA, build_ack_frame, build_ping_frame, decode_frame, encode_frame, get_header,
 };
+use super::inbound::LarkInboundResolver;
 use super::types::{BotMenuEvent, CardActionEvent, MessageEvent, build_interactive_card, parse_lark_callback};
 use super::ws_session::{FragmentCache, parse_pong_config};
 
@@ -300,6 +302,12 @@ impl ChannelPlugin for LarkPlugin {
             file_send: true,
             image_send: true,
         }
+    }
+
+    /// BUG-189: download incoming Lark message images to the managed temp root.
+    fn inbound_attachment_resolver(&self) -> Option<Arc<dyn InboundAttachmentResolver>> {
+        let api = self.api.as_ref()?;
+        Some(Arc::new(LarkInboundResolver::new(Arc::clone(api))))
     }
 
     async fn send_file(

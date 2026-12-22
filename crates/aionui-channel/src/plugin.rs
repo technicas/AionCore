@@ -1,4 +1,7 @@
+use std::sync::Arc;
+
 use crate::error::ChannelError;
+use crate::inbound::InboundAttachmentResolver;
 use crate::types::{
     BotInfo, ChannelCapabilities, OutboundAttachment, PluginConfig, PluginStatus, PluginType, UnifiedIncomingMessage,
     UnifiedOutgoingMessage,
@@ -85,6 +88,15 @@ pub trait ChannelPlugin: Send + Sync {
     /// and test mocks stay compatible; Lark overrides with file+image send.
     fn capabilities(&self) -> ChannelCapabilities {
         ChannelCapabilities::default()
+    }
+
+    /// Resolver for media attached to incoming messages (BUG-189).
+    ///
+    /// Defaults to `None` so text-only plugins keep their previous behaviour;
+    /// the orchestrator then answers unsupported attachment-only messages with
+    /// a friendly notice instead of an empty-content error.
+    fn inbound_attachment_resolver(&self) -> Option<Arc<dyn InboundAttachmentResolver>> {
+        None
     }
 
     /// Upload and send one attachment to `chat_id`. `uuid` is the request-level
