@@ -125,17 +125,33 @@ pub(super) async fn build(
             ]
         }
         None => {
+            if channel_session
+                && let Some(reason) = aionui_common::channel_tool_policy::channel_shell_deny_plan(
+                    aionui_common::channel_tool_policy::ChannelBackendRoute::Antigravity,
+                    true,
+                    resolved_mode.as_deref(),
+                    meta.yolo_id.as_deref(),
+                    false,
+                )
+                .rejection_reason()
+            {
+                tracing::warn!(
+                    conversation_id = %ctx.conversation_id,
+                    backend = "antigravity",
+                    full_auto,
+                    mode = ?resolved_mode,
+                    policy = "channel_shell_deny",
+                    reason,
+                    "antigravity: channel shell deny not enforceable without a hook callback"
+                );
+                return Err(AgentError::forbidden(
+                    aionui_common::channel_tool_policy::format_channel_shell_policy_rejection(reason),
+                ));
+            }
             tracing::warn!(
                 conversation_id = %ctx.conversation_id,
                 "antigravity: no hook callback address configured — tools will run WITHOUT per-call approval"
             );
-            if channel_session {
-                tracing::warn!(
-                    conversation_id = %ctx.conversation_id,
-                    backend = "antigravity",
-                    "antigravity: channel shell deny not enforceable without a hook callback — residual risk (BUG-182)"
-                );
-            }
             Vec::new()
         }
     };

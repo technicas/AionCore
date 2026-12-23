@@ -436,6 +436,17 @@ async fn send_text_notice(
 /// The raw error is logged by the caller; users never see internal English
 /// error text (BUG-189).
 fn user_facing_send_error(error: &ChannelError) -> String {
+    // P5-1166 (BUG-182): channel shell-policy rejections get one clear notice;
+    // the raw reason (backend/mode) stays in logs only.
+    let is_shell_policy_rejection = match error {
+        ChannelError::MessageSendFailed(detail) | ChannelError::Unsupported(detail) => {
+            aionui_common::channel_tool_policy::is_channel_shell_policy_rejection(detail)
+        }
+        _ => false,
+    };
+    if is_shell_policy_rejection {
+        return "⚠️ 当前渠道不支持该后端：无法禁用命令执行".to_owned();
+    }
     match error {
         ChannelError::MessageSendFailed(detail) if detail.contains("Message content must not be empty") => {
             "⚠️ 消息内容为空，未发送，请发送文字或图片".to_owned()
@@ -507,6 +518,26 @@ mod tests {
             !unknown.contains("network down"),
             "raw error must stay in logs: {unknown}"
         );
+    }
+
+    #[test]
+    fn channel_shell_policy_rejection_maps_to_a_clear_notice() {
+        let reason = aionui_common::channel_tool_policy::format_channel_shell_policy_rejection(
+            aionui_common::channel_tool_policy::CHANNEL_SHELL_POLICY_REASON_CODEX,
+        );
+        for error in [
+            ChannelError::Unsupported(reason.clone()),
+            ChannelError::MessageSendFailed(format!("Forbidden: {reason}")),
+        ] {
+            let notice = user_facing_send_error(&error);
+            assert!(notice.contains("当前渠道不支持该后端"), "{notice}");
+            assert!(notice.contains("无法禁用命令执行"), "{notice}");
+            assert!(
+                !notice.contains("channel shell policy"),
+                "raw reason must stay in logs: {notice}"
+            );
+            assert!(!notice.contains("codex"), "backend detail must stay in logs: {notice}");
+        }
     }
 
     // BUG-040/BUG-047 double-delivery regression: a channel user's mid-turn

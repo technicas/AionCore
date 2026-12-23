@@ -116,6 +116,33 @@ pub(super) async fn build(
     if let Some(backend_label) = config.backend.as_deref()
         && matches!(route_for_backend(Some(backend_label)), BackendRoute::DirectCli)
     {
+        // P5-1166 (BUG-182): fail closed when a channel session's backend has
+        // no host-enforceable shell/exec deny (e.g. Codex). Desktop sessions
+        // are never gated here.
+        if is_channel_session
+            && let Some(reason) = aionui_common::channel_tool_policy::channel_shell_deny_plan(
+                aionui_common::channel_tool_policy::ChannelBackendRoute::from_channel_config(
+                    "acp",
+                    Some(backend_label),
+                ),
+                true,
+                None,
+                meta.yolo_id.as_deref(),
+                false,
+            )
+            .rejection_reason()
+        {
+            tracing::warn!(
+                conversation_id = %ctx.conversation_id,
+                backend = %backend_label,
+                policy = "channel_shell_deny",
+                reason,
+                "channel shell policy rejected direct-CLI backend"
+            );
+            return Err(AgentError::forbidden(
+                aionui_common::channel_tool_policy::format_channel_shell_policy_rejection(reason),
+            ));
+        }
         let delivery = crate::factory::resolve_skill_delivery(
             deps.as_ref(),
             &ctx.user_id,
@@ -176,6 +203,35 @@ pub(super) async fn build(
             "session-port: routing conversation through the direct-CLI SessionAgentTask (not AcpAgentManager)"
         );
         return Ok(instance);
+    }
+
+    // P5-1166 (BUG-182): generic ACP vendors have no verified host-side shell
+    // deny (full-auto modes may execute shell without a permission request and
+    // the ACP protocol has no tool denylist), so channel sessions fail closed
+    // at stage 1. Desktop ACP sessions are untouched.
+    let effective_mode =
+        crate::session_agent::resolved_session_mode(&config, build_context.session_snapshot.as_ref(), &meta);
+    if is_channel_session
+        && let Some(reason) = aionui_common::channel_tool_policy::channel_shell_deny_plan(
+            aionui_common::channel_tool_policy::ChannelBackendRoute::AcpGeneric,
+            true,
+            effective_mode.as_deref(),
+            meta.yolo_id.as_deref(),
+            false,
+        )
+        .rejection_reason()
+    {
+        tracing::warn!(
+            conversation_id = %ctx.conversation_id,
+            backend = %backend_for_log,
+            mode = ?effective_mode,
+            policy = "channel_shell_deny",
+            reason,
+            "channel shell policy rejected generic ACP backend"
+        );
+        return Err(AgentError::forbidden(
+            aionui_common::channel_tool_policy::format_channel_shell_policy_rejection(reason),
+        ));
     }
 
     let mut command_spec = resolve_agent_command_spec(

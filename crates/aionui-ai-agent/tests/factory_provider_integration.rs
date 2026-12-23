@@ -6,10 +6,11 @@ use aionui_ai_agent::AcpSkillManager;
 use aionui_ai_agent::factory::{AgentFactoryDeps, build_agent_factory};
 use aionui_ai_agent::registry::AgentRegistry;
 use aionui_ai_agent::session_context::{
-    AgentSessionContext, AgentSessionKind, AionrsSessionBuildContext, ConversationContext, WorkspaceContext,
+    AcpSessionBuildContext, AgentSessionContext, AgentSessionKind, AionrsSessionBuildContext,
+    AntigravitySessionBuildContext, ConversationContext, WorkspaceContext,
 };
 use aionui_ai_agent::types::BuildTaskOptions;
-use aionui_api_types::AionrsBuildExtra;
+use aionui_api_types::{AcpBuildExtra, AionrsBuildExtra};
 use aionui_common::{AgentType, ProviderWithModel, encrypt_string};
 use aionui_db::{
     CreateProviderParams, IAcpSessionRepository, IProviderRepository, SqliteAcpSessionRepository,
@@ -202,4 +203,135 @@ async fn aionrs_factory_respects_use_model_override() {
 
     let result = factory(options).await;
     assert!(result.is_ok(), "Expected Ok, got: {:?}", result.err());
+}
+
+fn make_acp_options(
+    conversation_id: &str,
+    agent_type: AgentType,
+    kind: AgentSessionKind,
+    source: Option<&str>,
+    channel_chat_id: Option<&str>,
+) -> BuildTaskOptions {
+    let workspace = std::env::current_dir()
+        .expect("current directory")
+        .to_string_lossy()
+        .into_owned();
+    BuildTaskOptions::new(AgentSessionContext {
+        conversation: ConversationContext {
+            conversation_id: conversation_id.to_owned(),
+            user_id: TEST_USER_ID.to_owned(),
+            agent_type,
+            source: source.map(ToOwned::to_owned),
+            channel_chat_id: channel_chat_id.map(ToOwned::to_owned),
+        },
+        workspace: WorkspaceContext {
+            path: workspace.clone(),
+            stored_path: workspace,
+            is_custom: false,
+        },
+        model: ProviderWithModel {
+            provider_id: "missing-provider".into(),
+            model: "gpt-4o".into(),
+            use_model: None,
+        },
+        skills: vec![],
+        runtime_env: vec![],
+        team: None,
+        kind,
+    })
+}
+
+fn acp_kind(backend: &str) -> AgentSessionKind {
+    AgentSessionKind::Acp(Box::new(AcpSessionBuildContext {
+        config: AcpBuildExtra {
+            backend: Some(backend.to_owned()),
+            session_mode: Some("yolo".to_owned()),
+            ..Default::default()
+        },
+        team: None,
+        belongs_to_team: false,
+        session_id: None,
+        session_snapshot: None,
+    }))
+}
+
+fn antigravity_kind() -> AgentSessionKind {
+    AgentSessionKind::Antigravity(Box::new(AntigravitySessionBuildContext {
+        config: AcpBuildExtra {
+            backend: Some("antigravity".to_owned()),
+            session_mode: Some("yolo".to_owned()),
+            ..Default::default()
+        },
+        team: None,
+        belongs_to_team: false,
+        session_id: None,
+        session_snapshot: None,
+    }))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn channel_codex_session_is_rejected_by_factory_shell_policy() {
+    let (provider_repo, agent_registry, acp_agent_service) = setup().await;
+    let factory = make_factory(provider_repo, agent_registry, acp_agent_service);
+    let options = make_acp_options(
+        "conv-channel-codex-policy",
+        AgentType::Acp,
+        acp_kind("codex"),
+        Some("lark"),
+        Some("chat:1"),
+    );
+    let error = match factory(options).await {
+        Err(error) => error,
+        Ok(_) => panic!("channel codex must fail closed at the factory"),
+    };
+    let message = error.to_string();
+    assert!(
+        aionui_common::channel_tool_policy::is_channel_shell_policy_rejection(&message),
+        "expected channel shell policy rejection, got: {message}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn channel_generic_acp_session_is_rejected_by_factory_shell_policy() {
+    let (provider_repo, agent_registry, acp_agent_service) = setup().await;
+    let factory = make_factory(provider_repo, agent_registry, acp_agent_service);
+    let options = make_acp_options(
+        "conv-channel-gemini-policy",
+        AgentType::Acp,
+        acp_kind("gemini"),
+        None,
+        Some("chat:1"),
+    );
+    let error = match factory(options).await {
+        Err(error) => error,
+        Ok(_) => panic!("channel generic ACP must fail closed at the factory"),
+    };
+    let message = error.to_string();
+    assert!(
+        aionui_common::channel_tool_policy::is_channel_shell_policy_rejection(&message),
+        "expected channel shell policy rejection, got: {message}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn channel_antigravity_without_hook_callback_is_rejected_by_factory_shell_policy() {
+    let (provider_repo, agent_registry, acp_agent_service) = setup().await;
+    // make_factory wires `antigravity_hook_base_url: None`.
+    let factory = make_factory(provider_repo, agent_registry, acp_agent_service);
+    let options = make_acp_options(
+        "conv-channel-agy-policy",
+        AgentType::Antigravity,
+        antigravity_kind(),
+        Some("lark"),
+        None,
+    );
+    let error = match factory(options).await {
+        Err(error) => error,
+        Ok(_) => panic!("channel antigravity without a hook must fail closed"),
+    };
+    let message = error.to_string();
+    assert!(
+        aionui_common::channel_tool_policy::is_channel_shell_policy_rejection(&message),
+        "expected channel shell policy rejection, got: {message}"
+    );
 }

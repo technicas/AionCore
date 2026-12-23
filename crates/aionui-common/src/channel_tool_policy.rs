@@ -94,6 +94,163 @@ pub fn is_channel_denied_acp_shell_tool_title(title: &str) -> bool {
     CHANNEL_DENIED_ACP_SHELL_TOOL_TITLES.contains(&head)
 }
 
+// ---------------------------------------------------------------------------
+// P5-1166 (BUG-182): fail-closed channel shell policy decision.
+// ---------------------------------------------------------------------------
+
+/// Marker embedded in the rejection message so the channel error mapper can
+/// surface a clear user notice without parsing backend-specific text.
+pub const CHANNEL_SHELL_POLICY_MARKER: &str = "channel shell policy";
+
+/// Rejection reasons for backends/modes where the host cannot enforce a
+/// shell/exec deny in channel sessions.
+pub const CHANNEL_SHELL_POLICY_REASON_CODEX: &str = "codex has no verified host tool-deny control";
+pub const CHANNEL_SHELL_POLICY_REASON_ACP_FULL_AUTO: &str =
+    "generic ACP backend in full-auto mode may run shell without a permission request";
+pub const CHANNEL_SHELL_POLICY_REASON_ACP_UNVERIFIED: &str =
+    "generic ACP backend has no verified host shell-deny control";
+pub const CHANNEL_SHELL_POLICY_REASON_ANTIGRAVITY_NO_HOOK: &str = "antigravity hook callback is not configured";
+
+/// Which runtime route a channel backend configuration resolves to, mirroring
+/// `factory/acp.rs::route_for_backend` and the channel agent config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelBackendRoute {
+    Aionrs,
+    ClaudeDirect,
+    CodexDirect,
+    Antigravity,
+    AcpGeneric,
+}
+
+impl ChannelBackendRoute {
+    /// Derive the route from a channel agent configuration (`agent_type` plus
+    /// the optional vendor `backend` slug).
+    pub fn from_channel_config(agent_type: &str, backend: Option<&str>) -> Self {
+        match agent_type.trim() {
+            "aionrs" | "aion-cli" => Self::Aionrs,
+            "antigravity" => Self::Antigravity,
+            _ => match backend.map(str::trim) {
+                Some("claude") => Self::ClaudeDirect,
+                Some("codex") => Self::CodexDirect,
+                Some("antigravity") => Self::Antigravity,
+                _ => Self::AcpGeneric,
+            },
+        }
+    }
+}
+
+/// Outcome of the host-side channel shell policy for one backend/mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelShellDenyPlan {
+    /// A host-level control enforces the shell/exec deny.
+    Enforced {
+        mechanism: &'static str,
+        denied_tools: &'static [&'static str],
+    },
+    /// The host cannot guarantee a shell/exec deny for this combination; a
+    /// channel session must be rejected (fail-closed) instead of run.
+    Unenforceable { reason: &'static str },
+}
+
+impl ChannelShellDenyPlan {
+    pub fn is_enforced(&self) -> bool {
+        matches!(self, Self::Enforced { .. })
+    }
+
+    pub fn rejection_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Enforced { .. } => None,
+            Self::Unenforceable { reason } => Some(*reason),
+        }
+    }
+}
+
+/// Whether `mode` is one of the full-auto / no-prompt modes for a channel
+/// session. `yolo_id` is the catalog row's native yolo mode id, if any.
+pub fn is_full_auto_channel_mode(mode: Option<&str>, yolo_id: Option<&str>) -> bool {
+    let Some(mode) = mode.map(str::trim).filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    const FULL_AUTO_ALIASES: &[&str] = &[
+        "yolo",
+        "yoloNoSandbox",
+        "bypassPermissions",
+        "full-access",
+        "agent-full-access",
+        ":danger-full-access",
+    ];
+    if FULL_AUTO_ALIASES.iter().any(|alias| mode.eq_ignore_ascii_case(alias)) {
+        return true;
+    }
+    yolo_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .is_some_and(|native| mode.eq_ignore_ascii_case(native))
+}
+
+/// Decide whether a channel session can enforce the host shell/exec deny.
+///
+/// Desktop sessions are never restricted. Channel sessions are `Enforced` only
+/// where the host has a real control surface; everything else is
+/// `Unenforceable` so callers can fail closed.
+pub fn channel_shell_deny_plan(
+    route: ChannelBackendRoute,
+    is_channel: bool,
+    effective_mode: Option<&str>,
+    yolo_id: Option<&str>,
+    antigravity_hook_configured: bool,
+) -> ChannelShellDenyPlan {
+    if !is_channel {
+        return ChannelShellDenyPlan::Enforced {
+            mechanism: "desktop",
+            denied_tools: &[],
+        };
+    }
+    match route {
+        ChannelBackendRoute::Aionrs => ChannelShellDenyPlan::Enforced {
+            mechanism: "aionrs_tool_policy",
+            denied_tools: CHANNEL_DENIED_SHELL_TOOLS_AIONRS,
+        },
+        ChannelBackendRoute::ClaudeDirect => ChannelShellDenyPlan::Enforced {
+            mechanism: "claude_disallowed_tools",
+            denied_tools: CHANNEL_DENIED_SHELL_TOOLS_CLAUDE,
+        },
+        ChannelBackendRoute::Antigravity => {
+            if antigravity_hook_configured {
+                ChannelShellDenyPlan::Enforced {
+                    mechanism: "antigravity_hook",
+                    denied_tools: CHANNEL_DENIED_SHELL_TOOLS_ANTIGRAVITY,
+                }
+            } else {
+                ChannelShellDenyPlan::Unenforceable {
+                    reason: CHANNEL_SHELL_POLICY_REASON_ANTIGRAVITY_NO_HOOK,
+                }
+            }
+        }
+        ChannelBackendRoute::CodexDirect => ChannelShellDenyPlan::Unenforceable {
+            reason: CHANNEL_SHELL_POLICY_REASON_CODEX,
+        },
+        ChannelBackendRoute::AcpGeneric => {
+            let reason = if is_full_auto_channel_mode(effective_mode, yolo_id) {
+                CHANNEL_SHELL_POLICY_REASON_ACP_FULL_AUTO
+            } else {
+                CHANNEL_SHELL_POLICY_REASON_ACP_UNVERIFIED
+            };
+            ChannelShellDenyPlan::Unenforceable { reason }
+        }
+    }
+}
+
+/// Build the rejection message embedded in `AgentError` / `ChannelError`.
+pub fn format_channel_shell_policy_rejection(reason: &str) -> String {
+    format!("{CHANNEL_SHELL_POLICY_MARKER}: {reason}")
+}
+
+/// Whether an error message came from the channel shell policy rejection.
+pub fn is_channel_shell_policy_rejection(message: &str) -> bool {
+    message.contains(CHANNEL_SHELL_POLICY_MARKER)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,5 +350,184 @@ mod tests {
         for title in ["Write file", "Edit", "mcp__aionui-team__team_members", "Read", ""] {
             assert!(!is_channel_denied_acp_shell_tool_title(title), "title={title}");
         }
+    }
+
+    // P5-1166: fail-closed channel shell policy decision.
+
+    const ALL_ROUTES: [ChannelBackendRoute; 5] = [
+        ChannelBackendRoute::Aionrs,
+        ChannelBackendRoute::ClaudeDirect,
+        ChannelBackendRoute::CodexDirect,
+        ChannelBackendRoute::Antigravity,
+        ChannelBackendRoute::AcpGeneric,
+    ];
+
+    #[test]
+    fn desktop_sessions_are_never_rejected_by_the_channel_policy() {
+        for route in ALL_ROUTES {
+            for hook in [true, false] {
+                let plan = channel_shell_deny_plan(route, false, Some("yolo"), Some("agent-full-access"), hook);
+                assert!(plan.is_enforced(), "route={route:?} hook={hook} plan={plan:?}");
+                assert_eq!(plan.rejection_reason(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn enforced_backends_keep_their_verified_deny_surface() {
+        let aionrs = channel_shell_deny_plan(ChannelBackendRoute::Aionrs, true, Some("yolo"), None, false);
+        assert_eq!(
+            aionrs,
+            ChannelShellDenyPlan::Enforced {
+                mechanism: "aionrs_tool_policy",
+                denied_tools: CHANNEL_DENIED_SHELL_TOOLS_AIONRS,
+            }
+        );
+        let claude = channel_shell_deny_plan(
+            ChannelBackendRoute::ClaudeDirect,
+            true,
+            Some("bypassPermissions"),
+            None,
+            false,
+        );
+        assert_eq!(
+            claude,
+            ChannelShellDenyPlan::Enforced {
+                mechanism: "claude_disallowed_tools",
+                denied_tools: CHANNEL_DENIED_SHELL_TOOLS_CLAUDE,
+            }
+        );
+        let antigravity = channel_shell_deny_plan(ChannelBackendRoute::Antigravity, true, Some("yolo"), None, true);
+        assert_eq!(
+            antigravity,
+            ChannelShellDenyPlan::Enforced {
+                mechanism: "antigravity_hook",
+                denied_tools: CHANNEL_DENIED_SHELL_TOOLS_ANTIGRAVITY,
+            }
+        );
+    }
+
+    #[test]
+    fn codex_and_generic_acp_are_unenforceable_in_channel_sessions() {
+        let codex = channel_shell_deny_plan(
+            ChannelBackendRoute::CodexDirect,
+            true,
+            Some("agent-full-access"),
+            None,
+            true,
+        );
+        assert_eq!(
+            codex,
+            ChannelShellDenyPlan::Unenforceable {
+                reason: CHANNEL_SHELL_POLICY_REASON_CODEX
+            }
+        );
+        for mode in [
+            "yolo",
+            "yoloNoSandbox",
+            "bypassPermissions",
+            "full-access",
+            "agent-full-access",
+            ":danger-full-access",
+        ] {
+            let plan = channel_shell_deny_plan(ChannelBackendRoute::AcpGeneric, true, Some(mode), None, true);
+            assert_eq!(
+                plan,
+                ChannelShellDenyPlan::Unenforceable {
+                    reason: CHANNEL_SHELL_POLICY_REASON_ACP_FULL_AUTO
+                },
+                "mode={mode}"
+            );
+        }
+        let native = channel_shell_deny_plan(
+            ChannelBackendRoute::AcpGeneric,
+            true,
+            Some("build"),
+            Some("build"),
+            true,
+        );
+        assert_eq!(
+            native,
+            ChannelShellDenyPlan::Unenforceable {
+                reason: CHANNEL_SHELL_POLICY_REASON_ACP_FULL_AUTO
+            }
+        );
+        let default = channel_shell_deny_plan(ChannelBackendRoute::AcpGeneric, true, Some("default"), None, true);
+        assert_eq!(
+            default,
+            ChannelShellDenyPlan::Unenforceable {
+                reason: CHANNEL_SHELL_POLICY_REASON_ACP_UNVERIFIED
+            }
+        );
+    }
+
+    #[test]
+    fn antigravity_channel_without_a_hook_callback_is_unenforceable() {
+        let plan = channel_shell_deny_plan(ChannelBackendRoute::Antigravity, true, Some("yolo"), None, false);
+        assert_eq!(
+            plan,
+            ChannelShellDenyPlan::Unenforceable {
+                reason: CHANNEL_SHELL_POLICY_REASON_ANTIGRAVITY_NO_HOOK
+            }
+        );
+    }
+
+    #[test]
+    fn full_auto_mode_detection_covers_aliases_and_catalog_yolo_id() {
+        for mode in [
+            Some("yolo"),
+            Some("yoloNoSandbox"),
+            Some("bypassPermissions"),
+            Some("full-access"),
+            Some("agent-full-access"),
+            Some(":danger-full-access"),
+        ] {
+            assert!(is_full_auto_channel_mode(mode, None), "mode={mode:?}");
+        }
+        assert!(is_full_auto_channel_mode(Some("build"), Some("build")));
+        assert!(!is_full_auto_channel_mode(Some("default"), Some("build")));
+        assert!(!is_full_auto_channel_mode(None, Some("yolo")));
+        assert!(!is_full_auto_channel_mode(Some("  "), Some("yolo")));
+    }
+
+    #[test]
+    fn channel_config_route_mapping_matches_factory_routing() {
+        assert_eq!(
+            ChannelBackendRoute::from_channel_config("aionrs", None),
+            ChannelBackendRoute::Aionrs
+        );
+        assert_eq!(
+            ChannelBackendRoute::from_channel_config("acp", Some("claude")),
+            ChannelBackendRoute::ClaudeDirect
+        );
+        assert_eq!(
+            ChannelBackendRoute::from_channel_config("acp", Some("codex")),
+            ChannelBackendRoute::CodexDirect
+        );
+        assert_eq!(
+            ChannelBackendRoute::from_channel_config("antigravity", None),
+            ChannelBackendRoute::Antigravity
+        );
+        assert_eq!(
+            ChannelBackendRoute::from_channel_config("acp", Some("antigravity")),
+            ChannelBackendRoute::Antigravity
+        );
+        assert_eq!(
+            ChannelBackendRoute::from_channel_config("acp", Some("gemini")),
+            ChannelBackendRoute::AcpGeneric
+        );
+        assert_eq!(
+            ChannelBackendRoute::from_channel_config("acp", None),
+            ChannelBackendRoute::AcpGeneric
+        );
+    }
+
+    #[test]
+    fn rejection_message_round_trips_the_policy_marker() {
+        let message = format_channel_shell_policy_rejection(CHANNEL_SHELL_POLICY_REASON_CODEX);
+        assert!(message.starts_with(CHANNEL_SHELL_POLICY_MARKER));
+        assert!(message.contains(CHANNEL_SHELL_POLICY_REASON_CODEX));
+        assert!(is_channel_shell_policy_rejection(&message));
+        assert!(!is_channel_shell_policy_rejection("Bad request: unrelated"));
     }
 }

@@ -13,6 +13,34 @@ use crate::constants::{CHANNEL_PLATFORM_EXTRA_KEY, STREAM_THROTTLE_INTERVAL, TOO
 use crate::error::ChannelError;
 use crate::types::{ActionButton, OutgoingMessageType, PluginType, UnifiedOutgoingMessage, capabilities_for_platform};
 
+/// P5-1166 (BUG-182): fail-closed check at channel conversation creation for
+/// backends whose shell/exec deny cannot be enforced by the host.
+///
+/// Creation time does not know the assistant snapshot's overridden mode or the
+/// Antigravity hook URL, so only the always-unenforceable routes (Codex and
+/// generic ACP) are rejected here; the runtime build gate enforces the full
+/// matrix (including the Antigravity hook requirement).
+fn channel_creation_shell_policy_gate(agent_type: &str, backend: Option<&str>) -> Result<(), ChannelError> {
+    use aionui_common::channel_tool_policy::{
+        ChannelBackendRoute, channel_shell_deny_plan, format_channel_shell_policy_rejection,
+    };
+    let route = ChannelBackendRoute::from_channel_config(agent_type, backend);
+    // Channel conversations default to yolo (BUG-182); snapshot overrides are
+    // covered because generic ACP is rejected in every mode at stage 1.
+    let plan = channel_shell_deny_plan(route, true, Some("yolo"), None, true);
+    if let Some(reason) = plan.rejection_reason() {
+        warn!(
+            agent_type,
+            backend = backend.unwrap_or(""),
+            policy = "channel_shell_deny",
+            reason,
+            "channel shell policy rejected backend at conversation creation"
+        );
+        return Err(ChannelError::Unsupported(format_channel_shell_policy_rejection(reason)));
+    }
+    Ok(())
+}
+
 /// Builtin skill injected into channel conversations whose platform supports
 /// file sending (BUG-152).
 pub const CHANNEL_FILE_SEND_SKILL: &str = "channel-file-send";
@@ -180,6 +208,7 @@ impl ChannelMessageService {
             .map(ToOwned::to_owned);
         let model_config = self.settings.get_model_config(owner_user_id, platform).await?;
         let agent_type = parse_agent_type(&agent_config.agent_type)?;
+        channel_creation_shell_policy_gate(&agent_config.agent_type, agent_config.backend.as_deref())?;
         let model = resolved_model_to_provider(model_config.as_ref());
         let mut extra = Self::build_channel_extra(if assistant_id.is_some() {
             None
@@ -656,6 +685,34 @@ mod tests {
     fn parse_unknown_agent_type_defaults_to_acp() {
         assert_eq!(parse_agent_type("unknown").unwrap(), AgentType::Acp);
         assert_eq!(parse_agent_type("").unwrap(), AgentType::Acp);
+    }
+
+    #[test]
+    fn channel_creation_gate_rejects_unenforceable_shell_backends_only() {
+        for (agent_type, backend) in [
+            ("acp", Some("codex")),
+            ("acp", Some("gemini")),
+            ("acp", Some("opencode")),
+            ("acp", None),
+        ] {
+            let error = channel_creation_shell_policy_gate(agent_type, backend)
+                .expect_err("unenforceable channel backend must be rejected at creation");
+            match error {
+                ChannelError::Unsupported(detail) => assert!(
+                    aionui_common::channel_tool_policy::is_channel_shell_policy_rejection(&detail),
+                    "expected policy marker, got: {detail}"
+                ),
+                other => panic!("expected Unsupported shell policy rejection, got: {other}"),
+            }
+        }
+        for (agent_type, backend) in [
+            ("aionrs", None),
+            ("acp", Some("claude")),
+            ("antigravity", Some("antigravity")),
+        ] {
+            channel_creation_shell_policy_gate(agent_type, backend)
+                .unwrap_or_else(|error| panic!("{agent_type}/{backend:?} must be allowed: {error}"));
+        }
     }
 
     // ── process_stream_event ───────────────────────────────────────────

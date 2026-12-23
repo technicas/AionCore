@@ -508,16 +508,16 @@ async fn send_to_agent_without_assistant_name_falls_back_to_legacy_channel_name(
     conversation_svc.with_assistant_preference_repo(assistant_preference_repo);
     definition_repo
         .upsert(&bare_assistant_definition_params(
-            "asstdef-channel-codex",
-            "bare-codex",
-            "codex",
+            "asstdef-channel-claude-fallback",
+            "bare-claude-fallback",
+            "claude",
         ))
         .await
         .unwrap();
     pref_repo
         .upsert_batch(
             TEST_OWNER_USER_ID,
-            &[("assistant.telegram.agent", r#"{"assistant_id":"bare-codex"}"#)],
+            &[("assistant.telegram.agent", r#"{"assistant_id":"bare-claude-fallback"}"#)],
         )
         .await
         .unwrap();
@@ -546,5 +546,77 @@ async fn send_to_agent_without_assistant_name_falls_back_to_legacy_channel_name(
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(conversation.name, "tg-acp-codex-70880480");
+    assert_eq!(conversation.name, "tg-acp-claude-70880480");
+}
+
+#[tokio::test]
+async fn send_to_agent_rejects_channel_codex_backend_by_shell_policy() {
+    let db = init_database_memory().await.unwrap();
+    let pool = db.pool().clone();
+
+    let task_manager: Arc<dyn IWorkerTaskManager> = Arc::new(RecordingTaskManager::new());
+    let conversation_repo = Arc::new(SqliteConversationRepository::new(pool.clone()));
+    let conversation_repo_trait: Arc<dyn IConversationRepository> = conversation_repo.clone();
+    let acp_session_repo = Arc::new(SqliteAcpSessionRepository::new(pool.clone()));
+    let conversation_svc = Arc::new(ConversationService::new(
+        std::env::temp_dir(),
+        Arc::new(TestBroadcaster::new()),
+        Arc::new(NoopSkillResolver),
+        Arc::clone(&task_manager),
+        conversation_repo_trait,
+        Arc::new(SqliteAgentMetadataRepository::new(pool.clone())),
+        acp_session_repo,
+    ));
+
+    let pref_repo = Arc::new(SqliteClientPreferenceRepository::new(pool.clone()));
+    let definition_repo = Arc::new(SqliteAssistantDefinitionRepository::new(pool.clone()));
+    let overlay_repo = Arc::new(SqliteAssistantOverlayRepository::new(pool.clone()));
+    let assistant_preference_repo = Arc::new(SqliteAssistantPreferenceRepository::new(pool.clone()));
+    conversation_svc.with_assistant_definition_repo(definition_repo.clone());
+    conversation_svc.with_assistant_state_repo(overlay_repo.clone());
+    conversation_svc.with_assistant_preference_repo(assistant_preference_repo);
+    definition_repo
+        .upsert(&bare_assistant_definition_params(
+            "asstdef-channel-codex",
+            "bare-codex",
+            "codex",
+        ))
+        .await
+        .unwrap();
+    pref_repo
+        .upsert_batch(
+            TEST_OWNER_USER_ID,
+            &[("assistant.telegram.agent", r#"{"assistant_id":"bare-codex"}"#)],
+        )
+        .await
+        .unwrap();
+
+    let settings = Arc::new(ChannelSettingsService::new(pref_repo).with_assistant_repos(definition_repo, overlay_repo));
+    let message_svc = ChannelMessageService::new(conversation_svc, Arc::clone(&task_manager), settings);
+
+    let session = AssistantSessionRow {
+        id: "session-codex-rejected".to_owned(),
+        user_id: "channel-user-codex".to_owned(),
+        agent_type: "aionrs".to_owned(),
+        conversation_id: None,
+        workspace: None,
+        chat_id: Some("7088048016".to_owned()),
+        created_at: 1,
+        last_activity: 1,
+    };
+
+    let error = match message_svc
+        .send_to_agent(TEST_OWNER_USER_ID, &session, "hello", vec![], PluginType::Telegram)
+        .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("channel codex backend must be rejected before creating a conversation"),
+    };
+    match error {
+        ChannelError::Unsupported(detail) => assert!(
+            aionui_common::channel_tool_policy::is_channel_shell_policy_rejection(&detail),
+            "expected channel shell policy rejection, got: {detail}"
+        ),
+        other => panic!("expected Unsupported shell policy rejection, got: {other}"),
+    }
 }

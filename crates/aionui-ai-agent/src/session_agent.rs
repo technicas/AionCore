@@ -3048,6 +3048,34 @@ pub async fn build_session_instance(
     // exact sibling of clean-slate's `spec_and_config`.
     let (spec, mode, model) = spec_mode_model(&conversation_id, backend_session_id, config, session_snapshot, metadata);
 
+    // P5-1166 (BUG-182): channel sessions have no interactive confirmation UI
+    // and default to yolo/full-auto. Codex has no verified host tool-deny
+    // control, so a channel Codex session must fail closed instead of spawning
+    // with `danger-full-access` + `approval_policy=never`.
+    if backend_label == "codex"
+        && channel_session
+        && let Some(reason) = aionui_common::channel_tool_policy::channel_shell_deny_plan(
+            aionui_common::channel_tool_policy::ChannelBackendRoute::CodexDirect,
+            true,
+            mode.as_deref(),
+            metadata.yolo_id.as_deref(),
+            false,
+        )
+        .rejection_reason()
+    {
+        tracing::warn!(
+            conv_id = %conversation_id,
+            backend = "codex",
+            mode = ?mode,
+            policy = "channel_shell_deny",
+            reason,
+            "channel shell policy rejected codex session"
+        );
+        return Err(AgentError::forbidden(
+            aionui_common::channel_tool_policy::format_channel_shell_policy_rejection(reason),
+        ));
+    }
+
     // GAP #3 — MCP init surface: resolve user-configured servers to the neutral
     // spec (clean-slate resolve_session_init), fold in the inline snapshot, then
     // prepend the team coordination MCP. Same order as the app boundary. The
@@ -3215,16 +3243,7 @@ pub async fn build_session_instance(
             "channel tool policy applied: shell tools denied via --disallowed-tools"
         );
     }
-    // Codex has no verified tools-level deny surface (no local codex binary or
-    // schema sample; see P5-1073 design §1.2). Residual risk is recorded, not
-    // claimed closed.
-    if backend_label == "codex" && channel_session {
-        tracing::warn!(
-            conv_id = %conversation_id,
-            backend = "codex",
-            "channel tool policy cannot deny shell for codex (no verified CLI/schema control); residual risk (BUG-182)"
-        );
-    }
+    // Codex channel sessions were rejected above (P5-1166).
 
     // Spawn env (legacy spawn-surface parity, claude AND codex).
     session_config.spawn_env = assemble_spawn_env(&metadata.env, runtime_env);
@@ -7029,6 +7048,112 @@ mod build_mapping_tests {
         assert!(
             !args.iter().any(|arg| arg == "--disallowed-tools"),
             "desktop claude spawn must keep shell tools: {args:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn channel_codex_session_is_rejected_by_shell_policy() {
+        let config = AcpBuildExtra {
+            backend: Some("codex".into()),
+            session_mode: Some("yolo".into()),
+            ..Default::default()
+        };
+        let metadata = test_metadata(Some("codex"), Some("agent-full-access"));
+        let broadcaster: Arc<dyn EventBroadcaster> = Arc::new(aionui_realtime::BroadcastEventBus::new(16));
+        let spawner = Arc::new(RecordingFailSpawner::default());
+        let result = build_session_instance(
+            "codex",
+            SessionBuildInputs {
+                conversation_id: "conv-channel-codex-policy".into(),
+                user_id: "user-1".into(),
+                workspace: std::env::current_dir()
+                    .expect("current directory")
+                    .to_string_lossy()
+                    .into_owned(),
+                config: &config,
+                metadata: &metadata,
+                skill_delivery: Default::default(),
+                session_snapshot: None,
+                backend_session_id: None,
+                mcp_server_repo: None,
+                runtime_env: &[],
+                broadcaster,
+                catalog_writeback: None,
+                acp_session_repo: None,
+                prompt_dump_dir: None,
+                permission_hook_body: None,
+                belongs_to_team: false,
+                exclude_cua: true,
+                channel_session: true,
+                team_context_reset_port: None,
+            },
+            spawner.clone(),
+        )
+        .await;
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("channel codex must fail closed"),
+        };
+        let message = error.to_string();
+        assert!(
+            aionui_common::channel_tool_policy::is_channel_shell_policy_rejection(&message),
+            "expected channel shell policy rejection, got: {message}"
+        );
+        assert!(
+            spawner.last_command().is_none(),
+            "channel codex must be rejected before spawning the CLI"
+        );
+    }
+
+    #[tokio::test]
+    async fn desktop_codex_session_is_not_rejected_by_channel_shell_policy() {
+        let config = AcpBuildExtra {
+            backend: Some("codex".into()),
+            session_mode: Some("yolo".into()),
+            ..Default::default()
+        };
+        let metadata = test_metadata(Some("codex"), Some("agent-full-access"));
+        let broadcaster: Arc<dyn EventBroadcaster> = Arc::new(aionui_realtime::BroadcastEventBus::new(16));
+        let spawner = Arc::new(RecordingFailSpawner::default());
+        let result = build_session_instance(
+            "codex",
+            SessionBuildInputs {
+                conversation_id: "conv-desktop-codex-policy".into(),
+                user_id: "user-1".into(),
+                workspace: std::env::current_dir()
+                    .expect("current directory")
+                    .to_string_lossy()
+                    .into_owned(),
+                config: &config,
+                metadata: &metadata,
+                skill_delivery: Default::default(),
+                session_snapshot: None,
+                backend_session_id: None,
+                mcp_server_repo: None,
+                runtime_env: &[],
+                broadcaster,
+                catalog_writeback: None,
+                acp_session_repo: None,
+                prompt_dump_dir: None,
+                permission_hook_body: None,
+                belongs_to_team: false,
+                exclude_cua: false,
+                channel_session: false,
+                team_context_reset_port: None,
+            },
+            spawner.clone(),
+        )
+        .await;
+        if let Err(error) = result {
+            let message = error.to_string();
+            assert!(
+                !aionui_common::channel_tool_policy::is_channel_shell_policy_rejection(&message),
+                "desktop codex must not be rejected by the channel policy: {message}"
+            );
+        }
+        assert!(
+            spawner.last_command().is_some(),
+            "desktop codex must still reach the CLI spawn"
         );
     }
 
