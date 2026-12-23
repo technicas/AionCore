@@ -252,6 +252,9 @@ impl TeamSessionService {
             state.last_stop_reason = None;
             if starting_new_epoch {
                 state.reset_epoch();
+                // BUG-196: a fresh long-running epoch anchors the wall clock at
+                // the approval moment so the countdown starts immediately.
+                state.wall_clock_started_at = Some(now);
             }
         } else {
             declined = true;
@@ -378,6 +381,13 @@ impl TeamSessionService {
                 return;
             }
         };
+        // BUG-196: an ordinary user message during an active long-running epoch
+        // (not paused, no stop reason) must not reset the wall-clock/turn/
+        // no-progress budget. Recovery after Stop/pause keeps the existing
+        // resume_epoch behaviour below (ordinary mode is unchanged).
+        if state.is_active_long_running() {
+            return;
+        }
         let engaged = state.turns_used > 0
             || state.wall_clock_started_at.is_some()
             || state.no_progress_count > 0

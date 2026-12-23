@@ -176,6 +176,13 @@ impl AutonomyState {
         self.turns_used > 0 || self.wall_clock_started_at.is_some() || self.long_running_mode
     }
 
+    /// BUG-196: whether a long-running epoch is actively running (mode on, not
+    /// paused, no stop reason). User messages during it must not reset the
+    /// wall-clock/turn/no-progress budget.
+    pub fn is_active_long_running(&self) -> bool {
+        self.long_running_mode && !self.paused && self.last_stop_reason.is_none()
+    }
+
     pub fn clear_pending_long_running(&mut self) {
         self.pending_long_running_request_id = None;
         self.pending_long_running_reason = None;
@@ -597,5 +604,25 @@ mod tests {
             "ordinary user message must not clear long_running_mode"
         );
         assert_eq!(state.updated_at, 200);
+    }
+
+    #[test]
+    fn active_long_running_requires_mode_and_no_pause_or_stop() {
+        let mut state = AutonomyState::defaults("t1", 0);
+        assert!(!state.is_active_long_running());
+
+        state.long_running_mode = true;
+        assert!(state.is_active_long_running());
+
+        state.paused = true;
+        assert!(!state.is_active_long_running(), "paused long-running is not active");
+
+        state.paused = false;
+        state.last_stop_reason = Some(AutonomyStopReason::GoalComplete);
+        assert!(!state.is_active_long_running(), "stopped long-running is not active");
+
+        state.last_stop_reason = None;
+        state.long_running_mode = false;
+        assert!(!state.is_active_long_running());
     }
 }
