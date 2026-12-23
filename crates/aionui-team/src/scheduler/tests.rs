@@ -148,17 +148,29 @@ async fn set_status_nonexistent_agent_fails() {
 /// Test probe: a fixed set of conversation ids that currently have a turn.
 struct FixedTurnProbe {
     active: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// BUG-193: background-only busy (live background tasks, no running turn).
+    background: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl FixedTurnProbe {
     fn new(active: &[&str]) -> Self {
         Self {
             active: std::sync::Mutex::new(active.iter().map(|id| (*id).to_owned()).collect()),
+            background: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
     }
 
     fn set_active(&self, conversation_id: &str, active: bool) {
         let mut set = self.active.lock().unwrap();
+        if active {
+            set.insert(conversation_id.to_owned());
+        } else {
+            set.remove(conversation_id);
+        }
+    }
+
+    fn set_background(&self, conversation_id: &str, active: bool) {
+        let mut set = self.background.lock().unwrap();
         if active {
             set.insert(conversation_id.to_owned());
         } else {
@@ -171,6 +183,23 @@ impl crate::ports::ActiveTurnProbe for FixedTurnProbe {
     fn is_turn_active(&self, conversation_id: &str) -> bool {
         self.active.lock().unwrap().contains(conversation_id)
     }
+
+    fn is_conversation_busy(&self, conversation_id: &str) -> bool {
+        self.is_turn_active(conversation_id) || self.background.lock().unwrap().contains(conversation_id)
+    }
+}
+
+fn status_events(bc: &RecordingBroadcaster) -> Vec<(String, String)> {
+    bc.events()
+        .into_iter()
+        .filter(|event| event.name == "team.agentStatusChanged")
+        .map(|event| {
+            (
+                event.data["slot_id"].as_str().unwrap_or_default().to_owned(),
+                event.data["status"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect()
 }
 
 fn make_manager_with_probe(
@@ -218,6 +247,112 @@ async fn idle_status_broadcast_reports_working_while_the_turn_is_active() {
     let last = bc.events().pop().expect("second status broadcast");
     assert_eq!(last.data["slot_id"], "worker-2");
     assert_eq!(last.data["status"], "idle");
+}
+
+// ---------------------------------------------------------------------------
+// BUG-193: reconcile CLI-initiated turns / live background work into status
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn reconcile_broadcasts_working_once_when_orphan_turn_starts_and_idle_when_it_ends() {
+    let agents = make_team_agents();
+    let (mgr, bc, probe) = make_manager_with_probe(&agents, &[]);
+
+    // Idle and nothing running: no status event.
+    mgr.reconcile_turn_activity_statuses().await;
+    assert!(status_events(&bc).is_empty(), "no change must stay quiet");
+
+    probe.set_active("conv-worker-1", true);
+    mgr.reconcile_turn_activity_statuses().await;
+    assert_eq!(status_events(&bc), vec![("worker-1".into(), "working".into())]);
+    assert_eq!(
+        mgr.get_status("worker-1").await.unwrap(),
+        TeammateStatus::Idle,
+        "stored status stays authoritative"
+    );
+
+    // Dedupe: repeated reconciles while still busy must not re-broadcast.
+    mgr.reconcile_turn_activity_statuses().await;
+    assert_eq!(status_events(&bc).len(), 1);
+
+    probe.set_active("conv-worker-1", false);
+    mgr.reconcile_turn_activity_statuses().await;
+    assert_eq!(
+        status_events(&bc),
+        vec![
+            ("worker-1".into(), "working".into()),
+            ("worker-1".into(), "idle".into()),
+        ]
+    );
+    mgr.reconcile_turn_activity_statuses().await;
+    assert_eq!(status_events(&bc).len(), 2, "idle is broadcast only once");
+}
+
+#[tokio::test]
+async fn reconcile_broadcasts_background_busy_working_and_then_idle() {
+    let agents = make_team_agents();
+    let (mgr, bc, probe) = make_manager_with_probe(&agents, &[]);
+
+    probe.set_background("conv-worker-1", true);
+    mgr.reconcile_turn_activity_statuses().await;
+    assert_eq!(status_events(&bc), vec![("worker-1".into(), "working".into())]);
+    assert_eq!(mgr.get_status("worker-1").await.unwrap(), TeammateStatus::Idle);
+
+    probe.set_background("conv-worker-1", false);
+    mgr.reconcile_turn_activity_statuses().await;
+    assert_eq!(
+        status_events(&bc),
+        vec![
+            ("worker-1".into(), "working".into()),
+            ("worker-1".into(), "idle".into()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn set_status_write_seeds_last_announced_and_reconcile_does_not_duplicate() {
+    let agents = make_team_agents();
+    let (mgr, bc, probe) = make_manager_with_probe(&agents, &["conv-worker-1"]);
+
+    // P5-251: an Idle write while the turn is active announces working.
+    mgr.set_status("worker-1", TeammateStatus::Idle).await.unwrap();
+    assert_eq!(status_events(&bc), vec![("worker-1".into(), "working".into())]);
+
+    mgr.reconcile_turn_activity_statuses().await;
+    assert_eq!(
+        status_events(&bc).len(),
+        1,
+        "reconcile must honour the last announced status"
+    );
+
+    probe.set_active("conv-worker-1", false);
+    mgr.reconcile_turn_activity_statuses().await;
+    assert_eq!(
+        status_events(&bc),
+        vec![
+            ("worker-1".into(), "working".into()),
+            ("worker-1".into(), "idle".into()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn reconcile_without_probe_broadcasts_nothing() {
+    let agents = make_team_agents();
+    let repo = Arc::new(MockTeamRepo::new());
+    let mailbox = Arc::new(Mailbox::new(repo.clone()));
+    let task_board = Arc::new(TaskBoard::new(repo));
+    let broadcaster = Arc::new(RecordingBroadcaster::new());
+    let mgr = TeammateManager::new(
+        "t1".into(),
+        "user-1".into(),
+        &agents,
+        mailbox,
+        task_board,
+        broadcaster.clone(),
+    );
+    mgr.reconcile_turn_activity_statuses().await;
+    assert!(status_events(&broadcaster).is_empty());
 }
 
 #[tokio::test]

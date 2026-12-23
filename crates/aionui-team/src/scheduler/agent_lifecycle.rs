@@ -15,6 +15,7 @@ impl TeammateManager {
                 needs_role_prompt: true,
                 last_task_board_summary: None,
                 pending_task_board_summary: None,
+                last_announced_status: TeammateStatus::Idle,
             },
         );
         self.events.broadcast_agent_spawned(agent);

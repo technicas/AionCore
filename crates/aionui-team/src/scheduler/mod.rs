@@ -112,6 +112,10 @@ pub(crate) struct AgentSlot {
     /// BUG-146: summary claimed for the in-flight batch; promoted to
     /// `last_task_board_summary` once the turn starts successfully.
     pub(crate) pending_task_board_summary: Option<String>,
+    /// BUG-193: last status announced to consumers (`team.agentStatusChanged`).
+    /// Used by `reconcile_turn_activity_statuses` to broadcast only real
+    /// effective-status transitions without duplicating batch-write events.
+    pub(crate) last_announced_status: TeammateStatus,
 }
 
 // ---------------------------------------------------------------------------
@@ -173,6 +177,7 @@ impl TeammateManager {
                     needs_role_prompt: true,
                     last_task_board_summary: None,
                     pending_task_board_summary: None,
+                    last_announced_status: TeammateStatus::Idle,
                 },
             );
         }
@@ -197,6 +202,14 @@ impl TeammateManager {
         self.active_turn_probe
             .as_ref()
             .is_some_and(|probe| probe.is_turn_active(conversation_id))
+    }
+
+    /// BUG-193: busy for status outlets — a running turn OR live background
+    /// work (background tasks outlive their launching turn by design).
+    pub fn is_conversation_busy(&self, conversation_id: &str) -> bool {
+        self.active_turn_probe
+            .as_ref()
+            .is_some_and(|probe| probe.is_conversation_busy(conversation_id))
     }
 
     pub async fn get_agent(&self, slot_id: &str) -> Result<TeamAgent, TeamError> {

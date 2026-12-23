@@ -64,6 +64,9 @@ use crate::work_coordinator::{
     McpRefreshDisposition, ObserveMessagesResult, RuntimeConstraint, RuntimeRestartRejection,
 };
 use crate::work_source::WorkSource;
+
+/// BUG-193: default display-status reconcile tick.
+const STATUS_RECONCILE_DEFAULT_MS: u64 = 500;
 use crate::workspace::validate_create_workspace_path;
 
 /// Default number of activity items returned when the client omits `limit`.
@@ -118,6 +121,9 @@ struct SessionEntry {
     session: Arc<TeamSession>,
     slow_monitor_handle: tokio::task::JoinHandle<()>,
     autonomy_handle: Option<tokio::task::JoinHandle<()>>,
+    /// BUG-193: periodic display-status reconcile for CLI-initiated turns and
+    /// live background work.
+    status_reconcile_handle: tokio::task::JoinHandle<()>,
 }
 
 /// Dropping an entry (explicit stop, failed startup, reconciliation removal)
@@ -125,6 +131,7 @@ struct SessionEntry {
 impl Drop for SessionEntry {
     fn drop(&mut self) {
         self.slow_monitor_handle.abort();
+        self.status_reconcile_handle.abort();
         if let Some(handle) = &self.autonomy_handle {
             handle.abort();
         }
@@ -214,6 +221,8 @@ pub struct TeamSessionService {
     client_pref_repo: Arc<RwLock<Option<Arc<dyn IClientPreferenceRepository>>>>,
     /// REQ-055 watchdog tick interval in milliseconds (default 30s; tests shrink).
     autonomy_tick_interval_ms: Arc<AtomicU64>,
+    /// BUG-193: display-status reconcile tick in milliseconds (default 500ms).
+    status_reconcile_tick_ms: Arc<AtomicU64>,
     /// Back-pointer used by [`TeamSession::spawn_agent`] to reach DB-facing
     /// orchestration without threading the service through every session method.
     /// Stored as `Weak` so the session map does not create a strong cycle with
@@ -343,6 +352,7 @@ impl TeamSessionService {
             autonomy_repo: Arc::new(RwLock::new(None)),
             client_pref_repo: Arc::new(RwLock::new(None)),
             autonomy_tick_interval_ms: Arc::new(AtomicU64::new(30_000)),
+            status_reconcile_tick_ms: Arc::new(AtomicU64::new(STATUS_RECONCILE_DEFAULT_MS)),
             self_ref: weak.clone(),
         })
     }
@@ -507,6 +517,13 @@ impl TeamSessionService {
     /// production keeps the default 30s, inside the 30-60s window).
     pub fn with_autonomy_tick_interval_ms(&self, interval_ms: u64) {
         self.autonomy_tick_interval_ms
+            .store(interval_ms.max(20), Ordering::SeqCst);
+    }
+
+    /// Override the BUG-193 status reconcile tick (tests shrink it; production
+    /// default is 500ms).
+    pub fn with_status_reconcile_tick_interval_ms(&self, interval_ms: u64) {
+        self.status_reconcile_tick_ms
             .store(interval_ms.max(20), Ordering::SeqCst);
     }
 
@@ -1864,10 +1881,15 @@ impl TeamSessionService {
         // session and take the reconciliation path instead of cold-starting.
         let slow_monitor_handle = Self::spawn_slow_monitor(session.clone());
         let autonomy_handle = self.spawn_autonomy_watchdog(team_id.to_owned(), session.clone());
+        let status_reconcile_handle = Self::spawn_status_reconcile(
+            session.clone(),
+            self.status_reconcile_tick_ms.load(Ordering::SeqCst).max(20),
+        );
         let entry = SessionEntry {
             session: session.clone(),
             slow_monitor_handle,
             autonomy_handle,
+            status_reconcile_handle,
         };
         self.sessions.insert(team_id.to_owned(), entry);
         drop(membership_guard);
@@ -2478,6 +2500,19 @@ impl TeamSessionService {
         value["user_id"] = serde_json::Value::String(user_id.to_owned());
         let event = WebSocketMessage::new(TEAM_SESSION_STATUS_CHANGED_EVENT, value);
         self.broadcaster.broadcast(event);
+    }
+
+    /// BUG-193: periodically reconcile each slot's display status against the
+    /// live conversation probe (CLI-initiated turns and live background work).
+    fn spawn_status_reconcile(session: Arc<TeamSession>, interval_ms: u64) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(interval_ms.max(20)));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                session.scheduler().reconcile_turn_activity_statuses().await;
+            }
+        })
     }
 
     fn spawn_slow_monitor(session: Arc<TeamSession>) -> tokio::task::JoinHandle<()> {
@@ -3881,6 +3916,7 @@ mod tests {
         event_tx: broadcast::Sender<AgentStreamEvent>,
         status: Option<ConversationStatus>,
         last_activity_at: TimestampMs,
+        live_background_tasks: usize,
     }
 
     impl ModeSettingAgent {
@@ -3901,6 +3937,7 @@ mod tests {
                 event_tx,
                 status: None,
                 last_activity_at: now_ms(),
+                live_background_tasks: 0,
             }
         }
 
@@ -3931,6 +3968,11 @@ mod tests {
             self.last_activity_at = last_activity_at;
             self
         }
+
+        fn with_live_background_tasks(mut self, count: usize) -> Self {
+            self.live_background_tasks = count;
+            self
+        }
     }
 
     #[async_trait::async_trait]
@@ -3953,6 +3995,10 @@ mod tests {
 
         fn last_activity_at(&self) -> TimestampMs {
             self.last_activity_at
+        }
+
+        fn live_background_tasks(&self) -> usize {
+            self.live_background_tasks
         }
 
         fn subscribe(&self) -> broadcast::Receiver<AgentStreamEvent> {
@@ -4083,6 +4129,24 @@ mod tests {
             self.tasks.lock().unwrap().insert(
                 conversation_id.to_owned(),
                 AgentInstance::Mock(Arc::new(ModeSettingAgent::idle_pending_aionrs(conversation_id))),
+            );
+        }
+
+        /// BUG-193: insert an agent with an explicit coarse status and live
+        /// background-task count (used by the status-probe/reconcile tests).
+        fn insert_status_and_background(
+            &self,
+            conversation_id: &str,
+            status: Option<ConversationStatus>,
+            live_background_tasks: usize,
+        ) {
+            self.tasks.lock().unwrap().insert(
+                conversation_id.to_owned(),
+                AgentInstance::Mock(Arc::new(
+                    ModeSettingAgent::accepts_mode(conversation_id)
+                        .with_status(status)
+                        .with_live_background_tasks(live_background_tasks),
+                )),
             );
         }
 
@@ -5493,6 +5557,149 @@ mod tests {
             .find(|agent| agent.slot_id == worker.slot_id)
             .and_then(|agent| agent.status.clone());
         assert_eq!(status, Some("idle".to_owned()));
+    }
+
+    // ---------------------------------------------------------------------
+    // BUG-193: live background tasks / CLI-initiated turn status sync
+    // ---------------------------------------------------------------------
+
+    async fn wait_for_slot_status(
+        broadcaster: &crate::test_utils::workspace_harness::RecordingBroadcaster,
+        slot_id: &str,
+        want_status: &str,
+        min_count: usize,
+    ) -> Vec<String> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let statuses: Vec<String> = broadcaster
+                .events_by_name("team.agentStatusChanged")
+                .into_iter()
+                .filter(|event| event.data["slot_id"].as_str() == Some(slot_id))
+                .filter_map(|event| event.data["status"].as_str().map(str::to_owned))
+                .collect();
+            if statuses.iter().filter(|status| status.as_str() == want_status).count() >= min_count {
+                return statuses;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {want_status} #{min_count} on {slot_id}; got {statuses:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn task_status_probe_reports_running_or_live_background_tasks_as_busy() {
+        let task_manager = Arc::new(MutableTaskManager::new());
+        let (svc, _repo, _task_manager, _conv_repo, _broadcaster) =
+            setup_with_factory_metadata_team_repo_conversation_repo_broadcaster_and_task_manager(task_manager.clone());
+        let created = svc
+            .create_team("user-test", two_agent_team_request("Busy Probe"))
+            .await
+            .unwrap();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .unwrap();
+        svc.ensure_session("user-test", &created.id).await.unwrap();
+        let session = Arc::clone(&svc.sessions.get(&created.id).unwrap().session);
+        let scheduler = session.scheduler();
+        let conv = worker.conversation_id.clone();
+
+        task_manager.insert_status_and_background(&conv, Some(ConversationStatus::Finished), 0);
+        assert!(!scheduler.is_turn_active(&conv));
+        assert!(!scheduler.is_conversation_busy(&conv));
+
+        task_manager.insert_status_and_background(&conv, Some(ConversationStatus::Finished), 1);
+        assert!(!scheduler.is_turn_active(&conv));
+        assert!(
+            scheduler.is_conversation_busy(&conv),
+            "live background tasks make the conversation busy for status outlets"
+        );
+
+        task_manager.insert_status_and_background(&conv, Some(ConversationStatus::Running), 0);
+        assert!(scheduler.is_turn_active(&conv));
+        assert!(scheduler.is_conversation_busy(&conv));
+
+        task_manager.remove(&conv);
+        assert!(!scheduler.is_conversation_busy(&conv));
+    }
+
+    #[tokio::test]
+    async fn status_reconcile_loop_broadcasts_cli_turn_and_background_busy_and_aborts_with_session() {
+        let task_manager = Arc::new(MutableTaskManager::new());
+        let (svc, _repo, _task_manager, _conv_repo, broadcaster) =
+            setup_with_factory_metadata_team_repo_conversation_repo_broadcaster_and_task_manager(task_manager.clone());
+        svc.with_status_reconcile_tick_interval_ms(20);
+        let created = svc
+            .create_team("user-test", two_agent_team_request("Reconcile Loop"))
+            .await
+            .unwrap();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .unwrap();
+        let slot = worker.slot_id.clone();
+        let conv = worker.conversation_id.clone();
+        svc.ensure_session("user-test", &created.id).await.unwrap();
+        let session = Arc::clone(&svc.sessions.get(&created.id).unwrap().session);
+
+        // Idle + no background work: the loop stays quiet.
+        task_manager.insert_status_and_background(&conv, Some(ConversationStatus::Finished), 0);
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let statuses: Vec<String> = broadcaster
+            .events_by_name("team.agentStatusChanged")
+            .into_iter()
+            .filter(|event| event.data["slot_id"].as_str() == Some(slot.as_str()))
+            .filter_map(|event| event.data["status"].as_str().map(str::to_owned))
+            .collect();
+        assert!(statuses.is_empty(), "quiet slot must not broadcast: {statuses:?}");
+
+        // BUG-193: live background task after the turn finished → working.
+        task_manager.insert_status_and_background(&conv, Some(ConversationStatus::Finished), 1);
+        let statuses = wait_for_slot_status(&broadcaster, &slot, "working", 1).await;
+        assert_eq!(statuses, vec!["working".to_owned()]);
+        assert_eq!(
+            session.scheduler().get_status(&slot).await.unwrap(),
+            TeammateStatus::Idle,
+            "reconcile broadcasts only; stored status stays authoritative"
+        );
+
+        // A running CLI-initiated turn while already announced working adds
+        // no duplicate event.
+        task_manager.insert_status_and_background(&conv, Some(ConversationStatus::Running), 0);
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let statuses: Vec<String> = broadcaster
+            .events_by_name("team.agentStatusChanged")
+            .into_iter()
+            .filter(|event| event.data["slot_id"].as_str() == Some(slot.as_str()))
+            .filter_map(|event| event.data["status"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(statuses, vec!["working".to_owned()], "no duplicate working event");
+
+        // Busy clears → idle once.
+        task_manager.insert_status_and_background(&conv, Some(ConversationStatus::Finished), 0);
+        let statuses = wait_for_slot_status(&broadcaster, &slot, "idle", 1).await;
+        assert_eq!(statuses, vec!["working".to_owned(), "idle".to_owned()]);
+
+        // Dropping the session entry aborts the reconcile loop.
+        let entry = svc.sessions.remove(&created.id).expect("session entry");
+        drop(entry);
+        task_manager.insert_status_and_background(&conv, Some(ConversationStatus::Running), 0);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let statuses: Vec<String> = broadcaster
+            .events_by_name("team.agentStatusChanged")
+            .into_iter()
+            .filter(|event| event.data["slot_id"].as_str() == Some(slot.as_str()))
+            .filter_map(|event| event.data["status"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(
+            statuses,
+            vec!["working".to_owned(), "idle".to_owned()],
+            "reconcile loop must stop when the session entry is dropped"
+        );
     }
 
     #[tokio::test]

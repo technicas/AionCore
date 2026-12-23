@@ -49,6 +49,18 @@ impl TeammateManager {
             slot.agent.conversation_id.clone()
         };
         let effective = self.effective_status(&conversation_id, status);
+        {
+            // BUG-193: remember what we announced so the background reconcile
+            // loop does not re-broadcast the same effective status. Guarded on
+            // `slot.status == status` so a newer concurrent writer keeps its
+            // own bookkeeping.
+            let mut slots = self.slots.lock().await;
+            if let Some(slot) = slots.get_mut(slot_id)
+                && slot.status == status
+            {
+                slot.last_announced_status = effective;
+            }
+        }
         self.events.broadcast_agent_status(slot_id, effective);
         info!(
             team_id = %self.team_id,
@@ -62,13 +74,87 @@ impl TeammateManager {
     }
 
     /// The status a status outlet should REPORT for `stored`: `Idle` becomes
-    /// `Working` while the conversation's turn is still running (P5-251).
+    /// `Working` while the conversation is busy (P5-251; BUG-193 extends the
+    /// probe to live background work, which outlives its launching turn).
     pub(crate) fn effective_status(&self, conversation_id: &str, stored: TeammateStatus) -> TeammateStatus {
-        if stored == TeammateStatus::Idle && self.is_turn_active(conversation_id) {
+        if stored == TeammateStatus::Idle && self.is_conversation_busy(conversation_id) {
             TeammateStatus::Working
         } else {
             stored
         }
+    }
+
+    /// BUG-193: reconcile every slot's *display* status against the live
+    /// conversation probe and broadcast `team.agentStatusChanged` on real
+    /// transitions only. The stored status stays authoritative and is never
+    /// rewritten here (P5-251 contract); this is what turns a CLI-initiated
+    /// turn (or live background work) after a batch's `turn_end` back into
+    /// `working` on the wire, and back to `idle` when it finishes.
+    pub async fn reconcile_turn_activity_statuses(&self) {
+        let slot_ids: Vec<String> = {
+            let slots = self.slots.lock().await;
+            slots.keys().cloned().collect()
+        };
+        for slot_id in slot_ids {
+            self.reconcile_slot_turn_activity_status(&slot_id).await;
+        }
+    }
+
+    async fn reconcile_slot_turn_activity_status(&self, slot_id: &str) {
+        let Some((conversation_id, stored, last_announced)) = ({
+            let slots = self.slots.lock().await;
+            slots.get(slot_id).map(|slot| {
+                (
+                    slot.agent.conversation_id.clone(),
+                    slot.status,
+                    slot.last_announced_status,
+                )
+            })
+        }) else {
+            return;
+        };
+
+        let busy = self.is_conversation_busy(&conversation_id);
+        let (effective, reason) = if stored == TeammateStatus::Idle && busy {
+            let reason = if self.is_turn_active(&conversation_id) {
+                "orphan_start"
+            } else {
+                "background_busy"
+            };
+            (TeammateStatus::Working, reason)
+        } else if stored == TeammateStatus::Idle && !busy && last_announced == TeammateStatus::Working {
+            (TeammateStatus::Idle, "orphan_end")
+        } else {
+            (stored, "reconcile")
+        };
+        if effective == last_announced {
+            return;
+        }
+
+        // Re-check under the lock so a concurrent `set_status_with_reason` /
+        // another reconcile tick owns the transition instead of us.
+        let committed = {
+            let mut slots = self.slots.lock().await;
+            match slots.get_mut(slot_id) {
+                Some(slot) if slot.status == stored && slot.last_announced_status == last_announced => {
+                    slot.last_announced_status = effective;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !committed {
+            return;
+        }
+        self.events.broadcast_agent_status(slot_id, effective);
+        info!(
+            team_id = %self.team_id,
+            slot_id,
+            stored_status = %stored,
+            effective_status = %effective,
+            reason,
+            "agent status changed"
+        );
     }
 
     pub async fn get_status(&self, slot_id: &str) -> Result<TeammateStatus, TeamError> {

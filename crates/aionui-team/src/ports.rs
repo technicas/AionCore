@@ -213,6 +213,14 @@ pub type AgentTurnStartedCallback =
 /// authoritative.
 pub trait ActiveTurnProbe: Send + Sync {
     fn is_turn_active(&self, conversation_id: &str) -> bool;
+
+    /// BUG-193: "should this member read as busy?" for status outlets.
+    /// Defaults to the turn probe so tests/doubles that only model a turn
+    /// keep the pre-BUG-193 semantics; the production probe also counts live
+    /// background tasks (which outlive their launching turn by design).
+    fn is_conversation_busy(&self, conversation_id: &str) -> bool {
+        self.is_turn_active(conversation_id)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

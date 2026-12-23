@@ -45,6 +45,16 @@ impl ActiveTurnProbe for TaskStatusProbe {
             Some(ConversationStatus::Running)
         )
     }
+
+    /// BUG-193: a conversation is busy while a turn is running OR while it
+    /// still has live background work (background tasks outlive their
+    /// launching turn by design; see `IAgentTask::live_background_tasks`).
+    fn is_conversation_busy(&self, conversation_id: &str) -> bool {
+        let Some(task) = self.tasks.get_task(conversation_id) else {
+            return false;
+        };
+        task.status() == Some(ConversationStatus::Running) || task.live_background_tasks() > 0
+    }
 }
 use crate::member_runtime::{
     AttachLease, AttachOutcome, BeginRemove, MemberRuntimeFailure, MemberRuntimeRegistry, MemberRuntimeSnapshot,

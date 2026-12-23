@@ -1755,7 +1755,15 @@ async fn exec_members(scheduler: &TeammateManager) -> Result<String, ToolCallErr
     });
     let output: Vec<Value> = agents
         .iter()
-        .map(agent_json)
+        .map(|agent| {
+            // BUG-193: report the effective display status (same merge as REST
+            // `get_team`); the stored scheduler status is left untouched.
+            let mut view = agent.clone();
+            if let Some(status) = view.status {
+                view.status = Some(scheduler.effective_status(&view.conversation_id, status));
+            }
+            agent_json(&view)
+        })
         .collect::<Result<Vec<_>, ToolCallError>>()?;
     serde_json::to_string_pretty(&output).map_err(|e| ToolCallError::from_message(format!("Serialization error: {e}")))
 }
@@ -2468,6 +2476,56 @@ mod tests {
     }
 
     // Same class as #390: these two also travel to agents through MCP.
+    // BUG-193: `team_members` reports the effective display status (same merge
+    // as REST `get_team`) while the stored scheduler status stays untouched.
+    struct AlwaysBusyProbe;
+    impl crate::ports::ActiveTurnProbe for AlwaysBusyProbe {
+        fn is_turn_active(&self, conversation_id: &str) -> bool {
+            conversation_id == "conv-1"
+        }
+    }
+
+    struct NullBroadcaster;
+    impl aionui_realtime::EventBroadcaster for NullBroadcaster {
+        fn broadcast(&self, _event: aionui_api_types::WebSocketMessage<serde_json::Value>) {}
+    }
+
+    #[tokio::test]
+    async fn exec_members_reports_effective_working_without_mutating_stored_status() {
+        use crate::mailbox::Mailbox;
+        use crate::task_board::TaskBoard;
+        use crate::test_utils::MockTeamRepo;
+
+        let repo = Arc::new(MockTeamRepo::new());
+        let mailbox = Arc::new(Mailbox::new(repo.clone()));
+        let task_board = Arc::new(TaskBoard::new(repo));
+        let broadcaster: Arc<dyn aionui_realtime::EventBroadcaster> = Arc::new(NullBroadcaster);
+        let probe: Arc<dyn crate::ports::ActiveTurnProbe> = Arc::new(AlwaysBusyProbe);
+        let mut agent = sample_agent(None);
+        agent.status = Some(TeammateStatus::Idle);
+        let scheduler = TeammateManager::with_active_turn_probe(
+            "team-1".into(),
+            "user-1".into(),
+            &[agent],
+            mailbox,
+            task_board,
+            broadcaster,
+            Some(probe),
+        );
+
+        let output = exec_members(&scheduler).await.unwrap();
+        let parsed: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(
+            parsed[0]["status"], "working",
+            "team_members must report the effective status while the turn is active"
+        );
+        assert_eq!(
+            scheduler.get_status("slot-1").await.unwrap(),
+            TeammateStatus::Idle,
+            "stored status stays authoritative"
+        );
+    }
+
     #[test]
     fn agent_json_omits_missing_assistant_id() {
         let value = agent_json(&sample_agent(None)).unwrap();

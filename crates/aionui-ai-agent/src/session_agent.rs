@@ -4317,6 +4317,13 @@ fn spawn_event_pump(
                             event = session_event_name(&env.event),
                             "session-pump: content after settled terminal — CLI-initiated turn begins"
                         );
+                        // BUG-193: this CLI-initiated turn never sends TurnStarted
+                        // and never bumps turn_gen, so the coarse status must be
+                        // raised here or `status()` stays `Finished` for its whole
+                        // duration (which also blinded the team ActiveTurnProbe).
+                        if !consult_turn {
+                            runtime.set_status(ConversationStatus::Running);
+                        }
                         terminal_result_seen = false;
                     }
                     _ => {}
@@ -13030,6 +13037,190 @@ mod pump_tests {
         // Both text segments made it out.
         let texts = frames.iter().filter(|f| matches!(f, AgentStreamEvent::Text(_))).count();
         assert_eq!(texts, 2, "launch reply AND report both stream, got {seq:?}");
+    }
+
+    /// BUG-193: the CLI-initiated turn must raise `ConversationStatus::Running`
+    /// for the duration of its content (its real terminal returns it to
+    /// `Finished`). Without this the team ActiveTurnProbe read `Finished` and
+    /// the member never showed as working.
+    struct ChannelScriptBackend {
+        rx: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<SessionEnvelope>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionBackend for ChannelScriptBackend {
+        async fn dispatch(&self, c: Command) -> Result<CommandReceipt, BackendError> {
+            let admission = match c {
+                Command::Send { .. } => Admission::Started,
+                _ => Admission::NoTurn,
+            };
+            Ok(CommandReceipt {
+                accepted: true,
+                admission,
+                turn_gen: 1,
+            })
+        }
+
+        fn events(&self) -> BoxStream<'static, SessionEnvelope> {
+            use futures_util::StreamExt as _;
+            let rx = self
+                .rx
+                .lock()
+                .unwrap()
+                .take()
+                .expect("ChannelScriptBackend::events() is called once");
+            futures_util::stream::unfold(
+                rx,
+                |mut rx| async move { rx.recv().await.map(|envelope| (envelope, rx)) },
+            )
+            .boxed()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+    }
+
+    async fn wait_for_stream_frame<F>(rx: &mut broadcast::Receiver<AgentStreamEvent>, pred: F) -> AgentStreamEvent
+    where
+        F: Fn(&AgentStreamEvent) -> bool,
+    {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Ok(ev)) if pred(&ev) => return ev,
+                Ok(Ok(_)) => continue,
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(error)) => panic!("stream closed while waiting for frame: {error:?}"),
+                Err(_) => panic!("timed out waiting for expected stream frame"),
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cli_initiated_turn_raises_and_clears_conversation_status() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let backend: Arc<dyn SessionBackend> = Arc::new(ChannelScriptBackend {
+            rx: std::sync::Mutex::new(Some(rx)),
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-1".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend,
+            None,
+        );
+        let mut frames = crate::agent_task::IAgentTask::subscribe(task.as_ref());
+        let clean_result = || {
+            env(SessionEvent::TurnResult {
+                is_error: false,
+                api_error_status: None,
+                result_text: String::new(),
+                epoch: 0,
+                outcome: aionui_session::TurnOutcome::EndTurn,
+            })
+        };
+
+        tx.send(clean_result()).unwrap();
+        wait_for_stream_frame(&mut frames, |ev| matches!(ev, AgentStreamEvent::Finish(_))).await;
+        assert_eq!(
+            crate::agent_task::IAgentTask::status(task.as_ref()),
+            Some(ConversationStatus::Finished)
+        );
+
+        // Content after a settled terminal starts a CLI-initiated turn.
+        tx.send(env(SessionEvent::MessageDelta {
+            item_id: "m2".into(),
+            text: "BG_DONE".into(),
+        }))
+        .unwrap();
+        wait_for_stream_frame(&mut frames, |ev| matches!(ev, AgentStreamEvent::Text(_))).await;
+        assert_eq!(
+            crate::agent_task::IAgentTask::status(task.as_ref()),
+            Some(ConversationStatus::Running),
+            "CLI-initiated turn content must raise ConversationStatus::Running"
+        );
+
+        tx.send(clean_result()).unwrap();
+        wait_for_stream_frame(&mut frames, |ev| matches!(ev, AgentStreamEvent::Finish(_))).await;
+        assert_eq!(
+            crate::agent_task::IAgentTask::status(task.as_ref()),
+            Some(ConversationStatus::Finished),
+            "the CLI-initiated turn's own terminal must settle back to Finished"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cli_initiated_consult_content_does_not_raise_conversation_status() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let backend: Arc<dyn SessionBackend> = Arc::new(ChannelScriptBackend {
+            rx: std::sync::Mutex::new(Some(rx)),
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-1".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend,
+            None,
+        );
+        let mut frames = crate::agent_task::IAgentTask::subscribe(task.as_ref());
+        let clean_result = || {
+            env(SessionEvent::TurnResult {
+                is_error: false,
+                api_error_status: None,
+                result_text: String::new(),
+                epoch: 0,
+                outcome: aionui_session::TurnOutcome::EndTurn,
+            })
+        };
+        tx.send(clean_result()).unwrap();
+        wait_for_stream_frame(&mut frames, |ev| matches!(ev, AgentStreamEvent::Finish(_))).await;
+        assert_eq!(
+            crate::agent_task::IAgentTask::status(task.as_ref()),
+            Some(ConversationStatus::Finished)
+        );
+
+        // An invisible consultation turn must not flip the visible status.
+        task.runtime
+            .consult_in_flight
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        task.runtime.consult_epoch.store(1, std::sync::atomic::Ordering::SeqCst);
+        tx.send(env_gen(
+            1,
+            SessionEvent::MessageDelta {
+                item_id: "m-consult".into(),
+                text: "NO_COMPACT".into(),
+            },
+        ))
+        .unwrap();
+        // The consultation's own terminal resolves the latch; waiting for the
+        // latch to clear proves the content delta above was processed.
+        tx.send(env_gen(
+            1,
+            SessionEvent::TurnResult {
+                is_error: false,
+                api_error_status: None,
+                result_text: "NO_COMPACT".into(),
+                epoch: 0,
+                outcome: aionui_session::TurnOutcome::EndTurn,
+            },
+        ))
+        .unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while task.runtime.consult_in_flight.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "consult turn did not resolve within the bounded wait"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            crate::agent_task::IAgentTask::status(task.as_ref()),
+            Some(ConversationStatus::Finished),
+            "consult content must not raise ConversationStatus::Running"
+        );
     }
 
     /// The stream ending (idle-kill teardown, crash) must settle every open
