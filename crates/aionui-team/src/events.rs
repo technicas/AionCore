@@ -2,10 +2,12 @@ use std::sync::Arc;
 
 use aionui_api_types::{
     TeamAgentRemovedPayload, TeamAgentRenamedPayload, TeamAgentRuntimeStatus, TeamAgentRuntimeStatusPayload,
-    TeamAgentSkillsChangedPayload, TeamAgentSpawnedPayload, TeamAgentStatusPayload, TeamChildTurnPayload,
-    TeamMailboxChange, TeamMailboxChangedPayload, TeamMailboxMessageResponse, TeamRunPayload, TeamSkillRequestChange,
-    TeamSkillRequestChangedPayload, TeamSkillRequestResponse, TeamSlotWorkChangedPayload, TeamTaskChange,
-    TeamTaskChangedPayload, TeamTaskResponse, WebSocketMessage,
+    TeamAgentSkillsChangedPayload, TeamAgentSpawnedPayload, TeamAgentStatusPayload, TeamAutonomyContinuedPayload,
+    TeamAutonomyLongRunningRequestedPayload, TeamAutonomyStateChangedPayload, TeamAutonomyStateResponse,
+    TeamAutonomyStoppedPayload, TeamChildTurnPayload, TeamMailboxChange, TeamMailboxChangedPayload,
+    TeamMailboxMessageResponse, TeamRunPayload, TeamSkillRequestChange, TeamSkillRequestChangedPayload,
+    TeamSkillRequestResponse, TeamSlotWorkChangedPayload, TeamTaskChange, TeamTaskChangedPayload, TeamTaskResponse,
+    WebSocketMessage,
 };
 use aionui_realtime::EventBroadcaster;
 use serde::Serialize;
@@ -44,6 +46,15 @@ pub const TEAM_CHILD_TURN_STEERED_EVENT: &str = "team.childTurnSteered";
 pub const TEAM_SLOT_WORK_CHANGED_EVENT: &str = "team.slotWorkChanged";
 pub const TEAM_SKILL_REQUEST_CHANGED_EVENT: &str = "team.skillRequestChanged";
 pub const TEAM_AGENT_SKILLS_CHANGED_EVENT: &str = "team.agentSkillsChanged";
+/// REQ-055: watchdog scheduled an auto-continue turn for the team.
+pub const AUTONOMY_CONTINUED_EVENT: &str = "autonomy.continued";
+/// REQ-055: auto-continue stopped (goal complete / budget / no progress /
+/// error / explicit stop / long-running declined).
+pub const AUTONOMY_STOPPED_EVENT: &str = "autonomy.stopped";
+/// REQ-055: an agent asked the user to confirm enabling long-running mode.
+pub const AUTONOMY_LONG_RUNNING_REQUESTED_EVENT: &str = "autonomy.longRunningRequested";
+/// REQ-055: the team autonomy state changed (badge / stop entry sync).
+pub const AUTONOMY_STATE_CHANGED_EVENT: &str = "autonomy.stateChanged";
 
 pub struct TeamEventEmitter {
     team_id: String,
@@ -164,6 +175,47 @@ impl TeamEventEmitter {
             "team websocket event emitted"
         );
         let event = WebSocketMessage::new(event_name, self.scoped_payload(payload));
+        self.broadcaster.broadcast(event);
+    }
+
+    pub fn broadcast_autonomy_continued(&self, payload: TeamAutonomyContinuedPayload) {
+        info!(team_id = %self.team_id, event_name = AUTONOMY_CONTINUED_EVENT, "team event broadcast");
+        let event = WebSocketMessage::new(AUTONOMY_CONTINUED_EVENT, self.scoped_payload(payload));
+        self.broadcaster.broadcast(event);
+    }
+
+    pub fn broadcast_autonomy_stopped(&self, payload: TeamAutonomyStoppedPayload) {
+        info!(
+            team_id = %self.team_id,
+            event_name = AUTONOMY_STOPPED_EVENT,
+            reason = payload.reason.as_str(),
+            "team event broadcast"
+        );
+        let event = WebSocketMessage::new(AUTONOMY_STOPPED_EVENT, self.scoped_payload(payload));
+        self.broadcaster.broadcast(event);
+    }
+
+    pub fn broadcast_autonomy_long_running_requested(&self, payload: TeamAutonomyLongRunningRequestedPayload) {
+        info!(
+            team_id = %self.team_id,
+            event_name = AUTONOMY_LONG_RUNNING_REQUESTED_EVENT,
+            "team event broadcast"
+        );
+        let event = WebSocketMessage::new(AUTONOMY_LONG_RUNNING_REQUESTED_EVENT, self.scoped_payload(payload));
+        self.broadcaster.broadcast(event);
+    }
+
+    pub fn broadcast_autonomy_state_changed(&self, state: TeamAutonomyStateResponse) {
+        debug!(
+            team_id = %self.team_id,
+            event_name = AUTONOMY_STATE_CHANGED_EVENT,
+            "team event broadcast"
+        );
+        let payload = TeamAutonomyStateChangedPayload {
+            team_id: self.team_id.clone(),
+            state,
+        };
+        let event = WebSocketMessage::new(AUTONOMY_STATE_CHANGED_EVENT, self.scoped_payload(payload));
         self.broadcaster.broadcast(event);
     }
 

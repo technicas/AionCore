@@ -8773,3 +8773,809 @@ async fn activity_rejects_other_user() {
         .unwrap_err();
     assert!(matches!(err, TeamError::TeamNotFound(_)));
 }
+
+// ===========================================================================
+// REQ-055 Phase 1: team auto-continue / long-running mode
+// ===========================================================================
+
+#[derive(Default)]
+struct MemoryAutonomyRepo {
+    state: Mutex<Option<aionui_db::models::TeamAutonomyStateRow>>,
+}
+
+#[async_trait::async_trait]
+impl aionui_db::ITeamAutonomyRepository for MemoryAutonomyRepo {
+    async fn get_state(&self, team_id: &str) -> Result<Option<aionui_db::models::TeamAutonomyStateRow>, DbError> {
+        Ok(self.state.lock().unwrap().clone().filter(|row| row.team_id == team_id))
+    }
+
+    async fn upsert_state(&self, row: &aionui_db::models::TeamAutonomyStateRow) -> Result<(), DbError> {
+        *self.state.lock().unwrap() = Some(row.clone());
+        Ok(())
+    }
+
+    async fn delete_state_by_team(&self, team_id: &str) -> Result<(), DbError> {
+        let mut state = self.state.lock().unwrap();
+        if state.as_ref().is_some_and(|row| row.team_id == team_id) {
+            *state = None;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct MemoryClientPrefRepo {
+    prefs: Mutex<HashMap<String, String>>,
+}
+
+impl MemoryClientPrefRepo {
+    fn set(&self, user_id: &str, key: &str, value: &str) {
+        self.prefs
+            .lock()
+            .unwrap()
+            .insert(format!("{user_id}:{key}"), value.to_owned());
+    }
+}
+
+#[async_trait::async_trait]
+impl aionui_db::IClientPreferenceRepository for MemoryClientPrefRepo {
+    async fn get_all(&self, user_id: &str) -> Result<Vec<aionui_db::models::ClientPreference>, DbError> {
+        let prefix = format!("{user_id}:");
+        Ok(self
+            .prefs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(key, value)| {
+                key.strip_prefix(&prefix)
+                    .map(|name| aionui_db::models::ClientPreference {
+                        user_id: user_id.to_owned(),
+                        key: name.to_owned(),
+                        value: value.clone(),
+                        updated_at: 0,
+                    })
+            })
+            .collect())
+    }
+
+    async fn get_by_keys(
+        &self,
+        user_id: &str,
+        keys: &[&str],
+    ) -> Result<Vec<aionui_db::models::ClientPreference>, DbError> {
+        let prefs = self.prefs.lock().unwrap();
+        Ok(keys
+            .iter()
+            .filter_map(|key| {
+                prefs
+                    .get(&format!("{user_id}:{key}"))
+                    .map(|value| aionui_db::models::ClientPreference {
+                        user_id: user_id.to_owned(),
+                        key: (*key).to_owned(),
+                        value: value.clone(),
+                        updated_at: 0,
+                    })
+            })
+            .collect())
+    }
+
+    async fn upsert_batch(&self, user_id: &str, entries: &[(&str, &str)]) -> Result<(), DbError> {
+        let mut prefs = self.prefs.lock().unwrap();
+        for (key, value) in entries {
+            prefs.insert(format!("{user_id}:{key}"), (*value).to_owned());
+        }
+        Ok(())
+    }
+
+    async fn delete_keys(&self, user_id: &str, keys: &[&str]) -> Result<(), DbError> {
+        let mut prefs = self.prefs.lock().unwrap();
+        for key in keys {
+            prefs.remove(&format!("{user_id}:{key}"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum AutonomyAction {
+    Touch(&'static str),
+    Complete(&'static str),
+}
+
+struct ScriptedAutonomyTurnPort {
+    requests: Mutex<Vec<AgentTurnRequest>>,
+    repo: Arc<FullMockTeamRepo>,
+    actions: Mutex<std::collections::VecDeque<AutonomyAction>>,
+    clock: std::sync::atomic::AtomicU64,
+}
+
+impl ScriptedAutonomyTurnPort {
+    fn new(repo: Arc<FullMockTeamRepo>, actions: Vec<AutonomyAction>) -> Self {
+        Self {
+            requests: Mutex::new(Vec::new()),
+            repo,
+            actions: Mutex::new(actions.into()),
+            clock: std::sync::atomic::AtomicU64::new(100),
+        }
+    }
+
+    fn requests(&self) -> Vec<AgentTurnRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl AgentTurnExecutionPort for ScriptedAutonomyTurnPort {
+    async fn run_agent_turn(&self, request: AgentTurnRequest) -> Result<AgentTurnOutcome, AgentTurnExecutionError> {
+        let action = self.actions.lock().unwrap().pop_front();
+        if let Some(action) = action {
+            let (task_id, complete) = match action {
+                AutonomyAction::Touch(id) => (id, false),
+                AutonomyAction::Complete(id) => (id, true),
+            };
+            let updated_at = self.clock.fetch_add(1, std::sync::atomic::Ordering::SeqCst) as aionui_common::TimestampMs;
+            let mut state = self.repo.inner.state.lock().unwrap();
+            if let Some(task) = state
+                .tasks
+                .iter_mut()
+                .find(|task| task.team_id == request.team_id && task.id == task_id)
+            {
+                task.updated_at = updated_at;
+                if complete {
+                    task.status = "completed".into();
+                }
+            }
+        }
+        let turn_id = format!("turn-auto-{}", self.requests.lock().unwrap().len() + 1);
+        if let Some(on_started) = request.on_started.as_ref() {
+            on_started(AgentTurnStarted {
+                team_run_id: request.team_run_id.clone(),
+                slot_id: request.slot_id.clone(),
+                role: request.role.clone(),
+                conversation_id: request.conversation_id.clone(),
+                turn_id: turn_id.clone(),
+            })
+            .await;
+        }
+        self.requests.lock().unwrap().push(request.clone());
+        Ok(AgentTurnOutcome {
+            conversation_id: request.conversation_id,
+            turn_id,
+            status: AgentTurnStatus::Completed,
+            runtime: None,
+            saw_tool_or_side_effect: false,
+        })
+    }
+}
+
+/// Turn port that stays inside the turn until the test releases a semaphore
+/// permit (used to hold an active team run open for cancel-run).
+struct GatedTurnPort {
+    entered: tokio::sync::mpsc::UnboundedSender<AgentTurnRequest>,
+    gate: Arc<tokio::sync::Semaphore>,
+}
+
+#[async_trait::async_trait]
+impl AgentTurnExecutionPort for GatedTurnPort {
+    async fn run_agent_turn(&self, request: AgentTurnRequest) -> Result<AgentTurnOutcome, AgentTurnExecutionError> {
+        if let Some(on_started) = request.on_started.as_ref() {
+            on_started(AgentTurnStarted {
+                team_run_id: request.team_run_id.clone(),
+                slot_id: request.slot_id.clone(),
+                role: request.role.clone(),
+                conversation_id: request.conversation_id.clone(),
+                turn_id: "turn-gated".into(),
+            })
+            .await;
+        }
+        let _ = self.entered.send(request.clone());
+        let _permit = self.gate.acquire().await.expect("gate open");
+        Ok(AgentTurnOutcome {
+            conversation_id: request.conversation_id,
+            turn_id: "turn-gated".into(),
+            status: AgentTurnStatus::Completed,
+            runtime: None,
+            saw_tool_or_side_effect: false,
+        })
+    }
+}
+
+struct AutonomyHarness {
+    svc: Arc<TeamSessionService>,
+    repo: Arc<FullMockTeamRepo>,
+    broadcaster: Arc<RecordingBroadcaster>,
+    autonomy: Arc<MemoryAutonomyRepo>,
+}
+
+fn setup_autonomy_harness_with_port(
+    turn_port: Arc<dyn AgentTurnExecutionPort>,
+    settings: &[(&str, &str)],
+    tick_ms: u64,
+) -> AutonomyHarness {
+    let team_repo = Arc::new(FullMockTeamRepo::new());
+    let team_repo_dyn: Arc<dyn ITeamRepository> = team_repo.clone();
+    let conv_repo = Arc::new(MockConversationRepo::new());
+    let recorder = Arc::new(RecordingBroadcaster::new());
+    let broadcaster: Arc<dyn EventBroadcaster> = recorder.clone();
+    let conversation_ports = Arc::new(FakeConversationPorts::new(conv_repo));
+    let conversation_port: Arc<dyn TeamConversationProvisioningPort> = conversation_ports.clone();
+    let projection_store: Arc<dyn TeamProjectionMessageStore> = conversation_ports.clone();
+    let task_manager: Arc<dyn IWorkerTaskManager> = Arc::new(CountingTaskManager::new(success_factory()));
+    let backend_binary_path = Arc::new(std::path::PathBuf::from("/tmp/aioncore-test"));
+    let provider_repo: Arc<dyn IProviderRepository> = Arc::new(DefaultProviderRepo);
+    let svc = TeamSessionService::new_with_capability_port(
+        team_repo_dyn,
+        Arc::new(StubAgentMetadataRepo::empty()),
+        Arc::new(EmptyTeamAssistantCatalog),
+        Arc::new(EmptyAssistantDefinitionRepo),
+        Arc::new(EmptyAssistantOverlayRepo),
+        provider_repo,
+        conversation_port,
+        projection_store,
+        broadcaster,
+        task_manager,
+        turn_port,
+        noop_cancellation_port(),
+        Arc::new(TestTeamToolCapabilityPort),
+        backend_binary_path,
+    );
+    let autonomy = Arc::new(MemoryAutonomyRepo::default());
+    let prefs = Arc::new(MemoryClientPrefRepo::default());
+    for (key, value) in settings {
+        prefs.set("user1", key, value);
+    }
+    svc.with_autonomy_repo(autonomy.clone());
+    svc.with_client_preference_repo(prefs.clone());
+    svc.with_autonomy_tick_interval_ms(tick_ms);
+    AutonomyHarness {
+        svc,
+        repo: team_repo,
+        broadcaster: recorder,
+        autonomy,
+    }
+}
+
+fn setup_scripted_autonomy_harness(
+    actions: Vec<AutonomyAction>,
+    settings: &[(&str, &str)],
+    tick_ms: u64,
+) -> (AutonomyHarness, Arc<ScriptedAutonomyTurnPort>) {
+    let team_repo = Arc::new(FullMockTeamRepo::new());
+    let port = Arc::new(ScriptedAutonomyTurnPort::new(team_repo.clone(), actions));
+    let team_repo_dyn: Arc<dyn ITeamRepository> = team_repo.clone();
+    let conv_repo = Arc::new(MockConversationRepo::new());
+    let recorder = Arc::new(RecordingBroadcaster::new());
+    let broadcaster: Arc<dyn EventBroadcaster> = recorder.clone();
+    let conversation_ports = Arc::new(FakeConversationPorts::new(conv_repo));
+    let conversation_port: Arc<dyn TeamConversationProvisioningPort> = conversation_ports.clone();
+    let projection_store: Arc<dyn TeamProjectionMessageStore> = conversation_ports.clone();
+    let task_manager: Arc<dyn IWorkerTaskManager> = Arc::new(CountingTaskManager::new(success_factory()));
+    let backend_binary_path = Arc::new(std::path::PathBuf::from("/tmp/aioncore-test"));
+    let provider_repo: Arc<dyn IProviderRepository> = Arc::new(DefaultProviderRepo);
+    let svc = TeamSessionService::new_with_capability_port(
+        team_repo_dyn,
+        Arc::new(StubAgentMetadataRepo::empty()),
+        Arc::new(EmptyTeamAssistantCatalog),
+        Arc::new(EmptyAssistantDefinitionRepo),
+        Arc::new(EmptyAssistantOverlayRepo),
+        provider_repo,
+        conversation_port,
+        projection_store,
+        broadcaster,
+        task_manager,
+        port.clone(),
+        noop_cancellation_port(),
+        Arc::new(TestTeamToolCapabilityPort),
+        backend_binary_path,
+    );
+    let autonomy = Arc::new(MemoryAutonomyRepo::default());
+    let prefs = Arc::new(MemoryClientPrefRepo::default());
+    for (key, value) in settings {
+        prefs.set("user1", key, value);
+    }
+    svc.with_autonomy_repo(autonomy.clone());
+    svc.with_client_preference_repo(prefs.clone());
+    svc.with_autonomy_tick_interval_ms(tick_ms);
+    (
+        AutonomyHarness {
+            svc,
+            repo: team_repo,
+            broadcaster: recorder,
+            autonomy,
+        },
+        port,
+    )
+}
+
+use aionui_db::ITeamAutonomyRepository as _;
+use aionui_team::ports::AgentTurnSource;
+use std::time::Duration;
+
+async fn wait_until(cond: impl Fn() -> bool, label: &str) {
+    for _ in 0..500 {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    panic!("timed out waiting for {label}");
+}
+
+fn seed_task(repo: &FullMockTeamRepo, team_id: &str, task_id: &str) {
+    repo.inner
+        .state
+        .lock()
+        .unwrap()
+        .tasks
+        .push(aionui_db::models::TeamTaskRow {
+            id: task_id.to_owned(),
+            team_id: team_id.to_owned(),
+            subject: "autonomy task".into(),
+            description: None,
+            status: "pending".into(),
+            owner: None,
+            blocked_by: "[]".into(),
+            blocks: "[]".into(),
+            metadata: None,
+            created_at: 1,
+            updated_at: 1,
+        });
+}
+
+/// Create a team, stop the session created by `create_team`, and return
+/// `(team_id, lead_slot_id, lead_conversation_id)`.
+async fn create_autonomy_team(svc: &Arc<TeamSessionService>) -> (String, String, String) {
+    let created = svc
+        .create_team(
+            "user1",
+            CreateTeamRequest {
+                name: "Autonomy".into(),
+                agents: two_agent_input(),
+                workspace: None,
+            },
+        )
+        .await
+        .expect("create team");
+    svc.stop_session("user1", &created.id)
+        .await
+        .expect("stop initial session");
+    let lead_slot = created.leader_assistant_id.clone().expect("lead slot");
+    let lead_conv = created
+        .assistants
+        .iter()
+        .find(|agent| agent.slot_id == lead_slot)
+        .map(|agent| agent.conversation_id.clone())
+        .expect("lead conversation");
+    (created.id, lead_slot, lead_conv)
+}
+
+fn event_count(broadcaster: &RecordingBroadcaster, name: &str) -> usize {
+    broadcaster.events_by_name(name).len()
+}
+
+fn has_stopped_reason(broadcaster: &RecordingBroadcaster, reason: &str) -> bool {
+    broadcaster
+        .events_by_name("autonomy.stopped")
+        .iter()
+        .any(|event| event.data["reason"] == reason)
+}
+
+#[tokio::test]
+async fn autonomy_continues_until_task_board_completes() {
+    let (harness, port) = setup_scripted_autonomy_harness(
+        vec![AutonomyAction::Touch("t1"), AutonomyAction::Complete("t1")],
+        &[],
+        40,
+    );
+    let (team_id, lead_slot, _lead_conv) = create_autonomy_team(&harness.svc).await;
+    seed_task(&harness.repo, &team_id, "t1");
+    harness.svc.ensure_session("user1", &team_id).await.unwrap();
+
+    wait_until(
+        || has_stopped_reason(&harness.broadcaster, "goal_complete"),
+        "autonomy.stopped goal_complete",
+    )
+    .await;
+
+    let requests = port.requests();
+    let auto_turns: Vec<_> = requests
+        .iter()
+        .filter(|request| matches!(request.source, AgentTurnSource::AutoContinue))
+        .collect();
+    assert!(
+        auto_turns.len() >= 2,
+        "expected >= 2 auto-continue turns, got {}",
+        auto_turns.len()
+    );
+    assert!(auto_turns.iter().all(|request| request.slot_id == lead_slot));
+    assert_eq!(
+        event_count(&harness.broadcaster, "autonomy.continued"),
+        auto_turns.len()
+    );
+    let stopped = harness.broadcaster.events_by_name("autonomy.stopped");
+    let event = stopped
+        .iter()
+        .find(|event| event.data["reason"] == "goal_complete")
+        .unwrap();
+    assert_eq!(event.data["team_id"], team_id.as_str());
+    assert_eq!(event.data["user_id"], "user1");
+    assert_eq!(event.data["turns_used"], 2);
+    assert_eq!(event.data["long_running_mode"], false);
+
+    let state = harness.svc.get_autonomy_state("user1", &team_id).await.unwrap();
+    assert_eq!(state.turns_used, 2);
+    assert_eq!(
+        state.last_stop_reason,
+        Some(aionui_api_types::AutonomyStopReason::GoalComplete)
+    );
+    assert!(!state.long_running_mode);
+}
+
+#[tokio::test]
+async fn autonomy_stops_when_max_turns_budget_is_exhausted() {
+    let (harness, port) = setup_scripted_autonomy_harness(
+        vec![
+            AutonomyAction::Touch("t1"),
+            AutonomyAction::Touch("t1"),
+            AutonomyAction::Touch("t1"),
+        ],
+        &[("team.autoContinue.maxTurns", "2")],
+        40,
+    );
+    let (team_id, _lead, _conv) = create_autonomy_team(&harness.svc).await;
+    seed_task(&harness.repo, &team_id, "t1");
+    harness.svc.ensure_session("user1", &team_id).await.unwrap();
+
+    wait_until(
+        || has_stopped_reason(&harness.broadcaster, "max_turns"),
+        "autonomy.stopped max_turns",
+    )
+    .await;
+    let auto_turns = port
+        .requests()
+        .into_iter()
+        .filter(|request| matches!(request.source, AgentTurnSource::AutoContinue))
+        .count();
+    assert_eq!(auto_turns, 2, "maxTurns=2 must schedule exactly two auto turns");
+    let state = harness.svc.get_autonomy_state("user1", &team_id).await.unwrap();
+    assert_eq!(state.turns_used, 2);
+    assert_eq!(
+        state.last_stop_reason,
+        Some(aionui_api_types::AutonomyStopReason::MaxTurns)
+    );
+    assert_eq!(state.budget.max_turns, 2);
+}
+
+#[tokio::test]
+async fn autonomy_stops_after_three_no_progress_turns() {
+    let (harness, port) = setup_scripted_autonomy_harness(vec![], &[], 40);
+    let (team_id, _lead, _conv) = create_autonomy_team(&harness.svc).await;
+    seed_task(&harness.repo, &team_id, "t1");
+    harness.svc.ensure_session("user1", &team_id).await.unwrap();
+
+    wait_until(
+        || has_stopped_reason(&harness.broadcaster, "no_progress"),
+        "autonomy.stopped no_progress",
+    )
+    .await;
+    let requests = port.requests();
+    assert_eq!(
+        requests.len(),
+        3,
+        "3 unchanged auto-continue turns then stop: {requests:?}"
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|r| matches!(r.source, AgentTurnSource::AutoContinue))
+    );
+    let state = harness.svc.get_autonomy_state("user1", &team_id).await.unwrap();
+    assert_eq!(state.no_progress_count, 3);
+    assert_eq!(
+        state.last_stop_reason,
+        Some(aionui_api_types::AutonomyStopReason::NoProgress)
+    );
+}
+
+#[tokio::test]
+async fn autonomy_stops_when_wall_clock_budget_is_exceeded() {
+    let (harness, port) = setup_scripted_autonomy_harness(vec![], &[("team.autoContinue.maxWallClockHours", "1")], 40);
+    let (team_id, _lead, _conv) = create_autonomy_team(&harness.svc).await;
+    seed_task(&harness.repo, &team_id, "t1");
+    let now = aionui_common::now_ms();
+    harness
+        .autonomy
+        .upsert_state(&aionui_db::models::TeamAutonomyStateRow {
+            team_id: team_id.clone(),
+            enabled: true,
+            paused: false,
+            pause_reason: None,
+            long_running_mode: false,
+            pending_long_running_request_id: None,
+            pending_long_running_reason: None,
+            pending_long_running_requested_at: None,
+            turns_used: 1,
+            wall_clock_started_at: Some(now - 2 * 60 * 60 * 1000),
+            no_progress_count: 0,
+            last_progress_fingerprint: None,
+            last_continue_at: Some(now - 2 * 60 * 60 * 1000),
+            last_stop_reason: None,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    harness.svc.ensure_session("user1", &team_id).await.unwrap();
+
+    wait_until(
+        || has_stopped_reason(&harness.broadcaster, "max_wall_clock"),
+        "autonomy.stopped max_wall_clock",
+    )
+    .await;
+    assert!(
+        port.requests().is_empty(),
+        "budget-exhausted watchdog must not schedule a turn"
+    );
+}
+
+#[tokio::test]
+async fn autonomy_explicit_stop_pauses_and_user_message_resumes() {
+    let (harness, port) = setup_scripted_autonomy_harness(
+        vec![
+            AutonomyAction::Touch("t1"),
+            AutonomyAction::Touch("t1"),
+            AutonomyAction::Touch("t1"),
+            AutonomyAction::Touch("t1"),
+            AutonomyAction::Touch("t1"),
+        ],
+        &[],
+        40,
+    );
+    let (team_id, _lead, _conv) = create_autonomy_team(&harness.svc).await;
+    seed_task(&harness.repo, &team_id, "t1");
+    harness.svc.ensure_session("user1", &team_id).await.unwrap();
+    wait_until(
+        || event_count(&harness.broadcaster, "autonomy.continued") >= 1,
+        "first auto-continue",
+    )
+    .await;
+
+    let stopped = harness.svc.stop_autonomy("user1", &team_id).await.unwrap();
+    assert!(stopped.paused);
+    assert_eq!(stopped.pause_reason.as_deref(), Some("user_stop"));
+    assert_eq!(
+        stopped.last_stop_reason,
+        Some(aionui_api_types::AutonomyStopReason::UserStop)
+    );
+    assert!(has_stopped_reason(&harness.broadcaster, "user_stop"));
+    let continued_after_stop = event_count(&harness.broadcaster, "autonomy.continued");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        event_count(&harness.broadcaster, "autonomy.continued"),
+        continued_after_stop,
+        "paused team must not schedule more auto-continue turns"
+    );
+
+    harness.svc.send_message("user1", &team_id, "继续", None).await.unwrap();
+    let resumed = harness.svc.get_autonomy_state("user1", &team_id).await.unwrap();
+    assert!(!resumed.paused, "ordinary user message clears paused");
+    assert_eq!(
+        resumed.last_stop_reason, None,
+        "ordinary user message clears last_stop_reason"
+    );
+    wait_until(
+        || event_count(&harness.broadcaster, "autonomy.continued") > continued_after_stop,
+        "auto-continue resumes after user message",
+    )
+    .await;
+    let auto_after = port
+        .requests()
+        .iter()
+        .filter(|request| matches!(request.source, AgentTurnSource::AutoContinue))
+        .count();
+    assert!(auto_after >= 2, "user message followed by resumed auto-continue turn");
+}
+
+#[tokio::test]
+async fn autonomy_protects_pending_team_from_idle_cleanup() {
+    let (harness, _port) = setup_scripted_autonomy_harness(vec![], &[], 600_000);
+    let (team_id, _lead, lead_conv) = create_autonomy_team(&harness.svc).await;
+    seed_task(&harness.repo, &team_id, "t1");
+    harness.svc.ensure_session("user1", &team_id).await.unwrap();
+
+    let leases = ActiveLeaseRegistry::new();
+    let unhandled = harness
+        .svc
+        .cleanup_idle_team_runtime_tasks(vec![lead_conv.clone()], &leases, 0)
+        .await;
+    assert!(unhandled.is_empty());
+    assert!(
+        harness
+            .svc
+            .get_run_state("user1", &team_id)
+            .await
+            .unwrap()
+            .session_generation
+            .is_some(),
+        "team with pending autonomy work must keep its session"
+    );
+
+    harness.svc.stop_autonomy("user1", &team_id).await.unwrap();
+    let unhandled = harness
+        .svc
+        .cleanup_idle_team_runtime_tasks(vec![lead_conv], &leases, 0)
+        .await;
+    assert!(unhandled.is_empty());
+    assert!(
+        harness
+            .svc
+            .get_run_state("user1", &team_id)
+            .await
+            .unwrap()
+            .session_generation
+            .is_none(),
+        "paused team is collectable again"
+    );
+}
+
+#[tokio::test]
+async fn autonomy_cancel_run_pauses_with_user_cancel_reason() {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+    let port = Arc::new(GatedTurnPort {
+        entered: entered_tx,
+        gate: gate.clone(),
+    });
+    let harness = setup_autonomy_harness_with_port(port, &[], 600_000);
+    let (team_id, _lead, _conv) = create_autonomy_team(&harness.svc).await;
+    harness.svc.ensure_session("user1", &team_id).await.unwrap();
+    harness
+        .svc
+        .send_message("user1", &team_id, "hello", None)
+        .await
+        .unwrap();
+    let request = tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+        .await
+        .expect("turn should start")
+        .expect("turn channel");
+    let run_id = match request.team_run_id {
+        Some(run_id) => run_id,
+        None => {
+            harness
+                .svc
+                .get_run_state("user1", &team_id)
+                .await
+                .unwrap()
+                .active_run
+                .expect("active run")
+                .team_run_id
+        }
+    };
+    harness
+        .svc
+        .cancel_run("user1", &team_id, &run_id, None, Some("user cancel".into()))
+        .await
+        .unwrap();
+    let state = harness.svc.get_autonomy_state("user1", &team_id).await.unwrap();
+    assert!(state.paused);
+    assert_eq!(state.pause_reason.as_deref(), Some("user_cancel"));
+    assert_eq!(
+        state.last_stop_reason,
+        Some(aionui_api_types::AutonomyStopReason::UserCancel)
+    );
+    assert!(has_stopped_reason(&harness.broadcaster, "user_cancel"));
+    gate.add_permits(1);
+}
+
+#[tokio::test]
+async fn long_running_request_is_idempotent_and_approval_persists_and_continues() {
+    let (harness, port) = setup_scripted_autonomy_harness(vec![], &[], 40);
+    let (team_id, lead_slot, _conv) = create_autonomy_team(&harness.svc).await;
+    harness.svc.ensure_session("user1", &team_id).await.unwrap();
+
+    let first = harness
+        .svc
+        .request_long_running_from_agent(&team_id, &lead_slot, Some("用户说别停".into()))
+        .await
+        .unwrap();
+    let request_id = first["request_id"].as_str().unwrap().to_owned();
+    assert_eq!(first["idempotent"], false);
+    let second = harness
+        .svc
+        .request_long_running_from_agent(&team_id, &lead_slot, None)
+        .await
+        .unwrap();
+    assert_eq!(second["request_id"], request_id.as_str());
+    assert_eq!(second["idempotent"], true);
+    assert_eq!(
+        event_count(&harness.broadcaster, "autonomy.longRunningRequested"),
+        1,
+        "duplicate request must not emit a second event"
+    );
+
+    let approved = harness
+        .svc
+        .decide_long_running("user1", &team_id, &request_id, true)
+        .await
+        .unwrap();
+    assert!(approved.long_running_mode);
+    assert!(approved.pending_long_running_request.is_none());
+    let persisted = harness.autonomy.get_state(&team_id).await.unwrap().unwrap();
+    assert!(persisted.long_running_mode, "long-running flag is persisted");
+
+    wait_until(|| !port.requests().is_empty(), "long-running auto-continue turn").await;
+    let requests = port.requests();
+    let first_auto = &requests[0];
+    assert!(matches!(first_auto.source, AgentTurnSource::AutoContinue));
+    assert!(
+        first_auto.content.contains("长程模式"),
+        "long-running wake payload must state the mode: {}",
+        first_auto.content
+    );
+
+    // Empty board + long-running: 3 consecutive no-progress turns then stop.
+    wait_until(
+        || has_stopped_reason(&harness.broadcaster, "no_progress"),
+        "long-running no_progress stop",
+    )
+    .await;
+    let state = harness.svc.get_autonomy_state("user1", &team_id).await.unwrap();
+    assert!(!state.long_running_mode, "stop clears long_running_mode");
+}
+
+#[tokio::test]
+async fn long_running_decline_emits_reason_and_does_not_enable_mode() {
+    let (harness, port) = setup_scripted_autonomy_harness(vec![], &[], 40);
+    let (team_id, lead_slot, _conv) = create_autonomy_team(&harness.svc).await;
+    harness.svc.ensure_session("user1", &team_id).await.unwrap();
+    let requested = harness
+        .svc
+        .request_long_running_from_agent(&team_id, &lead_slot, None)
+        .await
+        .unwrap();
+    let request_id = requested["request_id"].as_str().unwrap().to_owned();
+    let declined = harness
+        .svc
+        .decide_long_running("user1", &team_id, &request_id, false)
+        .await
+        .unwrap();
+    assert!(!declined.long_running_mode);
+    assert!(declined.pending_long_running_request.is_none());
+    assert!(has_stopped_reason(&harness.broadcaster, "long_running_declined"));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        port.requests().is_empty(),
+        "declined mode must not start auto-continue on an empty board"
+    );
+}
+
+#[tokio::test]
+async fn long_running_stop_tool_pauses_and_clears_mode() {
+    let (harness, _port) = setup_scripted_autonomy_harness(vec![], &[], 600_000);
+    let (team_id, lead_slot, _conv) = create_autonomy_team(&harness.svc).await;
+    harness.svc.ensure_session("user1", &team_id).await.unwrap();
+    let requested = harness
+        .svc
+        .request_long_running_from_agent(&team_id, &lead_slot, None)
+        .await
+        .unwrap();
+    let request_id = requested["request_id"].as_str().unwrap().to_owned();
+    harness
+        .svc
+        .decide_long_running("user1", &team_id, &request_id, true)
+        .await
+        .unwrap();
+    let stopped = harness
+        .svc
+        .stop_long_running_from_agent(&team_id, &lead_slot)
+        .await
+        .unwrap();
+    assert_eq!(stopped["status"], "stopped");
+    let state = harness.svc.get_autonomy_state("user1", &team_id).await.unwrap();
+    assert!(state.paused);
+    assert!(!state.long_running_mode);
+    assert_eq!(
+        state.last_stop_reason,
+        Some(aionui_api_types::AutonomyStopReason::UserStop)
+    );
+    assert!(has_stopped_reason(&harness.broadcaster, "user_stop"));
+}

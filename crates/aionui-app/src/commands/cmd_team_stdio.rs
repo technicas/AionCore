@@ -235,6 +235,14 @@ struct RequestSkillsParams {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct RequestLongRunningParams {
+    /// Optional reason shown on the confirmation card.
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ReviewSkillRequestParams {
     /// Skill request id.
     request_id: String,
@@ -564,6 +572,27 @@ impl TeamStdioServer {
             }),
         )
         .await
+    }
+
+    #[tool(
+        name = "team_request_long_running",
+        description = "Ask the user to confirm enabling long-running mode for this team. Call only when the user explicitly says to keep going / not stop / run until done. This does NOT enable the mode immediately: it creates a pending confirmation card the user must approve. Idempotent while a request is pending."
+    )]
+    async fn request_long_running(&self, Parameters(params): Parameters<RequestLongRunningParams>) -> CallToolResult {
+        self.forward_to_tcp(
+            "team_request_long_running",
+            &serde_json::json!({ "reason": params.reason }),
+        )
+        .await
+    }
+
+    #[tool(
+        name = "team_stop_long_running",
+        description = "Stop the team's long-running mode immediately. Call when the user says to stop or when the goal is genuinely complete. Takes no arguments; clears long-running mode and pauses automatic continuation."
+    )]
+    async fn stop_long_running(&self) -> CallToolResult {
+        self.forward_to_tcp("team_stop_long_running", &serde_json::json!({}))
+            .await
     }
 
     #[tool(

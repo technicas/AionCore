@@ -1021,6 +1021,13 @@ pub fn build_team_state(
     service.with_skill_request_repo(Arc::new(aionui_db::SqliteTeamSkillRequestRepository::new(
         services.database.pool().clone(),
     )));
+    // REQ-055: team auto-continue state store + settings (budget / global switch).
+    service.with_autonomy_repo(Arc::new(aionui_db::SqliteTeamAutonomyRepository::new(
+        services.database.pool().clone(),
+    )));
+    service.with_client_preference_repo(Arc::new(SqliteClientPreferenceRepository::new(
+        services.database.pool().clone(),
+    )));
     TeamRouterState {
         service,
         active_leases: services.active_lease_registry.clone(),

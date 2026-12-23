@@ -94,6 +94,8 @@ mod tests {
                 ("team_request_skills".to_owned(), TeamToolPermission::AnyTeamAgent),
                 ("team_review_skill_request".to_owned(), TeamToolPermission::LeadOnly),
                 ("team_list_skill_requests".to_owned(), TeamToolPermission::LeadOnly),
+                ("team_request_long_running".to_owned(), TeamToolPermission::AnyTeamAgent),
+                ("team_stop_long_running".to_owned(), TeamToolPermission::AnyTeamAgent),
             ]
         );
     }

@@ -32,6 +32,8 @@ const PARENT_SCOPED: &[(&str, &str, &str)] = &[
     ("team_tasks", "team_id", "teams"),
     // REQ-036 team skill requests (migration 047): owned via the team row.
     ("team_skill_requests", "team_id", "teams"),
+    // REQ-055 team auto-continue state (migration 049): owned via the team row.
+    ("team_autonomy_state", "team_id", "teams"),
 ];
 
 /// Deliberately machine-global tables — adoption must NOT touch them.

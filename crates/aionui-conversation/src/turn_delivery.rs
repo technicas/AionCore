@@ -38,6 +38,11 @@ pub enum SendOrigin {
     /// notification for its completion (or for the team page's own user
     /// message, which shares this origin by design).
     TeamMailbox,
+    /// REQ-055: a watchdog-scheduled auto-continue turn for a team whose task
+    /// board still has actionable work (or an active long-running mode). Not a
+    /// user message; clients must not raise a desktop notification. It uses the
+    /// same external delivery outlet as other team turns.
+    AutoContinue,
 }
 
 impl SendOrigin {
@@ -49,6 +54,7 @@ impl SendOrigin {
             Self::ChannelInbound => "channel_inbound",
             Self::External => "external",
             Self::TeamMailbox => "team_mailbox",
+            Self::AutoContinue => "auto_continue",
         }
     }
 
@@ -61,6 +67,7 @@ impl SendOrigin {
             "channel_inbound" => Some(Self::ChannelInbound),
             "external" => Some(Self::External),
             "team_mailbox" => Some(Self::TeamMailbox),
+            "auto_continue" => Some(Self::AutoContinue),
             _ => None,
         }
     }
@@ -101,4 +108,24 @@ pub struct TurnOutputDelivery {
 #[async_trait]
 pub trait ExternalTurnDeliveryPort: Send + Sync {
     async fn deliver_turn_output(&self, delivery: TurnOutputDelivery);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SendOrigin;
+
+    #[test]
+    fn send_origin_wire_values_roundtrip_including_auto_continue() {
+        for origin in [
+            SendOrigin::Rest,
+            SendOrigin::ChannelInbound,
+            SendOrigin::External,
+            SendOrigin::TeamMailbox,
+            SendOrigin::AutoContinue,
+        ] {
+            assert_eq!(SendOrigin::from_wire_str(origin.as_wire_str()), Some(origin));
+        }
+        assert_eq!(SendOrigin::AutoContinue.as_wire_str(), "auto_continue");
+        assert_eq!(SendOrigin::from_wire_str("bogus"), None);
+    }
 }

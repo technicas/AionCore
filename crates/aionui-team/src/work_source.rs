@@ -39,6 +39,9 @@ pub(crate) enum WorkSource {
     InterruptedNotification,
     ShutdownRejected,
     RecoveryDrain,
+    /// REQ-055: watchdog-scheduled auto-continue turn for the lead. Background
+    /// lane, no mailbox row; the wake payload carries the task board.
+    AutoContinue,
 }
 
 impl WorkSource {
@@ -58,7 +61,8 @@ impl WorkSource {
             | Self::DeliveryFailedAfterSideEffect
             | Self::IdleNotification
             | Self::InterruptedNotification
-            | Self::RecoveryDrain => WorkPriority::Background,
+            | Self::RecoveryDrain
+            | Self::AutoContinue => WorkPriority::Background,
         }
     }
 
@@ -111,6 +115,7 @@ impl fmt::Display for WorkSource {
             Self::InterruptedNotification => "interrupted_notification",
             Self::ShutdownRejected => "shutdown_rejected",
             Self::RecoveryDrain => "recovery_drain",
+            Self::AutoContinue => "auto_continue",
         };
         formatter.write_str(value)
     }

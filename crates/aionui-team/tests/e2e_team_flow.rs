@@ -941,7 +941,7 @@ async fn s1a_mcp_server_starts_and_tools_available() {
     let resp = tcp_recv(&mut stream).await;
 
     let tools = resp["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 18, "expected exactly 18 MCP tools, got {}", tools.len());
+    assert_eq!(tools.len(), 20, "expected exactly 20 MCP tools, got {}", tools.len());
 
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert!(names.contains(&"team_read_messages"), "missing team_read_messages");
@@ -949,6 +949,14 @@ async fn s1a_mcp_server_starts_and_tools_available() {
     assert!(names.contains(&"team_members"), "missing team_members");
     assert!(names.contains(&"team_task_create"), "missing team_task_create");
     assert!(names.contains(&"team_list_assistants"), "missing team_list_assistants");
+    assert!(
+        names.contains(&"team_request_long_running"),
+        "missing team_request_long_running"
+    );
+    assert!(
+        names.contains(&"team_stop_long_running"),
+        "missing team_stop_long_running"
+    );
     assert!(
         !names.contains(&"team_list_models"),
         "team_list_models should not be exposed"
@@ -1642,6 +1650,7 @@ async fn turn_completion_reconciles_without_another_notify() {
             assert_eq!(unread_count, 2);
             assert_eq!(unread_message_ids, vec![ack.message_id, user_ack.message_id]);
         }
+        AgentTurnSource::AutoContinue => panic!("unexpected auto-continue turn"),
     }
 
     wait_until_turn_count(&turn_requests, 2).await;
@@ -1756,6 +1765,7 @@ async fn one_notify_drains_five_intents_after_busy_turn() {
             assert_eq!(*unread_count, 5);
             assert_eq!(unread_message_ids, &queued_message_ids);
         }
+        AgentTurnSource::AutoContinue => panic!("unexpected auto-continue turn"),
     }
     drop(requests);
     assert!(
@@ -1794,6 +1804,7 @@ async fn one_turn_claims_every_message_it_reads() {
                 &vec![first.message_id, second.message_id, third.message_id]
             );
         }
+        AgentTurnSource::AutoContinue => panic!("unexpected auto-continue turn"),
     }
     drop(requests);
     session.stop();
@@ -1827,11 +1838,17 @@ async fn start_failure_preserves_unread_and_retries_successfully() {
     let AgentTurnSource::Mailbox {
         unread_message_ids: first_ids,
         ..
-    } = &requests[0].source;
+    } = &requests[0].source
+    else {
+        panic!("expected a mailbox turn")
+    };
     let AgentTurnSource::Mailbox {
         unread_message_ids: retry_ids,
         ..
-    } = &requests[1].source;
+    } = &requests[1].source
+    else {
+        panic!("expected a mailbox turn")
+    };
     assert_eq!(retry_ids, first_ids, "the retry must deliver the same mailbox message");
 
     session.stop();
@@ -1924,11 +1941,17 @@ async fn failed_started_turn_preserves_unread_and_retries_successfully() {
     let AgentTurnSource::Mailbox {
         unread_message_ids: first_ids,
         ..
-    } = &requests[0].source;
+    } = &requests[0].source
+    else {
+        panic!("expected a mailbox turn")
+    };
     let AgentTurnSource::Mailbox {
         unread_message_ids: retry_ids,
         ..
-    } = &requests[1].source;
+    } = &requests[1].source
+    else {
+        panic!("expected a mailbox turn")
+    };
     assert_eq!(retry_ids, first_ids, "the retry must deliver the same mailbox message");
 
     session.stop();

@@ -1118,6 +1118,263 @@ pub struct TeamMailboxChangedPayload {
 }
 
 // ---------------------------------------------------------------------------
+// REQ-055: team long-running auto-continue (autonomy)
+// ---------------------------------------------------------------------------
+
+/// Budget limits shared by auto-continue and long-running mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamAutonomyBudget {
+    pub max_turns: u32,
+    pub max_wall_clock_hours: u32,
+    pub max_no_progress: u32,
+}
+
+/// Client-preference keys for the team auto-continue settings
+/// (`GET/PUT /api/settings/client`).
+pub const TEAM_AUTONOMY_SETTING_ENABLED: &str = "team.autoContinue.enabled";
+pub const TEAM_AUTONOMY_SETTING_MAX_TURNS: &str = "team.autoContinue.maxTurns";
+pub const TEAM_AUTONOMY_SETTING_MAX_WALL_CLOCK_HOURS: &str = "team.autoContinue.maxWallClockHours";
+pub const TEAM_AUTONOMY_SETTING_MAX_NO_PROGRESS: &str = "team.autoContinue.maxNoProgress";
+
+impl TeamAutonomyBudget {
+    pub const DEFAULT_MAX_TURNS: u32 = 50;
+    pub const DEFAULT_MAX_WALL_CLOCK_HOURS: u32 = 4;
+    pub const DEFAULT_MAX_NO_PROGRESS: u32 = 3;
+    pub const MIN_MAX_TURNS: u32 = 1;
+    pub const MAX_MAX_TURNS: u32 = 500;
+    pub const MIN_MAX_WALL_CLOCK_HOURS: u32 = 1;
+    pub const MAX_MAX_WALL_CLOCK_HOURS: u32 = 72;
+    pub const MIN_MAX_NO_PROGRESS: u32 = 1;
+    pub const MAX_MAX_NO_PROGRESS: u32 = 20;
+
+    /// True when `key` is one of the four team auto-continue setting keys.
+    pub fn is_setting_key(key: &str) -> bool {
+        matches!(
+            key,
+            TEAM_AUTONOMY_SETTING_ENABLED
+                | TEAM_AUTONOMY_SETTING_MAX_TURNS
+                | TEAM_AUTONOMY_SETTING_MAX_WALL_CLOCK_HOURS
+                | TEAM_AUTONOMY_SETTING_MAX_NO_PROGRESS
+        )
+    }
+
+    /// Validate one non-null setting value for a recognized key. Returns a
+    /// human-readable reason on failure (HTTP 400 from the settings route).
+    pub fn validate_setting(key: &str, value: &serde_json::Value) -> Result<(), String> {
+        match key {
+            TEAM_AUTONOMY_SETTING_ENABLED => {
+                if value.is_boolean() {
+                    Ok(())
+                } else {
+                    Err(format!("{key} must be a boolean"))
+                }
+            }
+            TEAM_AUTONOMY_SETTING_MAX_TURNS => validate_u32_range(key, value, Self::MIN_MAX_TURNS, Self::MAX_MAX_TURNS),
+            TEAM_AUTONOMY_SETTING_MAX_WALL_CLOCK_HOURS => validate_u32_range(
+                key,
+                value,
+                Self::MIN_MAX_WALL_CLOCK_HOURS,
+                Self::MAX_MAX_WALL_CLOCK_HOURS,
+            ),
+            TEAM_AUTONOMY_SETTING_MAX_NO_PROGRESS => {
+                validate_u32_range(key, value, Self::MIN_MAX_NO_PROGRESS, Self::MAX_MAX_NO_PROGRESS)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Effective budget from stored client preferences. Missing or invalid
+    /// values fall back to the documented defaults (writes are validated at the
+    /// settings route, so this only salvages legacy/hand-edited rows).
+    pub fn from_client_preferences(prefs: &std::collections::HashMap<String, serde_json::Value>) -> Self {
+        Self {
+            max_turns: prefs
+                .get(TEAM_AUTONOMY_SETTING_MAX_TURNS)
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| (Self::MIN_MAX_TURNS..=Self::MAX_MAX_TURNS).contains(n))
+                .unwrap_or(Self::DEFAULT_MAX_TURNS),
+            max_wall_clock_hours: prefs
+                .get(TEAM_AUTONOMY_SETTING_MAX_WALL_CLOCK_HOURS)
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| (Self::MIN_MAX_WALL_CLOCK_HOURS..=Self::MAX_MAX_WALL_CLOCK_HOURS).contains(n))
+                .unwrap_or(Self::DEFAULT_MAX_WALL_CLOCK_HOURS),
+            max_no_progress: prefs
+                .get(TEAM_AUTONOMY_SETTING_MAX_NO_PROGRESS)
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| (Self::MIN_MAX_NO_PROGRESS..=Self::MAX_MAX_NO_PROGRESS).contains(n))
+                .unwrap_or(Self::DEFAULT_MAX_NO_PROGRESS),
+        }
+    }
+
+    pub fn max_wall_clock_ms(self) -> i64 {
+        i64::from(self.max_wall_clock_hours).saturating_mul(60 * 60 * 1000)
+    }
+}
+
+/// Effective global auto-continue switch (default `true` when unset/invalid).
+pub fn team_autonomy_enabled_from_preferences(prefs: &std::collections::HashMap<String, serde_json::Value>) -> bool {
+    prefs
+        .get(TEAM_AUTONOMY_SETTING_ENABLED)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}
+
+fn validate_u32_range(key: &str, value: &serde_json::Value, min: u32, max: u32) -> Result<(), String> {
+    let Some(number) = value.as_u64() else {
+        return Err(format!("{key} must be an integer between {min} and {max}"));
+    };
+    if number < u64::from(min) || number > u64::from(max) {
+        return Err(format!("{key} must be between {min} and {max}"));
+    }
+    Ok(())
+}
+
+/// Pending user confirmation for enabling long-running mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamAutonomyPendingLongRunning {
+    pub request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub requested_at: TimestampMs,
+}
+
+/// Why auto-continue stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutonomyStopReason {
+    GoalComplete,
+    MaxTurns,
+    MaxWallClock,
+    NoProgress,
+    ErrorTerminal,
+    UserStop,
+    UserCancel,
+    LongRunningDeclined,
+}
+
+impl AutonomyStopReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GoalComplete => "goal_complete",
+            Self::MaxTurns => "max_turns",
+            Self::MaxWallClock => "max_wall_clock",
+            Self::NoProgress => "no_progress",
+            Self::ErrorTerminal => "error_terminal",
+            Self::UserStop => "user_stop",
+            Self::UserCancel => "user_cancel",
+            Self::LongRunningDeclined => "long_running_declined",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        Some(match raw {
+            "goal_complete" => Self::GoalComplete,
+            "max_turns" => Self::MaxTurns,
+            "max_wall_clock" => Self::MaxWallClock,
+            "no_progress" => Self::NoProgress,
+            "error_terminal" => Self::ErrorTerminal,
+            "user_stop" => Self::UserStop,
+            "user_cancel" => Self::UserCancel,
+            "long_running_declined" => Self::LongRunningDeclined,
+            _ => return None,
+        })
+    }
+}
+
+/// Effective team autonomy state (API response and `autonomy.stateChanged`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamAutonomyStateResponse {
+    pub team_id: String,
+    pub enabled: bool,
+    pub paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<String>,
+    pub long_running_mode: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_stop_reason: Option<AutonomyStopReason>,
+    pub turns_used: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_clock_started_at: Option<TimestampMs>,
+    pub no_progress_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_continue_at: Option<TimestampMs>,
+    pub budget: TeamAutonomyBudget,
+    /// Convenience shorthand for the pending request id (also present inside
+    /// `pending_long_running_request`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_long_running_request: Option<TeamAutonomyPendingLongRunning>,
+    pub updated_at: TimestampMs,
+}
+
+/// Body of `PATCH /api/teams/{id}/autonomy`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UpdateTeamAutonomyRequest {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub paused: Option<bool>,
+}
+
+/// Body of `POST /api/teams/{id}/autonomy/long-running/decision`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TeamAutonomyLongRunningDecisionRequest {
+    pub request_id: String,
+    pub approve: bool,
+}
+
+/// Payload for the `autonomy.continued` WebSocket event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamAutonomyContinuedPayload {
+    pub team_id: String,
+    pub conversation_id: String,
+    pub slot_id: String,
+    /// Turn id once known; `None` at scheduling time (the turn itself carries
+    /// `origin = "auto_continue"` on `message.stream` / `turn.completed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    pub turns_used: u32,
+    pub max_turns: u32,
+    pub long_running_mode: bool,
+    pub continued_at: TimestampMs,
+}
+
+/// Payload for the `autonomy.stopped` WebSocket event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamAutonomyStoppedPayload {
+    pub team_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    pub reason: AutonomyStopReason,
+    pub turns_used: u32,
+    pub max_turns: u32,
+    pub long_running_mode: bool,
+    pub stopped_at: TimestampMs,
+}
+
+/// Payload for the `autonomy.longRunningRequested` WebSocket event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamAutonomyLongRunningRequestedPayload {
+    pub team_id: String,
+    pub conversation_id: String,
+    pub request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub requested_at: TimestampMs,
+}
+
+/// Payload for the `autonomy.stateChanged` WebSocket event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamAutonomyStateChangedPayload {
+    pub team_id: String,
+    pub state: TeamAutonomyStateResponse,
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -2345,6 +2602,64 @@ mod tests {
             assert_eq!(TeamSkillRequestStatus::parse(status.as_str()), Some(status));
         }
         assert_eq!(TeamSkillRequestStatus::parse("unknown"), None);
+    }
+
+    #[test]
+    fn team_autonomy_budget_defaults_and_settings_validation() {
+        use std::collections::HashMap;
+        let defaults = TeamAutonomyBudget::from_client_preferences(&HashMap::new());
+        assert_eq!(defaults.max_turns, 50);
+        assert_eq!(defaults.max_wall_clock_hours, 4);
+        assert_eq!(defaults.max_no_progress, 3);
+        assert_eq!(defaults.max_wall_clock_ms(), 4 * 60 * 60 * 1000);
+        assert!(team_autonomy_enabled_from_preferences(&HashMap::new()));
+
+        assert!(TeamAutonomyBudget::validate_setting("team.autoContinue.enabled", &json!(true)).is_ok());
+        assert!(TeamAutonomyBudget::validate_setting("team.autoContinue.enabled", &json!("yes")).is_err());
+        assert!(TeamAutonomyBudget::validate_setting("team.autoContinue.maxTurns", &json!(1)).is_ok());
+        assert!(TeamAutonomyBudget::validate_setting("team.autoContinue.maxTurns", &json!(500)).is_ok());
+        assert!(TeamAutonomyBudget::validate_setting("team.autoContinue.maxTurns", &json!(0)).is_err());
+        assert!(TeamAutonomyBudget::validate_setting("team.autoContinue.maxTurns", &json!(501)).is_err());
+        assert!(TeamAutonomyBudget::validate_setting("team.autoContinue.maxTurns", &json!(1.5)).is_err());
+        assert!(TeamAutonomyBudget::validate_setting("team.autoContinue.maxWallClockHours", &json!(72)).is_ok());
+        assert!(TeamAutonomyBudget::validate_setting("team.autoContinue.maxWallClockHours", &json!(73)).is_err());
+        assert!(TeamAutonomyBudget::validate_setting("team.autoContinue.maxNoProgress", &json!(20)).is_ok());
+        assert!(TeamAutonomyBudget::validate_setting("team.autoContinue.maxNoProgress", &json!(21)).is_err());
+        assert!(TeamAutonomyBudget::validate_setting("other.key", &json!(null)).is_ok());
+
+        let mut prefs = HashMap::new();
+        prefs.insert(TEAM_AUTONOMY_SETTING_ENABLED.to_owned(), json!(false));
+        prefs.insert(TEAM_AUTONOMY_SETTING_MAX_TURNS.to_owned(), json!(7));
+        prefs.insert(TEAM_AUTONOMY_SETTING_MAX_WALL_CLOCK_HOURS.to_owned(), json!(9));
+        prefs.insert(TEAM_AUTONOMY_SETTING_MAX_NO_PROGRESS.to_owned(), json!(2));
+        let parsed = TeamAutonomyBudget::from_client_preferences(&prefs);
+        assert_eq!(parsed.max_turns, 7);
+        assert_eq!(parsed.max_wall_clock_hours, 9);
+        assert_eq!(parsed.max_no_progress, 2);
+        assert!(!team_autonomy_enabled_from_preferences(&prefs));
+
+        // Out-of-range stored values fall back to defaults.
+        prefs.insert(TEAM_AUTONOMY_SETTING_MAX_TURNS.to_owned(), json!(0));
+        assert_eq!(TeamAutonomyBudget::from_client_preferences(&prefs).max_turns, 50);
+    }
+
+    #[test]
+    fn autonomy_stop_reason_roundtrips_and_serializes_snake_case() {
+        for reason in [
+            AutonomyStopReason::GoalComplete,
+            AutonomyStopReason::MaxTurns,
+            AutonomyStopReason::MaxWallClock,
+            AutonomyStopReason::NoProgress,
+            AutonomyStopReason::ErrorTerminal,
+            AutonomyStopReason::UserStop,
+            AutonomyStopReason::UserCancel,
+            AutonomyStopReason::LongRunningDeclined,
+        ] {
+            assert_eq!(AutonomyStopReason::parse(reason.as_str()), Some(reason));
+            let wire = serde_json::to_value(reason).unwrap();
+            assert_eq!(wire, json!(reason.as_str()));
+        }
+        assert_eq!(AutonomyStopReason::parse("bogus"), None);
     }
 
     #[test]

@@ -1,3 +1,4 @@
+mod autonomy;
 mod describe_support;
 mod response_builder;
 pub(crate) mod spawn_support;
@@ -5,6 +6,7 @@ mod team_skills;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 
 use aionui_ai_agent::{ActiveLeaseRegistry, AgentError, AgentInstance, IWorkerTaskManager, IdleCleanupCoordinator};
@@ -22,8 +24,8 @@ use aionui_common::{AgentKillReason, ConversationStatus, TimestampMs, generate_i
 use aionui_db::models::TeamRow;
 use aionui_db::{
     ActivityCursor, IAgentMetadataRepository, IAssistantDefinitionRepository, IAssistantOverlayRepository,
-    IProviderRepository, ITeamRepository, ITeamSkillRequestRepository, IUserOrderStore, OrderItemRef, OrderItemType,
-    PageDirection, UpdateTeamParams,
+    IClientPreferenceRepository, IProviderRepository, ITeamAutonomyRepository, ITeamRepository,
+    ITeamSkillRequestRepository, IUserOrderStore, OrderItemRef, OrderItemType, PageDirection, UpdateTeamParams,
 };
 use aionui_project::{ProjectService, canonical};
 use aionui_realtime::EventBroadcaster;
@@ -115,6 +117,18 @@ impl ModelPersistTrigger {
 struct SessionEntry {
     session: Arc<TeamSession>,
     slow_monitor_handle: tokio::task::JoinHandle<()>,
+    autonomy_handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// Dropping an entry (explicit stop, failed startup, reconciliation removal)
+/// must also abort the monitors — a detached `JoinHandle` would keep ticking.
+impl Drop for SessionEntry {
+    fn drop(&mut self) {
+        self.slow_monitor_handle.abort();
+        if let Some(handle) = &self.autonomy_handle {
+            handle.abort();
+        }
+    }
 }
 
 pub struct TeamIdleCleanupCoordinator {
@@ -193,6 +207,13 @@ pub struct TeamSessionService {
     /// report the store as unavailable; production wires
     /// `SqliteTeamSkillRequestRepository` in `build_team_state`.
     skill_request_repo: Arc<RwLock<Option<Arc<dyn ITeamSkillRequestRepository>>>>,
+    /// REQ-055 team autonomy state store (optional). `None` disables the
+    /// watchdog and treats state as defaults.
+    autonomy_repo: Arc<RwLock<Option<Arc<dyn ITeamAutonomyRepository>>>>,
+    /// REQ-055 client preferences (budget settings + global enable switch).
+    client_pref_repo: Arc<RwLock<Option<Arc<dyn IClientPreferenceRepository>>>>,
+    /// REQ-055 watchdog tick interval in milliseconds (default 30s; tests shrink).
+    autonomy_tick_interval_ms: Arc<AtomicU64>,
     /// Back-pointer used by [`TeamSession::spawn_agent`] to reach DB-facing
     /// orchestration without threading the service through every session method.
     /// Stored as `Weak` so the session map does not create a strong cycle with
@@ -319,6 +340,9 @@ impl TeamSessionService {
             project_service: Arc::new(RwLock::new(None)),
             user_order: Arc::new(RwLock::new(None)),
             skill_request_repo: Arc::new(RwLock::new(None)),
+            autonomy_repo: Arc::new(RwLock::new(None)),
+            client_pref_repo: Arc::new(RwLock::new(None)),
+            autonomy_tick_interval_ms: Arc::new(AtomicU64::new(30_000)),
             self_ref: weak.clone(),
         })
     }
@@ -462,6 +486,28 @@ impl TeamSessionService {
         if let Ok(mut guard) = self.skill_request_repo.write() {
             *guard = Some(repo);
         }
+    }
+
+    /// Inject the REQ-055 team autonomy state store. When unset the autonomy
+    /// watchdog is not spawned and state reads return defaults.
+    pub fn with_autonomy_repo(&self, repo: Arc<dyn ITeamAutonomyRepository>) {
+        if let Ok(mut guard) = self.autonomy_repo.write() {
+            *guard = Some(repo);
+        }
+    }
+
+    /// Inject client preferences used for REQ-055 budget/global settings.
+    pub fn with_client_preference_repo(&self, repo: Arc<dyn IClientPreferenceRepository>) {
+        if let Ok(mut guard) = self.client_pref_repo.write() {
+            *guard = Some(repo);
+        }
+    }
+
+    /// Override the REQ-055 watchdog tick interval (tests use a short value;
+    /// production keeps the default 30s, inside the 30-60s window).
+    pub fn with_autonomy_tick_interval_ms(&self, interval_ms: u64) {
+        self.autonomy_tick_interval_ms
+            .store(interval_ms.max(20), Ordering::SeqCst);
     }
 
     /// Best-effort cascade of a removed team's `user_order` row (design §4.3,
@@ -964,6 +1010,7 @@ impl TeamSessionService {
         self.repo.delete_mailbox_by_team(user_id, team_id).await?;
         self.repo.delete_tasks_by_team(user_id, team_id).await?;
         self.delete_skill_requests_for_team(team_id).await?;
+        self.delete_autonomy_state_for_team(team_id).await?;
         self.repo.delete_team(user_id, team_id).await?;
 
         // Cascade the team's sidebar ordering row (design §4.3, path 2). Members'
@@ -1816,9 +1863,11 @@ impl TeamSessionService {
         // that were blocked on membership_guard now observe the published
         // session and take the reconciliation path instead of cold-starting.
         let slow_monitor_handle = Self::spawn_slow_monitor(session.clone());
+        let autonomy_handle = self.spawn_autonomy_watchdog(team_id.to_owned(), session.clone());
         let entry = SessionEntry {
             session: session.clone(),
             slow_monitor_handle,
+            autonomy_handle,
         };
         self.sessions.insert(team_id.to_owned(), entry);
         drop(membership_guard);
@@ -2817,7 +2866,7 @@ impl TeamSessionService {
 
     fn stop_session_unchecked(&self, team_id: &str) {
         if let Some((_, entry)) = self.sessions.remove(team_id) {
-            entry.slow_monitor_handle.abort();
+            // Dropping the entry aborts the slow + autonomy monitors.
             entry.session.stop();
         }
     }
@@ -2851,6 +2900,14 @@ impl TeamSessionService {
 
             for agent in &agents {
                 handled_conversations.insert(agent.conversation_id.clone());
+            }
+
+            if self.autonomy_protects_team_from_idle_cleanup(&session).await {
+                debug!(
+                    team_id,
+                    matched_idle_count, "team idle cleanup skipped because auto-continue is pending"
+                );
+                continue;
             }
 
             if session.team_run_manager().current_active_run_id().is_some() {
@@ -2928,6 +2985,7 @@ impl TeamSessionService {
     ) -> Result<TeamRunAckResponse, TeamError> {
         self.load_owned_team(user_id, team_id).await?;
         self.ensure_session_inner(team_id, Some(user_id)).await?;
+        self.resume_autonomy_for_user_message(user_id, team_id).await;
         let (content, files) = self.resolve_message_attachments(user_id, content, files).await?;
         let session = self.published_session(team_id)?;
         session.send_message(&content, files).await
@@ -2943,6 +3001,7 @@ impl TeamSessionService {
     ) -> Result<TeamRunAckResponse, TeamError> {
         self.load_owned_team(user_id, team_id).await?;
         self.ensure_session_inner(team_id, Some(user_id)).await?;
+        self.resume_autonomy_for_user_message(user_id, team_id).await;
         let (content, files) = self.resolve_message_attachments(user_id, content, files).await?;
         let session = self.published_session(team_id)?;
         session.send_message_to_agent(slot_id, &content, files).await
@@ -3587,7 +3646,9 @@ impl TeamSessionService {
                 .ok_or_else(|| TeamError::SessionNotFound(team_id.into()))?;
             Arc::clone(&entry.session)
         };
-        session.cancel_run(team_run_id, target_slot_id, reason).await
+        session.cancel_run(team_run_id, target_slot_id, reason).await?;
+        self.pause_autonomy_for_cancel(user_id, team_id).await;
+        Ok(())
     }
 
     pub async fn cancel_child_turn(

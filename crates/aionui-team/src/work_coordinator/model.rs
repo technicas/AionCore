@@ -202,6 +202,9 @@ pub(crate) struct WorkBatch {
     /// (ELECTRON-3RN). A command is always batched alone (never merged with
     /// other unread messages).
     pub(crate) is_command: bool,
+    /// REQ-055: this batch is a watchdog-scheduled auto-continue turn (no
+    /// mailbox rows; the wake payload carries the task board).
+    pub(crate) is_auto_continue: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

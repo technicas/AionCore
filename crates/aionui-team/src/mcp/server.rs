@@ -613,8 +613,50 @@ pub(crate) async fn dispatch_tool(
         "team_list_skill_requests" => {
             exec_list_skill_requests(arguments, service, team_id, caller_slot_id, caller_role).await
         }
+        "team_request_long_running" => exec_request_long_running(arguments, service, team_id, caller_slot_id).await,
+        "team_stop_long_running" => exec_stop_long_running(arguments, service, team_id, caller_slot_id).await,
         _ => Err(ToolCallError::from_message(format!("Unknown tool: {tool_name}"))),
     }
+}
+
+async fn exec_request_long_running(
+    args: &Value,
+    service: &Weak<TeamSessionService>,
+    team_id: &str,
+    caller_slot_id: &str,
+) -> Result<String, ToolCallError> {
+    let input: crate::mcp::tools::RequestLongRunningInput = serde_json::from_value(args.clone())
+        .map_err(|e| ToolCallError::from_message(format!("Invalid params: {e}")))?;
+    let service = service
+        .upgrade()
+        .ok_or_else(|| ToolCallError::from_message("Team service not available"))?;
+    let value = service
+        .request_long_running_from_agent(team_id, caller_slot_id, input.reason)
+        .await
+        .map_err(ToolCallError::from_team_error)?;
+    serde_json::to_string_pretty(&value).map_err(|e| ToolCallError::from_message(format!("Serialization error: {e}")))
+}
+
+async fn exec_stop_long_running(
+    args: &Value,
+    service: &Weak<TeamSessionService>,
+    team_id: &str,
+    caller_slot_id: &str,
+) -> Result<String, ToolCallError> {
+    let props = args.as_object().cloned().unwrap_or_default();
+    if !props.is_empty() {
+        return Err(ToolCallError::from_message(
+            "team_stop_long_running does not accept arguments",
+        ));
+    }
+    let service = service
+        .upgrade()
+        .ok_or_else(|| ToolCallError::from_message("Team service not available"))?;
+    let value = service
+        .stop_long_running_from_agent(team_id, caller_slot_id)
+        .await
+        .map_err(ToolCallError::from_team_error)?;
+    serde_json::to_string_pretty(&value).map_err(|e| ToolCallError::from_message(format!("Serialization error: {e}")))
 }
 
 async fn exec_list_assistants(

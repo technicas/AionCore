@@ -83,6 +83,8 @@ pub enum TeamToolName {
     TeamRequestSkills,
     TeamReviewSkillRequest,
     TeamListSkillRequests,
+    TeamRequestLongRunning,
+    TeamStopLongRunning,
 }
 
 impl TeamToolName {
@@ -106,6 +108,8 @@ impl TeamToolName {
             Self::TeamRequestSkills => "team_request_skills",
             Self::TeamReviewSkillRequest => "team_review_skill_request",
             Self::TeamListSkillRequests => "team_list_skill_requests",
+            Self::TeamRequestLongRunning => "team_request_long_running",
+            Self::TeamStopLongRunning => "team_stop_long_running",
         }
     }
 
@@ -129,6 +133,8 @@ impl TeamToolName {
             "team_request_skills" => Self::TeamRequestSkills,
             "team_review_skill_request" => Self::TeamReviewSkillRequest,
             "team_list_skill_requests" => Self::TeamListSkillRequests,
+            "team_request_long_running" => Self::TeamRequestLongRunning,
+            "team_stop_long_running" => Self::TeamStopLongRunning,
             _ => return None,
         })
     }
@@ -720,6 +726,33 @@ fn tool_specs() -> Vec<TeamToolSpec> {
             when: "List skill requests",
             input_summary: "optional status/limit",
         },
+        TeamToolSpec {
+            name: TeamToolName::TeamRequestLongRunning,
+            permission: TeamToolPermission::AnyTeamAgent,
+            description: "Ask the user to confirm enabling long-running mode for this team. Call this only when the user explicitly says to keep going / not stop / run until done (e.g. '一直跑', '别停', '直到没有为止'). This does NOT enable the mode immediately: it creates a pending confirmation card the user must approve. Idempotent: a duplicate call returns the existing pending request_id without emitting a new event. Optional reason (max 500 characters).",
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "reason": { "type": "string", "maxLength": 500, "description": "Optional reason shown on the confirmation card" }
+                }
+            }),
+            cli_command: &["request-long-running"],
+            when: "User asks to keep running until done",
+            input_summary: "optional reason",
+        },
+        TeamToolSpec {
+            name: TeamToolName::TeamStopLongRunning,
+            permission: TeamToolPermission::AnyTeamAgent,
+            description: "Stop the team's long-running mode immediately. Call this when the user says to stop (e.g. '停', '别跑了') or when the goal is genuinely complete. Takes no arguments; clears long-running mode and pauses automatic continuation.",
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+            }),
+            cli_command: &["stop-long-running"],
+            when: "User says stop or goal is complete",
+            input_summary: "{}",
+        },
     ]
 }
 
@@ -731,7 +764,7 @@ mod tests {
     #[test]
     fn descriptor_count_and_names_are_unique() {
         let descriptors = team_tool_descriptors();
-        assert_eq!(descriptors.len(), 18);
+        assert_eq!(descriptors.len(), 20);
         let names = descriptors
             .iter()
             .map(|descriptor| descriptor.name.as_str())
@@ -772,6 +805,8 @@ mod tests {
             ("team_request_skills", vec!["request-skills"]),
             ("team_review_skill_request", vec!["review-skill-request"]),
             ("team_list_skill_requests", vec!["list-skill-requests"]),
+            ("team_request_long_running", vec!["request-long-running"]),
+            ("team_stop_long_running", vec!["stop-long-running"]),
         ];
         for (tool, path) in cases {
             assert_eq!(cli_command_for_tool(tool), Some(path.as_slice()));

@@ -182,12 +182,27 @@ async fn update_client_preferences(
     body: Result<Json<UpdateClientPreferencesRequest>, JsonRejection>,
 ) -> Result<Json<ApiResponse<()>>, ApiError> {
     let Json(req) = body.map_err(ApiError::from)?;
+    validate_client_preferences(&req)?;
     state
         .client_pref_service
         .update_preferences(&user.id, req)
         .await
         .map_err(ApiError::from)?;
     Ok(Json(ApiResponse::success()))
+}
+
+/// REQ-055: validate the team auto-continue settings before persisting.
+/// Other client preference keys keep their historical unvalidated pass-through.
+/// `null` deletes a key and is always accepted.
+fn validate_client_preferences(req: &aionui_api_types::UpdateClientPreferencesRequest) -> Result<(), ApiError> {
+    for (key, value) in req {
+        if !aionui_api_types::TeamAutonomyBudget::is_setting_key(key) || value.is_null() {
+            continue;
+        }
+        aionui_api_types::TeamAutonomyBudget::validate_setting(key, value)
+            .map_err(|reason| ApiError::BadRequest(format!("Invalid setting: {reason}")))?;
+    }
+    Ok(())
 }
 
 // ===========================================================================
@@ -336,4 +351,55 @@ async fn ensure_node_runtime(
         .ensure_node_runtime_for_user(&user.id, req.scope)
         .await?;
     Ok(Json(ApiResponse::ok(result)))
+}
+
+#[cfg(test)]
+mod autonomy_setting_validation_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn prefs(entries: &[(&str, serde_json::Value)]) -> UpdateClientPreferencesRequest {
+        entries
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), value.clone()))
+            .collect::<HashMap<_, _>>()
+    }
+
+    #[test]
+    fn team_autonomy_settings_are_validated() {
+        assert!(
+            validate_client_preferences(&prefs(&[("team.autoContinue.enabled", serde_json::json!(false))])).is_ok()
+        );
+        assert!(validate_client_preferences(&prefs(&[("team.autoContinue.maxTurns", serde_json::json!(50))])).is_ok());
+        assert!(
+            validate_client_preferences(&prefs(&[("team.autoContinue.maxWallClockHours", serde_json::json!(4))]))
+                .is_ok()
+        );
+        assert!(
+            validate_client_preferences(&prefs(&[("team.autoContinue.maxNoProgress", serde_json::json!(3))])).is_ok()
+        );
+        // null deletes a key and is always accepted
+        assert!(
+            validate_client_preferences(&prefs(&[("team.autoContinue.maxTurns", serde_json::Value::Null)])).is_ok()
+        );
+        // unrelated keys stay unvalidated pass-through
+        assert!(validate_client_preferences(&prefs(&[("theme", serde_json::json!("dark"))])).is_ok());
+
+        for bad in [
+            ("team.autoContinue.enabled", serde_json::json!("true")),
+            ("team.autoContinue.maxTurns", serde_json::json!(0)),
+            ("team.autoContinue.maxTurns", serde_json::json!(501)),
+            ("team.autoContinue.maxWallClockHours", serde_json::json!(0)),
+            ("team.autoContinue.maxWallClockHours", serde_json::json!(73)),
+            ("team.autoContinue.maxNoProgress", serde_json::json!(0)),
+            ("team.autoContinue.maxNoProgress", serde_json::json!(21)),
+        ] {
+            let label = format!("{:?}={:?}", bad.0, bad.1);
+            let request = prefs(&[bad]);
+            assert!(
+                validate_client_preferences(&request).is_err(),
+                "{label} must be rejected"
+            );
+        }
+    }
 }

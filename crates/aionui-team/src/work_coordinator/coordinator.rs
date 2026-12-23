@@ -652,10 +652,9 @@ impl SlotWorkCoordinator {
         let fifo_message_intent_ids = queued_ids
             .iter()
             .filter(|intent_id| {
-                state
-                    .intents
-                    .get(*intent_id)
-                    .is_some_and(|intent| intent.mailbox_message_id.is_some())
+                state.intents.get(*intent_id).is_some_and(|intent| {
+                    intent.mailbox_message_id.is_some() || intent.source == WorkSource::AutoContinue
+                })
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -677,7 +676,7 @@ impl SlotWorkCoordinator {
             .map(|intent| intent.source);
         let head_is_isolated = matches!(
             head_source,
-            Some(WorkSource::UserCommand | WorkSource::LeadIntervention)
+            Some(WorkSource::UserCommand | WorkSource::LeadIntervention | WorkSource::AutoContinue)
         );
         let (message_intent_ids, is_command) = if head_is_isolated {
             (
@@ -688,7 +687,10 @@ impl SlotWorkCoordinator {
             let mut selected = Vec::new();
             for intent_id in &fifo_message_intent_ids {
                 let is_batch_barrier = state.intents.get(intent_id).is_some_and(|intent| {
-                    matches!(intent.source, WorkSource::UserCommand | WorkSource::LeadIntervention)
+                    matches!(
+                        intent.source,
+                        WorkSource::UserCommand | WorkSource::LeadIntervention | WorkSource::AutoContinue
+                    )
                 });
                 if is_batch_barrier {
                     break;
@@ -697,6 +699,7 @@ impl SlotWorkCoordinator {
             }
             (selected, false)
         };
+        let is_auto_continue = head_source == Some(WorkSource::AutoContinue);
 
         state.next_operation_id = state.next_operation_id.saturating_add(1);
         let operation_id = state.next_operation_id;
@@ -736,6 +739,7 @@ impl SlotWorkCoordinator {
             task_ids,
             operation_id,
             is_command,
+            is_auto_continue,
         };
         let slot = state.slots.get_mut(slot_id).expect("selected slot exists");
         for intent_id in &message_intent_ids {

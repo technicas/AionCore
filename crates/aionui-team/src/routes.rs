@@ -14,10 +14,11 @@ use aionui_api_types::{
     GetConfigOptionsResponse, InterruptTeamAgentRequest, PauseTeamSlotRequest, RemoveTaskSkillRequest,
     RenameAgentRequest, RenameTeamRequest, SendAgentMessageRequest, SendTeamMessageRequest, SetAgentRoleRequest,
     SetAgentSkillsRequest, SetConfigOptionRequest, SetConfigOptionResponse, SetModeRequest, SetModelRequest,
-    TeamActivityPageResponse, TeamAgentResponse, TeamContextResetAvailability, TeamContextResetResponse,
-    TeamInterruptAgentResponse, TeamListResponse, TeamMailboxMessageResponse, TeamResponse, TeamRunAckResponse,
-    TeamRunStateResponse, TeamSkillCatalogResponse, TeamSkillRequestDecisionRequest, TeamSkillRequestDecisionResponse,
-    TeamSkillRequestListResponse, TeamTaskResponse,
+    TeamActivityPageResponse, TeamAgentResponse, TeamAutonomyLongRunningDecisionRequest, TeamAutonomyStateResponse,
+    TeamContextResetAvailability, TeamContextResetResponse, TeamInterruptAgentResponse, TeamListResponse,
+    TeamMailboxMessageResponse, TeamResponse, TeamRunAckResponse, TeamRunStateResponse, TeamSkillCatalogResponse,
+    TeamSkillRequestDecisionRequest, TeamSkillRequestDecisionResponse, TeamSkillRequestListResponse, TeamTaskResponse,
+    UpdateTeamAutonomyRequest,
 };
 use aionui_auth::CurrentUser;
 use aionui_common::ApiError;
@@ -296,6 +297,12 @@ pub fn team_routes(state: TeamRouterState) -> Router {
         .route("/api/teams/{id}/session", post(ensure_session).delete(stop_session))
         .route("/api/teams/{id}/active-lease", post(active_lease))
         .route("/api/teams/{id}/session-mode", post(set_session_mode))
+        .route("/api/teams/{id}/autonomy", get(get_autonomy).patch(update_autonomy))
+        .route("/api/teams/{id}/autonomy/stop", post(stop_autonomy))
+        .route(
+            "/api/teams/{id}/autonomy/long-running/decision",
+            post(decide_long_running),
+        )
         .with_state(state)
 }
 
@@ -819,6 +826,49 @@ async fn set_conversation_config_option(
             .set_conversation_config_option(&user.id, &id, &conversation_id, &option_id, req)
             .await?,
     )))
+}
+
+async fn get_autonomy(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+) -> Result<Json<ApiResponse<TeamAutonomyStateResponse>>, ApiError> {
+    let response = state.service.get_autonomy_state(&user.id, &id).await?;
+    Ok(Json(ApiResponse::ok(response)))
+}
+
+async fn update_autonomy(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+    body: Result<Json<UpdateTeamAutonomyRequest>, JsonRejection>,
+) -> Result<Json<ApiResponse<TeamAutonomyStateResponse>>, ApiError> {
+    let Json(req) = body.map_err(ApiError::from)?;
+    let response = state.service.update_autonomy_state(&user.id, &id, req).await?;
+    Ok(Json(ApiResponse::ok(response)))
+}
+
+async fn stop_autonomy(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+) -> Result<Json<ApiResponse<TeamAutonomyStateResponse>>, ApiError> {
+    let response = state.service.stop_autonomy(&user.id, &id).await?;
+    Ok(Json(ApiResponse::ok(response)))
+}
+
+async fn decide_long_running(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+    body: Result<Json<TeamAutonomyLongRunningDecisionRequest>, JsonRejection>,
+) -> Result<Json<ApiResponse<TeamAutonomyStateResponse>>, ApiError> {
+    let Json(req) = body.map_err(ApiError::from)?;
+    let response = state
+        .service
+        .decide_long_running(&user.id, &id, &req.request_id, req.approve)
+        .await?;
+    Ok(Json(ApiResponse::ok(response)))
 }
 
 async fn stop_session(

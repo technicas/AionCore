@@ -13,6 +13,7 @@ use aionui_api_types::{
 use aionui_common::{AgentKillReason, ConversationStatus, TimestampMs, generate_id};
 use aionui_db::ITeamRepository;
 use aionui_realtime::EventBroadcaster;
+use tokio::sync::Notify;
 use tracing::{info, warn};
 
 use crate::error::TeamError;
@@ -207,6 +208,15 @@ pub struct TeamSession {
     /// BUG-048: enforce the execution check. On by default; an incident can
     /// disable it without a code revert (tests use the same switch).
     task_execution_enforced: AtomicBool,
+    /// REQ-055: wakes the per-team autonomy watchdog for an immediate
+    /// evaluation after a lead turn ends (instead of waiting for the 30s tick).
+    autonomy_notify: Arc<Notify>,
+    /// REQ-055: last lead-turn terminal observed by the event loop, consumed
+    /// by the autonomy watchdog.
+    last_autonomy_terminal: Mutex<Option<crate::autonomy::AutonomyTurnTerminal>>,
+    /// REQ-055: whether the next AutoContinue batch was scheduled in
+    /// long-running mode (set by the watchdog, consumed by the wake payload).
+    auto_continue_long_running: AtomicBool,
 }
 
 impl TeamSession {
@@ -327,6 +337,9 @@ impl TeamSession {
             task_promoted_updated_at: Mutex::new(HashMap::new()),
             task_execution_retried: Mutex::new(HashSet::new()),
             task_execution_enforced: AtomicBool::new(true),
+            autonomy_notify: Arc::new(Notify::new()),
+            last_autonomy_terminal: Mutex::new(None),
+            auto_continue_long_running: AtomicBool::new(false),
         })
     }
 
@@ -342,6 +355,60 @@ impl TeamSession {
 
     pub fn team_id(&self) -> &str {
         &self.team.id
+    }
+
+    /// REQ-055: record the pending long-running flag for the next AutoContinue
+    /// batch (set by the autonomy watchdog just before enqueueing).
+    pub(crate) fn set_auto_continue_long_running(&self, long_running: bool) {
+        self.auto_continue_long_running
+            .store(long_running, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn take_auto_continue_long_running(&self) -> bool {
+        self.auto_continue_long_running
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// REQ-055: wake the autonomy watchdog for an immediate evaluation.
+    pub(crate) fn notify_autonomy_eval(&self) {
+        self.autonomy_notify.notify_one();
+    }
+
+    pub(crate) fn autonomy_notify(&self) -> &Arc<Notify> {
+        &self.autonomy_notify
+    }
+
+    /// REQ-055: event loop reports a finished batch so the watchdog can
+    /// update progress/budget and schedule the next step.
+    pub(crate) fn record_autonomy_turn_terminal(&self, terminal: crate::autonomy::AutonomyTurnTerminal) {
+        if let Ok(mut slot) = self.last_autonomy_terminal.lock() {
+            *slot = Some(terminal);
+        }
+        self.autonomy_notify.notify_one();
+    }
+
+    pub(crate) fn take_autonomy_terminal(&self) -> Option<crate::autonomy::AutonomyTurnTerminal> {
+        self.last_autonomy_terminal.lock().ok().and_then(|mut slot| slot.take())
+    }
+
+    /// REQ-055: enqueue one auto-continue turn for the lead slot. No mailbox
+    /// row is written; the wake payload is built from the task board.
+    pub(crate) async fn enqueue_auto_continue(&self) -> Result<Option<String>, TeamError> {
+        let lead_slot_id = self
+            .scheduler
+            .find_lead_slot_id()
+            .await
+            .ok_or_else(|| TeamError::AgentNotFound("no lead agent in team".into()))?;
+        self.ensure_member_runtime_lazy(&lead_slot_id, false).await?;
+        self.enqueue_system_work(&lead_slot_id, WorkSource::AutoContinue, None, None)
+            .await
+    }
+
+    /// REQ-055: `(slot_id, conversation_id)` of the team lead, if present.
+    pub(crate) async fn lead_slot_conversation(&self) -> Option<(String, String)> {
+        let lead_slot_id = self.scheduler.find_lead_slot_id().await?;
+        let agent = self.scheduler.get_agent(&lead_slot_id).await.ok()?;
+        Some((lead_slot_id, agent.conversation_id))
     }
 
     pub fn user_id(&self) -> &str {
@@ -681,7 +748,7 @@ impl TeamSession {
                         let has_task_notice = claimed_unread
                             .iter()
                             .any(|message| parse_task_assignment_notice(&message.content).is_some());
-                        let force_full = needs_role_prompt || has_task_notice;
+                        let force_full = needs_role_prompt || has_task_notice || batch.is_auto_continue;
                         let cached = self.scheduler.task_board_summary_cache(slot_id).await;
                         let changed = cached.as_deref() != Some(rendered.as_str());
                         let include_full = force_full || changed;
@@ -690,7 +757,20 @@ impl TeamSession {
                         } else {
                             WakeTaskBoardMode::Omitted
                         };
-                        let body = build_wake_payload_with_board(&agent, &claimed_unread, mode);
+                        let mut body = build_wake_payload_with_board(&agent, &claimed_unread, mode);
+                        if batch.is_auto_continue {
+                            let long_running = self.take_auto_continue_long_running();
+                            body.push_str("\n\n## Auto Continue\n");
+                            if long_running {
+                                body.push_str(
+                                    "长程模式：这是系统自动续跑的回合。请自行检查并推进目标；先查任务板/成员状态，不要等待用户消息。无待办时如实收尾并调用 team_stop_long_running；有目标未完成则继续执行。",
+                                );
+                            } else {
+                                body.push_str(
+                                    "自动续跑：任务板仍有未完成且可执行的任务，请继续推进（直接使用团队工具/任务板行动，不要只回复确认）。任务全部完成时会自动停止。",
+                                );
+                            }
+                        }
                         self.scheduler
                             .set_pending_task_board_summary(slot_id, include_full.then(|| rendered.clone()))
                             .await;
@@ -6198,6 +6278,7 @@ mod tests {
             task_ids: vec![task_id.into()],
             operation_id: 0,
             is_command: false,
+            is_auto_continue: false,
         }
     }
 
@@ -6537,6 +6618,7 @@ mod tests {
             assert_eq!(worker_turns.len(), 2, "exactly one retry, never a loop");
             let delivered_ids = |request: &&crate::ports::AgentTurnRequest| match &request.source {
                 crate::ports::AgentTurnSource::Mailbox { unread_message_ids, .. } => unread_message_ids.clone(),
+                crate::ports::AgentTurnSource::AutoContinue => Vec::new(),
             };
             assert_eq!(
                 delivered_ids(&worker_turns[0]),
@@ -7491,6 +7573,7 @@ mod tests {
                 .iter()
                 .map(|(request, _)| match &request.source {
                     crate::ports::AgentTurnSource::Mailbox { unread_message_ids, .. } => unread_message_ids.clone(),
+                    crate::ports::AgentTurnSource::AutoContinue => Vec::new(),
                 })
                 .collect()
         }

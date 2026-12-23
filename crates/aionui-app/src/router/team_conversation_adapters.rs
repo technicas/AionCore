@@ -101,6 +101,7 @@ impl AgentTurnExecutionPort for TeamConversationAdapters {
         // origin by design (no split).
         let origin = match &request.source {
             AgentTurnSource::Mailbox { .. } => SendOrigin::TeamMailbox,
+            AgentTurnSource::AutoContinue => SendOrigin::AutoContinue,
         };
         let outcome = loop {
             match self
@@ -161,7 +162,9 @@ impl AgentTurnExecutionPort for TeamConversationAdapters {
         if request.role != TeamRunTargetRole::Teammate {
             return Ok(SteerTurnOutcome::Unsupported);
         }
-        let AgentTurnSource::Mailbox { unread_message_ids, .. } = &request.source;
+        let AgentTurnSource::Mailbox { unread_message_ids, .. } = &request.source else {
+            return Ok(SteerTurnOutcome::Unsupported);
+        };
         let client_msg_id = steer_client_msg_id(&request.conversation_id, unread_message_ids);
         let outcome = self
             .conversation_service

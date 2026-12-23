@@ -161,6 +161,14 @@ pub struct ListSkillRequestsInput {
     pub limit: Option<i64>,
 }
 
+/// Arguments for `team_request_long_running` (AnyTeamAgent).
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequestLongRunningInput {
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 pub enum TaskListStatusInput {
@@ -224,7 +232,7 @@ mod tests {
 
     #[test]
     fn all_descriptors_count() {
-        assert_eq!(all_tool_descriptors().len(), 18);
+        assert_eq!(all_tool_descriptors().len(), 20);
     }
 
     #[test]
@@ -233,7 +241,7 @@ mod tests {
         let mut names: Vec<&str> = descs.iter().map(|d| d.name.as_str()).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 18);
+        assert_eq!(names.len(), 20);
     }
 
     #[test]

@@ -92,6 +92,31 @@ pub struct TeamSkillRequestRow {
     pub decided_at: Option<TimestampMs>,
 }
 
+/// Row mapping for the `team_autonomy_state` table (REQ-055 Phase 1).
+///
+/// Absent row = defaults (enabled, active, zero budget usage). `paused` is the
+/// explicit Stop/cancel pause; `last_stop_reason` records why auto-continue
+/// stopped (`goal_complete` / `max_turns` / `max_wall_clock` / `no_progress` /
+/// `error_terminal` / `user_stop` / `user_cancel` / `long_running_declined`).
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct TeamAutonomyStateRow {
+    pub team_id: String,
+    pub enabled: bool,
+    pub paused: bool,
+    pub pause_reason: Option<String>,
+    pub long_running_mode: bool,
+    pub pending_long_running_request_id: Option<String>,
+    pub pending_long_running_reason: Option<String>,
+    pub pending_long_running_requested_at: Option<TimestampMs>,
+    pub turns_used: i64,
+    pub wall_clock_started_at: Option<TimestampMs>,
+    pub no_progress_count: i64,
+    pub last_progress_fingerprint: Option<String>,
+    pub last_continue_at: Option<TimestampMs>,
+    pub last_stop_reason: Option<String>,
+    pub updated_at: TimestampMs,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

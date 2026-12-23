@@ -214,13 +214,17 @@ pub use system::{
     FeedbackDiagnosticsResponse, SystemSettingsResponse, UpdateClientPreferencesRequest, UpdateSettingsRequest,
 };
 pub use team::{
-    AddAgentRequest, AssistantRulesMemberStatus, CancelTeamChildTurnRequest, CancelTeamRunRequest, CreateTeamRequest,
-    InterruptTeamAgentRequest, PauseTeamSlotRequest, RemoveTaskSkillRequest, RenameAgentRequest, RenameTeamRequest,
-    SendAgentMessageRequest, SendTeamMessageRequest, SetAgentRoleRequest, SetAgentSkillsRequest,
-    SetAgentSkillsResponse, TEAM_ASSISTANT_RULES_UPDATED_EVENT, TeamActivityCursor, TeamActivityItemResponse,
-    TeamActivityKind, TeamActivityPageResponse, TeamAgentInput, TeamAgentRemovedPayload, TeamAgentRenamedPayload,
-    TeamAgentResponse, TeamAgentRuntimeStatus, TeamAgentRuntimeStatusPayload, TeamAgentSkillsChangedPayload,
-    TeamAgentSpawnedPayload, TeamAgentStatusPayload, TeamAssistantRulesUpdatedPayload, TeamChildTurnPayload,
+    AddAgentRequest, AssistantRulesMemberStatus, AutonomyStopReason, CancelTeamChildTurnRequest, CancelTeamRunRequest,
+    CreateTeamRequest, InterruptTeamAgentRequest, PauseTeamSlotRequest, RemoveTaskSkillRequest, RenameAgentRequest,
+    RenameTeamRequest, SendAgentMessageRequest, SendTeamMessageRequest, SetAgentRoleRequest, SetAgentSkillsRequest,
+    SetAgentSkillsResponse, TEAM_ASSISTANT_RULES_UPDATED_EVENT, TEAM_AUTONOMY_SETTING_ENABLED,
+    TEAM_AUTONOMY_SETTING_MAX_NO_PROGRESS, TEAM_AUTONOMY_SETTING_MAX_TURNS, TEAM_AUTONOMY_SETTING_MAX_WALL_CLOCK_HOURS,
+    TeamActivityCursor, TeamActivityItemResponse, TeamActivityKind, TeamActivityPageResponse, TeamAgentInput,
+    TeamAgentRemovedPayload, TeamAgentRenamedPayload, TeamAgentResponse, TeamAgentRuntimeStatus,
+    TeamAgentRuntimeStatusPayload, TeamAgentSkillsChangedPayload, TeamAgentSpawnedPayload, TeamAgentStatusPayload,
+    TeamAssistantRulesUpdatedPayload, TeamAutonomyBudget, TeamAutonomyContinuedPayload,
+    TeamAutonomyLongRunningDecisionRequest, TeamAutonomyLongRunningRequestedPayload, TeamAutonomyPendingLongRunning,
+    TeamAutonomyStateChangedPayload, TeamAutonomyStateResponse, TeamAutonomyStoppedPayload, TeamChildTurnPayload,
     TeamContextResetAvailability, TeamContextResetCapability, TeamContextResetNotice, TeamContextResetResponse,
     TeamContextResetRuntimeStatus, TeamContextResetStatus, TeamInterruptAgentResponse, TeamInterruptOutcome,
     TeamListResponse, TeamMailboxChange, TeamMailboxChangedPayload, TeamMailboxMessageResponse, TeamMcpRuntimeConfig,
@@ -231,7 +235,8 @@ pub use team::{
     TeamSkillRequestChangedPayload, TeamSkillRequestCreatedResponse, TeamSkillRequestDecisionRequest,
     TeamSkillRequestDecisionResponse, TeamSkillRequestListResponse, TeamSkillRequestResponse, TeamSkillRequestStatus,
     TeamSlotBlockedReason, TeamSlotWorkChangedPayload, TeamSlotWorkPayload, TeamSlotWorkState, TeamTaskChange,
-    TeamTaskChangedPayload, TeamTaskResponse, TeammateMessagePayload, assistant_mcp_binding_fingerprint,
+    TeamTaskChangedPayload, TeamTaskResponse, TeammateMessagePayload, UpdateTeamAutonomyRequest,
+    assistant_mcp_binding_fingerprint, team_autonomy_enabled_from_preferences,
 };
 pub use team_mcp::{TEAM_MCP_SERVER_NAME, TeamMcpStdioConfig};
 pub use team_tools::{

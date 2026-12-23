@@ -443,9 +443,13 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
         user_id: ctx.user_id.clone(),
         content: input.first_message,
         files,
-        source: AgentTurnSource::Mailbox {
-            unread_count: unread_message_ids.len(),
-            unread_message_ids,
+        source: if batch.is_auto_continue {
+            AgentTurnSource::AutoContinue
+        } else {
+            AgentTurnSource::Mailbox {
+                unread_count: unread_message_ids.len(),
+                unread_message_ids,
+            }
         },
         on_started: Some(on_started),
     };
@@ -883,6 +887,19 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
     }
 
     finalize_scheduler_turn(ctx).await;
+    // REQ-055: wake the autonomy watchdog after every finished batch so a
+    // terminal lead turn is evaluated immediately (and the 30s tick is only a
+    // fallback). Error terminals stop auto-continue; auto-continue terminals
+    // drive progress accounting.
+    let was_lead = input.agent_role == crate::types::TeammateRole::Lead;
+    if was_lead {
+        ctx.session
+            .record_autonomy_turn_terminal(crate::autonomy::AutonomyTurnTerminal {
+                slot_id_was_lead: true,
+                is_error: !outcome.status.is_success(),
+                was_auto_continue: batch.is_auto_continue,
+            });
+    }
     if wait_for_signal {
         ExecuteResult::WaitForSignal
     } else {

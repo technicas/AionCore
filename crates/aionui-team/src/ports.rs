@@ -167,6 +167,8 @@ pub enum AgentTurnSource {
         unread_message_ids: Vec<String>,
         unread_count: usize,
     },
+    /// REQ-055: watchdog-scheduled auto-continue turn (no mailbox message).
+    AutoContinue,
 }
 
 #[derive(Clone)]

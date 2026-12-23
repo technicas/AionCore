@@ -1,0 +1,630 @@
+//! REQ-055 Phase 1: team auto-continue / long-running mode service logic.
+//!
+//! Owns persistence, the per-session watchdog, settings resolution, event
+//! emission and the HTTP/tool entry points. Pure transition rules live in
+//! `crate::autonomy`.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use aionui_api_types::{
+    AutonomyStopReason, TEAM_AUTONOMY_SETTING_ENABLED, TEAM_AUTONOMY_SETTING_MAX_NO_PROGRESS,
+    TEAM_AUTONOMY_SETTING_MAX_TURNS, TEAM_AUTONOMY_SETTING_MAX_WALL_CLOCK_HOURS, TeamAutonomyBudget,
+    TeamAutonomyContinuedPayload, TeamAutonomyLongRunningRequestedPayload, TeamAutonomyStateResponse,
+    TeamAutonomyStoppedPayload, UpdateTeamAutonomyRequest,
+};
+use aionui_common::{generate_id, now_ms};
+use aionui_db::ITeamAutonomyRepository;
+use tracing::{info, warn};
+
+use crate::autonomy::{
+    AutonomyState, AutonomyStep, PAUSE_REASON_USER_CANCEL, PAUSE_REASON_USER_STOP, actionable_tasks, evaluate_autonomy,
+};
+use crate::error::TeamError;
+use crate::events::TeamEventEmitter;
+use crate::service::TeamSessionService;
+use crate::session::TeamSession;
+use crate::types::{Team, TeammateRole};
+use crate::work_coordinator::RuntimeConstraint;
+
+impl TeamSessionService {
+    fn autonomy_store(&self) -> Option<Arc<dyn ITeamAutonomyRepository>> {
+        self.autonomy_repo.read().ok().and_then(|guard| guard.clone())
+    }
+
+    async fn load_autonomy_state(&self, team_id: &str) -> Result<AutonomyState, TeamError> {
+        let now = now_ms();
+        let Some(store) = self.autonomy_store() else {
+            return Ok(AutonomyState::defaults(team_id, now));
+        };
+        match store.get_state(team_id).await? {
+            Some(row) => Ok(AutonomyState::from_row(&row)),
+            None => Ok(AutonomyState::defaults(team_id, now)),
+        }
+    }
+
+    async fn save_autonomy_state(&self, state: &AutonomyState) -> Result<(), TeamError> {
+        let Some(store) = self.autonomy_store() else {
+            return Ok(());
+        };
+        store.upsert_state(&state.to_row()).await?;
+        Ok(())
+    }
+
+    async fn load_autonomy_prefs(&self, user_id: &str) -> HashMap<String, serde_json::Value> {
+        let mut map = HashMap::new();
+        let Some(repo) = self.client_pref_repo.read().ok().and_then(|guard| guard.clone()) else {
+            return map;
+        };
+        let keys = [
+            TEAM_AUTONOMY_SETTING_ENABLED,
+            TEAM_AUTONOMY_SETTING_MAX_TURNS,
+            TEAM_AUTONOMY_SETTING_MAX_WALL_CLOCK_HOURS,
+            TEAM_AUTONOMY_SETTING_MAX_NO_PROGRESS,
+        ];
+        match repo.get_by_keys(user_id, &keys).await {
+            Ok(rows) => {
+                for row in rows {
+                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&row.value) {
+                        map.insert(row.key, value);
+                    }
+                }
+            }
+            Err(error) => warn!(user_id, error = %error, "failed to load team autonomy settings"),
+        }
+        map
+    }
+
+    async fn load_autonomy_budget(&self, user_id: &str) -> (TeamAutonomyBudget, bool) {
+        let prefs = self.load_autonomy_prefs(user_id).await;
+        let budget = TeamAutonomyBudget::from_client_preferences(&prefs);
+        let global_enabled = aionui_api_types::team_autonomy_enabled_from_preferences(&prefs);
+        (budget, global_enabled)
+    }
+
+    fn autonomy_emitter(&self, team_id: &str, user_id: &str) -> TeamEventEmitter {
+        TeamEventEmitter::new(team_id.to_owned(), user_id.to_owned(), self.broadcaster.clone())
+    }
+
+    fn notify_team_autonomy_session(&self, team_id: &str) {
+        if let Some(entry) = self.sessions.get(team_id) {
+            entry.session.notify_autonomy_eval();
+        }
+    }
+
+    /// Effective state response: the reported `enabled` folds the global
+    /// settings switch with the team-level switch.
+    fn state_response(
+        state: &AutonomyState,
+        budget: TeamAutonomyBudget,
+        global_enabled: bool,
+    ) -> TeamAutonomyStateResponse {
+        let mut response = state.to_response(budget);
+        response.enabled = state.enabled && global_enabled;
+        response
+    }
+
+    fn emit_state_changed(
+        &self,
+        team_id: &str,
+        user_id: &str,
+        state: &AutonomyState,
+        budget: TeamAutonomyBudget,
+        global_enabled: bool,
+    ) {
+        self.autonomy_emitter(team_id, user_id)
+            .broadcast_autonomy_state_changed(Self::state_response(state, budget, global_enabled));
+    }
+
+    fn lead_conversation_id_or_empty(team: &Team) -> String {
+        team.agents
+            .iter()
+            .find(|agent| agent.role == TeammateRole::Lead)
+            .map(|agent| agent.conversation_id.clone())
+            .unwrap_or_default()
+    }
+
+    // ── HTTP API ────────────────────────────────────────────────────────────
+
+    /// `GET /api/teams/{id}/autonomy`.
+    pub async fn get_autonomy_state(
+        &self,
+        user_id: &str,
+        team_id: &str,
+    ) -> Result<TeamAutonomyStateResponse, TeamError> {
+        self.load_owned_team(user_id, team_id).await?;
+        let state = self.load_autonomy_state(team_id).await?;
+        let (budget, global_enabled) = self.load_autonomy_budget(user_id).await;
+        Ok(Self::state_response(&state, budget, global_enabled))
+    }
+
+    /// `PATCH /api/teams/{id}/autonomy`.
+    pub async fn update_autonomy_state(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        request: UpdateTeamAutonomyRequest,
+    ) -> Result<TeamAutonomyStateResponse, TeamError> {
+        let team = self.load_owned_team(user_id, team_id).await?;
+        let mut state = self.load_autonomy_state(team_id).await?;
+        let now = now_ms();
+        if let Some(enabled) = request.enabled {
+            state.enabled = enabled;
+            state.updated_at = now;
+        }
+        let mut stopped: Option<AutonomyStopReason> = None;
+        if let Some(paused) = request.paused {
+            if paused {
+                state.apply_stop(AutonomyStopReason::UserStop, PAUSE_REASON_USER_STOP, now);
+                stopped = Some(AutonomyStopReason::UserStop);
+            } else {
+                state.resume_epoch(now);
+            }
+        }
+        self.save_autonomy_state(&state).await?;
+        let (budget, global_enabled) = self.load_autonomy_budget(user_id).await;
+        self.emit_state_changed(team_id, user_id, &state, budget, global_enabled);
+        if let Some(reason) = stopped {
+            self.autonomy_emitter(team_id, user_id)
+                .broadcast_autonomy_stopped(TeamAutonomyStoppedPayload {
+                    team_id: team_id.to_owned(),
+                    conversation_id: Some(Self::lead_conversation_id_or_empty(&team)),
+                    reason,
+                    turns_used: state.turns_used,
+                    max_turns: budget.max_turns,
+                    long_running_mode: state.long_running_mode,
+                    stopped_at: now,
+                });
+        }
+        self.notify_team_autonomy_session(team_id);
+        Ok(Self::state_response(&state, budget, global_enabled))
+    }
+
+    /// `POST /api/teams/{id}/autonomy/stop`: explicit Stop pauses auto-continue,
+    /// clears long-running mode and cancels the active team run (if any).
+    pub async fn stop_autonomy(&self, user_id: &str, team_id: &str) -> Result<TeamAutonomyStateResponse, TeamError> {
+        let team = self.load_owned_team(user_id, team_id).await?;
+        let mut state = self.load_autonomy_state(team_id).await?;
+        let now = now_ms();
+        state.apply_stop(AutonomyStopReason::UserStop, PAUSE_REASON_USER_STOP, now);
+        self.save_autonomy_state(&state).await?;
+
+        let session = self.sessions.get(team_id).map(|entry| Arc::clone(&entry.session));
+        if let Some(session) = session
+            && let Some(run_id) = session.team_run_manager().current_active_run_id()
+            && let Err(error) = session.cancel_run(&run_id, None, Some("user_stop".into())).await
+        {
+            warn!(team_id, team_run_id = %run_id, error = %error, "autonomy stop could not cancel active run");
+        }
+
+        let (budget, global_enabled) = self.load_autonomy_budget(user_id).await;
+        self.emit_state_changed(team_id, user_id, &state, budget, global_enabled);
+        self.autonomy_emitter(team_id, user_id)
+            .broadcast_autonomy_stopped(TeamAutonomyStoppedPayload {
+                team_id: team_id.to_owned(),
+                conversation_id: Some(Self::lead_conversation_id_or_empty(&team)),
+                reason: AutonomyStopReason::UserStop,
+                turns_used: state.turns_used,
+                max_turns: budget.max_turns,
+                long_running_mode: state.long_running_mode,
+                stopped_at: now,
+            });
+        self.notify_team_autonomy_session(team_id);
+        Ok(Self::state_response(&state, budget, global_enabled))
+    }
+
+    /// `POST /api/teams/{id}/autonomy/long-running/decision`: user approval or
+    /// decline of a pending long-running mode request.
+    pub async fn decide_long_running(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        request_id: &str,
+        approve: bool,
+    ) -> Result<TeamAutonomyStateResponse, TeamError> {
+        let team = self.load_owned_team(user_id, team_id).await?;
+        let mut state = self.load_autonomy_state(team_id).await?;
+        if state.pending_long_running_request_id.as_deref() != Some(request_id) {
+            return Err(TeamError::InvalidRequest(format!(
+                "long-running request {request_id} is not pending"
+            )));
+        }
+        let now = now_ms();
+        state.clear_pending_long_running();
+        let mut declined = false;
+        if approve {
+            let starting_new_epoch =
+                state.last_stop_reason.is_some() || state.paused || state.wall_clock_started_at.is_none();
+            state.long_running_mode = true;
+            state.paused = false;
+            state.pause_reason = None;
+            state.last_stop_reason = None;
+            if starting_new_epoch {
+                state.reset_epoch();
+            }
+        } else {
+            declined = true;
+        }
+        state.updated_at = now;
+        self.save_autonomy_state(&state).await?;
+        let (budget, global_enabled) = self.load_autonomy_budget(user_id).await;
+        self.emit_state_changed(team_id, user_id, &state, budget, global_enabled);
+        if declined {
+            self.autonomy_emitter(team_id, user_id)
+                .broadcast_autonomy_stopped(TeamAutonomyStoppedPayload {
+                    team_id: team_id.to_owned(),
+                    conversation_id: Some(Self::lead_conversation_id_or_empty(&team)),
+                    reason: AutonomyStopReason::LongRunningDeclined,
+                    turns_used: state.turns_used,
+                    max_turns: budget.max_turns,
+                    long_running_mode: state.long_running_mode,
+                    stopped_at: now,
+                });
+        }
+        self.notify_team_autonomy_session(team_id);
+        Ok(Self::state_response(&state, budget, global_enabled))
+    }
+
+    // ── MCP tools ───────────────────────────────────────────────────────────
+
+    /// `team_request_long_running`: idempotent — at most one pending request
+    /// per team; a duplicate call returns the existing `request_id` and emits
+    /// no second event.
+    pub async fn request_long_running_from_agent(
+        &self,
+        team_id: &str,
+        caller_slot_id: &str,
+        reason: Option<String>,
+    ) -> Result<serde_json::Value, TeamError> {
+        let user_id = self.team_owner_user_id(team_id).await?;
+        let team = self.load_owned_team(&user_id, team_id).await?;
+        let mut state = self.load_autonomy_state(team_id).await?;
+        if let Some(existing) = state.pending_long_running_request_id.clone() {
+            return Ok(serde_json::json!({
+                "status": "pending_user_confirmation",
+                "request_id": existing,
+                "idempotent": true,
+            }));
+        }
+        let reason = reason
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        if let Some(reason) = &reason
+            && reason.chars().count() > 500
+        {
+            return Err(TeamError::InvalidRequest(
+                "reason must be at most 500 characters".into(),
+            ));
+        }
+        let request_id = generate_id();
+        let now = now_ms();
+        state.pending_long_running_request_id = Some(request_id.clone());
+        state.pending_long_running_reason = reason.clone();
+        state.pending_long_running_requested_at = Some(now);
+        state.updated_at = now;
+        self.save_autonomy_state(&state).await?;
+
+        let conversation_id = Self::lead_conversation_id_or_empty(&team);
+        self.autonomy_emitter(team_id, &user_id)
+            .broadcast_autonomy_long_running_requested(TeamAutonomyLongRunningRequestedPayload {
+                team_id: team_id.to_owned(),
+                conversation_id,
+                request_id: request_id.clone(),
+                reason,
+                requested_at: now,
+            });
+        let (budget, global_enabled) = self.load_autonomy_budget(&user_id).await;
+        self.emit_state_changed(team_id, &user_id, &state, budget, global_enabled);
+        info!(team_id, slot_id = caller_slot_id, "long-running confirmation requested");
+        Ok(serde_json::json!({
+            "status": "pending_user_confirmation",
+            "request_id": request_id,
+            "idempotent": false,
+        }))
+    }
+
+    /// `team_stop_long_running`: immediate "stop" from the model (用户说停).
+    pub async fn stop_long_running_from_agent(
+        &self,
+        team_id: &str,
+        caller_slot_id: &str,
+    ) -> Result<serde_json::Value, TeamError> {
+        let user_id = self.team_owner_user_id(team_id).await?;
+        let team = self.load_owned_team(&user_id, team_id).await?;
+        let mut state = self.load_autonomy_state(team_id).await?;
+        let now = now_ms();
+        state.apply_stop(AutonomyStopReason::UserStop, PAUSE_REASON_USER_STOP, now);
+        self.save_autonomy_state(&state).await?;
+        let (budget, global_enabled) = self.load_autonomy_budget(&user_id).await;
+        self.emit_state_changed(team_id, &user_id, &state, budget, global_enabled);
+        self.autonomy_emitter(team_id, &user_id)
+            .broadcast_autonomy_stopped(TeamAutonomyStoppedPayload {
+                team_id: team_id.to_owned(),
+                conversation_id: Some(Self::lead_conversation_id_or_empty(&team)),
+                reason: AutonomyStopReason::UserStop,
+                turns_used: state.turns_used,
+                max_turns: budget.max_turns,
+                long_running_mode: state.long_running_mode,
+                stopped_at: now,
+            });
+        self.notify_team_autonomy_session(team_id);
+        info!(team_id, slot_id = caller_slot_id, "long-running mode stopped from tool");
+        Ok(serde_json::json!({ "status": "stopped", "reason": "user_stop" }))
+    }
+
+    // ── Lifecycle hooks ─────────────────────────────────────────────────────
+
+    /// Ordinary user message (lead or targeted agent): clear paused/stop,
+    /// start a fresh budget epoch, keep `long_running_mode` and `enabled`.
+    pub(crate) async fn resume_autonomy_for_user_message(&self, user_id: &str, team_id: &str) {
+        if self.autonomy_store().is_none() {
+            return;
+        }
+        let mut state = match self.load_autonomy_state(team_id).await {
+            Ok(state) => state,
+            Err(error) => {
+                warn!(team_id, error = %error, "autonomy user-message resume skipped");
+                return;
+            }
+        };
+        let engaged = state.turns_used > 0
+            || state.wall_clock_started_at.is_some()
+            || state.no_progress_count > 0
+            || state.last_progress_fingerprint.is_some();
+        if !state.paused && state.last_stop_reason.is_none() && !engaged {
+            return;
+        }
+        state.resume_epoch(now_ms());
+        if let Err(error) = self.save_autonomy_state(&state).await {
+            warn!(team_id, error = %error, "autonomy user-message resume save failed");
+            return;
+        }
+        let (budget, global_enabled) = self.load_autonomy_budget(user_id).await;
+        self.emit_state_changed(team_id, user_id, &state, budget, global_enabled);
+    }
+
+    /// Explicit team-run cancel → paused (`user_cancel`).
+    pub(crate) async fn pause_autonomy_for_cancel(&self, user_id: &str, team_id: &str) {
+        if self.autonomy_store().is_none() {
+            return;
+        }
+        let team = match self.load_owned_team(user_id, team_id).await {
+            Ok(team) => team,
+            Err(error) => {
+                warn!(team_id, error = %error, "autonomy cancel pause skipped");
+                return;
+            }
+        };
+        let mut state = match self.load_autonomy_state(team_id).await {
+            Ok(state) => state,
+            Err(error) => {
+                warn!(team_id, error = %error, "autonomy cancel pause load failed");
+                return;
+            }
+        };
+        let now = now_ms();
+        state.apply_stop(AutonomyStopReason::UserCancel, PAUSE_REASON_USER_CANCEL, now);
+        if let Err(error) = self.save_autonomy_state(&state).await {
+            warn!(team_id, error = %error, "autonomy cancel pause save failed");
+            return;
+        }
+        let (budget, global_enabled) = self.load_autonomy_budget(user_id).await;
+        self.emit_state_changed(team_id, user_id, &state, budget, global_enabled);
+        self.autonomy_emitter(team_id, user_id)
+            .broadcast_autonomy_stopped(TeamAutonomyStoppedPayload {
+                team_id: team_id.to_owned(),
+                conversation_id: Some(Self::lead_conversation_id_or_empty(&team)),
+                reason: AutonomyStopReason::UserCancel,
+                turns_used: state.turns_used,
+                max_turns: budget.max_turns,
+                long_running_mode: state.long_running_mode,
+                stopped_at: now,
+            });
+        self.notify_team_autonomy_session(team_id);
+    }
+
+    pub(crate) async fn delete_autonomy_state_for_team(&self, team_id: &str) -> Result<(), TeamError> {
+        if let Some(store) = self.autonomy_store() {
+            store.delete_state_by_team(team_id).await?;
+        }
+        Ok(())
+    }
+
+    /// Idle-cleanup protection: a team with pending autonomy work (enabled,
+    /// not paused/stopped, budget left, and either actionable tasks or active
+    /// long-running mode) must not be reclaimed as Stopped.
+    pub(crate) async fn autonomy_protects_team_from_idle_cleanup(&self, session: &Arc<TeamSession>) -> bool {
+        if self.autonomy_store().is_none() {
+            return false;
+        }
+        let team_id = session.team_id().to_owned();
+        let user_id = session.user_id().to_owned();
+        let state = match self.load_autonomy_state(&team_id).await {
+            Ok(state) => state,
+            Err(error) => {
+                warn!(team_id, error = %error, "autonomy idle protection read failed");
+                return false;
+            }
+        };
+        let (budget, global_enabled) = self.load_autonomy_budget(&user_id).await;
+        if !global_enabled || !state.enabled || state.paused || state.last_stop_reason.is_some() {
+            return false;
+        }
+        if state.turns_used >= budget.max_turns {
+            return false;
+        }
+        if let Some(started) = state.wall_clock_started_at
+            && now_ms().saturating_sub(started) >= budget.max_wall_clock_ms()
+        {
+            return false;
+        }
+        if state.long_running_mode {
+            return true;
+        }
+        match session.task_board().list_tasks(&team_id).await {
+            Ok(tasks) => !actionable_tasks(&tasks).is_empty(),
+            Err(error) => {
+                warn!(team_id, error = %error, "autonomy idle protection task read failed");
+                false
+            }
+        }
+    }
+
+    /// Spawn the per-session autonomy watchdog (30s default tick + immediate
+    /// wake on lead turn terminal / state changes). Returns `None` when no
+    /// autonomy store is wired.
+    pub(crate) fn spawn_autonomy_watchdog(
+        &self,
+        team_id: String,
+        session: Arc<TeamSession>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        self.autonomy_store()?;
+        let service = self.self_ref.upgrade()?;
+        Some(tokio::spawn(async move {
+            let interval_ms = service.autonomy_tick_interval_ms.load(Ordering::SeqCst).max(20);
+            let mut interval = tokio::time::interval(Duration::from_millis(interval_ms));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {}
+                    _ = session.autonomy_notify().notified() => {}
+                }
+                service.evaluate_autonomy_for_session(&team_id, &session).await;
+            }
+        }))
+    }
+
+    /// One watchdog evaluation for a live session.
+    async fn evaluate_autonomy_for_session(&self, team_id: &str, session: &Arc<TeamSession>) {
+        if self.autonomy_store().is_none() {
+            return;
+        }
+        let user_id = session.user_id().to_owned();
+        let mut state = match self.load_autonomy_state(team_id).await {
+            Ok(state) => state,
+            Err(error) => {
+                warn!(team_id, error = %error, "autonomy evaluation skipped: state read failed");
+                return;
+            }
+        };
+        let (budget, global_enabled) = self.load_autonomy_budget(&user_id).await;
+        if !global_enabled || !state.enabled || state.paused || state.last_stop_reason.is_some() {
+            // Drop any stale terminal so a later resume does not act on it.
+            let _ = session.take_autonomy_terminal();
+            return;
+        }
+        let Some((lead_slot, lead_conversation)) = session.lead_slot_conversation().await else {
+            let _ = session.take_autonomy_terminal();
+            return;
+        };
+
+        let slot_busy = session
+            .work_coordinator()
+            .slot_snapshot(&lead_slot)
+            .is_some_and(|slot| {
+                slot.active_batch.is_some()
+                    || !matches!(slot.runtime_constraint, RuntimeConstraint::Ready)
+                    || slot.queued_foreground_count > 0
+                    || slot.queued_background_count > 0
+            });
+        let run_active = session.team_run_manager().current_active_run_id().is_some();
+        // Pending permission / plan-approval / AskUserQuestion cards: wait, do
+        // not schedule and do not consume the terminal.
+        let pending_confirmation = self
+            .task_manager
+            .get_task(&lead_conversation)
+            .is_some_and(|task| !task.get_confirmations().is_empty());
+        let blocked = slot_busy || run_active || pending_confirmation;
+        let terminal = if blocked {
+            None
+        } else {
+            session.take_autonomy_terminal()
+        };
+        let tasks = match session.task_board().list_tasks(team_id).await {
+            Ok(tasks) => tasks,
+            Err(error) => {
+                warn!(team_id, error = %error, "autonomy evaluation skipped: task board read failed");
+                return;
+            }
+        };
+
+        let before = state.clone();
+        let team_enabled = state.enabled;
+        state.enabled = team_enabled && global_enabled;
+        let step = evaluate_autonomy(&mut state, &budget, now_ms(), &tasks, terminal, blocked);
+        state.enabled = team_enabled;
+
+        match step {
+            AutonomyStep::Idle => {}
+            AutonomyStep::Stop { reason } => {
+                if let Err(error) = self.save_autonomy_state(&state).await {
+                    warn!(team_id, error = %error, "autonomy stop state save failed");
+                    return;
+                }
+                let now = now_ms();
+                info!(
+                    team_id,
+                    reason = reason.as_str(),
+                    turns_used = state.turns_used,
+                    "auto-continue stopped"
+                );
+                let emitter = self.autonomy_emitter(team_id, &user_id);
+                emitter.broadcast_autonomy_stopped(TeamAutonomyStoppedPayload {
+                    team_id: team_id.to_owned(),
+                    conversation_id: Some(lead_conversation),
+                    reason,
+                    turns_used: state.turns_used,
+                    max_turns: budget.max_turns,
+                    long_running_mode: state.long_running_mode,
+                    stopped_at: now,
+                });
+                emitter.broadcast_autonomy_state_changed(Self::state_response(&state, budget, global_enabled));
+            }
+            AutonomyStep::Continue { long_running_mode } => {
+                if let Err(error) = self.save_autonomy_state(&state).await {
+                    warn!(team_id, error = %error, "autonomy continue state save failed");
+                    return;
+                }
+                session.set_auto_continue_long_running(long_running_mode);
+                match session.enqueue_auto_continue().await {
+                    Ok(team_run_id) => {
+                        let now = now_ms();
+                        info!(
+                            team_id,
+                            turns_used = state.turns_used,
+                            max_turns = budget.max_turns,
+                            long_running_mode,
+                            "auto-continue turn scheduled"
+                        );
+                        let emitter = self.autonomy_emitter(team_id, &user_id);
+                        info!(
+                            team_id,
+                            team_run_id = team_run_id.as_deref().unwrap_or(""),
+                            "auto-continue run bound"
+                        );
+                        emitter.broadcast_autonomy_continued(TeamAutonomyContinuedPayload {
+                            team_id: team_id.to_owned(),
+                            conversation_id: lead_conversation,
+                            slot_id: lead_slot,
+                            turn_id: None,
+                            turns_used: state.turns_used,
+                            max_turns: budget.max_turns,
+                            long_running_mode,
+                            continued_at: now,
+                        });
+                        emitter.broadcast_autonomy_state_changed(Self::state_response(&state, budget, global_enabled));
+                    }
+                    Err(error) => {
+                        warn!(team_id, error = %error, "auto-continue enqueue failed; rolling back budget");
+                        session.set_auto_continue_long_running(false);
+                        if let Err(save_error) = self.save_autonomy_state(&before).await {
+                            warn!(team_id, error = %save_error, "autonomy rollback save failed");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -41,7 +41,7 @@ pub use provider::Provider;
 pub use remote_agent::RemoteAgentRow;
 pub use skill::{SkillImportRecordRow, SkillRow};
 pub use system_settings::SystemSettings;
-pub use team::{MailboxMessageRow, TeamRow, TeamSkillRequestRow, TeamTaskRow};
+pub use team::{MailboxMessageRow, TeamAutonomyStateRow, TeamRow, TeamSkillRequestRow, TeamTaskRow};
 pub use turn_activity::TurnActivityRow;
 pub use user::{ExternalUserProjection, User, UserStatus, UserType};
 pub use user_order::{OrderItemType, OrderScene, UserOrderRow};
