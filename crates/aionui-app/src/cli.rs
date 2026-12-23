@@ -219,6 +219,8 @@ pub(crate) enum TeamCommand {
     RequestSkills,
     ReviewSkillRequest,
     ListSkillRequests,
+    RequestLongRunning,
+    StopLongRunning,
     #[command(external_subcommand)]
     Unknown(Vec<OsString>),
 }

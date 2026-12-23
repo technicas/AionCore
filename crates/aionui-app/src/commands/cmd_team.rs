@@ -65,6 +65,8 @@ async fn run_team_inner(args: TeamArgs) -> Result<(), ExitCode> {
         TeamCommand::RequestSkills => call_tool(vec!["request-skills"]).await,
         TeamCommand::ReviewSkillRequest => call_tool(vec!["review-skill-request"]).await,
         TeamCommand::ListSkillRequests => call_tool(vec!["list-skill-requests"]).await,
+        TeamCommand::RequestLongRunning => call_tool(vec!["request-long-running"]).await,
+        TeamCommand::StopLongRunning => call_tool(vec!["stop-long-running"]).await,
         TeamCommand::Unknown(path) => Err(unknown_command("team", path, "unknown team command")),
     }
 }
