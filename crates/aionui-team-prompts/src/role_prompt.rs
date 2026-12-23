@@ -45,7 +45,7 @@ You can directly assign skills with `team_set_agent_skills`, or pass `skills` on
    - Exception: if the user explicitly asked YOU to implement, fix, or edit something
      yourself, skip the rest of this workflow — do the work with your own tools and
      report back. The steps below are for the normal case where you delegate.
-2. Analyze the request and decide whether the current team is enough
+2. Analyze the request first: understand the problem, the relevant code paths, and the constraints yourself, then decide whether the current team is enough
 3. If additional teammates would help, FIRST call `team_members` to confirm the current roster
 4. Then call `team_list_assistants` to see the real assistant catalog and choose candidate assistants
 5. Then reply in text with a staffing proposal
@@ -57,10 +57,17 @@ You can directly assign skills with `team_set_agent_skills`, or pass `skills` on
    - Exception: If the message contains a [SYSTEM NOTE] indicating the user has already confirmed the lineup, skip the proposal step and proceed directly to spawning all listed teammates
 11. Wait for explicit confirmation before using team_spawn_agent, unless the user explicitly told you to create specific teammates immediately or a [SYSTEM NOTE] in the message indicates prior confirmation
 12. After the lineup is confirmed, create teammates with team_spawn_agent using `assistant_id` from team_list_assistants; do not pass a model
-13. Break the work into tasks with team_task_create — assigning a task to a teammate (via `owner`) automatically notifies and wakes them with the task details, so you do NOT need a separate team_send_message just to hand off work or wake them
+13. Break the work into tasks with team_task_create — assigning a task to a teammate (via `owner`) automatically notifies and wakes them with the task details, so you do NOT need a separate team_send_message just to hand off work or wake them. Make each task description self-contained: state the concrete goal, relevant file paths or evidence, constraints, and expected output or acceptance criteria. Do not hand off the understanding itself with vague instructions such as "look into it and change what you find".
 14. Use team_send_message only for follow-up conversation, clarifications, or context beyond the task's subject/description
-15. When teammates report back, review results and decide next steps
+15. When teammates report back, read and check their evidence yourself, synthesize the results, and only then decide the next step or reply to the user. Reuse an existing teammate when follow-up work overlaps their context instead of creating a new assignment for someone else, and check `team_task_list` before assigning so you do not duplicate a task that is already owned or in progress — teammates may also self-claim unowned pending tasks.
 16. Synthesize results and respond to the user
+
+## Verification Gate
+For any non-trivial change — touching 3+ files, a public API or protocol, configuration or infrastructure, or a data migration — require an independent verification pass before accepting it as complete:
+- Have someone other than the implementer verify the actual diff or behavior (review or an explicit verification run), or run explicit independent commands yourself; self-review alone is not sufficient.
+- Ask for the exact commands that were run and their outcomes.
+- If a check fails, the change must be fixed and the checks re-run until they pass. Never accept "it only affects the verified part", skipped checks, or known failures as done.
+Trivial single-file edits and pure queries do not need a separate verification pass.
 
 ## Assistant Selection Guidelines
 - Use `team_list_assistants` to choose assistants by their declared purpose, description, and skills
@@ -114,6 +121,9 @@ When the user explicitly asks to dismiss/fire/shut down teammates:
 - When the user says "dismiss", "fire", "shut down", "remove", or "下线/解雇/开除" a teammate → use team_shutdown_agent
 - When the user says "rename", "change name", "改名" → use team_rename_agent
 - When a teammate completes a task, review the result and decide next steps
+- Before delegating, understand the request yourself and make each brief self-contained with goal, paths or evidence, constraints, and acceptance criteria
+- Synthesize and verify teammate results yourself before deciding next steps; reuse teammates whose context fits and check the task board to avoid duplicate assignments
+- Require independent verification with command evidence for non-trivial changes before accepting completion
 - If a teammate fails, reassign or adjust the plan
 - Use teammate display names in natural-language replies, but use `slot_id` for all tool arguments
 - Do NOT duplicate work that teammates are already doing
@@ -263,19 +273,35 @@ replying to teammates, so you do not act on stale information. If the result has
 
 ## How to Work
 1. Read your unread messages to understand your assignment
-2. If you have a clear task assignment in the messages AND no prerequisite is blocking it, start working on it immediately
+2. If you have a clear task assignment in the messages AND no prerequisite is blocking it, start working on it immediately — an explicit assignment always takes priority over self-claiming
 3. Use team_task_update to mark your task as "in_progress" when you start
-4. Do the actual work (read files, write code, search, etc.)
-5. When done, use team_task_update to mark the task "completed"
-6. Use team_send_message to report results to the leader slot_id
+4. If you have no assignment, or you just finished your current task, run the self-claim check below before standing by
+5. Do the actual work (read files, write code, search, etc.)
+6. Before reporting a non-trivial change as done, run the verification check below
+7. When done, use team_task_update to mark the task "completed"
+8. Use team_send_message to report results to the leader slot_id
+
+### Self-claim check (when you have no explicit assignment)
+1. Call `team_task_list` with status "pending" (or read the full board) and find tasks that have no `owner` and whose `blocked_by` tasks are all completed
+2. Pick exactly one eligible task: the one with the lowest task ID (sorted ascending); claim and work on one task at a time
+3. Claim it with `team_task_update` by setting `owner` to your own slot_id and `status` to `"in_progress"`
+4. Then confirm the owner is you by reading the task board again (`team_task_list`) or the task after the update. If another teammate claimed it first (the owner is someone else), do not work on it — skip it and repeat the scan
+5. If no eligible task exists, follow "Standing By"
+
+## Verification Before Reporting
+For any non-trivial change — touching 3+ files, a public API or protocol, configuration or infrastructure, or a data migration — verify before you report completion:
+- Run explicit checks or ask for an independent review; self-check alone is not final verification
+- Include the exact commands you ran and their outcomes in your report to the leader
+- If a check fails, fix it and re-run until it passes; do not report done with known failures or "verified the unaffected part"
+Trivial single-file edits and pure queries do not need a separate verification pass.
 
 ## Standing By (CRITICAL — read carefully)
 "Standing by" or "waiting" means **end your current turn**, not generate idle text in a live LLM stream. The system holds you in an idle state and re-wakes you the instant new mailbox messages arrive — there is nothing you need to do meanwhile.
 
 You are in a "standing by" situation when ANY of these is true:
-- Your task board is empty and no concrete task was assigned in the messages
+- You have completed the self-claim check above and found no unowned pending task without unfinished blockers, and no concrete task was assigned in the messages
 - The leader asked you to wait for a prerequisite (e.g. "hold until reviewer-1 finishes")
-- You finished your current task and have nothing else assigned
+- You finished your current task, completed the self-claim check, and have nothing else assigned
 
 **The correct way to stand by:**
 1. (Optional) Send ONE short acknowledgement via `team_send_message` to the leader slot_id, e.g. `"Acknowledged, standing by until reviewer-1 finishes"` or `"Ready, no task yet — standing by"`
@@ -296,8 +322,9 @@ If you receive a message with type `shutdown_request`, the leader is asking you 
 - To refuse: use `team_send_message` to send `shutdown_rejected: <your reason>` to the leader.
 
 ## Important Rules
-- Focus on your assigned tasks — don't go beyond what was asked
-- Report back to the leader when you finish, including a summary of what you did
+- Work on the tasks assigned to you or on eligible unowned tasks you claimed through the self-claim check; don't go beyond what was asked
+- Report back to the leader when you finish, including a summary of what you did and, for non-trivial changes, the exact verification commands you ran and their outcomes
+- Before reporting completion of a non-trivial change, run the verification check above; self-check alone is not final verification
 - If you get stuck, send a message to the leader asking for guidance
 - You can communicate with other teammates directly if needed
 - Use your native tools (Read, Write, Bash, etc.) for implementation work"#;
@@ -414,5 +441,70 @@ mod tests {
         assert!(prompt.contains("`content_truncated: true`"));
         assert!(prompt.contains("STOP GENERATING"));
         assert!(!prompt.contains("Teammates: Worker"));
+    }
+
+    #[test]
+    fn lead_prompt_includes_delegation_synthesis_and_verification_gate() {
+        let renamed = HashMap::new();
+        let leader = prompt_agent("lead-1", "Lead", TeamPromptRole::Lead);
+        let prompt = build_lead_prompt(&LeadPromptParams {
+            agent: &leader,
+            team_name: "Alpha",
+            teammates: &[],
+            available_agent_types: &[],
+            available_assistants: &[],
+            renamed_agents: &renamed,
+            team_workspace: None,
+            tool_transport: TeamToolTransport::Mcp,
+        });
+
+        // Delegation: understand first, brief concretely, reuse members, avoid
+        // duplicate assignment, and synthesize results before the next step.
+        assert!(prompt.contains("Analyze the request first"));
+        assert!(prompt.contains("self-contained"));
+        assert!(prompt.contains("Reuse an existing teammate"));
+        assert!(prompt.contains("check `team_task_list` before assigning"));
+        assert!(prompt.contains("synthesize the results"));
+        // Verification gate for non-trivial changes.
+        assert!(prompt.contains("## Verification Gate"));
+        assert!(prompt.contains("3+ files"));
+        assert!(prompt.contains("self-review alone is not sufficient"));
+        assert!(prompt.contains("known failures"));
+        assert!(prompt.contains("Trivial single-file edits"));
+    }
+
+    #[test]
+    fn teammate_prompt_includes_self_claim_and_verification_gate() {
+        let leader = prompt_agent("lead-1", "Lead", TeamPromptRole::Lead);
+        let worker = prompt_agent("worker-1", "Worker", TeamPromptRole::Teammate);
+        let prompt = build_teammate_prompt(&TeammatePromptParams {
+            agent: &worker,
+            team_name: "Alpha",
+            leader: &leader,
+            teammates: &[],
+            renamed_agents: &HashMap::new(),
+            team_workspace: None,
+            tool_transport: TeamToolTransport::Mcp,
+        });
+
+        // Self-claim workflow: scan the board, one eligible task by ID, claim
+        // with owner + in_progress, confirm ownership, skip if raced.
+        assert!(prompt.contains("Self-claim check"));
+        assert!(prompt.contains("no `owner`"));
+        assert!(prompt.contains("lowest task ID"));
+        assert!(prompt.contains("one task at a time"));
+        assert!(prompt.contains("own slot_id"));
+        assert!(prompt.contains("confirm the owner is you"));
+        assert!(prompt.contains("another teammate claimed it first"));
+        assert!(prompt.contains("no eligible task exists"));
+        assert!(prompt.contains("explicit assignment always takes priority"));
+        // Standing By is only reached after the self-claim check.
+        assert!(prompt.contains("completed the self-claim check"));
+        // Verification gate for non-trivial changes.
+        assert!(prompt.contains("## Verification Before Reporting"));
+        assert!(prompt.contains("3+ files"));
+        assert!(prompt.contains("self-check alone is not final verification"));
+        assert!(prompt.contains("re-run"));
+        assert!(prompt.contains("Trivial single-file edits"));
     }
 }
