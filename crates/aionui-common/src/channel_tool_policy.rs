@@ -24,8 +24,18 @@ pub enum ChannelShellBackend {
 }
 
 /// aionrs shell/exec tool names denied in channel sessions (P5-1071).
-pub const CHANNEL_DENIED_SHELL_TOOLS_AIONRS: &[&str] =
-    &["ExecCommand", "BashOutput", "KillShell", "ListBackgroundTasks"];
+///
+/// P5-1258: `TaskOutput` / `TaskStop` are the unified background-task entry
+/// points over the same commands as `BashOutput` / `KillShell`, so they belong
+/// to the same deny group.
+pub const CHANNEL_DENIED_SHELL_TOOLS_AIONRS: &[&str] = &[
+    "ExecCommand",
+    "BashOutput",
+    "KillShell",
+    "ListBackgroundTasks",
+    "TaskOutput",
+    "TaskStop",
+];
 
 /// Claude Code CLI shell/exec tool names denied in channel sessions.
 pub const CHANNEL_DENIED_SHELL_TOOLS_CLAUDE: &[&str] = &["Bash", "PowerShell"];
@@ -322,6 +332,24 @@ mod tests {
                 ChannelShellBackend::Antigravity,
                 "run_command"
             ));
+        }
+    }
+
+    #[test]
+    fn aionrs_channel_deny_includes_unified_task_output_and_stop() {
+        for tool in ["TaskOutput", "TaskStop"] {
+            assert!(
+                CHANNEL_DENIED_SHELL_TOOLS_AIONRS.contains(&tool),
+                "{tool} must be in the aionrs channel shell deny list"
+            );
+            assert!(
+                is_channel_denied_shell_tool(Some("lark"), None, ChannelShellBackend::Aionrs, tool),
+                "channel session must deny {tool}"
+            );
+            assert!(
+                !is_channel_denied_shell_tool(None, None, ChannelShellBackend::Aionrs, tool),
+                "desktop session must allow {tool}"
+            );
         }
     }
 

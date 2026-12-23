@@ -141,6 +141,114 @@ mod tests {
     }
 
     #[test]
+    fn task_output_command_reuses_bash_output_branch() {
+        let bridge = BackgroundTaskBridge::new();
+        let _ = open_one(&bridge, 1_000);
+
+        bridge.on_tool_call(
+            "aionrs-tu5",
+            "TaskOutput",
+            &json!({"task_id": "b0000001", "wait_ms": 0}),
+        );
+        let running = "Task ID: b0000001\nStatus: running\nOutput file: /tmp/b0000001.log\nOutput:\n(no new output)";
+        let outcome = bridge.on_tool_result("aionrs-tu5", "TaskOutput", false, running, 3_000);
+        assert!(!outcome.keep_result_running);
+        assert_eq!(bridge.live_count(), 1, "running TaskOutput keeps the card open");
+        for frame in &outcome.frames {
+            assert_eq!(frame.card.status, ToolCallStatus::Running);
+        }
+
+        // Terminal result without pending input falls back to the `Task ID:`
+        // line (same text as render_read_output / BashOutput).
+        let completed =
+            "Task ID: b0000001\nStatus: completed (exit code 0)\nOutput file: /tmp/b0000001.log\nOutput:\ndone";
+        let outcome = bridge.on_tool_result("aionrs-tu6", "TaskOutput", false, completed, 5_000);
+        assert_eq!(outcome.frames.len(), 1);
+        assert_eq!(outcome.frames[0].card.call_id, "aionrs-tu1");
+        assert_eq!(outcome.frames[0].card.status, ToolCallStatus::Completed);
+        assert_eq!(background_task_progress(&outcome.frames[0]).0, "b0000001");
+        assert_eq!(bridge.live_count(), 0);
+
+        // Killed / failed statuses settle the same way as BashOutput.
+        let bridge = BackgroundTaskBridge::new();
+        let _ = open_one(&bridge, 1_000);
+        bridge.on_tool_call("aionrs-tu7", "TaskOutput", &json!({"task_id": "b0000001"}));
+        let failed = "Task ID: b0000001\nStatus: failed (exit code 2)\nOutput file: /tmp/b0000001.log\nOutput:\nboom";
+        let outcome = bridge.on_tool_result("aionrs-tu7", "TaskOutput", false, failed, 2_000);
+        assert_eq!(outcome.frames.len(), 1);
+        assert_eq!(outcome.frames[0].card.status, ToolCallStatus::Error);
+        assert_eq!(bridge.live_count(), 0);
+    }
+
+    #[test]
+    fn task_stop_command_reuses_kill_shell_branch() {
+        let bridge = BackgroundTaskBridge::new();
+        let _ = open_one(&bridge, 1_000);
+        bridge.on_tool_call("aionrs-tu8", "TaskStop", &json!({"task_id": "b0000001"}));
+        let killed = "Killed background task b0000001.\nStatus: killed\nOutput file: /tmp/b0000001.log";
+        let outcome = bridge.on_tool_result("aionrs-tu8", "TaskStop", false, killed, 4_000);
+        assert_eq!(outcome.frames.len(), 1);
+        assert_eq!(outcome.frames[0].card.status, ToolCallStatus::Canceled);
+        assert_eq!(background_task_progress(&outcome.frames[0]).0, "b0000001");
+        assert_eq!(bridge.live_count(), 0);
+
+        // Already-finished noop text (`render_kill_output` non-killed arm).
+        let bridge = BackgroundTaskBridge::new();
+        let _ = open_one(&bridge, 1_000);
+        bridge.on_tool_call("aionrs-tu9", "TaskStop", &json!({"task_id": "b0000001"}));
+        let noop = "Background task b0000001 is not running: completed (exit code 0).\nOutput file: /tmp/b0000001.log";
+        let outcome = bridge.on_tool_result("aionrs-tu9", "TaskStop", false, noop, 4_000);
+        assert_eq!(outcome.frames.len(), 1);
+        assert_eq!(outcome.frames[0].card.status, ToolCallStatus::Completed);
+        assert_eq!(bridge.live_count(), 0);
+    }
+
+    #[test]
+    fn task_output_and_stop_skip_subagent_ids() {
+        let bridge = BackgroundTaskBridge::new();
+        let _ = open_one(&bridge, 1_000);
+
+        let snapshot = "Task ID: sa_1a2b3c4d\nType: subagent\nName: worker\nStatus: running\nTurns: 1\nTokens: 1 in / 1 out\nElapsed: 5ms\nPrompt: hi";
+        bridge.on_tool_call(
+            "aionrs-sa1",
+            "TaskOutput",
+            &json!({"task_id": "sa_1a2b3c4d", "wait_ms": 0}),
+        );
+        let outcome = bridge.on_tool_result("aionrs-sa1", "TaskOutput", false, snapshot, 3_000);
+        assert!(
+            outcome.frames.is_empty(),
+            "sa_ subagent snapshots must not touch background command cards"
+        );
+        assert_eq!(bridge.live_count(), 1, "unrelated command card stays open");
+
+        // Even with a result line the command parser would accept, a `sa_` id
+        // stays out of the command bridge (SubagentBridge owns sub-agents).
+        bridge.on_tool_call("aionrs-sa2", "TaskStop", &json!({"task_id": "sa_1a2b3c4d"}));
+        let outcome = bridge.on_tool_result(
+            "aionrs-sa2",
+            "TaskStop",
+            false,
+            "Background task sa_1a2b3c4d is not running: completed (exit code 0).\nOutput file: x",
+            5_000,
+        );
+        assert!(outcome.frames.is_empty(), "sa_ TaskStop must be skipped");
+        assert_eq!(bridge.live_count(), 1);
+
+        // Missing pending input must not fall back to a `sa_` id either.
+        let outcome = bridge.on_tool_result("aionrs-sa3", "TaskOutput", false, snapshot, 5_100);
+        assert!(
+            outcome.frames.is_empty(),
+            "sa_ snapshots without pending input must stay skipped"
+        );
+
+        // Error results never emit frames.
+        bridge.on_tool_call("aionrs-err", "TaskStop", &json!({"task_id": "b0000001"}));
+        let outcome = bridge.on_tool_result("aionrs-err", "TaskStop", true, "not found", 6_000);
+        assert!(outcome.frames.is_empty());
+        assert_eq!(bridge.live_count(), 1);
+    }
+
+    #[test]
     fn list_background_tasks_settles_terminal_cards_only() {
         let bridge = BackgroundTaskBridge::new();
         let _ = open_one(&bridge, 1_000);

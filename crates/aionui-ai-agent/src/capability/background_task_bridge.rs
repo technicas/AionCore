@@ -4,8 +4,9 @@
 //! aionrs has no `task_started` wire frames (the Claude lane's source of
 //! `SessionEvent::SubagentUpdate`). Instead the launching `ExecCommand`
 //! (`run_in_background=true`) returns `Command running in background with ID:
-//! <id>`, and `BashOutput` / `KillShell` / `ListBackgroundTasks` report the
-//! task status. This bridge turns those tool call/result strings into
+//! <id>`, and `BashOutput` / `KillShell` / `ListBackgroundTasks` (plus the
+//! unified `TaskOutput` / `TaskStop` entries for command ids `b...`) report
+//! the task status. This bridge turns those tool call/result strings into
 //! [`WorkflowCard`] progress frames (`ToolProgress::BackgroundTask`), so the
 //! relay, persistence and turn-activity projections stay on the one existing
 //! background-task path.
@@ -61,9 +62,25 @@ impl ParsedTaskStatus {
 
 #[derive(Debug)]
 enum PendingTool {
-    BackgroundLaunch { args: Value },
-    BashOutput { bash_id: Option<String> },
-    KillShell { shell_id: Option<String> },
+    BackgroundLaunch {
+        args: Value,
+    },
+    BashOutput {
+        bash_id: Option<String>,
+    },
+    KillShell {
+        shell_id: Option<String>,
+    },
+    /// Unified entry over background commands (`b...`); `sa_...` sub-agents
+    /// are owned by `SubagentBridge` and ignored here.
+    TaskOutput {
+        task_id: Option<String>,
+    },
+    /// Unified stop entry over background commands (`b...`); `sa_...`
+    /// sub-agents are owned by `SubagentBridge` and ignored here.
+    TaskStop {
+        task_id: Option<String>,
+    },
     ListTasks,
 }
 
@@ -160,6 +177,12 @@ impl BackgroundTaskBridge {
             "KillShell" => Some(PendingTool::KillShell {
                 shell_id: non_empty_str(input.get("shell_id")),
             }),
+            "TaskOutput" => Some(PendingTool::TaskOutput {
+                task_id: non_empty_str(input.get("task_id")),
+            }),
+            "TaskStop" => Some(PendingTool::TaskStop {
+                task_id: non_empty_str(input.get("task_id")),
+            }),
             "ListBackgroundTasks" => Some(PendingTool::ListTasks),
             _ => None,
         };
@@ -194,36 +217,24 @@ impl BackgroundTaskBridge {
                 }
             }
             ("BashOutput", pending) => {
+                let bash_id = pending.and_then(|pending| match pending {
+                    PendingTool::BashOutput { bash_id } => bash_id,
+                    _ => None,
+                });
+                apply_command_output(&mut state, &mut outcome, bash_id, content, now_ms);
+            }
+            ("TaskOutput", pending) => {
                 let task_id = pending
                     .and_then(|pending| match pending {
-                        PendingTool::BashOutput { bash_id } => bash_id,
+                        PendingTool::TaskOutput { task_id } => task_id,
                         _ => None,
                     })
                     .or_else(|| parse_task_id_line(content));
-                let Some(task_id) = task_id else {
-                    return outcome;
-                };
-                let Some(status) = parse_status_line(content) else {
-                    return outcome;
-                };
-                match status.card_status() {
-                    Some(card_status) => {
-                        if let Some(frame) = settle_card(&mut state, &task_id, card_status, None, now_ms) {
-                            outcome.frames.push(frame);
-                        }
-                    }
-                    None => {
-                        if let Some(active) = state.cards.get_mut(&task_id) {
-                            active.last_activity_ms = now_ms;
-                            if let Some((card, agents)) = active.card.take_emission(now_ms, false) {
-                                outcome.frames.push(WorkflowProgressData {
-                                    card,
-                                    agents,
-                                    settle_only: false,
-                                });
-                            }
-                        }
-                    }
+                // Sub-agent ids (`sa_...`) are settled by SubagentBridge; the
+                // TaskOutput snapshot for a sub-agent also starts with
+                // `Task ID: sa_...`, so only command ids (`b...`) are handled.
+                if let Some(task_id) = task_id.filter(|id| id.starts_with('b')) {
+                    apply_command_output(&mut state, &mut outcome, Some(task_id), content, now_ms);
                 }
             }
             ("KillShell", pending) => {
@@ -231,9 +242,22 @@ impl BackgroundTaskBridge {
                     PendingTool::KillShell { shell_id } => shell_id,
                     _ => None,
                 });
-                if let Some((task_id, status)) = parse_kill_result(content, shell_id.as_deref()) {
+                apply_kill_result(&mut state, &mut outcome, content, shell_id.as_deref(), now_ms);
+            }
+            ("TaskStop", pending) => {
+                let task_id = pending.and_then(|pending| match pending {
+                    PendingTool::TaskStop { task_id } => task_id,
+                    _ => None,
+                });
+                // `sa_...` sub-agents are settled by SubagentBridge.
+                if task_id.as_deref().is_some_and(|id| !id.starts_with('b')) {
+                    return outcome;
+                }
+                if let Some((resolved_id, status)) = parse_kill_result(content, task_id.as_deref())
+                    && resolved_id.starts_with('b')
+                {
                     let card_status = status.card_status().unwrap_or(CardStatus::Cancelled);
-                    if let Some(frame) = settle_card(&mut state, &task_id, card_status, None, now_ms) {
+                    if let Some(frame) = settle_card(&mut state, &resolved_id, card_status, None, now_ms) {
                         outcome.frames.push(frame);
                     }
                 }
@@ -278,6 +302,60 @@ impl BackgroundTaskBridge {
             }
         }
         frames
+    }
+}
+
+/// Apply one command-output result (`BashOutput` / `TaskOutput` for `b...`
+/// ids): terminal statuses settle the card, running refreshes its activity.
+fn apply_command_output(
+    state: &mut BridgeState,
+    outcome: &mut ToolResultOutcome,
+    task_id: Option<String>,
+    content: &str,
+    now_ms: i64,
+) {
+    let task_id = task_id.or_else(|| parse_task_id_line(content));
+    let Some(task_id) = task_id else {
+        return;
+    };
+    let Some(status) = parse_status_line(content) else {
+        return;
+    };
+    match status.card_status() {
+        Some(card_status) => {
+            if let Some(frame) = settle_card(state, &task_id, card_status, None, now_ms) {
+                outcome.frames.push(frame);
+            }
+        }
+        None => {
+            if let Some(active) = state.cards.get_mut(&task_id) {
+                active.last_activity_ms = now_ms;
+                if let Some((card, agents)) = active.card.take_emission(now_ms, false) {
+                    outcome.frames.push(WorkflowProgressData {
+                        card,
+                        agents,
+                        settle_only: false,
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Apply one command-stop result (`KillShell`): settles the card from the
+/// `Killed background task ...` / `Background task ... is not running` text.
+fn apply_kill_result(
+    state: &mut BridgeState,
+    outcome: &mut ToolResultOutcome,
+    content: &str,
+    input_id: Option<&str>,
+    now_ms: i64,
+) {
+    if let Some((task_id, status)) = parse_kill_result(content, input_id) {
+        let card_status = status.card_status().unwrap_or(CardStatus::Cancelled);
+        if let Some(frame) = settle_card(state, &task_id, card_status, None, now_ms) {
+            outcome.frames.push(frame);
+        }
     }
 }
 

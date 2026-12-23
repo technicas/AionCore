@@ -203,9 +203,18 @@ mod tests {
     // there. BashOutput/KillShell/ListBackgroundTasks only operate on
     // ExecCommand(run_in_background=true) tasks, so they are denied together
     // with ExecCommand. Desktop sessions keep all of them.
+    // P5-1258: TaskOutput/TaskStop are the unified background-task entry points
+    // over the same commands and follow the same channel deny.
     #[test]
     fn channel_sessions_deny_exec_and_background_shell_tools() {
-        const SHELL_TOOLS: [&str; 4] = ["ExecCommand", "BashOutput", "KillShell", "ListBackgroundTasks"];
+        const SHELL_TOOLS: [&str; 6] = [
+            "ExecCommand",
+            "BashOutput",
+            "KillShell",
+            "ListBackgroundTasks",
+            "TaskOutput",
+            "TaskStop",
+        ];
 
         for source in ["lark", "weixin", "telegram", "dingtalk", "Lark"] {
             let policy = aionrs_embedded_tool_policy_for_source(Some(source));
