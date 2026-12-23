@@ -1051,30 +1051,34 @@ impl StreamRelay {
                         }
                         AgentStreamEvent::AskResolved(data) => {
                             self.apply_activity_resolution(&mut tracker, &mut activity_db, &data.request_id, data.decision).await;
-                            // BUG-174: AskResolved is internal-only (never a
-                            // `message.stream` frame, and the frontend has no
-                            // listener for it). The live ask card is removed
-                            // by `confirmation.remove`; the HTTP answer route
-                            // broadcasts it on user submit, but a stop/cancel
-                            // resolves the wait via `Unknown` with no HTTP
-                            // call. Broadcast the same removal here so the
-                            // card disappears in the live UI (idempotent with
-                            // the route's broadcast on normal answers).
-                            self.broadcast_confirmation_removed(&data.request_id, None);
+                            // BUG-174 + BUG-201: AskResolved is internal-only
+                            // (never a `message.stream` frame). Normal answers
+                            // (Allow/Deny) are removed by the HTTP answer route
+                            // which broadcasts `confirmation.remove`; only a
+                            // stop/cancel/retract (`Unknown`, no HTTP call)
+                            // needs the relay-side broadcast.
+                            if data.decision == ResolutionDecision::Unknown {
+                                self.broadcast_confirmation_removed(&data.request_id, None);
+                            }
                         }
                         AgentStreamEvent::PlanApprovalResolved(data) => {
                             self.apply_activity_resolution(&mut tracker, &mut activity_db, &data.request_id, data.decision).await;
-                            // BUG-174: same removal contract as AskResolved —
-                            // the HTTP decision route broadcasts on user
-                            // submit; stop/cancel resolves via `Unknown` here.
-                            self.broadcast_confirmation_removed(&data.request_id, None);
+                            // BUG-174 + BUG-201: same contract as AskResolved —
+                            // the HTTP decision route owns normal Allow/Deny
+                            // removals; only Unknown (stop/cancel) broadcasts
+                            // here.
+                            if data.decision == ResolutionDecision::Unknown {
+                                self.broadcast_confirmation_removed(&data.request_id, None);
+                            }
                         }
                         AgentStreamEvent::ElicitationResolved(data) => {
                             self.apply_activity_resolution(&mut tracker, &mut activity_db, &data.request_id, data.decision).await;
-                            // REQ-052 Phase B: same BUG-174 removal contract as
-                            // Ask/PlanApproval — the answer route broadcasts on
-                            // submit; stop/cancel resolves via `Unknown` here.
-                            self.broadcast_confirmation_removed(&data.request_id, None);
+                            // REQ-052 Phase B + BUG-174 + BUG-201: same removal
+                            // contract — the answer route owns normal answers;
+                            // only Unknown (stop/cancel) broadcasts here.
+                            if data.decision == ResolutionDecision::Unknown {
+                                self.broadcast_confirmation_removed(&data.request_id, None);
+                            }
                         }
                         AgentStreamEvent::ConfirmationRemoved(data) => {
                             // Internal-only removal (approval cancelled / stop):
@@ -4487,7 +4491,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ask_and_plan_resolution_broadcast_confirmation_remove() {
+    async fn unknown_ask_plan_elicitation_resolution_broadcasts_confirmation_remove_once() {
         use aionui_ai_agent::protocol::events::{AskResolvedEventData, ResolutionDecision};
         let repo = Arc::new(RecordingRepo::new());
         let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(128));
@@ -4518,6 +4522,19 @@ mod tests {
             decision: ResolutionDecision::Unknown,
         }))
         .unwrap();
+        tx.send(AgentStreamEvent::Elicitation(serde_json::json!({
+            "session_id": "conv-1",
+            "request_id": "elicit-stop",
+            "message": "Provide credentials"
+        })))
+        .unwrap();
+        tx.send(AgentStreamEvent::ElicitationResolved(AskResolvedEventData {
+            request_id: "elicit-stop".into(),
+            decision: ResolutionDecision::Unknown,
+        }))
+        .unwrap();
+        // Normal answers (Allow/Deny) are broadcast by the HTTP answer route,
+        // not by the relay (BUG-201).
         tx.send(AgentStreamEvent::AskResolved(AskResolvedEventData {
             request_id: "ask-allow".into(),
             decision: ResolutionDecision::Allow,
@@ -4526,6 +4543,11 @@ mod tests {
         tx.send(AgentStreamEvent::PlanApprovalResolved(AskResolvedEventData {
             request_id: "plan-deny".into(),
             decision: ResolutionDecision::Deny,
+        }))
+        .unwrap();
+        tx.send(AgentStreamEvent::ElicitationResolved(AskResolvedEventData {
+            request_id: "elicit-allow".into(),
+            decision: ResolutionDecision::Allow,
         }))
         .unwrap();
         tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
@@ -4543,17 +4565,13 @@ mod tests {
                 let ty = msg.data["type"].as_str().unwrap_or_default();
                 assert_ne!(ty, "ask_resolved");
                 assert_ne!(ty, "plan_approval_resolved");
+                assert_ne!(ty, "elicitation_resolved");
             }
         }
         assert_eq!(
             removed,
-            vec![
-                "ask-stop".to_owned(),
-                "plan-stop".to_owned(),
-                "ask-allow".to_owned(),
-                "plan-deny".to_owned()
-            ],
-            "each Ask/PlanApproval resolution must broadcast confirmation.remove keyed by request_id"
+            vec!["ask-stop".to_owned(), "plan-stop".to_owned(), "elicit-stop".to_owned()],
+            "only Unknown (cancel/retract) resolutions broadcast confirmation.remove; normal Allow/Deny answers are left to the answer route"
         );
     }
 

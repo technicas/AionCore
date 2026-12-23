@@ -9,7 +9,8 @@ use std::time::Duration;
 use aionui_ai_agent::agent_task::{AgentInstance, IAgentTask, IMockAgent};
 use aionui_ai_agent::protocol::events::tool_call::{ToolCallEventData, ToolCallStatus};
 use aionui_ai_agent::protocol::events::{
-    AgentStreamEvent, ErrorEventData, FinishEventData, MessageLifecyclePhase, TextEventData,
+    AgentStreamEvent, AskResolvedEventData, ErrorEventData, FinishEventData, MessageLifecyclePhase, ResolutionDecision,
+    TextEventData,
 };
 use aionui_ai_agent::types::{
     AIONUI_BASE_URL_ENV, AIONUI_HELPER_BIN_ENV, AIONUI_RUNTIME_TOKEN_ENV, BuildTaskOptions,
@@ -3430,6 +3431,14 @@ impl MockAgent {
         self
     }
 
+    fn subscribe_events(&self) -> broadcast::Receiver<AgentStreamEvent> {
+        self.event_tx.subscribe()
+    }
+
+    fn event_sender(&self) -> broadcast::Sender<AgentStreamEvent> {
+        self.event_tx.clone()
+    }
+
     fn with_config_options(self, options: Vec<AcpConfigOptionDto>) -> Self {
         *self.config_options.lock().unwrap() = options;
         self
@@ -3528,6 +3537,61 @@ impl IMockAgent for MockAgent {
             None
         };
         Ok(removed)
+    }
+
+    fn answer_ask(
+        &self,
+        request_id: &str,
+        _answers: Option<Vec<aionui_api_types::AskQuestionAnswer>>,
+    ) -> Result<(), AgentError> {
+        self.confirmations.lock().unwrap().retain(|c| c.call_id != request_id);
+        let _ = self.event_tx.send(AgentStreamEvent::AskResolved(AskResolvedEventData {
+            request_id: request_id.to_owned(),
+            decision: ResolutionDecision::Allow,
+        }));
+        Ok(())
+    }
+
+    fn answer_plan_approval(
+        &self,
+        request_id: &str,
+        approved: bool,
+        _feedback: Option<String>,
+    ) -> Result<(), AgentError> {
+        self.confirmations.lock().unwrap().retain(|c| c.call_id != request_id);
+        let _ = self
+            .event_tx
+            .send(AgentStreamEvent::PlanApprovalResolved(AskResolvedEventData {
+                request_id: request_id.to_owned(),
+                decision: if approved {
+                    ResolutionDecision::Allow
+                } else {
+                    ResolutionDecision::Deny
+                },
+            }));
+        Ok(())
+    }
+
+    fn answer_elicitation(
+        &self,
+        request_id: &str,
+        action: aionui_api_types::ElicitationAction,
+        _content: Option<serde_json::Value>,
+    ) -> Result<(), AgentError> {
+        self.confirmations.lock().unwrap().retain(|c| c.call_id != request_id);
+        let decision = match action {
+            aionui_api_types::ElicitationAction::Accept => ResolutionDecision::Allow,
+            aionui_api_types::ElicitationAction::Decline | aionui_api_types::ElicitationAction::Cancel => {
+                ResolutionDecision::Deny
+            }
+        };
+        let _ = self
+            .event_tx
+            .send(AgentStreamEvent::ElicitationResolved(AskResolvedEventData {
+                request_id: request_id.to_owned(),
+                decision,
+            }));
+        Ok(())
     }
 
     async fn mode(&self) -> Result<AgentModeResponse, AgentError> {
@@ -8465,6 +8529,181 @@ async fn confirm_skips_broadcast_when_agent_removes_nothing() {
         events.is_empty(),
         "confirm must not broadcast when it removed nothing (got {} events)",
         events.len()
+    );
+}
+
+#[tokio::test]
+async fn answer_ask_broadcasts_confirmation_remove_once() {
+    let (svc, broadcaster, _repo, _task_mgr) = make_service();
+    let task_mgr = Arc::new(MockTaskManager::new());
+    let conv = svc.create("user_1", make_create_req()).await.unwrap();
+    broadcaster.take_events();
+    let agent = AgentInstance::Mock(Arc::new(MockAgent::with_confirmations(
+        &conv.id,
+        make_test_confirmations(),
+    )));
+    task_mgr.insert_agent(&conv.id, agent);
+
+    svc.answer_ask(
+        "user_1",
+        &conv.id,
+        "call-1",
+        Some(vec![]),
+        &(task_mgr.clone() as Arc<dyn IWorkerTaskManager>),
+    )
+    .await
+    .unwrap();
+
+    let events = broadcaster.take_events();
+    assert_eq!(
+        events.len(),
+        1,
+        "answer_ask must broadcast exactly one confirmation.remove"
+    );
+    assert_eq!(events[0].name, "confirmation.remove");
+    assert_eq!(events[0].data["id"], "c1");
+}
+
+#[tokio::test]
+async fn answer_plan_approval_broadcasts_confirmation_remove_once() {
+    let (svc, broadcaster, _repo, _task_mgr) = make_service();
+    let task_mgr = Arc::new(MockTaskManager::new());
+    let conv = svc.create("user_1", make_create_req()).await.unwrap();
+    broadcaster.take_events();
+    let agent = AgentInstance::Mock(Arc::new(MockAgent::with_confirmations(
+        &conv.id,
+        make_test_confirmations(),
+    )));
+    task_mgr.insert_agent(&conv.id, agent);
+
+    svc.answer_plan_approval(
+        "user_1",
+        &conv.id,
+        "call-1",
+        true,
+        None,
+        &(task_mgr.clone() as Arc<dyn IWorkerTaskManager>),
+    )
+    .await
+    .unwrap();
+
+    let events = broadcaster.take_events();
+    assert_eq!(
+        events.len(),
+        1,
+        "answer_plan_approval must broadcast exactly one confirmation.remove"
+    );
+    assert_eq!(events[0].name, "confirmation.remove");
+    assert_eq!(events[0].data["id"], "c1");
+}
+
+#[tokio::test]
+async fn answer_elicitation_broadcasts_confirmation_remove_once() {
+    let (svc, broadcaster, _repo, _task_mgr) = make_service();
+    let task_mgr = Arc::new(MockTaskManager::new());
+    let conv = svc.create("user_1", make_create_req()).await.unwrap();
+    broadcaster.take_events();
+    let agent = AgentInstance::Mock(Arc::new(MockAgent::with_confirmations(
+        &conv.id,
+        make_test_confirmations(),
+    )));
+    task_mgr.insert_agent(&conv.id, agent);
+
+    svc.answer_elicitation(
+        "user_1",
+        &conv.id,
+        "call-1",
+        aionui_api_types::ElicitationAction::Accept,
+        None,
+        &(task_mgr.clone() as Arc<dyn IWorkerTaskManager>),
+    )
+    .await
+    .unwrap();
+
+    let events = broadcaster.take_events();
+    assert_eq!(
+        events.len(),
+        1,
+        "answer_elicitation must broadcast exactly one confirmation.remove"
+    );
+    assert_eq!(events[0].name, "confirmation.remove");
+    assert_eq!(events[0].data["id"], "c1");
+}
+
+#[tokio::test]
+async fn normal_ask_answer_broadcasts_single_confirmation_remove_with_relay() {
+    use crate::stream_relay::StreamRelay;
+    use aionui_realtime::BroadcastEventBus;
+
+    let bus = Arc::new(BroadcastEventBus::new(128));
+    let mut ws_rx = bus.subscribe();
+    let repo = Arc::new(MockRepo::new());
+    let task_mgr = Arc::new(MockTaskManager::new());
+    let broadcaster: Arc<dyn EventBroadcaster> = bus.clone();
+    let svc = ConversationService::new(
+        std::env::temp_dir(),
+        broadcaster.clone(),
+        Arc::new(FixedSkillResolver { names: vec![] }),
+        task_mgr.clone(),
+        repo.clone(),
+        Arc::new(StubAgentMetadataRepo),
+        Arc::new(StubAcpSessionRepo::default()),
+    );
+
+    let conv = svc.create("user_1", make_create_req()).await.unwrap();
+    let mock = Arc::new(MockAgent::with_confirmations(
+        &conv.id,
+        vec![Confirmation {
+            id: "ask-1".into(),
+            call_id: "ask-1".into(),
+            title: Some("AskUserQuestion".into()),
+            action: Some("AskUserQuestion".into()),
+            description: "Which?".into(),
+            command_type: Some("info".into()),
+            options: vec![],
+            questions: None,
+            plan: None,
+            elicitation: None,
+        }],
+    ));
+    let relay_rx = mock.subscribe_events();
+    let sender = mock.event_sender();
+    task_mgr.insert_agent(&conv.id, AgentInstance::Mock(mock));
+    while ws_rx.try_recv().is_ok() {}
+
+    svc.answer_ask(
+        "user_1",
+        &conv.id,
+        "ask-1",
+        Some(vec![]),
+        &(task_mgr.clone() as Arc<dyn IWorkerTaskManager>),
+    )
+    .await
+    .unwrap();
+    sender
+        .send(AgentStreamEvent::Finish(FinishEventData::default()))
+        .unwrap();
+
+    let relay = StreamRelay::new(
+        conv.id.clone(),
+        "asst-1".into(),
+        "turn-1".into(),
+        "user_1".into(),
+        repo.clone(),
+        broadcaster,
+    );
+    let _ = relay.consume(relay_rx).await;
+
+    let mut removed_ids = Vec::new();
+    while let Ok(msg) = ws_rx.try_recv() {
+        if msg.name == "confirmation.remove" {
+            removed_ids.push(msg.data["id"].as_str().unwrap_or_default().to_owned());
+        }
+    }
+    assert_eq!(
+        removed_ids,
+        vec!["ask-1".to_owned()],
+        "a normal ask answer must broadcast exactly one confirmation.remove (answer route only); duplicate relay broadcast is BUG-201"
     );
 }
 

@@ -789,10 +789,10 @@ async fn elicitation_frame_is_forwarded_to_ws_and_not_persisted() {
     );
 }
 
-#[tokio::test]
-async fn elicitation_resolved_broadcasts_confirmation_remove_and_closes_activity_block() {
+async fn run_elicitation_resolution(
+    decision: aionui_session::ResolutionDecision,
+) -> (Vec<String>, Option<String>, bool) {
     use aionui_ai_agent::protocol::events::AskResolvedEventData;
-    use aionui_session::ResolutionDecision;
 
     let (repo, _db) = setup_repo().await;
     let bus = Arc::new(BroadcastEventBus::new(256));
@@ -818,7 +818,7 @@ async fn elicitation_resolved_broadcasts_confirmation_remove_and_closes_activity
     .unwrap();
     tx.send(AgentStreamEvent::ElicitationResolved(AskResolvedEventData {
         request_id: "elicit-9".into(),
-        decision: ResolutionDecision::Allow,
+        decision,
     }))
     .unwrap();
     tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
@@ -843,12 +843,34 @@ async fn elicitation_resolved_broadcasts_confirmation_remove_and_closes_activity
         }
     }
     assert!(
-        removed_ids.iter().any(|id| id == "elicit-9"),
-        "confirmation.remove must carry id == request_id (expireElicitationMessage keys on it): {removed_ids:?}"
-    );
-    assert!(
         !saw_internal_resolved_frame,
         "ElicitationResolved is internal-only and never forwarded to the WS"
+    );
+    (removed_ids, resolved_block_status, saw_internal_resolved_frame)
+}
+
+#[tokio::test]
+async fn elicitation_resolved_unknown_broadcasts_confirmation_remove_and_closes_activity_block() {
+    let (removed_ids, resolved_block_status, _) =
+        run_elicitation_resolution(aionui_session::ResolutionDecision::Unknown).await;
+    assert!(
+        removed_ids.iter().any(|id| id == "elicit-9"),
+        "BUG-174: an Unknown (stop/cancel) resolution must still broadcast confirmation.remove keyed by request_id: {removed_ids:?}"
+    );
+    assert_eq!(
+        resolved_block_status.as_deref(),
+        Some("stopped"),
+        "turn activity permission block resolves to stopped after a cancelled elicitation"
+    );
+}
+
+#[tokio::test]
+async fn elicitation_resolved_allow_closes_activity_block_without_relay_remove() {
+    let (removed_ids, resolved_block_status, _) =
+        run_elicitation_resolution(aionui_session::ResolutionDecision::Allow).await;
+    assert!(
+        removed_ids.is_empty(),
+        "BUG-201: normal Allow elicitation answers are removed by the answer route, not the relay: {removed_ids:?}"
     );
     assert_eq!(
         resolved_block_status.as_deref(),
