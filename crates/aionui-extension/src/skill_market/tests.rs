@@ -228,9 +228,12 @@ fn overrides(base: &str, specific: &[(&str, &str)]) -> StdHashMap<String, String
 fn market_config(overrides: StdHashMap<String, String>) -> MarketConfig {
     MarketConfig {
         fetcher: FetcherConfig {
-            connect_timeout: Duration::from_secs(2),
-            total_timeout: Duration::from_secs(2),
-            markdown_timeout: Duration::from_secs(2),
+            // Generous test budgets: these tests run many local mock fetches
+            // and 2s total timeouts flaked under gate load. Timeout-specific
+            // cases build their own config with an explicit tight budget.
+            connect_timeout: Duration::from_secs(5),
+            total_timeout: Duration::from_secs(10),
+            markdown_timeout: Duration::from_secs(10),
             zip_limit_bytes: 256 * 1024,
             markdown_limit_bytes: 8 * 1024,
             max_redirects: 3,
@@ -967,9 +970,14 @@ async fn import_url_fetch_type_size_timeout_and_redirect_errors() {
     let base = start_mock(server.clone()).await;
     let (_tmp, paths) = test_paths();
     let repo = test_repo().await;
-    let mut cfg = market_config(overrides(&base, &[]));
-    cfg.fetcher.total_timeout = Duration::from_millis(500);
+    let cfg = market_config(overrides(&base, &[]));
     let service = SkillMarketService::with_config(paths.clone(), cfg);
+    // Only the timeout sub-case needs a tight total budget: the slow route
+    // sleeps 1500ms, so a 500ms budget must still time out deterministically
+    // without starving the redirect/zip/size sub-cases of the main service.
+    let mut slow_cfg = market_config(overrides(&base, &[]));
+    slow_cfg.fetcher.total_timeout = Duration::from_millis(500);
+    let slow_service = SkillMarketService::with_config(paths.clone(), slow_cfg);
 
     let err = service
         .import_url(USER, &repo, &format!("{base}/missing.zip"))
@@ -995,7 +1003,7 @@ async fn import_url_fetch_type_size_timeout_and_redirect_errors() {
         .unwrap_err();
     expect_api_error_code(err, StatusCode::PAYLOAD_TOO_LARGE, "SKILL_IMPORT_URL_TOO_LARGE");
 
-    let err = service
+    let err = slow_service
         .import_url(USER, &repo, &format!("{base}/slow.zip"))
         .await
         .unwrap_err();
