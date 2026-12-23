@@ -11,7 +11,9 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 
-use crate::protocol::events::{AcpPermissionEventData, AgentStreamEvent, ToolCallEventData, ToolCallStatus};
+use crate::protocol::events::{
+    AcpPermissionEventData, AgentStreamEvent, ConfirmationRemovedData, ToolCallEventData, ToolCallStatus,
+};
 
 /// Implements `ProtocolEmitter` for the aioncore context.
 ///
@@ -208,17 +210,53 @@ impl ProtocolEmitter for BackendProtocolSink {
     fn emit(&self, event: &ProtocolEvent) -> std::io::Result<()> {
         match event {
             ProtocolEvent::ToolRequest { call_id, tool, .. } => {
-                let confirmation = Self::build_confirmation(call_id, &tool.name, &tool.category, &tool.description);
-
-                if let Ok(mut confs) = self.confirmations.write() {
-                    confs.push(confirmation.clone());
+                if call_id.trim().is_empty() {
+                    warn!(
+                        conversation_id = %self.conversation_id,
+                        tool_name = %tool.name,
+                        "BackendProtocolSink: empty call_id approval request rejected"
+                    );
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty call_id"));
                 }
 
-                let _ = self
-                    .event_tx
-                    .send(AgentStreamEvent::AcpPermission(AcpPermissionEventData::Confirmation(
-                        confirmation.clone(),
-                    )));
+                // Detection and push happen under the same write lock so two
+                // concurrent requests with the same call_id cannot both add a
+                // confirmation; the first card wins.
+                let duplicate =
+                    {
+                        let Ok(mut confs) = self.confirmations.write() else {
+                            warn!(
+                                conversation_id = %self.conversation_id,
+                                call_id,
+                                "BackendProtocolSink: confirmation lock poisoned; request rejected"
+                            );
+                            return Err(std::io::Error::other("confirmation lock poisoned"));
+                        };
+                        if confs.iter().any(|c| c.call_id == *call_id) {
+                            true
+                        } else {
+                            let confirmation =
+                                Self::build_confirmation(call_id, &tool.name, &tool.category, &tool.description);
+                            confs.push(confirmation.clone());
+                            let _ = self.event_tx.send(AgentStreamEvent::AcpPermission(
+                                AcpPermissionEventData::Confirmation(confirmation),
+                            ));
+                            false
+                        }
+                    };
+
+                if duplicate {
+                    warn!(
+                        conversation_id = %self.conversation_id,
+                        call_id,
+                        tool_name = %tool.name,
+                        "BackendProtocolSink: duplicate call_id approval request ignored"
+                    );
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!("duplicate pending approval for call_id '{call_id}'"),
+                    ));
+                }
 
                 debug!(
                     call_id,
@@ -228,8 +266,34 @@ impl ProtocolEmitter for BackendProtocolSink {
             }
 
             ProtocolEvent::ToolCancelled { call_id, reason, .. } => {
+                let mut removed: Vec<ConfirmationRemovedData> = Vec::new();
                 if let Ok(mut confs) = self.confirmations.write() {
-                    confs.retain(|c| c.call_id != *call_id);
+                    confs.retain(|c| {
+                        if c.call_id == *call_id {
+                            // Ask / plan / elicitation cards are removed by
+                            // their own `*Resolved` events; only ordinary tool
+                            // permissions need the generic removal broadcast.
+                            let is_plain = c.questions.is_none()
+                                && c.plan.is_none()
+                                && c.elicitation.is_none()
+                                && !matches!(
+                                    c.action.as_deref(),
+                                    Some("AskUserQuestion" | "PlanApproval" | "Elicitation")
+                                );
+                            if is_plain {
+                                removed.push(ConfirmationRemovedData {
+                                    id: c.id.clone(),
+                                    call_id: c.call_id.clone(),
+                                });
+                            }
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+                for data in removed {
+                    let _ = self.event_tx.send(AgentStreamEvent::ConfirmationRemoved(data));
                 }
 
                 let _ = self.event_tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
@@ -482,6 +546,15 @@ mod tests {
         };
         sink.emit(&cancel).unwrap();
 
+        let first = rx.try_recv().unwrap();
+        match first {
+            AgentStreamEvent::ConfirmationRemoved(data) => {
+                assert_eq!(data.call_id, "c1");
+                assert!(!data.id.is_empty(), "confirmation id must be carried");
+            }
+            other => panic!("Expected ConfirmationRemoved first, got {:?}", other),
+        }
+
         let received = rx.try_recv().unwrap();
         match received {
             AgentStreamEvent::ToolCall(data) => {
@@ -492,6 +565,99 @@ mod tests {
         }
 
         assert_eq!(confs.read().unwrap().len(), 0);
+    }
+
+    fn tool_request_event(call_id: &str) -> ProtocolEvent {
+        ProtocolEvent::ToolRequest {
+            msg_id: "m1".into(),
+            call_id: call_id.into(),
+            tool: ToolInfo {
+                name: "Write".into(),
+                category: ToolCategory::Edit,
+                args: json!({"path": "/tmp/test.txt"}),
+                description: "Write file /tmp/test.txt".into(),
+            },
+        }
+    }
+
+    #[test]
+    fn tool_cancelled_without_pending_confirmation_emits_no_removed() {
+        let (sink, mut rx, confs) = make_sink();
+        let cancel = ProtocolEvent::ToolCancelled {
+            msg_id: "m1".into(),
+            call_id: "nope".into(),
+            reason: "User denied".into(),
+        };
+        sink.emit(&cancel).unwrap();
+
+        let received = rx.try_recv().unwrap();
+        assert!(
+            matches!(&received, AgentStreamEvent::ToolCall(data) if data.call_id == "nope"),
+            "only the cancelled tool card is emitted without a pending confirmation: {received:?}"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "no ConfirmationRemoved without a stored confirmation"
+        );
+        assert!(confs.read().unwrap().is_empty());
+    }
+
+    #[test]
+    fn tool_cancelled_after_confirm_removal_emits_no_removed() {
+        let (sink, mut rx, confs) = make_sink();
+        sink.emit(&tool_request_event("c1")).unwrap();
+        let _ = rx.try_recv().unwrap();
+        // Mimic `agent.confirm`: the confirmation is removed before a later
+        // ToolCancelled reaches the sink.
+        confs.write().unwrap().retain(|c| c.call_id != "c1");
+
+        let cancel = ProtocolEvent::ToolCancelled {
+            msg_id: "m1".into(),
+            call_id: "c1".into(),
+            reason: "User denied".into(),
+        };
+        sink.emit(&cancel).unwrap();
+
+        let received = rx.try_recv().unwrap();
+        assert!(
+            matches!(received, AgentStreamEvent::ToolCall(_)),
+            "a confirmation already removed by confirm must not emit ConfirmationRemoved: {received:?}"
+        );
+    }
+
+    #[test]
+    fn duplicate_call_id_is_rejected_and_keeps_first_confirmation() {
+        let (sink, mut rx, confs) = make_sink();
+        sink.emit(&tool_request_event("dup-1")).unwrap();
+        let first = rx.try_recv().unwrap();
+        let first_id = match first {
+            AgentStreamEvent::AcpPermission(AcpPermissionEventData::Confirmation(conf)) => conf.id,
+            other => panic!("expected first AcpPermission, got {other:?}"),
+        };
+
+        let error = sink
+            .emit(&tool_request_event("dup-1"))
+            .expect_err("duplicate call_id must be rejected");
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(
+            rx.try_recv().is_err(),
+            "a duplicate request must not push a second permission card"
+        );
+        let stored = confs.read().unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].id, first_id);
+        assert_eq!(stored[0].call_id, "dup-1");
+    }
+
+    #[test]
+    fn empty_call_id_is_rejected_with_invalid_input() {
+        let (sink, mut rx, confs) = make_sink();
+        let error = sink
+            .emit(&tool_request_event(""))
+            .expect_err("empty call_id must be rejected");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(rx.try_recv().is_err(), "no permission card for an empty call_id");
+        assert!(confs.read().unwrap().is_empty());
     }
 
     #[test]
@@ -647,9 +813,10 @@ mod tests {
 
     #[test]
     fn tool_cancelled_clears_pending_ask_confirmation() {
-        let (sink, _rx, confs) = make_sink();
+        let (sink, mut rx, confs) = make_sink();
         sink.emit(&ask_event("call_ask_cancel")).unwrap();
         assert_eq!(confs.read().unwrap().len(), 1);
+        let _ = rx.try_recv().unwrap();
 
         sink.emit(&ProtocolEvent::ToolCancelled {
             msg_id: "m1".into(),
@@ -659,6 +826,12 @@ mod tests {
         .unwrap();
 
         assert!(confs.read().unwrap().is_empty());
+        let event = rx.try_recv().unwrap();
+        assert!(
+            matches!(event, AgentStreamEvent::ToolCall(_)),
+            "ask confirmations are removed by *Resolved, never ConfirmationRemoved: {event:?}"
+        );
+        assert!(rx.try_recv().is_err(), "no ConfirmationRemoved for an ask confirmation");
     }
 
     // ── REQ-048: plan approval ───────────────────────────────────────────

@@ -296,20 +296,34 @@ impl BackgroundStreamWatcher {
             // the watcher must consume it or the settle frame is lost
             // (BUG-176).
             if self.card_refresh_only {
-                if let AgentStreamEvent::WorkflowProgress(data) = &ev {
-                    let claimed = self.runtime_state.active_turn_id_for(&self.conversation_id).is_some();
-                    if !claimed || self.runtime_state.is_turn_draining(&self.conversation_id) {
+                let claimed = self.runtime_state.active_turn_id_for(&self.conversation_id).is_some();
+                let draining = self.runtime_state.is_turn_draining(&self.conversation_id);
+                match &ev {
+                    AgentStreamEvent::WorkflowProgress(data) if !claimed || draining => {
                         self.handle_card_refresh(data).await;
                     }
-                } else if let AgentStreamEvent::Tips(tip) = &ev
-                    && tip.code.as_deref() == Some(CODE_COMPACTION_COMPLETED)
-                {
-                    // BUG-037 Phase 2: an aionrs post-terminal consultation
-                    // compaction emits this coded tip after the turn relay has
-                    // exited. Persist + forward it like the generic out-of-turn
-                    // branch below; ordinary stray tips stay ignored.
-                    self.persist_out_of_turn_tip(tip).await;
-                    self.forward_out_of_turn_frame(&ev);
+                    AgentStreamEvent::Tips(tip) if tip.code.as_deref() == Some(CODE_COMPACTION_COMPLETED) => {
+                        // BUG-037 Phase 2: an aionrs post-terminal consultation
+                        // compaction emits this coded tip after the turn relay has
+                        // exited. Persist + forward it like the generic out-of-turn
+                        // branch below; ordinary stray tips stay ignored.
+                        self.persist_out_of_turn_tip(tip).await;
+                        self.forward_out_of_turn_frame(&ev);
+                    }
+                    // P5-1237 / P5-1236 P0-1: a background sub-agent's
+                    // approval card raised after the parent relay exited
+                    // (or while its claim is draining) must still reach the
+                    // UI live. No orphan turn: forward the frame only.
+                    AgentStreamEvent::AcpPermission(_) if !claimed || draining => {
+                        self.forward_out_of_turn_frame(&ev);
+                    }
+                    // Internal-only removal: same ownership gating as the
+                    // permission card so an active relay owns its own
+                    // remove broadcast and the card never double-removes.
+                    AgentStreamEvent::ConfirmationRemoved(data) if !claimed || draining => {
+                        self.broadcast_confirmation_removed(&data.id, &data.call_id);
+                    }
+                    _ => {}
                 }
                 continue;
             }
@@ -592,6 +606,21 @@ impl BackgroundStreamWatcher {
                 "hidden": false,
             }),
         ));
+    }
+
+    /// P5-1237: broadcast `confirmation.remove` for a pending card removed by a
+    /// cancel/stop while no per-turn relay is consuming the stream. Payload
+    /// matches `service.confirm` / `StreamRelay::broadcast_confirmation_removed`
+    /// plus the optional `call_id` alignment field.
+    fn broadcast_confirmation_removed(&self, id: &str, call_id: &str) {
+        let payload = json!({
+            "user_id": self.user_id,
+            "conversation_id": self.conversation_id,
+            "id": id,
+            "call_id": call_id,
+        });
+        self.broadcaster
+            .broadcast(aionui_api_types::WebSocketMessage::new("confirmation.remove", payload));
     }
 
     /// Persist a between-turns tip (BUG-045 compaction notice). The relay's
@@ -1337,6 +1366,202 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         let rows = rows_of_type(&rig, "tips").await;
         assert_eq!(rows.len(), 1, "ordinary stray tips must still be dropped: {rows:?}");
+    }
+
+    fn card_refresh_permission_fixture() -> aionui_common::Confirmation {
+        aionui_common::Confirmation {
+            id: "c1".into(),
+            call_id: "call_1".into(),
+            title: Some("edit wants to use: Edit".into()),
+            action: Some("Edit".into()),
+            description: "[subagent worker] Edit file".into(),
+            command_type: Some("edit".into()),
+            options: Vec::new(),
+            questions: None,
+            plan: None,
+            elicitation: None,
+        }
+    }
+
+    async fn wait_for_ws_message(
+        ws: &mut broadcast::Receiver<aionui_api_types::WebSocketMessage<serde_json::Value>>,
+        predicate: impl Fn(&aionui_api_types::WebSocketMessage<serde_json::Value>) -> bool,
+    ) -> Option<aionui_api_types::WebSocketMessage<serde_json::Value>> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            while let Ok(msg) = ws.try_recv() {
+                if predicate(&msg) {
+                    return Some(msg);
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        None
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn card_refresh_only_watcher_forwards_acp_permission_without_turn() {
+        use aionui_ai_agent::protocol::events::AcpPermissionEventData;
+        let rig = rig_card_refresh_only().await;
+        let mut ws = rig.bus.subscribe();
+        rig.tx
+            .send(AgentStreamEvent::AcpPermission(AcpPermissionEventData::Confirmation(
+                card_refresh_permission_fixture(),
+            )))
+            .unwrap();
+
+        let msg = wait_for_ws_message(&mut ws, |msg| {
+            msg.name == "message.stream" && msg.data["type"] == "acp_permission"
+        })
+        .await
+        .expect("out-of-turn acp_permission frame must reach the WebSocket");
+        assert_eq!(msg.data["msg_id"], "");
+        assert_eq!(msg.data["turn_id"], "");
+        assert_eq!(msg.data["data"]["call_id"], "call_1");
+        assert_eq!(msg.data["data"]["id"], "c1");
+        assert!(!rig.runtime_state.is_claimed("conv-1"));
+
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(rows_of_type(&rig, "text").await.is_empty(), "no orphan turn text row");
+        assert!(
+            rows_of_type(&rig, "tool_call").await.is_empty(),
+            "no synthetic tool_call row"
+        );
+        while let Ok(msg) = ws.try_recv() {
+            assert_ne!(msg.name, "turn.completed", "no orphan turn may complete");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn card_refresh_only_watcher_leaves_acp_permission_to_active_relay() {
+        use aionui_ai_agent::protocol::events::AcpPermissionEventData;
+        let rig = rig_card_refresh_only().await;
+        let claim = rig
+            .runtime_state
+            .try_claim_turn("conv-1", "turn-parent")
+            .expect("claimed");
+        let mut ws = rig.bus.subscribe();
+        rig.tx
+            .send(AgentStreamEvent::AcpPermission(AcpPermissionEventData::Confirmation(
+                card_refresh_permission_fixture(),
+            )))
+            .unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        while let Ok(msg) = ws.try_recv() {
+            assert!(
+                !(msg.name == "message.stream" && msg.data["type"] == "acp_permission"),
+                "the live relay owns the permission frame while the turn is claimed"
+            );
+        }
+        drop(claim);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn card_refresh_only_watcher_forwards_acp_permission_while_draining() {
+        use aionui_ai_agent::protocol::events::AcpPermissionEventData;
+        let rig = rig_card_refresh_only().await;
+        let claim = rig
+            .runtime_state
+            .try_claim_turn("conv-1", "turn-parent")
+            .expect("claimed");
+        rig.runtime_state.mark_turn_draining("conv-1");
+        let mut ws = rig.bus.subscribe();
+        rig.tx
+            .send(AgentStreamEvent::AcpPermission(AcpPermissionEventData::Confirmation(
+                card_refresh_permission_fixture(),
+            )))
+            .unwrap();
+
+        let msg = wait_for_ws_message(&mut ws, |msg| {
+            msg.name == "message.stream" && msg.data["type"] == "acp_permission"
+        })
+        .await
+        .expect("a draining turn's watcher must forward the permission frame");
+        assert_eq!(msg.data["msg_id"], "");
+        assert_eq!(msg.data["data"]["call_id"], "call_1");
+        drop(claim);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn card_refresh_only_watcher_broadcasts_remove_for_removed_confirmation() {
+        use aionui_ai_agent::protocol::events::ConfirmationRemovedData;
+        let rig = rig_card_refresh_only().await;
+        let mut ws = rig.bus.subscribe();
+        rig.tx
+            .send(AgentStreamEvent::ConfirmationRemoved(ConfirmationRemovedData {
+                id: "c1".into(),
+                call_id: "call-1".into(),
+            }))
+            .unwrap();
+
+        let msg = wait_for_ws_message(&mut ws, |msg| msg.name == "confirmation.remove")
+            .await
+            .expect("out-of-turn ConfirmationRemoved must broadcast confirmation.remove");
+        assert_eq!(msg.data["conversation_id"], "conv-1");
+        assert_eq!(msg.data["id"], "c1");
+        assert_eq!(msg.data["call_id"], "call-1");
+
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(rows_of_type(&rig, "text").await.is_empty(), "no orphan turn text row");
+        while let Ok(msg) = ws.try_recv() {
+            assert_ne!(msg.name, "turn.completed", "no orphan turn may complete");
+            assert!(
+                !(msg.name == "message.stream" && msg.data["type"] == "confirmation_removed"),
+                "internal ConfirmationRemoved must never be forwarded as a stream frame"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn card_refresh_only_watcher_leaves_confirmation_removed_to_active_relay() {
+        use aionui_ai_agent::protocol::events::ConfirmationRemovedData;
+        let rig = rig_card_refresh_only().await;
+        let claim = rig
+            .runtime_state
+            .try_claim_turn("conv-1", "turn-parent")
+            .expect("claimed");
+        let mut ws = rig.bus.subscribe();
+        rig.tx
+            .send(AgentStreamEvent::ConfirmationRemoved(ConfirmationRemovedData {
+                id: "c1".into(),
+                call_id: "call-1".into(),
+            }))
+            .unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        while let Ok(msg) = ws.try_recv() {
+            assert_ne!(
+                msg.name, "confirmation.remove",
+                "the active relay owns the remove broadcast while the turn is claimed"
+            );
+        }
+        drop(claim);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn card_refresh_only_watcher_broadcasts_remove_while_draining() {
+        use aionui_ai_agent::protocol::events::ConfirmationRemovedData;
+        let rig = rig_card_refresh_only().await;
+        let claim = rig
+            .runtime_state
+            .try_claim_turn("conv-1", "turn-parent")
+            .expect("claimed");
+        rig.runtime_state.mark_turn_draining("conv-1");
+        let mut ws = rig.bus.subscribe();
+        rig.tx
+            .send(AgentStreamEvent::ConfirmationRemoved(ConfirmationRemovedData {
+                id: "c1".into(),
+                call_id: "call-1".into(),
+            }))
+            .unwrap();
+
+        let msg = wait_for_ws_message(&mut ws, |msg| msg.name == "confirmation.remove")
+            .await
+            .expect("a draining turn's watcher must broadcast confirmation.remove");
+        assert_eq!(msg.data["id"], "c1");
+        assert_eq!(msg.data["call_id"], "call-1");
+        drop(claim);
     }
 
     /// BUG-176: the same drain-window card refresh works for the full Session

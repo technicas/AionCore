@@ -38,6 +38,20 @@ pub const MAX_HEADER_TITLE_TEXT: usize = 200;
 pub const MAX_TEXT_NOTE: usize = 512;
 pub const MAX_ERROR_TEXT: usize = 1024;
 pub const MAX_DESCRIPTION: usize = 256;
+
+/// Leading `[subagent <name>]` label aionrs puts on a sub-agent tool's
+/// description. Returns the bracketed label only (including both brackets);
+/// malformed or empty-name prefixes return `None` so callers fall back to the
+/// existing title.
+fn subagent_label(description: &str) -> Option<&str> {
+    const PREFIX: &str = "[subagent ";
+    let rest = description.strip_prefix(PREFIX)?;
+    let end = rest.find(']')?;
+    if rest[..end].trim().is_empty() {
+        return None;
+    }
+    Some(&description[..PREFIX.len() + end + 1])
+}
 /// Hard cap on internal activity blocks. Top-level blocks and `tool_group` /
 /// workflow children share the same ordered block list, so both count.
 ///
@@ -979,21 +993,27 @@ impl TurnActivityTracker {
                     .as_deref()
                     .map(|t| truncate_chars(t.trim(), MAX_HEADER_TITLE_TEXT)),
             ),
-            AcpPermissionEventData::Confirmation(conf) => (
+            AcpPermissionEventData::Confirmation(conf) => {
                 // Align the block id with the confirm() lookup key: Confirmation
                 // carries both a random `id` and the tool `call_id`; the confirm
                 // path keys on `call_id` (aionrs P5-813 low item), falling back
                 // to `id` only when `call_id` is empty.
-                if conf.call_id.trim().is_empty() {
+                let request_id = if conf.call_id.trim().is_empty() {
                     conf.id.clone()
                 } else {
                     conf.call_id.clone()
-                },
-                conf.title
-                    .as_deref()
-                    .or(Some(conf.description.as_str()))
-                    .map(|t| truncate_chars(t.trim(), MAX_HEADER_TITLE_TEXT)),
-            ),
+                };
+                // P5-1237 / P5-1236 P1-4a: aionrs prefixes a sub-agent tool's
+                // description with `[subagent <name>] `, but Confirmation.title
+                // stays the plain `{category} wants to use: {tool}`. Splice the
+                // label back into the activity block title (display only).
+                let text = match (subagent_label(&conf.description), conf.title.as_deref()) {
+                    (Some(label), Some(title)) => format!("{label} {title}"),
+                    _ => conf.title.as_deref().unwrap_or(conf.description.as_str()).to_owned(),
+                };
+                let title = Some(truncate_chars(text.trim(), MAX_HEADER_TITLE_TEXT));
+                (request_id, title)
+            }
         };
         self.add_permission(&request_id, title, now);
     }
@@ -3040,6 +3060,107 @@ mod tests {
         let snap = tracker.poll().unwrap();
         assert_eq!(snap.blocks[0].status, TurnActivityBlockStatus::Done);
         assert_eq!(snap.status, TurnActivityStatus::Running);
+    }
+
+    fn permission_confirmation(title: Option<&str>, description: &str) -> aionui_common::Confirmation {
+        aionui_common::Confirmation {
+            id: "conf-random".into(),
+            call_id: "call_1".into(),
+            title: title.map(str::to_owned),
+            action: Some("Edit".into()),
+            description: description.into(),
+            command_type: Some("edit".into()),
+            questions: None,
+            plan: None,
+            options: Vec::new(),
+            elicitation: None,
+        }
+    }
+
+    #[test]
+    fn acp_permission_confirmation_subagent_prefix_kept_in_title() {
+        use aionui_ai_agent::protocol::events::AcpPermissionEventData;
+        let mut tracker = new_tracker();
+        let confirmation = permission_confirmation(Some("edit wants to use: Edit"), "[subagent worker-a] Edit file x");
+        let snap = observe_and_poll(
+            &mut tracker,
+            AgentStreamEvent::AcpPermission(AcpPermissionEventData::Confirmation(confirmation)),
+        )
+        .unwrap();
+        assert_eq!(snap.blocks[0].id, "perm:call_1");
+        assert_eq!(
+            snap.blocks[0].title_text.as_deref(),
+            Some("[subagent worker-a] edit wants to use: Edit")
+        );
+    }
+
+    #[test]
+    fn acp_permission_confirmation_without_prefix_unchanged() {
+        use aionui_ai_agent::protocol::events::AcpPermissionEventData;
+        let mut tracker = new_tracker();
+        let confirmation = permission_confirmation(Some("edit wants to use: Edit"), "Edit file");
+        let snap = observe_and_poll(
+            &mut tracker,
+            AgentStreamEvent::AcpPermission(AcpPermissionEventData::Confirmation(confirmation)),
+        )
+        .unwrap();
+        assert_eq!(snap.blocks[0].title_text.as_deref(), Some("edit wants to use: Edit"));
+    }
+
+    #[test]
+    fn acp_permission_confirmation_no_title_uses_description() {
+        use aionui_ai_agent::protocol::events::AcpPermissionEventData;
+        let mut tracker = new_tracker();
+        let confirmation = permission_confirmation(None, "[subagent worker-a] Edit file x");
+        let snap = observe_and_poll(
+            &mut tracker,
+            AgentStreamEvent::AcpPermission(AcpPermissionEventData::Confirmation(confirmation)),
+        )
+        .unwrap();
+        assert_eq!(
+            snap.blocks[0].title_text.as_deref(),
+            Some("[subagent worker-a] Edit file x"),
+            "description already carries the prefix and must not be doubled"
+        );
+    }
+
+    #[test]
+    fn acp_permission_subagent_label_malformed_ignored() {
+        use aionui_ai_agent::protocol::events::AcpPermissionEventData;
+        for description in ["[subagent", "[subagent a", "[subagent ] x"] {
+            let mut tracker = new_tracker();
+            let confirmation = permission_confirmation(Some("plain title"), description);
+            let snap = observe_and_poll(
+                &mut tracker,
+                AgentStreamEvent::AcpPermission(AcpPermissionEventData::Confirmation(confirmation)),
+            )
+            .unwrap();
+            assert_eq!(
+                snap.blocks[0].title_text.as_deref(),
+                Some("plain title"),
+                "{description}"
+            );
+        }
+    }
+
+    #[test]
+    fn acp_permission_confirmation_subagent_title_truncated_to_max() {
+        use aionui_ai_agent::protocol::events::AcpPermissionEventData;
+        let long_title = format!("edit wants to use: {}", "x".repeat(300));
+        let mut tracker = new_tracker();
+        let confirmation = permission_confirmation(Some(&long_title), "[subagent worker-a] Edit file x");
+        let snap = observe_and_poll(
+            &mut tracker,
+            AgentStreamEvent::AcpPermission(AcpPermissionEventData::Confirmation(confirmation)),
+        )
+        .unwrap();
+        let title = snap.blocks[0].title_text.as_deref().unwrap_or_default();
+        assert!(
+            title.chars().count() <= MAX_HEADER_TITLE_TEXT,
+            "title must be bounded to {MAX_HEADER_TITLE_TEXT} chars, got {}",
+            title.chars().count()
+        );
+        assert!(title.starts_with("[subagent worker-a] edit wants to use:"));
     }
 
     #[test]

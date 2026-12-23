@@ -188,6 +188,7 @@ fn event_type_name(event: &AgentStreamEvent) -> &'static str {
         AgentStreamEvent::AskResolved(_) => "AskResolved",
         AgentStreamEvent::PlanApprovalResolved(_) => "PlanApprovalResolved",
         AgentStreamEvent::ElicitationResolved(_) => "ElicitationResolved",
+        AgentStreamEvent::ConfirmationRemoved(_) => "ConfirmationRemoved",
         AgentStreamEvent::AcpToolCall(_) => "AcpToolCall",
         AgentStreamEvent::AvailableCommands(_) => "AvailableCommands",
         AgentStreamEvent::SkillSuggest(_) => "SkillSuggest",

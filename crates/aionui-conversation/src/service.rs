@@ -3966,6 +3966,7 @@ impl ConversationService {
                 "user_id": user_id,
                 "conversation_id": conversation_id,
                 "id": conf_id,
+                "call_id": call_id,
             });
             let msg = WebSocketMessage::new("confirmation.remove", payload);
             self.broadcaster.broadcast(msg);

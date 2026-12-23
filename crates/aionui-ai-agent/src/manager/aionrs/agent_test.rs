@@ -847,6 +847,76 @@ async fn aionrs_manager_stop_cancels_pending_ask_and_resolves_unknown() {
     assert!(!agent.ask_manager.has_pending("ask-stop"));
 }
 
+#[tokio::test]
+async fn aionrs_manager_stop_emits_confirmation_removed_for_pending_permission() {
+    let agent = AionrsAgentManager::new("conv-perm-stop".into(), "/project".into(), make_test_config(), None)
+        .await
+        .unwrap();
+    let mut rx = agent.subscribe();
+    agent.confirmations.write().unwrap().push(aionui_common::Confirmation {
+        id: "c1".into(),
+        call_id: "call-1".into(),
+        title: Some("edit wants to use: Edit".into()),
+        action: Some("Edit".into()),
+        description: "[subagent worker] Edit file".into(),
+        command_type: Some("edit".into()),
+        options: Vec::new(),
+        questions: None,
+        plan: None,
+        elicitation: None,
+    });
+    agent.runtime.reset_for_new_turn(ConversationStatus::Running);
+
+    agent.cancel().await.unwrap();
+
+    assert!(agent.get_confirmations().is_empty());
+    let mut removed = None;
+    while let Ok(event) = rx.try_recv() {
+        if let AgentStreamEvent::ConfirmationRemoved(data) = event {
+            removed = Some(data);
+        }
+    }
+    let data = removed.expect("stop must emit ConfirmationRemoved for a pending permission");
+    assert_eq!(data.id, "c1");
+    assert_eq!(data.call_id, "call-1");
+}
+
+#[tokio::test]
+async fn aionrs_manager_stop_does_not_double_remove_ask_plan_elicitation() {
+    let agent = AionrsAgentManager::new("conv-special-stop".into(), "/project".into(), make_test_config(), None)
+        .await
+        .unwrap();
+    let mut rx = agent.subscribe();
+    {
+        let mut confs = agent.confirmations.write().unwrap();
+        confs.push(ask_confirmation("ask-stop"));
+        confs.push(plan_confirmation("plan-stop"));
+        confs.push(elicitation_confirmation("elicit-stop"));
+    }
+    agent.runtime.reset_for_new_turn(ConversationStatus::Running);
+
+    agent.cancel().await.unwrap();
+
+    assert!(agent.get_confirmations().is_empty());
+    let mut ask_resolved = false;
+    let mut plan_resolved = false;
+    let mut elicitation_resolved = false;
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            AgentStreamEvent::AskResolved(data) if data.request_id == "ask-stop" => ask_resolved = true,
+            AgentStreamEvent::PlanApprovalResolved(data) if data.request_id == "plan-stop" => plan_resolved = true,
+            AgentStreamEvent::ElicitationResolved(data) if data.request_id == "elicit-stop" => {
+                elicitation_resolved = true
+            }
+            AgentStreamEvent::ConfirmationRemoved(data) => {
+                panic!("special confirmations must not emit ConfirmationRemoved: {data:?}")
+            }
+            _ => {}
+        }
+    }
+    assert!(ask_resolved && plan_resolved && elicitation_resolved);
+}
+
 // ── REQ-048 plan approval ──────────────────────────────────────────────────
 
 use aion_protocol::PlanDecision;

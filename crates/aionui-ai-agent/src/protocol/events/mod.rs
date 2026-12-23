@@ -155,6 +155,11 @@ pub enum AgentStreamEvent {
     /// consumed by StreamRelay to resolve the TurnActivity permission block
     /// and remove the live card; never forwarded, never persisted.
     ElicitationResolved(AskResolvedEventData),
+    /// Internal-only: one pending tool confirmation was removed without a user
+    /// decision (approval cancelled / session stopped). Consumed by StreamRelay
+    /// and BackgroundStreamWatcher to broadcast `confirmation.remove`; never
+    /// forwarded to the WebSocket, never persisted, never counts as output.
+    ConfirmationRemoved(ConfirmationRemovedData),
     /// Internal-only signal: the tolerant transport layer absorbed a CodeBuddy
     /// dialect notification (`session_end` / `compact-maxtoken`) that the stock
     /// ACP schema hard-rejects as `-32602`. Consumed by the empty-turn judgment
@@ -326,6 +331,15 @@ pub struct PermissionResolvedEventData {
     pub request_id: String,
     #[serde(default)]
     pub decision: ResolutionDecision,
+}
+
+/// Data for the internal-only [`AgentStreamEvent::ConfirmationRemoved`] event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmationRemovedData {
+    /// `Confirmation.id` — the value `confirmation.remove` carries as `id`.
+    pub id: String,
+    /// Tool `call_id` (optional wire extra for sidebar/card alignment).
+    pub call_id: String,
 }
 
 /// Data for the internal-only [`AgentStreamEvent::AskResolved`] event.

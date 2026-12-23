@@ -56,7 +56,9 @@ use crate::compact_policy::{
 };
 use crate::dev_prompt_dump::{AgentFinalInputDump, dump_agent_final_input};
 use crate::error::AgentError;
-use crate::protocol::events::{AgentStreamEvent, AskResolvedEventData, FinalTextCandidateData, TipType, TipsEventData};
+use crate::protocol::events::{
+    AgentStreamEvent, AskResolvedEventData, ConfirmationRemovedData, FinalTextCandidateData, TipType, TipsEventData,
+};
 use crate::protocol::send_error::AgentSendError;
 use crate::types::{AionrsResolvedConfig, SendMessageData};
 use crate::workflow_progress::CardStatus;
@@ -758,9 +760,41 @@ impl AionrsAgentManager {
                     .collect()
             })
             .unwrap_or_default();
+        // Pending ordinary tool permissions removed by this stop. Ask / plan /
+        // elicitation cards have their own `*Resolved` events and must not
+        // also produce `ConfirmationRemoved` (that would double-remove).
+        let pending_permissions: Vec<ConfirmationRemovedData> = self
+            .confirmations
+            .read()
+            .map(|confs| {
+                confs
+                    .iter()
+                    .filter(|c| {
+                        c.questions.is_none()
+                            && c.plan.is_none()
+                            && c.elicitation.is_none()
+                            && !matches!(
+                                c.action.as_deref(),
+                                Some("AskUserQuestion" | "PlanApproval" | "Elicitation")
+                            )
+                    })
+                    .map(|c| ConfirmationRemovedData {
+                        id: c.id.clone(),
+                        call_id: c.call_id.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
         if let Ok(mut confs) = self.confirmations.write() {
             confs.clear();
+        }
+
+        for data in pending_permissions {
+            let _ = self
+                .runtime
+                .event_sender()
+                .send(AgentStreamEvent::ConfirmationRemoved(data));
         }
 
         if !pending_ask_ids.is_empty() {

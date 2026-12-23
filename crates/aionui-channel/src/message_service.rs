@@ -398,7 +398,8 @@ impl ChannelMessageService {
             | AgentStreamEvent::PermissionResolved(_)
             | AgentStreamEvent::AskResolved(_)
             | AgentStreamEvent::PlanApprovalResolved(_)
-            | AgentStreamEvent::ElicitationResolved(_) => None,
+            | AgentStreamEvent::ElicitationResolved(_)
+            | AgentStreamEvent::ConfirmationRemoved(_) => None,
         }
     }
 

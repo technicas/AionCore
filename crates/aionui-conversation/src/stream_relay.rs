@@ -595,6 +595,7 @@ impl StreamRelay {
                             | AgentStreamEvent::AskResolved(_)
                             | AgentStreamEvent::PlanApprovalResolved(_)
                             | AgentStreamEvent::ElicitationResolved(_)
+                            | AgentStreamEvent::ConfirmationRemoved(_)
                             // REQ-049 2b: consumed explicitly below (observe +
                             // flush only); exempt here to avoid observing twice.
                             | AgentStreamEvent::SubagentStep(_)
@@ -1059,21 +1060,29 @@ impl StreamRelay {
                             // call. Broadcast the same removal here so the
                             // card disappears in the live UI (idempotent with
                             // the route's broadcast on normal answers).
-                            self.broadcast_confirmation_removed(&data.request_id);
+                            self.broadcast_confirmation_removed(&data.request_id, None);
                         }
                         AgentStreamEvent::PlanApprovalResolved(data) => {
                             self.apply_activity_resolution(&mut tracker, &mut activity_db, &data.request_id, data.decision).await;
                             // BUG-174: same removal contract as AskResolved —
                             // the HTTP decision route broadcasts on user
                             // submit; stop/cancel resolves via `Unknown` here.
-                            self.broadcast_confirmation_removed(&data.request_id);
+                            self.broadcast_confirmation_removed(&data.request_id, None);
                         }
                         AgentStreamEvent::ElicitationResolved(data) => {
                             self.apply_activity_resolution(&mut tracker, &mut activity_db, &data.request_id, data.decision).await;
                             // REQ-052 Phase B: same BUG-174 removal contract as
                             // Ask/PlanApproval — the answer route broadcasts on
                             // submit; stop/cancel resolves via `Unknown` here.
-                            self.broadcast_confirmation_removed(&data.request_id);
+                            self.broadcast_confirmation_removed(&data.request_id, None);
+                        }
+                        AgentStreamEvent::ConfirmationRemoved(data) => {
+                            // Internal-only removal (approval cancelled / stop):
+                            // broadcast `confirmation.remove` only; never a
+                            // `message.stream` frame, never persisted. The
+                            // TurnActivity block is left to PermissionResolved
+                            // (Unknown is a no-op in apply_activity_resolution).
+                            self.broadcast_confirmation_removed(&data.id, Some(&data.call_id));
                         }
                         AgentStreamEvent::SubagentStep(_) => {
                             // REQ-049 2b: sub-agent tool-call steps only feed
@@ -1283,6 +1292,7 @@ impl StreamRelay {
             AgentStreamEvent::AskResolved(_) => "AskResolved",
             AgentStreamEvent::PlanApprovalResolved(_) => "PlanApprovalResolved",
             AgentStreamEvent::ElicitationResolved(_) => "ElicitationResolved",
+            AgentStreamEvent::ConfirmationRemoved(_) => "ConfirmationRemoved",
             AgentStreamEvent::SkillSuggest(_) => "SkillSuggest",
             AgentStreamEvent::CronTrigger(_) => "CronTrigger",
             AgentStreamEvent::AcpModelInfo(_) => "AcpModelInfo",
@@ -1455,12 +1465,15 @@ impl StreamRelay {
     /// `id == call_id == request_id` for these cards; the payload matches the
     /// service routes' `confirmation.remove` shape and only broadcasts; no
     /// `message.stream` frame is emitted (resolution frames stay internal).
-    fn broadcast_confirmation_removed(&self, request_id: &str) {
-        let payload = serde_json::json!({
+    fn broadcast_confirmation_removed(&self, request_id: &str, call_id: Option<&str>) {
+        let mut payload = serde_json::json!({
             "user_id": self.user_id.clone(),
             "conversation_id": self.conversation_id.clone(),
             "id": request_id,
         });
+        if let Some(call_id) = call_id {
+            payload["call_id"] = json!(call_id);
+        }
         self.broadcaster
             .broadcast(WebSocketMessage::new("confirmation.remove", payload));
     }
@@ -4488,6 +4501,46 @@ mod tests {
                 "plan-deny".to_owned()
             ],
             "each Ask/PlanApproval resolution must broadcast confirmation.remove keyed by request_id"
+        );
+    }
+
+    #[tokio::test]
+    async fn confirmation_removed_broadcasts_remove_and_is_internal_only() {
+        use aionui_ai_agent::protocol::events::ConfirmationRemovedData;
+        let repo = Arc::new(RecordingRepo::new());
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(128));
+        let mut ws_rx = bus.subscribe();
+        let (tx, _) = broadcast::channel(64);
+        let relay = base_relay(repo, bus);
+        let rx = tx.subscribe();
+
+        tx.send(AgentStreamEvent::ConfirmationRemoved(ConfirmationRemovedData {
+            id: "c1".into(),
+            call_id: "call-1".into(),
+        }))
+        .unwrap();
+        tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+
+        let _ = relay.consume(rx).await;
+
+        let mut removed = 0;
+        while let Ok(msg) = ws_rx.try_recv() {
+            if msg.name == "confirmation.remove" {
+                assert_eq!(msg.data["user_id"], "user-1");
+                assert_eq!(msg.data["conversation_id"], "conv-1");
+                assert_eq!(msg.data["id"], "c1");
+                assert_eq!(msg.data["call_id"], "call-1");
+                removed += 1;
+            }
+            if msg.name == "message.stream" {
+                let ty = msg.data["type"].as_str().unwrap_or_default();
+                assert_ne!(ty, "confirmation_removed", "internal event must never reach the wire");
+                assert_ne!(ty, "acp_permission");
+            }
+        }
+        assert_eq!(
+            removed, 1,
+            "exactly one confirmation.remove for the removed confirmation"
         );
     }
 
