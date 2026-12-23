@@ -1649,18 +1649,42 @@ mod tests {
                 .await
                 .unwrap();
         }
+        // Damage the startup_probe table's root page — a data page, not a
+        // schema page. Zeroing the tail of the file was fragile: after
+        // migration 051 the last page can hold sqlite_schema entries, which
+        // makes the next open fail with "database disk image is malformed"
+        // before the startup self-check runs.
+        let root_page: i64 =
+            sqlx::query_scalar("SELECT rootpage FROM sqlite_master WHERE type = 'table' AND name = 'startup_probe'")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert!(
+            root_page > 1,
+            "startup_probe must not share page 1 with the schema header"
+        );
+        // Fold every committed page into the main file before dropping the
+        // sidecars: deleting a non-empty WAL would otherwise truncate the
+        // database and make the next open fail with SQLITE_CORRUPT.
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(db.pool())
+            .await
+            .unwrap();
         db.close().await;
         for side in ["-wal", "-shm"] {
             let _ = std::fs::remove_file(sqlite_sidecar_path(path, side));
         }
-        // Corrupt only the trailing data pages so opening and migrations still
-        // succeed but PRAGMA quick_check fails.
         {
             use std::io::{Seek, SeekFrom, Write};
             let mut file = OpenOptions::new().write(true).open(path).unwrap();
             let len = file.metadata().unwrap().len();
             assert!(len > 4096 * 2, "expected multiple pages");
-            file.seek(SeekFrom::Start(len - 4096)).unwrap();
+            let offset = u64::try_from(root_page - 1).unwrap() * 4096;
+            assert!(
+                offset + 4096 <= len,
+                "root page {root_page} (offset {offset}) must be within the file of {len} bytes"
+            );
+            file.seek(SeekFrom::Start(offset)).unwrap();
             file.write_all(&[0u8; 4096]).unwrap();
             file.sync_all().unwrap();
         }
@@ -1675,7 +1699,11 @@ mod tests {
         let err = try_init_file_staged(&path)
             .await
             .expect_err("startup self-check must refuse the damaged database");
-        assert_eq!(err.stage(), DATABASE_STARTUP_CHECK_STAGE);
+        assert_eq!(
+            err.stage(),
+            DATABASE_STARTUP_CHECK_STAGE,
+            "unexpected init error before the startup check: {err}"
+        );
         assert!(
             err.to_string().contains("startup self-check failed"),
             "the error must name the failed check: {err}"
