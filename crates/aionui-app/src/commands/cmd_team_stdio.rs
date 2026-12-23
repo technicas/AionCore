@@ -576,7 +576,7 @@ impl TeamStdioServer {
 
     #[tool(
         name = "team_request_long_running",
-        description = "Ask the user to confirm enabling long-running mode for this team. Call only when the user explicitly says to keep going / not stop / run until done. This does NOT enable the mode immediately: it creates a pending confirmation card the user must approve. Idempotent while a request is pending."
+        description = "Ask the user to confirm enabling long-running mode for this team. Call this only when the user explicitly says to keep going / not stop / run until done (e.g. '一直跑', '别停', '直到没有为止'). This does NOT enable the mode immediately: it creates a pending confirmation card the user must approve. Idempotent: a duplicate call returns the existing pending request_id without emitting a new event. Optional reason (max 500 characters)."
     )]
     async fn request_long_running(&self, Parameters(params): Parameters<RequestLongRunningParams>) -> CallToolResult {
         self.forward_to_tcp(
@@ -588,7 +588,7 @@ impl TeamStdioServer {
 
     #[tool(
         name = "team_stop_long_running",
-        description = "Stop the team's long-running mode immediately. Call when the user says to stop or when the goal is genuinely complete. Takes no arguments; clears long-running mode and pauses automatic continuation."
+        description = "Stop the team's long-running mode immediately. Call this when the user says to stop (e.g. '停', '别跑了') or when the goal is genuinely complete. Takes no arguments; clears long-running mode and pauses automatic continuation."
     )]
     async fn stop_long_running(&self) -> CallToolResult {
         self.forward_to_tcp("team_stop_long_running", &serde_json::json!({}))
@@ -1030,7 +1030,7 @@ mod tests {
     fn team_stdio_descriptions_match_prompt_registry() {
         let router = TeamStdioServer::tool_router();
         let tools = router.list_all();
-        assert_eq!(tools.len(), 18, "stdio must expose the complete shared registry");
+        assert_eq!(tools.len(), 20, "stdio must expose the complete shared registry");
         let mut actual_names: Vec<_> = tools.iter().map(|tool| tool.name.as_ref()).collect();
         actual_names.sort_unstable();
         let mut expected_names: Vec<_> = aionui_team_prompts::tools::team_tool_specs()
