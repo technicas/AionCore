@@ -10,9 +10,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use aionui_ai_agent::AgentRegistry;
 use aionui_ai_agent::agent_task::AgentInstance;
 use aionui_ai_agent::types::BuildTaskOptions;
+use aionui_ai_agent::{AgentRegistry, ProbePolicy};
 use aionui_api_types::{
     ApiResponse, CreateConversationCronRequest, CreateConversationCronResponse, CreateCronJobRequest, CronJobResponse,
     CronScheduleDto, ListCronJobsQuery, SaveCronSkillRequest, UpdateConversationCronRequest, UpdateCronJobRequest,
@@ -939,7 +939,8 @@ async fn setup_with_conv_runtime_and_agent_metadata() -> (
     conv_service.with_assistant_definition_repo(assistant_definition_repo.clone());
     conv_service.with_assistant_state_repo(assistant_overlay_repo.clone());
     conv_service.with_assistant_preference_repo(assistant_preference_repo);
-    let agent_registry = AgentRegistry::new(agent_metadata_repo.clone());
+    let agent_registry =
+        AgentRegistry::new_with_probe_policy(agent_metadata_repo.clone(), ProbePolicy::skip_version_probes());
     agent_registry.hydrate().await.unwrap();
     let executor = Arc::new(JobExecutor::new(
         task_manager,
@@ -1048,7 +1049,8 @@ async fn setup_with_assistant_repos() -> (
     conv_service.with_assistant_definition_repo(assistant_definition_repo.clone());
     conv_service.with_assistant_state_repo(assistant_overlay_repo.clone());
     conv_service.with_assistant_preference_repo(assistant_preference_repo);
-    let agent_registry = AgentRegistry::new(agent_metadata_repo.clone());
+    let agent_registry =
+        AgentRegistry::new_with_probe_policy(agent_metadata_repo.clone(), ProbePolicy::skip_version_probes());
     agent_registry.hydrate().await.unwrap();
     let executor = Arc::new(JobExecutor::new(
         task_manager,

@@ -12,7 +12,9 @@ async fn open_old_db_and_decrypt_provider() {
         return;
     };
     let db = aionui_db::init_database(std::path::Path::new(&path)).await.unwrap();
-    let services = AppServices::from_config(db, &AppConfig::default()).await.unwrap();
+    let services = AppServices::from_config_for_tests(db, &AppConfig::default())
+        .await
+        .unwrap();
     let key = aionui_app::derive_encryption_key(&services.encryption_secret_raw);
     eprintln!("[cur] secret prefix: {}", &services.encryption_secret_raw[..12]);
     let repo = Arc::new(SqliteProviderRepository::new(services.database.pool().clone()));

@@ -51,6 +51,10 @@ pub struct ProbePolicy {
     pub inline_budget: std::time::Duration,
     pub recheck_budget: std::time::Duration,
     pub slow_threshold_ms: i64,
+    /// Test/fixture seam: when true, `hydrate` and `refresh_availability` keep
+    /// the cheap PATH resolution but skip every builtin CLI `--version`
+    /// subprocess probe. Production always uses the default (false).
+    pub skip_version_probe: bool,
 }
 
 impl Default for ProbePolicy {
@@ -59,6 +63,18 @@ impl Default for ProbePolicy {
             inline_budget: crate::cli_probe::CLI_VERSION_TIMEOUT,
             recheck_budget: crate::cli_probe::CLI_VERSION_RECHECK_TIMEOUT,
             slow_threshold_ms: 2_000,
+            skip_version_probe: false,
+        }
+    }
+}
+
+impl ProbePolicy {
+    /// Skip builtin CLI `--version` probes while keeping PATH availability
+    /// resolution. Intended for test fixtures that build the app many times.
+    pub fn skip_version_probes() -> Self {
+        Self {
+            skip_version_probe: true,
+            ..Self::default()
         }
     }
 }
@@ -955,6 +971,10 @@ async fn validate_cli_availability(
     let Some(binary) = crate::cli_probe::command_name(&meta).map(str::to_owned) else {
         return (meta, reason, InlineProbeOutcome::NotProbed);
     };
+
+    if policy.skip_version_probe {
+        return (meta, reason, InlineProbeOutcome::Settled);
+    }
 
     if has_slow_probe_history(&meta, &policy) {
         return (meta, None, InlineProbeOutcome::PendingRecheck);

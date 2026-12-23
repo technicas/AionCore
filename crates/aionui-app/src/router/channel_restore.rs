@@ -345,7 +345,9 @@ mod tests {
 
     async fn services() -> AppServices {
         let db = init_database_memory().await.unwrap();
-        AppServices::from_config(db, &AppConfig::default()).await.unwrap()
+        AppServices::from_config_for_tests(db, &AppConfig::default())
+            .await
+            .unwrap()
     }
 
     #[tokio::test]

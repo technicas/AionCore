@@ -146,7 +146,9 @@ async fn app_heartbeat_opt_in_pong_and_kill_switch() {
     // 1) Default env: the production router path starts the heartbeat loop and
     //    keeps it alive as long as the returned RouterRuntime is held.
     let db1 = aionui_db::init_database_memory().await.unwrap();
-    let services1 = AppServices::from_config(db1, &AppConfig::default()).await.unwrap();
+    let services1 = AppServices::from_config_for_tests(db1, &AppConfig::default())
+        .await
+        .unwrap();
     let (router1, runtime1) = create_router_with_runtime(&services1)
         .await
         .expect("build runtime router");
@@ -160,7 +162,9 @@ async fn app_heartbeat_opt_in_pong_and_kill_switch() {
     // test thread reads the process environment concurrently.
     unsafe { std::env::set_var("AIONUI_REALTIME_HEARTBEAT", "0") };
     let db2 = aionui_db::init_database_memory().await.unwrap();
-    let services2 = AppServices::from_config(db2, &AppConfig::default()).await.unwrap();
+    let services2 = AppServices::from_config_for_tests(db2, &AppConfig::default())
+        .await
+        .unwrap();
     let (router2, runtime2) = create_router_with_runtime(&services2)
         .await
         .expect("build kill-switch router");

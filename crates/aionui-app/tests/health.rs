@@ -20,7 +20,9 @@ async fn response_json(body: Body) -> serde_json::Value {
 
 async fn build_app() -> axum::Router {
     let db = aionui_db::init_database_memory().await.unwrap();
-    let services = AppServices::from_config(db, &AppConfig::default()).await.unwrap();
+    let services = AppServices::from_config_for_tests(db, &AppConfig::default())
+        .await
+        .unwrap();
     aionui_app::create_router(&services).await.expect("build router")
 }
 
@@ -48,7 +50,7 @@ async fn health_check_returns_ok_when_agent_metadata_cache_field_has_invalid_utf
         .await
         .unwrap();
 
-    let services = AppServices::from_config(db, &AppConfig::default())
+    let services = AppServices::from_config_for_tests(db, &AppConfig::default())
         .await
         .expect("services init should repair invalid UTF-8 agent cache data");
     let app = aionui_app::create_router(&services).await.expect("build router");

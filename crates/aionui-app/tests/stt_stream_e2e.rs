@@ -43,7 +43,7 @@ async fn start_app() -> TestApp {
 
 async fn start_app_with_config(config: AppConfig) -> TestApp {
     let db = aionui_db::init_database_memory().await.unwrap();
-    let services = AppServices::from_config(db, &config).await.unwrap();
+    let services = AppServices::from_config_for_tests(db, &config).await.unwrap();
     let router = create_router(&services).await.expect("build router");
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

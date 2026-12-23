@@ -144,7 +144,38 @@ impl AppServices {
 
     pub async fn from_config(database: Database, config: &AppConfig) -> anyhow::Result<Self> {
         let backend_binary_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("aioncore"));
-        Self::from_config_with_backend_binary_path(database, config, backend_binary_path).await
+        Self::from_config_with_backend_binary_path_and_probe_policy(
+            database,
+            config,
+            backend_binary_path,
+            aionui_ai_agent::ProbePolicy::default(),
+        )
+        .await
+    }
+
+    /// Test-support variant of [`Self::from_config`] that skips builtin CLI
+    /// `--version` probes (PATH resolution still runs). Production code must
+    /// keep using [`Self::from_config`].
+    pub async fn from_config_for_tests(database: Database, config: &AppConfig) -> anyhow::Result<Self> {
+        let backend_binary_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("aioncore"));
+        Self::from_config_with_backend_binary_path_for_tests(database, config, backend_binary_path).await
+    }
+
+    /// Test-support variant of [`Self::from_config`] that skips builtin CLI
+    /// `--version` probes (PATH resolution still runs). Production code must
+    /// keep using [`Self::from_config`].
+    pub async fn from_config_with_backend_binary_path_for_tests(
+        database: Database,
+        config: &AppConfig,
+        backend_binary_path: PathBuf,
+    ) -> anyhow::Result<Self> {
+        Self::from_config_with_backend_binary_path_and_probe_policy(
+            database,
+            config,
+            backend_binary_path,
+            aionui_ai_agent::ProbePolicy::skip_version_probes(),
+        )
+        .await
     }
 
     /// Construct application services with an explicitly resolved backend binary.
@@ -156,6 +187,21 @@ impl AppServices {
         database: Database,
         config: &AppConfig,
         backend_binary_path: PathBuf,
+    ) -> anyhow::Result<Self> {
+        Self::from_config_with_backend_binary_path_and_probe_policy(
+            database,
+            config,
+            backend_binary_path,
+            aionui_ai_agent::ProbePolicy::default(),
+        )
+        .await
+    }
+
+    async fn from_config_with_backend_binary_path_and_probe_policy(
+        database: Database,
+        config: &AppConfig,
+        backend_binary_path: PathBuf,
+        probe_policy: aionui_ai_agent::ProbePolicy,
     ) -> anyhow::Result<Self> {
         // `dunce`, not `std::fs`: this path is embedded into agent-facing config
         // files (e.g. antigravity's `.agents/hooks.json` command line, executed
@@ -263,7 +309,7 @@ impl AppServices {
 
         let agent_metadata_repo: Arc<dyn IAgentMetadataRepository> =
             Arc::new(SqliteAgentMetadataRepository::new(database.pool().clone()));
-        let agent_registry = AgentRegistry::new(agent_metadata_repo);
+        let agent_registry = AgentRegistry::new_with_probe_policy(agent_metadata_repo, probe_policy);
         agent_registry
             .hydrate()
             .await
@@ -576,7 +622,9 @@ mod tests {
     #[tokio::test]
     async fn test_jwt_secret_persisted_to_db() {
         let db = aionui_db::init_database_memory().await.unwrap();
-        let services = AppServices::from_config(db, &AppConfig::default()).await.unwrap();
+        let services = AppServices::from_config_for_tests(db, &AppConfig::default())
+            .await
+            .unwrap();
 
         // System user should now have a jwt_secret persisted
         let system_user = services.user_repo.get_system_user().await.unwrap();
@@ -594,7 +642,7 @@ mod tests {
             app_version: "9.9.9".to_string(),
             ..Default::default()
         };
-        let services = AppServices::from_config(db, &config).await.unwrap();
+        let services = AppServices::from_config_for_tests(db, &config).await.unwrap();
 
         assert_eq!(services.app_version, "9.9.9");
 
@@ -611,7 +659,7 @@ mod tests {
         // drive-letter form while still resolving symlinks.
         let db = aionui_db::init_database_memory().await.unwrap();
         let exe = std::env::current_exe().unwrap();
-        let services = AppServices::from_config_with_backend_binary_path(db, &AppConfig::default(), exe)
+        let services = AppServices::from_config_with_backend_binary_path_for_tests(db, &AppConfig::default(), exe)
             .await
             .unwrap();
 

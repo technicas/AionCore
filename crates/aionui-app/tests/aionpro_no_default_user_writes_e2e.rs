@@ -19,7 +19,9 @@ async fn aionpro_startup_writes_no_system_default_user_rows() {
         bootstrap_secret: Some("bootstrap-secret".to_string()),
         ..Default::default()
     };
-    let services = aionui_app::AppServices::from_config(db, &config).await.unwrap();
+    let services = aionui_app::AppServices::from_config_for_tests(db, &config)
+        .await
+        .unwrap();
     // Full router construction runs every startup bootstrap (extension
     // registry, assistant storage, cron init, agent hydrate).
     let _router = aionui_app::create_router(&services).await.expect("build router");

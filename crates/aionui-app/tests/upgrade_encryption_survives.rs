@@ -95,7 +95,7 @@ async fn upgrade_seeds_encryption_secret_and_survives_jwt_rotation() {
 
     // ── Phase 2: the upgrade — real init_database applies 029+ ───────────
     let db = aionui_db::init_database(&db_path).await.unwrap();
-    let services = AppServices::from_config(db, &AppConfig::default())
+    let services = AppServices::from_config_for_tests(db, &AppConfig::default())
         .await
         .expect("startup must not fail on an upgraded database");
 
@@ -138,7 +138,7 @@ async fn upgrade_seeds_encryption_secret_and_survives_jwt_rotation() {
     // Reboot on the rotated database: the encryption root is read back from the
     // persisted column, unaffected by the rotated signing secret.
     let db2 = aionui_db::init_database(&db_path).await.unwrap();
-    let services2 = AppServices::from_config(db2, &AppConfig::default())
+    let services2 = AppServices::from_config_for_tests(db2, &AppConfig::default())
         .await
         .expect("startup must not fail after a signing-secret rotation");
     assert_eq!(

@@ -1442,7 +1442,9 @@ mod tests {
     #[tokio::test]
     async fn build_ws_state_rejects_stale_session_generation() {
         let db = aionui_db::init_database_memory().await.unwrap();
-        let services = AppServices::from_config(db, &AppConfig::default()).await.unwrap();
+        let services = AppServices::from_config_for_tests(db, &AppConfig::default())
+            .await
+            .unwrap();
         let ws_state = build_ws_state(&services, std::sync::Arc::new(aionui_realtime::NoopMessageRouter));
         let token = services
             .jwt_service
@@ -1467,7 +1469,9 @@ mod tests {
     #[tokio::test]
     async fn build_ws_state_rejects_refresh_tokens_for_ws_auth() {
         let db = aionui_db::init_database_memory().await.unwrap();
-        let services = AppServices::from_config(db, &AppConfig::default()).await.unwrap();
+        let services = AppServices::from_config_for_tests(db, &AppConfig::default())
+            .await
+            .unwrap();
         let ws_state = build_ws_state(&services, std::sync::Arc::new(aionui_realtime::NoopMessageRouter));
         let access = services
             .jwt_service
@@ -1506,7 +1510,7 @@ mod tests {
             bootstrap_secret: Some("bootstrap-secret".to_owned()),
             ..AppConfig::default()
         };
-        let services = AppServices::from_config(db, &config).await.unwrap();
+        let services = AppServices::from_config_for_tests(db, &config).await.unwrap();
         let ws_state = build_ws_state(&services, std::sync::Arc::new(aionui_realtime::NoopMessageRouter));
         let token = services
             .jwt_service
@@ -1522,7 +1526,9 @@ mod tests {
     #[tokio::test]
     async fn session_revalidator_valid_then_invalid_after_generation_bump() {
         let db = aionui_db::init_database_memory().await.unwrap();
-        let services = AppServices::from_config(db, &AppConfig::default()).await.unwrap();
+        let services = AppServices::from_config_for_tests(db, &AppConfig::default())
+            .await
+            .unwrap();
         let revalidator = build_session_revalidator(&services).expect("non-local builds a revalidator");
         let token = services
             .jwt_service
@@ -1544,7 +1550,9 @@ mod tests {
     #[tokio::test]
     async fn session_revalidator_rejects_refresh_token_unknown_user_and_disabled_user() {
         let db = aionui_db::init_database_memory().await.unwrap();
-        let services = AppServices::from_config(db, &AppConfig::default()).await.unwrap();
+        let services = AppServices::from_config_for_tests(db, &AppConfig::default())
+            .await
+            .unwrap();
         let revalidator = build_session_revalidator(&services).expect("non-local builds a revalidator");
 
         let refresh = services
@@ -1587,7 +1595,9 @@ mod tests {
     #[tokio::test]
     async fn session_revalidator_reports_unavailable_on_db_error() {
         let db = aionui_db::init_database_memory().await.unwrap();
-        let mut services = AppServices::from_config(db, &AppConfig::default()).await.unwrap();
+        let mut services = AppServices::from_config_for_tests(db, &AppConfig::default())
+            .await
+            .unwrap();
         let inner = services.user_repo.clone();
         services.user_repo = Arc::new(FailingFindRepo { inner });
         let revalidator = build_session_revalidator(&services).expect("non-local builds a revalidator");
@@ -1607,7 +1617,7 @@ mod tests {
             local: true,
             ..AppConfig::default()
         };
-        let services = AppServices::from_config(db, &config).await.unwrap();
+        let services = AppServices::from_config_for_tests(db, &config).await.unwrap();
 
         assert!(
             build_session_revalidator(&services).is_none(),
@@ -1738,7 +1748,7 @@ mod tests {
     #[tokio::test]
     async fn build_channel_message_service_uses_app_conversation_service_for_assistant_bindings() {
         let db = aionui_db::init_database_memory().await.unwrap();
-        let services = AppServices::from_config(db, &AppConfig::default())
+        let services = AppServices::from_config_for_tests(db, &AppConfig::default())
             .await
             .unwrap()
             .with_worker_task_manager(mock_worker_task_manager());
@@ -1848,7 +1858,7 @@ mod tests {
         .await
         .unwrap();
         let db = aionui_db::init_database_memory().await.unwrap();
-        let services = AppServices::from_config(db, &config)
+        let services = AppServices::from_config_for_tests(db, &config)
             .await
             .unwrap()
             .with_worker_task_manager(mock_worker_task_manager());
@@ -2052,7 +2062,7 @@ mod tests {
         let db = aionui_db::init_database_memory().await.unwrap();
         let captured_env = Arc::new(Mutex::new(Vec::new()));
         let task_manager = capturing_worker_task_manager(captured_env.clone());
-        let services = AppServices::from_config(db, &config)
+        let services = AppServices::from_config_for_tests(db, &config)
             .await
             .unwrap()
             .with_worker_task_manager(task_manager.clone());
@@ -2114,7 +2124,7 @@ mod tests {
             ..Default::default()
         };
         let db = aionui_db::init_database_memory().await.unwrap();
-        let services = AppServices::from_config(db, &config).await.unwrap();
+        let services = AppServices::from_config_for_tests(db, &config).await.unwrap();
 
         let cron = build_cron_state(&services);
 
@@ -2158,7 +2168,7 @@ mod tests {
             app_version: "2.1.0".to_string(),
             ..Default::default()
         };
-        let services = AppServices::from_config(db, &config).await.unwrap();
+        let services = AppServices::from_config_for_tests(db, &config).await.unwrap();
 
         let (ext_state, _hub_state, _skill_state) = build_extension_states(&services).await;
         ext_state

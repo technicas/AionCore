@@ -20,7 +20,9 @@ async fn non_local_stt_stream_allows_allowlisted_origin() {
     unsafe { std::env::set_var("AIONUI_CORS_ORIGINS", "http://allowed.example:5173") };
 
     let db = aionui_db::init_database_memory().await.unwrap();
-    let services = AppServices::from_config(db, &AppConfig::default()).await.unwrap();
+    let services = AppServices::from_config_for_tests(db, &AppConfig::default())
+        .await
+        .unwrap();
     let router = create_router(&services).await.expect("build router");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

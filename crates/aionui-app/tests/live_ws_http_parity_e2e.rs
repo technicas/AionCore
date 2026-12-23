@@ -73,7 +73,7 @@ async fn start_live_app_on(db: aionui_db::Database, create_user: bool) -> LiveAp
         port: addr.port(),
         ..AppConfig::default()
     };
-    let services = AppServices::from_config_with_backend_binary_path(
+    let services = AppServices::from_config_with_backend_binary_path_for_tests(
         db,
         &config,
         std::path::PathBuf::from(env!("CARGO_BIN_EXE_aioncore")),

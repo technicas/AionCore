@@ -17,7 +17,9 @@ use aionui_app::{AppConfig, AppServices};
 
 async fn build_app() -> (axum::Router, AppServices) {
     let db = aionui_db::init_database_memory().await.unwrap();
-    let services = AppServices::from_config(db, &AppConfig::default()).await.unwrap();
+    let services = AppServices::from_config_for_tests(db, &AppConfig::default())
+        .await
+        .unwrap();
     let router = aionui_app::create_router(&services).await.expect("build router");
     (router, services)
 }
@@ -459,7 +461,9 @@ async fn reset_password_bootstrap_is_csrf_exempt_and_origin_guarded() {
         bootstrap_secret: Some("bootstrap-secret".to_owned()),
         ..Default::default()
     };
-    let services = aionui_app::AppServices::from_config(db, &config).await.unwrap();
+    let services = aionui_app::AppServices::from_config_for_tests(db, &config)
+        .await
+        .unwrap();
     let router = aionui_app::create_router(&services).await.expect("build router");
 
     let resp = router

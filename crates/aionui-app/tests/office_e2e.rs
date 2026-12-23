@@ -45,7 +45,7 @@ async fn build_office_app_with_roots(
         work_dir: data_dir,
         ..Default::default()
     };
-    let services = AppServices::from_config(db, &config).await.unwrap();
+    let services = AppServices::from_config_for_tests(db, &config).await.unwrap();
     let (mut states, _) = build_module_states(&services).await.expect("build module states");
 
     states.office = build_test_office_state(allowed_roots, std::sync::Arc::new(services.project_service.clone()));
@@ -66,7 +66,7 @@ async fn build_office_app_with_spawner(
         work_dir: data_dir,
         ..Default::default()
     };
-    let services = AppServices::from_config(db, &config).await.unwrap();
+    let services = AppServices::from_config_for_tests(db, &config).await.unwrap();
     let (mut states, _) = build_module_states(&services).await.expect("build module states");
 
     let default_roots = vec![
@@ -169,8 +169,11 @@ async fn au2_unauthenticated_all_office_endpoints() {
         "/api/office/officecli/install",
     ];
 
+    // One app instance serves every endpoint: building a fresh app per
+    // endpoint repeated the full registry hydration five times for read-only
+    // unauthenticated requests.
+    let (app, _services, _tmp) = build_office_app().await;
     for endpoint in endpoints {
-        let (app, _services, _tmp) = build_office_app().await;
         let body = json!({});
         let req = axum::http::Request::builder()
             .method("POST")
@@ -178,7 +181,7 @@ async fn au2_unauthenticated_all_office_endpoints() {
             .header("content-type", "application/json")
             .body(axum::body::Body::from(serde_json::to_vec(&body).unwrap()))
             .unwrap();
-        let resp = app.oneshot(req).await.unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
         assert!(
             resp.status() == StatusCode::UNAUTHORIZED || resp.status() == StatusCode::FORBIDDEN,
             "endpoint {endpoint}: expected 401 or 403, got {}",

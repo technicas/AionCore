@@ -503,7 +503,6 @@ async fn management_rows_include_aionrs_builtin_mode_catalog() {
 
 // ---- #675: adaptive slow-probe pipeline ----
 
-#[cfg(unix)]
 fn upsert_script_agent_params<'a>(
     id: &'a str,
     name: &'a str,
@@ -576,6 +575,7 @@ async fn slow_version_probe_lands_unchecked_and_pending_not_missing() {
             inline_budget: std::time::Duration::from_millis(50),
             recheck_budget: std::time::Duration::from_millis(100),
             slow_threshold_ms: 2000,
+            skip_version_probe: false,
         },
     );
     registry.hydrate().await.unwrap();
@@ -648,6 +648,7 @@ async fn slow_probe_history_skips_inline_version_check() {
             inline_budget: std::time::Duration::from_secs(30),
             recheck_budget: std::time::Duration::from_millis(100),
             slow_threshold_ms: 2000,
+            skip_version_probe: false,
         },
     );
     registry.hydrate().await.unwrap();
@@ -671,6 +672,98 @@ async fn slow_probe_history_skips_inline_version_check() {
             .await
             .contains(&"agent-slow-history".to_string()),
         "slow-history agent must be queued for recheck"
+    );
+}
+
+/// `ProbePolicy::skip_version_probes` keeps the cheap PATH resolution but must
+/// never execute the CLI's `--version` subprocess (fixture latency guard).
+#[cfg(unix)]
+#[tokio::test]
+async fn skip_version_probe_policy_never_runs_the_cli() {
+    let db = init_database_memory().await.unwrap();
+    let repo: Arc<dyn IAgentMetadataRepository> = Arc::new(SqliteAgentMetadataRepository::new(db.pool().clone()));
+    let temp = tempfile::tempdir().unwrap();
+    let marker = temp.path().join("probe-ran.marker");
+    let command = write_executable(
+        temp.path(),
+        "skip-probe-cli",
+        &format!("#!/bin/sh\ntouch '{}'\nsleep 30\n", marker.display()),
+    );
+    let source_info = serde_json::json!({ "binary_name": command }).to_string();
+    repo.upsert(&upsert_script_agent_params(
+        "agent-skip-probe",
+        "Skip Probe CLI",
+        &command,
+        &source_info,
+    ))
+    .await
+    .unwrap();
+
+    let registry = AgentRegistry::new_with_probe_policy(repo, ProbePolicy::skip_version_probes());
+    registry.hydrate().await.unwrap();
+    assert!(
+        !marker.exists(),
+        "skip policy must not run the builtin CLI version probe"
+    );
+    assert!(registry.pending_slow_probe_rechecks().await.is_empty());
+
+    let row = registry
+        .list_management_rows()
+        .await
+        .into_iter()
+        .find(|item| item.id == "agent-skip-probe")
+        .unwrap();
+    assert!(
+        row.installed,
+        "PATH resolution must still mark an existing CLI installed"
+    );
+}
+
+/// Windows counterpart of `skip_version_probe_policy_never_runs_the_cli`.
+#[cfg(windows)]
+#[tokio::test]
+async fn skip_version_probe_policy_never_runs_the_cli_windows() {
+    let db = init_database_memory().await.unwrap();
+    let repo: Arc<dyn IAgentMetadataRepository> = Arc::new(SqliteAgentMetadataRepository::new(db.pool().clone()));
+    let temp = tempfile::tempdir().unwrap();
+    let marker = temp.path().join("probe-ran.marker");
+    let path = temp.path().join("skip-probe-cli.cmd");
+    std::fs::write(
+        &path,
+        format!(
+            "@echo off\r\necho ran> \"{}\"\r\nping -n 4 127.0.0.1 >nul\r\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    let command = path.to_string_lossy().to_string();
+    let source_info = serde_json::json!({ "binary_name": command }).to_string();
+    repo.upsert(&upsert_script_agent_params(
+        "agent-skip-probe",
+        "Skip Probe CLI",
+        &command,
+        &source_info,
+    ))
+    .await
+    .unwrap();
+
+    let registry = AgentRegistry::new_with_probe_policy(repo, ProbePolicy::skip_version_probes());
+    registry.hydrate().await.unwrap();
+    assert!(
+        !marker.exists(),
+        "skip policy must not run the builtin CLI version probe"
+    );
+    assert!(registry.pending_slow_probe_rechecks().await.is_empty());
+
+    let row = registry
+        .list_management_rows()
+        .await
+        .into_iter()
+        .find(|item| item.id == "agent-skip-probe")
+        .unwrap();
+    assert!(
+        row.installed,
+        "PATH resolution must still mark an existing CLI installed"
     );
 }
 
@@ -704,6 +797,7 @@ async fn background_recheck_settles_pending_agent_online() {
             inline_budget: std::time::Duration::from_millis(50),
             recheck_budget: std::time::Duration::from_secs(10),
             slow_threshold_ms: 2000,
+            skip_version_probe: false,
         },
     );
     registry.hydrate().await.unwrap();
@@ -768,6 +862,7 @@ async fn background_recheck_marks_corrupted_install_offline() {
             inline_budget: std::time::Duration::from_millis(50),
             recheck_budget: std::time::Duration::from_secs(10),
             slow_threshold_ms: 2000,
+            skip_version_probe: false,
         },
     );
     registry.hydrate().await.unwrap();

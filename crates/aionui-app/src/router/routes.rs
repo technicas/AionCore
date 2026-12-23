@@ -784,7 +784,9 @@ mod tests {
     #[tokio::test]
     async fn create_router_with_runtime_exposes_team_service_for_background_coordinators() {
         let db = aionui_db::init_database_memory().await.unwrap();
-        let services = AppServices::from_config(db, &AppConfig::default()).await.unwrap();
+        let services = AppServices::from_config_for_tests(db, &AppConfig::default())
+            .await
+            .unwrap();
 
         let (_router, runtime) = create_router_with_runtime(&services)
             .await
@@ -825,7 +827,9 @@ mod tests {
         }
 
         let db = aionui_db::init_database_memory().await.unwrap();
-        let services = AppServices::from_config(db, &AppConfig::default()).await.unwrap();
+        let services = AppServices::from_config_for_tests(db, &AppConfig::default())
+            .await
+            .unwrap();
         let (_router, mut runtime) = create_router_with_runtime(&services)
             .await
             .expect("router runtime should build");
@@ -864,7 +868,9 @@ mod tests {
         }
 
         let db = aionui_db::init_database_memory().await.unwrap();
-        let services = AppServices::from_config(db, &AppConfig::default()).await.unwrap();
+        let services = AppServices::from_config_for_tests(db, &AppConfig::default())
+            .await
+            .unwrap();
         let (_router, mut runtime) = create_router_with_runtime(&services)
             .await
             .expect("router runtime should build");

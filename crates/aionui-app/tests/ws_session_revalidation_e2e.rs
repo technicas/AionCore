@@ -167,7 +167,7 @@ async fn offline_password_change_closes_existing_ws_connections() {
     let tmp = tempfile::tempdir().unwrap();
     let config = test_config(tmp.path());
     let db = aionui_db::init_database_memory().await.unwrap();
-    let services = AppServices::from_config(db, &config).await.unwrap();
+    let services = AppServices::from_config_for_tests(db, &config).await.unwrap();
     let (router, _runtime) = create_router_with_runtime(&services)
         .await
         .expect("build runtime router");
@@ -215,7 +215,7 @@ async fn active_session_survives_revalidation() {
     let tmp = tempfile::tempdir().unwrap();
     let config = test_config(tmp.path());
     let db = aionui_db::init_database_memory().await.unwrap();
-    let services = AppServices::from_config(db, &config).await.unwrap();
+    let services = AppServices::from_config_for_tests(db, &config).await.unwrap();
     let (router, _runtime) = create_router_with_runtime(&services)
         .await
         .expect("build runtime router");
@@ -246,7 +246,7 @@ async fn local_mode_has_no_revalidator_and_keeps_connections() {
         ..test_config(tmp.path())
     };
     let db = aionui_db::init_database_memory().await.unwrap();
-    let services = AppServices::from_config(db, &config).await.unwrap();
+    let services = AppServices::from_config_for_tests(db, &config).await.unwrap();
     assert!(
         build_session_revalidator(&services).is_none(),
         "--local must not build a session revalidator"

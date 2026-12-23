@@ -101,7 +101,7 @@ async fn pending_owner_restores_after_external_user_provisioning() {
     let tmp = tempfile::tempdir().unwrap();
     let config = aionpro_config(tmp.path());
     let db = init_database_memory().await.unwrap();
-    let services = AppServices::from_config(db, &config).await.unwrap();
+    let services = AppServices::from_config_for_tests(db, &config).await.unwrap();
     // This local-mode binding row is adopted by the first external user.
     seed_enabled_unknown_plugin(&services, "system_default_user").await;
 
@@ -146,7 +146,7 @@ async fn existing_owner_restores_on_startup_without_login() {
     let tmp = tempfile::tempdir().unwrap();
     let config = aionpro_config(tmp.path());
     let db = init_database_memory().await.unwrap();
-    let services = AppServices::from_config(db, &config).await.unwrap();
+    let services = AppServices::from_config_for_tests(db, &config).await.unwrap();
 
     let owner = services
         .user_repo
