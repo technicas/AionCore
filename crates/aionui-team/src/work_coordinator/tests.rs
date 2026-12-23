@@ -155,6 +155,153 @@ fn message_awaits_start_tracks_the_accept_boundary() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// BUG-192: busy-aware acceptance probe
+// ---------------------------------------------------------------------------
+
+#[test]
+fn message_accept_state_tracks_queued_idle_starting_and_started() {
+    let coordinator = coordinator();
+    coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+    enqueue(&coordinator, WorkSource::McpSendMessage, "m-accept");
+
+    assert_eq!(
+        coordinator.message_accept_state("lead-1", "m-accept"),
+        MessageAcceptState::QueuedIdle
+    );
+    assert_eq!(
+        coordinator.message_accept_state("lead-1", "m-other"),
+        MessageAcceptState::Started,
+        "absent intent is treated as already accepted"
+    );
+
+    let ReconcileDecision::Claim(batch) = coordinator.next("lead-1") else {
+        panic!("message must be claimable");
+    };
+    assert_eq!(
+        coordinator.message_accept_state("lead-1", "m-accept"),
+        MessageAcceptState::StartingOwnBatch
+    );
+
+    assert_eq!(coordinator.mark_started(&batch, "turn-1"), StartCommitResult::Accepted);
+    assert_eq!(
+        coordinator.message_accept_state("lead-1", "m-accept"),
+        MessageAcceptState::Started
+    );
+    assert_eq!(coordinator.complete_batch(&batch), CommitResult::Committed);
+    assert_eq!(
+        coordinator.message_accept_state("lead-1", "m-accept"),
+        MessageAcceptState::Started
+    );
+}
+
+#[test]
+fn message_accept_state_reports_queued_busy_with_other_active_batch() {
+    let coordinator = coordinator();
+    coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+    enqueue(&coordinator, WorkSource::McpSendMessage, "m-a");
+    let ReconcileDecision::Claim(batch) = coordinator.next("lead-1") else {
+        panic!("m-a must be claimable");
+    };
+    assert_eq!(coordinator.mark_started(&batch, "turn-1"), StartCommitResult::Accepted);
+
+    enqueue(&coordinator, WorkSource::McpSendMessage, "m-b");
+    match coordinator.message_accept_state("lead-1", "m-b") {
+        MessageAcceptState::QueuedBusy {
+            active_batch_id,
+            active_turn_id,
+            active_turn_started_at_ms,
+        } => {
+            assert_eq!(active_batch_id, batch.batch_id);
+            assert_eq!(active_turn_id.as_deref(), Some("turn-1"));
+            assert!(active_turn_started_at_ms.is_some());
+        }
+        other => panic!("expected QueuedBusy, got {other:?}"),
+    }
+
+    assert_eq!(coordinator.complete_batch(&batch), CommitResult::Committed);
+    assert_eq!(
+        coordinator.message_accept_state("lead-1", "m-b"),
+        MessageAcceptState::QueuedIdle,
+        "after the blocking batch completes the queued message is idle again"
+    );
+}
+
+#[test]
+fn message_accept_state_treats_observed_queued_message_as_owned() {
+    let coordinator = coordinator();
+    coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+    enqueue(&coordinator, WorkSource::McpSendMessage, "m-a");
+    let ReconcileDecision::Claim(batch) = coordinator.next("lead-1") else {
+        panic!("m-a must be claimable");
+    };
+    assert_eq!(coordinator.mark_started(&batch, "turn-1"), StartCommitResult::Accepted);
+    enqueue(&coordinator, WorkSource::McpSendMessage, "m-b");
+
+    let active_batch_id = coordinator.active_batch_id("lead-1").expect("active batch");
+    let observed = coordinator.observe_messages("lead-1", &active_batch_id, &["m-b".to_owned()]);
+    assert_eq!(observed.observed_count, 1);
+    assert_eq!(
+        coordinator.message_accept_state("lead-1", "m-b"),
+        MessageAcceptState::ObservedByActiveBatch {
+            batch_id: active_batch_id,
+            turn_id: Some("turn-1".into()),
+        }
+    );
+
+    let completion = coordinator.complete_batch_with_ack(&batch);
+    assert_eq!(completion.commit_result, CommitResult::Committed);
+    assert!(completion.ack_message_ids.contains(&"m-b".to_owned()));
+    assert_eq!(
+        coordinator.message_accept_state("lead-1", "m-b"),
+        MessageAcceptState::Started
+    );
+}
+
+#[test]
+fn message_accept_state_after_retry_start_is_queued_idle() {
+    let coordinator = coordinator();
+    coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+    enqueue(&coordinator, WorkSource::McpSendMessage, "m-retry");
+    let ReconcileDecision::Claim(batch) = coordinator.next("lead-1") else {
+        panic!("m-retry must be claimable");
+    };
+    assert_eq!(
+        coordinator.message_accept_state("lead-1", "m-retry"),
+        MessageAcceptState::StartingOwnBatch
+    );
+    assert_eq!(
+        coordinator.retry_start(&batch, "turn_start_failed"),
+        CommitResult::Committed
+    );
+    assert_eq!(
+        coordinator.message_accept_state("lead-1", "m-retry"),
+        MessageAcceptState::QueuedIdle
+    );
+}
+
+#[test]
+fn message_accept_state_steering_intent_falls_back_to_queue_view() {
+    let coordinator = coordinator();
+    coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+    let lease = coordinator
+        .acquire_enqueue(EnqueueRequest {
+            slot_id: "lead-1".into(),
+            role: TeamRunTargetRole::Lead,
+            source: WorkSource::McpSendMessage,
+            binding: CausalBinding::Background,
+        })
+        .unwrap();
+    let commit = coordinator.commit_enqueue(&lease, Some("m-steer".into())).unwrap();
+    assert!(coordinator.begin_steer(&commit.intent_id));
+    assert_eq!(
+        coordinator.message_accept_state("lead-1", "m-steer"),
+        MessageAcceptState::QueuedIdle,
+        "a Steering intent is viewed through the slot queue (no active batch here)"
+    );
+    assert!(coordinator.abort_steer(&commit.intent_id));
+}
+
 #[test]
 fn priority_lanes_claim_foreground_then_control_then_directed_then_background() {
     let coordinator = coordinator();

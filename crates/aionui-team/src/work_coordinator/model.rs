@@ -18,6 +18,38 @@ pub(crate) const MAX_MESSAGE_DELIVERY_FAILURES: u8 = 3;
 pub(crate) const MESSAGE_ACCEPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 pub(crate) const MESSAGE_ACCEPT_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// REQ-026 / BUG-192: cumulative time a queued message may remain deferred
+/// because the target slot is busy (active batch/turn, pending start retry,
+/// or transient runtime restart) before the lead receives an accurate busy
+/// notice instead of a "wedged" notice. Aligned with the 10-minute slow-turn
+/// threshold so a long but healthy turn is not reported as stuck before the
+/// existing slow-turn flag does.
+pub(crate) const MESSAGE_ACCEPT_BUSY_MAX_DEFER: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// BUG-192: single-lock snapshot of a queued mailbox message's acceptance
+/// state, used by the REQ-026 accept watchdog to tell "slot is busy working
+/// on something else" apart from "slot is idle but never started this
+/// message".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MessageAcceptState {
+    /// The intent does not exist or already reached Running / terminal.
+    Started,
+    /// The intent's own batch is claimed and awaiting `mark_started`.
+    StartingOwnBatch,
+    /// The intent is still Queued but the message is owned by the active
+    /// batch (delivered in it or observed through `team_read_messages`) and
+    /// will be acknowledged when that turn completes.
+    ObservedByActiveBatch { batch_id: String, turn_id: Option<String> },
+    /// The intent is Queued and the slot has no active batch.
+    QueuedIdle,
+    /// The intent is Queued while another batch/turn owns the slot.
+    QueuedBusy {
+        active_batch_id: String,
+        active_turn_id: Option<String>,
+        active_turn_started_at_ms: Option<TimestampMs>,
+    },
+}
+
 /// What retiring a batch means for the delivery retry counters of the mailbox
 /// messages it claimed. The only behavioural difference between the terminal
 /// paths (`complete` / `cancel` / `fail`).

@@ -180,6 +180,12 @@ impl EventLoopRegistry {
         self.pending_retries.remove(slot_id);
     }
 
+    /// BUG-192: whether a delayed start-retry wakeup is currently scheduled
+    /// for `slot_id` (the slot is transiently backing off, not wedged).
+    pub(crate) fn has_pending_retry(&self, slot_id: &str) -> bool {
+        self.pending_retries.contains_key(slot_id)
+    }
+
     pub fn has(&self, slot_id: &str) -> bool {
         self.notifiers.contains_key(slot_id)
     }
@@ -991,6 +997,16 @@ mod registry_lifecycle_tests {
     use std::time::Duration;
 
     use super::EventLoopRegistry;
+
+    #[tokio::test]
+    async fn has_pending_retry_tracks_scheduled_wakeup() {
+        let registry = Arc::new(EventLoopRegistry::new());
+        assert!(!registry.has_pending_retry("worker-1"));
+        assert!(registry.schedule_slot_retry("worker-1", Duration::from_secs(30)));
+        assert!(registry.has_pending_retry("worker-1"));
+        registry.cancel_pending_retry("worker-1");
+        assert!(!registry.has_pending_retry("worker-1"));
+    }
 
     #[test]
     fn remove_waits_for_in_progress_registration_lifecycle() {

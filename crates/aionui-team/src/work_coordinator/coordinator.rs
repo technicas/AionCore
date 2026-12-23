@@ -1674,6 +1674,10 @@ impl SlotWorkCoordinator {
     /// turn to start. True while a bound intent is `Queued` or `Starting`;
     /// false once the turn reached `mark_started` (Running) or the intent is
     /// terminal — i.e. exactly the "accepted" boundary the sender waits on.
+    ///
+    /// Retained as the accepted-boundary predicate (existing tests and
+    /// callers); the busy-aware watchdog uses [`Self::message_accept_state`].
+    #[allow(dead_code)]
     pub(crate) fn message_awaits_start(&self, slot_id: &str, message_id: &str) -> bool {
         let state = self.lock_state();
         state.intents.values().any(|intent| {
@@ -1681,6 +1685,52 @@ impl SlotWorkCoordinator {
                 && intent.mailbox_message_id.as_deref() == Some(message_id)
                 && matches!(intent.state, WorkIntentState::Queued | WorkIntentState::Starting { .. })
         })
+    }
+
+    /// BUG-192: busy-aware acceptance probe for the REQ-026 watchdog.
+    ///
+    /// Unlike [`Self::message_awaits_start`] (kept as the accepted-boundary
+    /// predicate), this distinguishes a message queued behind another active
+    /// batch from one that is genuinely idle and unstarted. Single lock
+    /// acquisition keeps intent and slot state consistent.
+    pub(crate) fn message_accept_state(&self, slot_id: &str, message_id: &str) -> MessageAcceptState {
+        let state = self.lock_state();
+        let Some(intent) = state
+            .intents
+            .values()
+            .find(|intent| intent.slot_id == slot_id && intent.mailbox_message_id.as_deref() == Some(message_id))
+        else {
+            return MessageAcceptState::Started;
+        };
+        match &intent.state {
+            WorkIntentState::Running { .. }
+            | WorkIntentState::Completed
+            | WorkIntentState::Failed { .. }
+            | WorkIntentState::Cancelled { .. } => MessageAcceptState::Started,
+            WorkIntentState::Starting { .. } => MessageAcceptState::StartingOwnBatch,
+            WorkIntentState::Queued | WorkIntentState::Steering => {
+                let active = state.slots.get(slot_id).and_then(|slot| slot.active.as_ref());
+                match active {
+                    Some(active) => {
+                        let owns_message = active.batch.mailbox_message_ids.iter().any(|id| id == message_id)
+                            || active.batch.observed_message_ids.iter().any(|id| id == message_id);
+                        if owns_message {
+                            MessageAcceptState::ObservedByActiveBatch {
+                                batch_id: active.batch.batch_id.clone(),
+                                turn_id: active.turn_id.clone(),
+                            }
+                        } else {
+                            MessageAcceptState::QueuedBusy {
+                                active_batch_id: active.batch.batch_id.clone(),
+                                active_turn_id: active.turn_id.clone(),
+                                active_turn_started_at_ms: active.started_at_ms,
+                            }
+                        }
+                    }
+                    None => MessageAcceptState::QueuedIdle,
+                }
+            }
+        }
     }
 
     #[cfg(test)]

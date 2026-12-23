@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use aionui_ai_agent::IWorkerTaskManager;
 use aionui_api_types::{
@@ -70,8 +70,8 @@ use crate::team_run::{TeamRunManager, target_role_for};
 use crate::types::{MailboxMessage, MailboxMessageType, TaskStatus, Team, TeamAgent, TeammateRole, TeammateStatus};
 use crate::work_coordinator::{
     CausalBinding, CommitResult, EnqueueCommit, EnqueueDisposition, EnqueueLease, EnqueueRequest,
-    MAX_MESSAGE_DELIVERY_FAILURES, ObserveMessagesResult, ReconcileDecision, RuntimeConstraint, SlotWorkCoordinator,
-    WorkBatch,
+    MAX_MESSAGE_DELIVERY_FAILURES, MESSAGE_ACCEPT_BUSY_MAX_DEFER, MessageAcceptState, ObserveMessagesResult,
+    ReconcileDecision, RuntimeConstraint, SlotWorkCoordinator, WorkBatch,
 };
 use crate::work_source::WorkSource;
 
@@ -197,6 +197,8 @@ pub struct TeamSession {
     /// tests can shrink them instead of sleeping a minute.
     accept_timeout_ms: AtomicU64,
     accept_retry_window_ms: AtomicU64,
+    /// BUG-192: cumulative busy-deferral cap for the accept watchdog.
+    accept_busy_max_defer_ms: AtomicU64,
     /// BUG-048: `updated_at` of a task immediately after its bound message
     /// promoted it to `in_progress`. At turn completion an unchanged value means
     /// the model never updated the task; this baseline is recorded at promotion
@@ -334,6 +336,7 @@ impl TeamSession {
             accept_retry_window_ms: AtomicU64::new(
                 crate::work_coordinator::MESSAGE_ACCEPT_RETRY_WINDOW.as_millis() as u64
             ),
+            accept_busy_max_defer_ms: AtomicU64::new(MESSAGE_ACCEPT_BUSY_MAX_DEFER.as_millis() as u64),
             task_promoted_updated_at: Mutex::new(HashMap::new()),
             task_execution_retried: Mutex::new(HashSet::new()),
             task_execution_enforced: AtomicBool::new(true),
@@ -588,6 +591,17 @@ impl TeamSession {
 
     pub fn team_run_manager(&self) -> &Arc<TeamRunManager> {
         &self.team_run_manager
+    }
+
+    /// BUG-192: shrink the accept watchdog timings in tests.
+    #[cfg(test)]
+    pub(crate) fn set_accept_watchdog_timings(&self, timeout: Duration, retry_window: Duration, busy_cap: Duration) {
+        self.accept_timeout_ms
+            .store(timeout.as_millis().max(1) as u64, Ordering::Relaxed);
+        self.accept_retry_window_ms
+            .store(retry_window.as_millis().max(1) as u64, Ordering::Relaxed);
+        self.accept_busy_max_defer_ms
+            .store(busy_cap.as_millis().max(1) as u64, Ordering::Relaxed);
     }
 
     pub(crate) fn work_coordinator(&self) -> &Arc<SlotWorkCoordinator> {
@@ -2629,12 +2643,15 @@ impl TeamSession {
 
     /// REQ-026: watch a delivered message until its turn actually starts.
     ///
-    /// At the deadline the target slot is re-woken once (the same mailbox row —
-    /// a retry, never a duplicate). If the message is still unstarted after the
-    /// retry window, the lead receives a mailbox notification carrying the
-    /// message/task correlation ids, so it never has to poll the slot. When the
-    /// turn starts earlier, `message_awaits_start` is already false and the
-    /// watchdog exits silently.
+    /// BUG-192: the watchdog is busy-aware. While the target slot is busy
+    /// doing other work (active batch/turn, pending start retry, or transient
+    /// runtime restart) the accept window is paused instead of re-waking and
+    /// escalating a healthy slot. Once the busy state clears, a fresh
+    /// 45s + 15s window starts. If the slot is idle and the message still has
+    /// not started, the original behavior applies: re-wake once, then notify
+    /// the lead. Cumulative busy deferral is bounded by
+    /// `MESSAGE_ACCEPT_BUSY_MAX_DEFER`; exceeding it sends an accurate busy
+    /// notice (never a "wedged" notice).
     fn spawn_accept_watchdog(&self, target_slot_id: &str, message_id: String, task_id: Option<String>) {
         let Some(service) = self.service.upgrade() else {
             // Unit tests without a published service simply skip the watchdog.
@@ -2642,50 +2659,20 @@ impl TeamSession {
         };
         let team_id = self.team.id.clone();
         let target_slot_id = target_slot_id.to_owned();
-        let timeout = std::time::Duration::from_millis(self.accept_timeout_ms.load(Ordering::Relaxed).max(1));
-        let retry_window = std::time::Duration::from_millis(self.accept_retry_window_ms.load(Ordering::Relaxed).max(1));
+        let timings = AcceptWatchTimings {
+            timeout: Duration::from_millis(self.accept_timeout_ms.load(Ordering::Relaxed).max(1)),
+            retry_window: Duration::from_millis(self.accept_retry_window_ms.load(Ordering::Relaxed).max(1)),
+            busy_cap: Duration::from_millis(self.accept_busy_max_defer_ms.load(Ordering::Relaxed).max(1)),
+        };
+        let driver = SessionAcceptWatchDriver {
+            service,
+            team_id,
+            slot_id: target_slot_id,
+            message_id,
+            task_id,
+        };
         tokio::spawn(async move {
-            tokio::time::sleep(timeout).await;
-            let Some(session) = service.get_published_session(&team_id) else {
-                return;
-            };
-            if !session
-                .work_coordinator
-                .message_awaits_start(&target_slot_id, &message_id)
-            {
-                return;
-            }
-            session.event_loops.notify(&target_slot_id);
-            info!(
-                team_id,
-                slot_id = %target_slot_id,
-                message_id,
-                "REQ-026: message not started within the accept window; re-woke the target slot"
-            );
-
-            tokio::time::sleep(retry_window).await;
-            let Some(session) = service.get_published_session(&team_id) else {
-                return;
-            };
-            if !session
-                .work_coordinator
-                .message_awaits_start(&target_slot_id, &message_id)
-            {
-                return;
-            }
-            let waited_secs = timeout.saturating_add(retry_window).as_secs();
-            if let Err(error) = session
-                .notify_leader_accept_timeout(&target_slot_id, &message_id, task_id.as_deref(), waited_secs)
-                .await
-            {
-                warn!(
-                    team_id,
-                    slot_id = %target_slot_id,
-                    message_id,
-                    error = %error,
-                    "REQ-026: failed to notify the lead about an unaccepted message"
-                );
-            }
+            run_accept_watchdog_loop(&driver, timings).await;
         });
     }
 
@@ -2730,6 +2717,54 @@ impl TeamSession {
                 MailboxMessageType::Message,
                 &content,
                 Some("Delivery not accepted"),
+            )
+            .await?;
+        self.wake_leader_after_recovery_message(stuck_slot_id, WorkSource::DeliveryAcceptTimeout)
+            .await
+    }
+
+    /// BUG-192: tell the lead that a queued message is still waiting because
+    /// the target slot remained busy past the busy-deferral cap. Deliberately
+    /// worded as a busy/long-running notice (no "wedged" claim) so the lead
+    /// checks the slot before deciding to interrupt a healthy turn.
+    async fn notify_leader_busy_deferred(
+        &self,
+        stuck_slot_id: &str,
+        message_id: &str,
+        task_id: Option<&str>,
+        waited_secs: u64,
+        busy: &AcceptBusyInfo,
+        turn_elapsed_secs: Option<u64>,
+    ) -> Result<(), TeamError> {
+        let Some(lead_slot_id) = self.scheduler.find_lead_slot_id().await else {
+            warn!(
+                team_id = %self.team.id,
+                slot_id = %stuck_slot_id,
+                message_id,
+                waited_secs,
+                "REQ-026: busy-deferred message notice skipped; no lead exists to notify"
+            );
+            return Ok(());
+        };
+        if lead_slot_id == stuck_slot_id {
+            warn!(
+                team_id = %self.team.id,
+                slot_id = %stuck_slot_id,
+                message_id,
+                waited_secs,
+                "REQ-026: busy-deferred message notice skipped; the stuck slot IS the lead"
+            );
+            return Ok(());
+        }
+        let content = accept_busy_notice(stuck_slot_id, message_id, task_id, waited_secs, busy, turn_elapsed_secs);
+        self.mailbox
+            .write(
+                &self.team.id,
+                &lead_slot_id,
+                stuck_slot_id,
+                MailboxMessageType::Message,
+                &content,
+                Some("Delivery delayed (slot busy)"),
             )
             .await?;
         self.wake_leader_after_recovery_message(stuck_slot_id, WorkSource::DeliveryAcceptTimeout)
@@ -3515,8 +3550,337 @@ fn start_retry_exhausted_notice(slot_id: &str, message_ids: &[String], task_ids:
 fn accept_timeout_notice(stuck_slot_id: &str, message_id: &str, task_id: Option<&str>, waited_secs: u64) -> String {
     let task_suffix = task_id.map(|id| format!(" (task {id})")).unwrap_or_default();
     format!(
-        "Teammate {stuck_slot_id} has not started processing message {message_id}{task_suffix}          after one wake retry (~{waited_secs}s). The message is still queued and not lost;          the slot may be busy or wedged. Check it (team_members / team_slot_work) before          assigning more work."
+        "Teammate {stuck_slot_id} has not started processing message {message_id}{task_suffix} after one wake retry (~{waited_secs}s). The message is still queued and not lost; the slot has no active turn, so it may be wedged. Check it (team_members / team_slot_work) before assigning more work."
     )
+}
+
+fn accept_busy_notice(
+    stuck_slot_id: &str,
+    message_id: &str,
+    task_id: Option<&str>,
+    waited_secs: u64,
+    busy: &AcceptBusyInfo,
+    turn_elapsed_secs: Option<u64>,
+) -> String {
+    let task_suffix = task_id.map(|id| format!(" (task {id})")).unwrap_or_default();
+    let busy_detail = match busy.reason {
+        AcceptBusyReason::ActiveBatch => match (&busy.active_turn_id, &busy.active_batch_id) {
+            (Some(turn_id), _) => format!(
+                "active turn {turn_id} has been running ~{}s",
+                turn_elapsed_secs.unwrap_or(0)
+            ),
+            (None, Some(batch_id)) => format!("active batch {batch_id} is running"),
+            (None, None) => "an active turn is running".to_owned(),
+        },
+        AcceptBusyReason::PendingStartRetry => "its previous turn start is retrying after a backoff".to_owned(),
+        AcceptBusyReason::RuntimeTransient => "its runtime is restarting".to_owned(),
+    };
+    format!(
+        "Teammate {stuck_slot_id} is busy, so message {message_id}{task_suffix} is still queued: {busy_detail} (message queued ~{waited_secs}s). The message is still queued and not lost; this is expected while the slot is busy. Check team_members / team_slot_work before interrupting the turn."
+    )
+}
+
+// ---------------------------------------------------------------------------
+// BUG-192: busy-aware REQ-026 accept watchdog
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AcceptBusyReason {
+    ActiveBatch,
+    PendingStartRetry,
+    RuntimeTransient,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AcceptBusyInfo {
+    pub reason: AcceptBusyReason,
+    pub active_batch_id: Option<String>,
+    pub active_turn_id: Option<String>,
+    pub active_turn_started_at_ms: Option<TimestampMs>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AcceptWatchProbe {
+    Started,
+    Observed,
+    StartingOwn { is_lead: bool },
+    QueuedIdle { is_lead: bool },
+    Busy(AcceptBusyInfo),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AcceptWatchTimings {
+    pub timeout: Duration,
+    pub retry_window: Duration,
+    pub busy_cap: Duration,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AcceptWatchState {
+    pub sleep_for: Duration,
+    pub rewoken: bool,
+    pub busy_deferred: Duration,
+    pub was_busy: bool,
+}
+
+impl AcceptWatchState {
+    pub(crate) fn new(timings: &AcceptWatchTimings) -> Self {
+        Self {
+            sleep_for: timings.timeout.max(Duration::from_millis(1)),
+            rewoken: false,
+            busy_deferred: Duration::ZERO,
+            was_busy: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AcceptWatchAction {
+    Sleep,
+    Exit,
+    Deferred { first: bool },
+    ReWake { is_lead: bool },
+    NotifyIdle,
+    NotifyBusy,
+}
+
+/// Classify the current acceptance state for a queued mailbox message.
+pub(crate) fn probe_message_accept(
+    coordinator: &SlotWorkCoordinator,
+    event_loops: &EventLoopRegistry,
+    slot_id: &str,
+    message_id: &str,
+) -> AcceptWatchProbe {
+    let snapshot = coordinator.slot_snapshot(slot_id);
+    let is_lead = snapshot
+        .as_ref()
+        .is_some_and(|slot| slot.role == TeamRunTargetRole::Lead);
+    match coordinator.message_accept_state(slot_id, message_id) {
+        MessageAcceptState::Started => AcceptWatchProbe::Started,
+        MessageAcceptState::ObservedByActiveBatch { .. } => AcceptWatchProbe::Observed,
+        MessageAcceptState::StartingOwnBatch => AcceptWatchProbe::StartingOwn { is_lead },
+        MessageAcceptState::QueuedBusy {
+            active_batch_id,
+            active_turn_id,
+            active_turn_started_at_ms,
+        } => AcceptWatchProbe::Busy(AcceptBusyInfo {
+            reason: AcceptBusyReason::ActiveBatch,
+            active_batch_id: Some(active_batch_id),
+            active_turn_id,
+            active_turn_started_at_ms,
+        }),
+        MessageAcceptState::QueuedIdle => {
+            if event_loops.has_pending_retry(slot_id) {
+                AcceptWatchProbe::Busy(AcceptBusyInfo {
+                    reason: AcceptBusyReason::PendingStartRetry,
+                    active_batch_id: None,
+                    active_turn_id: None,
+                    active_turn_started_at_ms: None,
+                })
+            } else if snapshot.as_ref().is_some_and(|slot| {
+                matches!(
+                    slot.runtime_constraint,
+                    RuntimeConstraint::Starting { .. } | RuntimeConstraint::Removing { .. }
+                )
+            }) {
+                AcceptWatchProbe::Busy(AcceptBusyInfo {
+                    reason: AcceptBusyReason::RuntimeTransient,
+                    active_batch_id: None,
+                    active_turn_id: None,
+                    active_turn_started_at_ms: None,
+                })
+            } else {
+                AcceptWatchProbe::QueuedIdle { is_lead }
+            }
+        }
+    }
+}
+
+/// One step of the accept-watchdog state machine. Pure so the busy-deferral
+/// timing rules are unit-testable without real sleeps.
+pub(crate) fn accept_watch_advance(
+    state: &mut AcceptWatchState,
+    probe: &AcceptWatchProbe,
+    timings: &AcceptWatchTimings,
+) -> AcceptWatchAction {
+    let slept = state.sleep_for;
+    match probe {
+        AcceptWatchProbe::Started | AcceptWatchProbe::Observed => AcceptWatchAction::Exit,
+        AcceptWatchProbe::Busy(_) => {
+            state.busy_deferred = state.busy_deferred.saturating_add(slept);
+            if state.busy_deferred >= timings.busy_cap {
+                return AcceptWatchAction::NotifyBusy;
+            }
+            let first = !state.was_busy;
+            state.was_busy = true;
+            let remaining = timings.busy_cap.saturating_sub(state.busy_deferred);
+            state.sleep_for = timings.retry_window.min(remaining).max(Duration::from_millis(1));
+            AcceptWatchAction::Deferred { first }
+        }
+        AcceptWatchProbe::StartingOwn { is_lead } | AcceptWatchProbe::QueuedIdle { is_lead } => {
+            if state.was_busy {
+                // Busy cleared: restart a fresh accept window from now.
+                state.was_busy = false;
+                state.sleep_for = timings.timeout.max(Duration::from_millis(1));
+                return AcceptWatchAction::Sleep;
+            }
+            if !state.rewoken {
+                state.rewoken = true;
+                state.sleep_for = timings.retry_window.max(Duration::from_millis(1));
+                AcceptWatchAction::ReWake { is_lead: *is_lead }
+            } else {
+                AcceptWatchAction::NotifyIdle
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+trait AcceptWatchDriver: Send + Sync {
+    async fn probe(&self) -> Option<AcceptWatchProbe>;
+    fn on_deferred(&self, _probe: &AcceptWatchProbe) {}
+    async fn re_wake(&self, is_lead: bool);
+    async fn notify_idle(&self, waited_secs: u64);
+    async fn notify_busy(&self, waited_secs: u64, busy: &AcceptBusyInfo);
+}
+
+async fn run_accept_watchdog_loop<D: AcceptWatchDriver>(driver: &D, timings: AcceptWatchTimings) {
+    let started_at = tokio::time::Instant::now();
+    let mut state = AcceptWatchState::new(&timings);
+    loop {
+        tokio::time::sleep(state.sleep_for).await;
+        let Some(probe) = driver.probe().await else {
+            return;
+        };
+        match accept_watch_advance(&mut state, &probe, &timings) {
+            AcceptWatchAction::Exit => return,
+            AcceptWatchAction::Sleep => {}
+            AcceptWatchAction::Deferred { first } => {
+                if first {
+                    driver.on_deferred(&probe);
+                }
+            }
+            AcceptWatchAction::ReWake { is_lead } => driver.re_wake(is_lead).await,
+            AcceptWatchAction::NotifyIdle => {
+                driver.notify_idle(started_at.elapsed().as_secs()).await;
+                return;
+            }
+            AcceptWatchAction::NotifyBusy => {
+                if let AcceptWatchProbe::Busy(info) = &probe {
+                    driver.notify_busy(started_at.elapsed().as_secs(), info).await;
+                }
+                return;
+            }
+        }
+    }
+}
+
+struct SessionAcceptWatchDriver {
+    service: Arc<TeamSessionService>,
+    team_id: String,
+    slot_id: String,
+    message_id: String,
+    task_id: Option<String>,
+}
+
+impl SessionAcceptWatchDriver {
+    fn session(&self) -> Option<Arc<TeamSession>> {
+        self.service.get_published_session(&self.team_id)
+    }
+}
+
+#[async_trait::async_trait]
+impl AcceptWatchDriver for SessionAcceptWatchDriver {
+    async fn probe(&self) -> Option<AcceptWatchProbe> {
+        let session = self.session()?;
+        Some(probe_message_accept(
+            &session.work_coordinator,
+            &session.event_loops,
+            &self.slot_id,
+            &self.message_id,
+        ))
+    }
+
+    fn on_deferred(&self, probe: &AcceptWatchProbe) {
+        if let AcceptWatchProbe::Busy(info) = probe {
+            info!(
+                team_id = %self.team_id,
+                slot_id = %self.slot_id,
+                message_id = %self.message_id,
+                reason = ?info.reason,
+                active_batch_id = info.active_batch_id.as_deref(),
+                active_turn_id = info.active_turn_id.as_deref(),
+                "REQ-026: accept watchdog deferred; target slot busy"
+            );
+        }
+    }
+
+    async fn re_wake(&self, is_lead: bool) {
+        let Some(session) = self.session() else {
+            return;
+        };
+        session.event_loops.notify(&self.slot_id);
+        if !is_lead {
+            info!(
+                team_id = %self.team_id,
+                slot_id = %self.slot_id,
+                message_id = %self.message_id,
+                "REQ-026: message not started within the accept window; re-woke the target slot"
+            );
+        }
+    }
+
+    async fn notify_idle(&self, waited_secs: u64) {
+        let Some(session) = self.session() else {
+            return;
+        };
+        if let Err(error) = session
+            .notify_leader_accept_timeout(&self.slot_id, &self.message_id, self.task_id.as_deref(), waited_secs)
+            .await
+        {
+            warn!(
+                team_id = %self.team_id,
+                slot_id = %self.slot_id,
+                message_id = %self.message_id,
+                error = %error,
+                "REQ-026: failed to notify the lead about an unaccepted message"
+            );
+        }
+    }
+
+    async fn notify_busy(&self, waited_secs: u64, busy: &AcceptBusyInfo) {
+        let Some(session) = self.session() else {
+            return;
+        };
+        let turn_elapsed_secs = busy
+            .active_turn_started_at_ms
+            .map(|start| aionui_common::now_ms().saturating_sub(start).max(0) as u64 / 1000);
+        if let Err(error) = session
+            .notify_leader_busy_deferred(
+                &self.slot_id,
+                &self.message_id,
+                self.task_id.as_deref(),
+                waited_secs,
+                busy,
+                turn_elapsed_secs,
+            )
+            .await
+        {
+            warn!(
+                team_id = %self.team_id,
+                slot_id = %self.slot_id,
+                message_id = %self.message_id,
+                error = %error,
+                "REQ-026: failed to notify the lead about a busy-deferred message"
+            );
+        }
+        info!(
+            team_id = %self.team_id,
+            slot_id = %self.slot_id,
+            message_id = %self.message_id,
+            "REQ-026: accept watchdog busy deferral limit reached; notified the lead"
+        );
+    }
 }
 
 fn sanitize_member_runtime_failure(error: &TeamError) -> MemberRuntimeFailure {
@@ -6258,9 +6622,405 @@ mod tests {
         assert!(text.contains("mbox-9"), "{text}");
         assert!(text.contains("task-7"), "{text}");
         assert!(text.contains("60s"), "{text}");
+        assert!(
+            text.contains("the slot has no active turn, so it may be wedged"),
+            "{text}"
+        );
+        assert!(!text.contains("may be busy"), "{text}");
+        assert!(!text.contains("  "), "no double-space runs in the notice: {text}");
 
         let unbound = accept_timeout_notice("worker-1", "mbox-9", None, 60);
         assert!(!unbound.contains("task "), "no task id must not be invented: {unbound}");
+    }
+
+    #[test]
+    fn accept_busy_notice_reports_the_active_turn_without_wedged_wording() {
+        let busy = AcceptBusyInfo {
+            reason: AcceptBusyReason::ActiveBatch,
+            active_batch_id: Some("batch-1".into()),
+            active_turn_id: Some("turn-9".into()),
+            active_turn_started_at_ms: Some(1),
+        };
+        let text = accept_busy_notice("worker-1", "mbox-9", Some("task-7"), 120, &busy, Some(90));
+        assert!(text.contains("worker-1"), "{text}");
+        assert!(text.contains("mbox-9"), "{text}");
+        assert!(text.contains("task-7"), "{text}");
+        assert!(text.contains("active turn turn-9 has been running ~90s"), "{text}");
+        assert!(text.contains("message queued ~120s"), "{text}");
+        assert!(text.contains("still queued and not lost"), "{text}");
+        assert!(!text.contains("wedged"), "{text}");
+        assert!(!text.contains("not started processing"), "{text}");
+        assert!(!text.contains("after one wake retry"), "{text}");
+
+        let pending = AcceptBusyInfo {
+            reason: AcceptBusyReason::PendingStartRetry,
+            active_batch_id: None,
+            active_turn_id: None,
+            active_turn_started_at_ms: None,
+        };
+        let text = accept_busy_notice("worker-1", "mbox-9", None, 60, &pending, None);
+        assert!(text.contains("turn start is retrying"), "{text}");
+        assert!(!text.contains("wedged"), "{text}");
+        assert!(!text.contains("task "), "{text}");
+
+        let runtime = AcceptBusyInfo {
+            reason: AcceptBusyReason::RuntimeTransient,
+            active_batch_id: None,
+            active_turn_id: None,
+            active_turn_started_at_ms: None,
+        };
+        let text = accept_busy_notice("worker-1", "mbox-9", None, 60, &runtime, None);
+        assert!(text.contains("runtime is restarting"), "{text}");
+        assert!(!text.contains("wedged"), "{text}");
+    }
+
+    // -- BUG-192: busy-aware accept watchdog ---------------------------------
+
+    fn accept_timings(timeout_ms: u64, retry_ms: u64, cap_ms: u64) -> AcceptWatchTimings {
+        AcceptWatchTimings {
+            timeout: Duration::from_millis(timeout_ms),
+            retry_window: Duration::from_millis(retry_ms),
+            busy_cap: Duration::from_millis(cap_ms),
+        }
+    }
+
+    fn busy_probe(turn_id: &str) -> AcceptWatchProbe {
+        AcceptWatchProbe::Busy(AcceptBusyInfo {
+            reason: AcceptBusyReason::ActiveBatch,
+            active_batch_id: Some("batch-active".into()),
+            active_turn_id: Some(turn_id.into()),
+            active_turn_started_at_ms: Some(1_000),
+        })
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum FakeWatchEvent {
+        Deferred,
+        ReWake(bool),
+        NotifyIdle(u64),
+        NotifyBusy(u64, Option<String>),
+    }
+
+    struct FakeWatcher {
+        probes: Mutex<std::collections::VecDeque<AcceptWatchProbe>>,
+        default_probe: AcceptWatchProbe,
+        events: Mutex<Vec<(FakeWatchEvent, tokio::time::Instant)>>,
+        probe_log: Mutex<Vec<(AcceptWatchProbe, tokio::time::Instant)>>,
+    }
+
+    impl FakeWatcher {
+        fn new(probes: Vec<AcceptWatchProbe>, default_probe: AcceptWatchProbe) -> Self {
+            Self {
+                probes: Mutex::new(probes.into()),
+                default_probe,
+                events: Mutex::new(Vec::new()),
+                probe_log: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn events(&self) -> Vec<FakeWatchEvent> {
+            self.events
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(event, _)| event.clone())
+                .collect()
+        }
+
+        fn event_times(&self) -> Vec<(FakeWatchEvent, tokio::time::Instant)> {
+            self.events.lock().unwrap().clone()
+        }
+
+        fn probe_log(&self) -> Vec<(AcceptWatchProbe, tokio::time::Instant)> {
+            self.probe_log.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AcceptWatchDriver for FakeWatcher {
+        async fn probe(&self) -> Option<AcceptWatchProbe> {
+            let probe = self
+                .probes
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| self.default_probe.clone());
+            self.probe_log
+                .lock()
+                .unwrap()
+                .push((probe.clone(), tokio::time::Instant::now()));
+            Some(probe)
+        }
+
+        fn on_deferred(&self, _probe: &AcceptWatchProbe) {
+            self.events
+                .lock()
+                .unwrap()
+                .push((FakeWatchEvent::Deferred, tokio::time::Instant::now()));
+        }
+
+        async fn re_wake(&self, is_lead: bool) {
+            self.events
+                .lock()
+                .unwrap()
+                .push((FakeWatchEvent::ReWake(is_lead), tokio::time::Instant::now()));
+        }
+
+        async fn notify_idle(&self, waited_secs: u64) {
+            self.events
+                .lock()
+                .unwrap()
+                .push((FakeWatchEvent::NotifyIdle(waited_secs), tokio::time::Instant::now()));
+        }
+
+        async fn notify_busy(&self, waited_secs: u64, busy: &AcceptBusyInfo) {
+            self.events.lock().unwrap().push((
+                FakeWatchEvent::NotifyBusy(waited_secs, busy.active_turn_id.clone()),
+                tokio::time::Instant::now(),
+            ));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_watchdog_defers_while_slot_busy_and_does_not_notify_lead() {
+        let watcher = FakeWatcher::new(
+            vec![busy_probe("turn-1"), busy_probe("turn-1"), AcceptWatchProbe::Started],
+            AcceptWatchProbe::Started,
+        );
+        run_accept_watchdog_loop(&watcher, accept_timings(10, 5, 100)).await;
+        assert_eq!(watcher.events(), vec![FakeWatchEvent::Deferred]);
+        assert_eq!(watcher.probe_log().len(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_watchdog_restarts_window_after_busy_clears() {
+        let idle = AcceptWatchProbe::QueuedIdle { is_lead: false };
+        let watcher = FakeWatcher::new(
+            vec![busy_probe("turn-1"), idle.clone(), idle.clone(), idle.clone()],
+            idle,
+        );
+        run_accept_watchdog_loop(&watcher, accept_timings(20, 5, 200)).await;
+        assert_eq!(
+            watcher.events(),
+            vec![
+                FakeWatchEvent::Deferred,
+                FakeWatchEvent::ReWake(false),
+                FakeWatchEvent::NotifyIdle(0),
+            ]
+        );
+        let probes = watcher.probe_log();
+        let busy_cleared_at = probes[1].1;
+        let events = watcher.event_times();
+        let re_wake_at = events
+            .iter()
+            .find(|(event, _)| matches!(event, FakeWatchEvent::ReWake(_)))
+            .unwrap()
+            .1;
+        let notify_at = events
+            .iter()
+            .find(|(event, _)| matches!(event, FakeWatchEvent::NotifyIdle(_)))
+            .unwrap()
+            .1;
+        assert!(
+            re_wake_at.duration_since(busy_cleared_at) >= Duration::from_millis(20),
+            "a fresh full accept window must run after the busy period"
+        );
+        assert!(
+            notify_at.duration_since(re_wake_at) >= Duration::from_millis(5),
+            "the retry window must follow the re-wake"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_watchdog_escalates_when_slot_idle() {
+        let idle = AcceptWatchProbe::QueuedIdle { is_lead: false };
+        let watcher = FakeWatcher::new(vec![], idle);
+        run_accept_watchdog_loop(&watcher, accept_timings(10, 5, 100)).await;
+        assert_eq!(
+            watcher.events(),
+            vec![FakeWatchEvent::ReWake(false), FakeWatchEvent::NotifyIdle(0)]
+        );
+        let probes = watcher.probe_log();
+        assert_eq!(probes.len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_watchdog_busy_cap_sends_busy_notice_once() {
+        let watcher = FakeWatcher::new(vec![], busy_probe("turn-9"));
+        run_accept_watchdog_loop(&watcher, accept_timings(10, 5, 25)).await;
+        assert_eq!(
+            watcher.events(),
+            vec![
+                FakeWatchEvent::Deferred,
+                FakeWatchEvent::NotifyBusy(0, Some("turn-9".into())),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_watchdog_stops_when_message_observed_during_busy() {
+        let watcher = FakeWatcher::new(
+            vec![busy_probe("turn-1"), AcceptWatchProbe::Observed],
+            AcceptWatchProbe::Observed,
+        );
+        run_accept_watchdog_loop(&watcher, accept_timings(10, 5, 100)).await;
+        assert_eq!(watcher.events(), vec![FakeWatchEvent::Deferred]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_watchdog_stops_when_message_started_during_busy() {
+        let watcher = FakeWatcher::new(
+            vec![busy_probe("turn-1"), AcceptWatchProbe::Started],
+            AcceptWatchProbe::Started,
+        );
+        run_accept_watchdog_loop(&watcher, accept_timings(10, 5, 100)).await;
+        assert_eq!(watcher.events(), vec![FakeWatchEvent::Deferred]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_watchdog_re_wakes_only_once_across_busy_episodes() {
+        let idle = AcceptWatchProbe::QueuedIdle { is_lead: false };
+        let watcher = FakeWatcher::new(
+            vec![idle.clone(), busy_probe("turn-1"), idle.clone(), idle.clone()],
+            idle,
+        );
+        run_accept_watchdog_loop(&watcher, accept_timings(10, 5, 100)).await;
+        assert_eq!(
+            watcher.events(),
+            vec![
+                FakeWatchEvent::ReWake(false),
+                FakeWatchEvent::Deferred,
+                FakeWatchEvent::NotifyIdle(0),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_message_accept_classifies_pending_retry_runtime_and_idle() {
+        let session = start_session().await;
+        let coordinator = session.work_coordinator();
+        let loops = session.event_loops();
+        let lease = coordinator
+            .acquire_enqueue(EnqueueRequest {
+                slot_id: "worker-1".into(),
+                role: TeamRunTargetRole::Teammate,
+                source: WorkSource::McpSendMessage,
+                binding: CausalBinding::Background,
+            })
+            .unwrap();
+        coordinator.set_runtime_constraint("worker-1", RuntimeConstraint::Ready);
+        coordinator.commit_enqueue(&lease, Some("m-1".into())).unwrap();
+
+        assert_eq!(
+            probe_message_accept(coordinator, loops, "worker-1", "m-1"),
+            AcceptWatchProbe::QueuedIdle { is_lead: false }
+        );
+
+        assert!(loops.schedule_slot_retry("worker-1", Duration::from_secs(30)));
+        match probe_message_accept(coordinator, loops, "worker-1", "m-1") {
+            AcceptWatchProbe::Busy(info) => assert_eq!(info.reason, AcceptBusyReason::PendingStartRetry),
+            other => panic!("expected PendingStartRetry busy probe, got {other:?}"),
+        }
+        loops.cancel_pending_retry("worker-1");
+
+        coordinator.set_runtime_constraint("worker-1", RuntimeConstraint::Starting { operation_id: 1 });
+        match probe_message_accept(coordinator, loops, "worker-1", "m-1") {
+            AcceptWatchProbe::Busy(info) => assert_eq!(info.reason, AcceptBusyReason::RuntimeTransient),
+            other => panic!("expected RuntimeTransient busy probe, got {other:?}"),
+        }
+        coordinator.set_runtime_constraint("worker-1", RuntimeConstraint::Ready);
+        assert_eq!(
+            probe_message_accept(coordinator, loops, "worker-1", "m-1"),
+            AcceptWatchProbe::QueuedIdle { is_lead: false }
+        );
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn probe_message_accept_marks_lead_slot_re_wake() {
+        let session = start_session().await;
+        let coordinator = session.work_coordinator();
+        let loops = session.event_loops();
+        let lease = coordinator
+            .acquire_enqueue(EnqueueRequest {
+                slot_id: "lead-1".into(),
+                role: TeamRunTargetRole::Lead,
+                source: WorkSource::McpSendMessage,
+                binding: CausalBinding::Background,
+            })
+            .unwrap();
+        coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+        coordinator.commit_enqueue(&lease, Some("lead-msg".into())).unwrap();
+
+        let probe = probe_message_accept(coordinator, loops, "lead-1", "lead-msg");
+        assert_eq!(probe, AcceptWatchProbe::QueuedIdle { is_lead: true });
+        session.set_accept_watchdog_timings(
+            Duration::from_millis(10),
+            Duration::from_millis(5),
+            Duration::from_millis(100),
+        );
+        let timings = AcceptWatchTimings {
+            timeout: Duration::from_millis(session.accept_timeout_ms.load(Ordering::Relaxed)),
+            retry_window: Duration::from_millis(session.accept_retry_window_ms.load(Ordering::Relaxed)),
+            busy_cap: Duration::from_millis(session.accept_busy_max_defer_ms.load(Ordering::Relaxed)),
+        };
+        let mut state = AcceptWatchState::new(&timings);
+        assert_eq!(
+            accept_watch_advance(&mut state, &probe, &timings),
+            AcceptWatchAction::ReWake { is_lead: true }
+        );
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn notify_leader_busy_deferred_writes_busy_notice_and_wakes_lead() {
+        let (session, _repo) = start_session_with(empty_task_manager()).await;
+        let session = Arc::new(session);
+        register_test_event_loop(&session, "lead-1");
+        let busy = AcceptBusyInfo {
+            reason: AcceptBusyReason::ActiveBatch,
+            active_batch_id: Some("batch-1".into()),
+            active_turn_id: Some("turn-9".into()),
+            active_turn_started_at_ms: Some(1),
+        };
+        session
+            .notify_leader_busy_deferred("worker-1", "mbox-9", Some("task-7"), 120, &busy, Some(90))
+            .await
+            .unwrap();
+
+        let unread = session.mailbox.peek_unread("t1", "lead-1").await.unwrap();
+        assert_eq!(unread.len(), 1);
+        assert_eq!(unread[0].summary.as_deref(), Some("Delivery delayed (slot busy)"));
+        assert!(unread[0].content.contains("turn-9"), "{}", unread[0].content);
+        assert!(unread[0].content.contains("running ~90s"), "{}", unread[0].content);
+        assert!(unread[0].content.contains("queued ~120s"), "{}", unread[0].content);
+        assert!(!unread[0].content.contains("wedged"), "{}", unread[0].content);
+
+        let PrepareBatchResult::Execute { batch, input } = session.prepare_next_batch("lead-1").await.unwrap() else {
+            panic!("busy notice must wake the lead");
+        };
+        assert_eq!(batch.mailbox_message_ids, vec![unread[0].id.clone()]);
+        assert!(input.first_message.contains("turn-9"));
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn notify_leader_accept_timeout_writes_idle_wedged_notice() {
+        let (session, _repo) = start_session_with(empty_task_manager()).await;
+        let session = Arc::new(session);
+        register_test_event_loop(&session, "lead-1");
+        session
+            .notify_leader_accept_timeout("worker-1", "mbox-9", Some("task-7"), 60)
+            .await
+            .unwrap();
+
+        let unread = session.mailbox.peek_unread("t1", "lead-1").await.unwrap();
+        assert_eq!(unread.len(), 1);
+        assert_eq!(unread[0].summary.as_deref(), Some("Delivery not accepted"));
+        assert!(unread[0].content.contains("no active turn"), "{}", unread[0].content);
+        assert!(unread[0].content.contains("may be wedged"), "{}", unread[0].content);
+        assert!(!unread[0].content.contains("may be busy"), "{}", unread[0].content);
+        session.stop();
     }
 
     // -- BUG-048: task-notice execution acceptance ---------------------------
