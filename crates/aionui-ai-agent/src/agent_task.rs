@@ -65,6 +65,14 @@ pub trait IAgentTask: Send + Sync {
         0
     }
 
+    /// Whether an internal auxiliary flow (compression consult / compaction)
+    /// is in flight on this task. Read-only probe used by schedulers that must
+    /// defer while maintenance work owns the session; backends without such a
+    /// flow report `false`.
+    fn internal_busy(&self) -> bool {
+        false
+    }
+
     /// Subscribe to the agent's stream event channel.
     fn subscribe(&self) -> broadcast::Receiver<AgentStreamEvent>;
 
@@ -282,6 +290,11 @@ impl AgentInstance {
     /// background subagents) still in flight.
     pub fn live_background_tasks(&self) -> usize {
         self.as_task().live_background_tasks()
+    }
+
+    /// Whether an internal compression/consult flow is in flight.
+    pub fn internal_busy(&self) -> bool {
+        self.as_task().internal_busy()
     }
 
     /// Subscribe to the stream event channel.

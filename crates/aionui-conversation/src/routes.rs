@@ -10,9 +10,10 @@ use aionui_api_types::{
     ActiveCountResponse, ApiResponse, ApprovalCheckQuery, ApprovalCheckResponse, CancelConversationRequest,
     CancelConversationResponse, CloneConversationRequest, ConfirmRequest, ConfirmationListResponse,
     ConversationArtifactListResponse, ConversationArtifactResponse, ConversationAssistantRulesStatusResponse,
-    ConversationListResponse, ConversationResponse, CreateConversationRequest, ElicitationAction,
-    ElicitationAnswerRequest, EnsureConversationRuntimeResponse, ForkConversationRequest, ListConversationsQuery,
-    ListMessagesQuery, MAX_PLAN_APPROVAL_FEEDBACK_CHARS, MessageListResponse, MessageResponse, MessageSearchResponse,
+    ConversationGoalStateResponse, ConversationListResponse, ConversationResponse, CreateConversationRequest,
+    CreateOrUpdateConversationGoalRequest, DeleteConversationGoalResponse, ElicitationAction, ElicitationAnswerRequest,
+    EnsureConversationRuntimeResponse, ForkConversationRequest, ListConversationsQuery, ListMessagesQuery,
+    MAX_PLAN_APPROVAL_FEEDBACK_CHARS, MessageListResponse, MessageResponse, MessageSearchResponse,
     PlanApprovalDecisionRequest, SearchMessagesQuery, SendMessageRequest, SendMessageResponse,
     UpdateConversationArtifactRequest, UpdateConversationRequest,
 };
@@ -117,6 +118,30 @@ impl From<ConversationError> for ApiError {
                     "port": 18789
                 })),
             ),
+            ConversationError::GoalUnsupported { reason } => ApiError::coded(
+                StatusCode::CONFLICT,
+                aionui_api_types::GOAL_ERROR_UNSUPPORTED_CONVERSATION,
+                reason,
+                None,
+            ),
+            ConversationError::GoalNotFound => ApiError::coded(
+                StatusCode::NOT_FOUND,
+                aionui_api_types::GOAL_ERROR_NOT_FOUND,
+                "Goal not found for this conversation",
+                None,
+            ),
+            ConversationError::GoalInvalidState { reason } => ApiError::coded(
+                StatusCode::CONFLICT,
+                aionui_api_types::GOAL_ERROR_INVALID_STATE,
+                reason,
+                None,
+            ),
+            ConversationError::GoalInvalidInput { reason } => ApiError::coded(
+                StatusCode::BAD_REQUEST,
+                aionui_api_types::GOAL_ERROR_INVALID_INPUT,
+                reason,
+                None,
+            ),
             ConversationError::Acp(_) => ApiError::BadGateway("Agent protocol error".into()),
         }
     }
@@ -152,6 +177,13 @@ pub fn conversation_routes(state: ConversationRouterState) -> Router {
         .route("/api/conversations/{id}/artifacts", get(list_artifacts))
         .route("/api/conversations/{id}/artifacts/{artifactId}", patch(update_artifact))
         .route("/api/conversations/{id}/cancel", post(cancel))
+        // REQ-055 Phase 2 2A: solo conversation Goal.
+        .route(
+            "/api/conversations/{id}/goal",
+            get(get_goal).put(put_goal).delete(delete_goal),
+        )
+        .route("/api/conversations/{id}/goal/stop", post(stop_goal))
+        .route("/api/conversations/{id}/goal/resume", post(resume_goal))
         .route(
             "/api/conversations/{id}/terminals/{terminalId}/kill",
             post(kill_terminal),
@@ -461,6 +493,57 @@ async fn cancel(
         .cancel(&user.id, &id, &req.turn_id, &state.task_manager)
         .await
         .map_err(ApiError::from)?;
+    Ok(Json(ApiResponse::ok(response)))
+}
+
+async fn get_goal(
+    State(state): State<ConversationRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+) -> Result<Json<ApiResponse<ConversationGoalStateResponse>>, ApiError> {
+    let response = state.service.goal_state(&user.id, &id).await.map_err(ApiError::from)?;
+    Ok(Json(ApiResponse::ok(response)))
+}
+
+async fn put_goal(
+    State(state): State<ConversationRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+    body: Result<Json<CreateOrUpdateConversationGoalRequest>, JsonRejection>,
+) -> Result<Json<ApiResponse<ConversationGoalStateResponse>>, ApiError> {
+    let Json(req) = body.map_err(ApiError::from)?;
+    let response = state
+        .service
+        .put_goal(&user.id, &id, req)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(ApiResponse::ok(response)))
+}
+
+async fn stop_goal(
+    State(state): State<ConversationRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+) -> Result<Json<ApiResponse<ConversationGoalStateResponse>>, ApiError> {
+    let response = state.service.stop_goal(&user.id, &id).await.map_err(ApiError::from)?;
+    Ok(Json(ApiResponse::ok(response)))
+}
+
+async fn resume_goal(
+    State(state): State<ConversationRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+) -> Result<Json<ApiResponse<ConversationGoalStateResponse>>, ApiError> {
+    let response = state.service.resume_goal(&user.id, &id).await.map_err(ApiError::from)?;
+    Ok(Json(ApiResponse::ok(response)))
+}
+
+async fn delete_goal(
+    State(state): State<ConversationRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+) -> Result<Json<ApiResponse<DeleteConversationGoalResponse>>, ApiError> {
+    let response = state.service.delete_goal(&user.id, &id).await.map_err(ApiError::from)?;
     Ok(Json(ApiResponse::ok(response)))
 }
 
@@ -785,6 +868,29 @@ mod error_mapping_tests {
             app,
             ApiError::WorkspacePathRuntimeUnavailable(message) if message == "/tmp/my project"
         ));
+    }
+
+    #[test]
+    fn goal_errors_map_to_coded_http_statuses() {
+        let unsupported = ApiError::from(ConversationError::GoalUnsupported {
+            reason: "channel conversations do not support Goal".into(),
+        });
+        assert_eq!(unsupported.status_code(), StatusCode::CONFLICT);
+        assert_eq!(unsupported.error_code(), "GOAL_UNSUPPORTED_CONVERSATION");
+
+        let not_found = ApiError::from(ConversationError::GoalNotFound);
+        assert_eq!(not_found.status_code(), StatusCode::NOT_FOUND);
+        assert_eq!(not_found.error_code(), "GOAL_NOT_FOUND");
+
+        let invalid_state = ApiError::from(ConversationError::GoalInvalidState {
+            reason: "completed".into(),
+        });
+        assert_eq!(invalid_state.status_code(), StatusCode::CONFLICT);
+        assert_eq!(invalid_state.error_code(), "GOAL_INVALID_STATE");
+
+        let invalid_input = ApiError::from(ConversationError::GoalInvalidInput { reason: "empty".into() });
+        assert_eq!(invalid_input.status_code(), StatusCode::BAD_REQUEST);
+        assert_eq!(invalid_input.error_code(), "GOAL_INVALID_INPUT");
     }
 
     #[test]

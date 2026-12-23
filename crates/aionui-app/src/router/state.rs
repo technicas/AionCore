@@ -356,6 +356,10 @@ pub async fn build_module_states(
         .service
         .recover_stale_runtime_state_on_startup()
         .await;
+    // REQ-055 2A: settle Goals left active by the previous process, then start
+    // the solo Goal auto-continue watchdog.
+    states.conversation.service.recover_goals_on_startup().await;
+    states.conversation.service.start_goal_watchdog();
 
     Ok((states, channel_components))
 }

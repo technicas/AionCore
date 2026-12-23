@@ -716,6 +716,16 @@ impl ConversationTurnOrchestrator {
         self.service
             .complete_released_turn(&input.user_id, &conv_id, &turn_id, was_deleting, input.origin)
             .await;
+        self.service
+            .goal_on_turn_terminal(
+                &input.user_id,
+                &conv_id,
+                &turn_id,
+                input.origin,
+                input.hidden,
+                final_failed,
+            )
+            .await;
 
         ConversationTurnResult {
             status: if final_failed {

@@ -66,6 +66,9 @@ mod acp_error_recovery_test;
 #[path = "service_test/runtime_create_test.rs"]
 mod runtime_create_test;
 
+#[path = "service_test/goal_test.rs"]
+mod goal_test;
+
 #[derive(Clone, Debug)]
 struct RecordedViewSync {
     user_id: String,

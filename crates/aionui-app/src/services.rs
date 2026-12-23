@@ -540,6 +540,9 @@ fn build_conversation_service(deps: ConversationServiceDeps<'_>) -> Conversation
     service.with_turn_activity_repo(Arc::new(aionui_db::SqliteTurnActivityRepository::new(
         deps.database.pool().clone(),
     )));
+    service.with_goal_repo(Arc::new(aionui_db::SqliteConversationGoalRepository::new(
+        deps.database.pool().clone(),
+    )));
     if let Some(hook) = deps.task_manager_delete_hook {
         service.with_delete_hook(hook);
     }

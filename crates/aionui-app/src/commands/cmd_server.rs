@@ -338,10 +338,15 @@ pub(crate) async fn run_server(
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let (shutdown_error_tx, shutdown_error_rx) = tokio::sync::oneshot::channel::<BootstrapError>();
     let idle_cleanup_coordinator: Arc<dyn aionui_ai_agent::IdleCleanupCoordinator> =
-        Arc::new(TeamIdleCleanupCoordinator::new(
-            router_runtime.team_service.clone(),
-            services.active_lease_registry.clone(),
-        ));
+        Arc::new(GoalIdleCleanupCoordinator {
+            inner: Arc::new(TeamIdleCleanupCoordinator::new(
+                router_runtime.team_service.clone(),
+                services.active_lease_registry.clone(),
+            )),
+            goal_repo: Arc::new(aionui_db::SqliteConversationGoalRepository::new(
+                services.database.pool().clone(),
+            )),
+        });
     let (solo_timeout_secs, team_timeout_secs, scan_interval_secs) = aionui_ai_agent::resolve_idle_config_from_env();
     let idle_scanner_handle = aionui_ai_agent::start_idle_scanner_with_coordinator(
         services.worker_task_manager.clone(),
@@ -495,6 +500,9 @@ pub(crate) async fn run_server(
         ),
     }
 
+    // REQ-055 2A: stop the Goal watchdog before closing the database pool.
+    services.conversation_service.stop_goal_watchdog();
+
     // `sqlx::Pool::close()` waits for all checked-out connections to be
     // returned, which is unbounded if a detached task still holds one.
     match tokio::time::timeout(SHUTDOWN_DB_CLOSE_TIMEOUT, services.database.close()).await {
@@ -643,13 +651,116 @@ async fn shutdown_signal(parent_exit: Option<ParentExitSignal>) -> Result<Shutdo
     }
 }
 
+/// REQ-055 2A: keeps conversations with an active solo Goal out of idle
+/// cleanup, then forwards everything else to the team coordinator.
+struct GoalIdleCleanupCoordinator {
+    inner: Arc<dyn aionui_ai_agent::IdleCleanupCoordinator>,
+    goal_repo: Arc<dyn aionui_db::IConversationGoalRepository>,
+}
+
+#[async_trait::async_trait]
+impl aionui_ai_agent::IdleCleanupCoordinator for GoalIdleCleanupCoordinator {
+    async fn cleanup_idle_conversations(
+        &self,
+        idle_conversation_ids: Vec<String>,
+        idle_threshold_ms: i64,
+    ) -> Vec<String> {
+        let active: std::collections::HashSet<String> = match self.goal_repo.list_active_conversation_ids().await {
+            Ok(ids) => ids.into_iter().collect(),
+            Err(error) => {
+                warn!(
+                    error = %error,
+                    "goal idle protection skipped: active goal list failed"
+                );
+                std::collections::HashSet::new()
+            }
+        };
+        let remaining: Vec<String> = idle_conversation_ids
+            .into_iter()
+            .filter(|id| !active.contains(id))
+            .collect();
+        self.inner
+            .cleanup_idle_conversations(remaining, idle_threshold_ms)
+            .await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
+    use std::sync::Mutex;
 
+    use aionui_ai_agent::IdleCleanupCoordinator as _;
     use aionui_app::AppConfig;
 
     use super::*;
+
+    struct FakeGoalRepo {
+        active: Vec<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl aionui_db::IConversationGoalRepository for FakeGoalRepo {
+        async fn get(
+            &self,
+            _user_id: &str,
+            _conversation_id: &str,
+        ) -> Result<Option<aionui_db::ConversationGoalRow>, aionui_db::DbError> {
+            Ok(None)
+        }
+        async fn upsert(
+            &self,
+            _user_id: &str,
+            _row: &aionui_db::ConversationGoalRow,
+        ) -> Result<bool, aionui_db::DbError> {
+            Ok(false)
+        }
+        async fn delete(&self, _user_id: &str, _conversation_id: &str) -> Result<bool, aionui_db::DbError> {
+            Ok(false)
+        }
+        async fn list_active_ids(&self) -> Result<Vec<(String, String)>, aionui_db::DbError> {
+            Ok(Vec::new())
+        }
+        async fn list_active_conversation_ids(&self) -> Result<Vec<String>, aionui_db::DbError> {
+            Ok(self.active.clone())
+        }
+    }
+
+    struct RecordingCoordinator {
+        seen: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl aionui_ai_agent::IdleCleanupCoordinator for RecordingCoordinator {
+        async fn cleanup_idle_conversations(
+            &self,
+            idle_conversation_ids: Vec<String>,
+            _idle_threshold_ms: i64,
+        ) -> Vec<String> {
+            *self.seen.lock().unwrap() = idle_conversation_ids.clone();
+            idle_conversation_ids
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_idle_coordinator_protects_active_goal_conversations() {
+        let inner = Arc::new(RecordingCoordinator {
+            seen: Mutex::new(Vec::new()),
+        });
+        let coordinator = GoalIdleCleanupCoordinator {
+            inner: inner.clone(),
+            goal_repo: Arc::new(FakeGoalRepo {
+                active: vec!["conv-goal".to_owned()],
+            }),
+        };
+
+        let remaining = coordinator
+            .cleanup_idle_conversations(vec!["conv-goal".to_owned(), "conv-plain".to_owned()], 1_000)
+            .await;
+
+        assert_eq!(*inner.seen.lock().unwrap(), vec!["conv-plain".to_owned()]);
+        assert_eq!(remaining, vec!["conv-plain".to_owned()]);
+    }
 
     #[test]
     fn listening_event_line_is_machine_readable() {

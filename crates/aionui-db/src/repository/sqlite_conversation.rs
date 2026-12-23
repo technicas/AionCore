@@ -8,9 +8,9 @@ use crate::models::{
     UpsertConversationAssistantSnapshotParams,
 };
 use crate::repository::conversation::{
-    ConversationFilters, ConversationRowUpdate, IConversationRepository, MentionableCandidatesParams,
-    MessagePageCursor, MessagePageDirection, MessagePageParams, MessagePageResult, MessageRowUpdate, MessageSearchRow,
-    SearchMessagesParams, StaleRuntimeMessageRow,
+    ConversationFilters, ConversationRowUpdate, GoalProgressEvidence, IConversationRepository,
+    MentionableCandidatesParams, MessagePageCursor, MessagePageDirection, MessagePageParams, MessagePageResult,
+    MessageRowUpdate, MessageSearchRow, SearchMessagesParams, StaleRuntimeMessageRow,
 };
 
 /// Bump `conversations.updated_at` so the conversation-list sort
@@ -888,6 +888,81 @@ impl IConversationRepository for SqliteConversationRepository {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row)
+    }
+
+    async fn goal_latest_assistant_text(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+    ) -> Result<Option<String>, DbError> {
+        let content = sqlx::query_scalar::<_, String>(
+            "SELECT m.content FROM messages m \
+             INNER JOIN conversations c ON c.id = m.conversation_id \
+             WHERE c.user_id = ? AND m.conversation_id = ? \
+               AND m.hidden = 0 AND m.type = 'text' AND m.position = 'left' \
+             ORDER BY m.created_at DESC, m.id DESC LIMIT 1",
+        )
+        .bind(user_id)
+        .bind(conversation_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(content)
+    }
+
+    async fn goal_progress_evidence(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+    ) -> Result<GoalProgressEvidence, DbError> {
+        let tool_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM messages m \
+             INNER JOIN conversations c ON c.id = m.conversation_id \
+             WHERE c.user_id = ? AND m.conversation_id = ? \
+               AND m.hidden = 0 AND m.type IN ('tool_call','acp_tool_call','tool_group')",
+        )
+        .bind(user_id)
+        .bind(conversation_id)
+        .fetch_one(&self.pool)
+        .await?;
+        let tool_latest = sqlx::query_as::<_, (String, TimestampMs, String)>(
+            "SELECT m.id, m.created_at, m.content FROM messages m \
+             INNER JOIN conversations c ON c.id = m.conversation_id \
+             WHERE c.user_id = ? AND m.conversation_id = ? \
+               AND m.hidden = 0 AND m.type IN ('tool_call','acp_tool_call','tool_group') \
+             ORDER BY m.created_at DESC, m.id DESC LIMIT 1",
+        )
+        .bind(user_id)
+        .bind(conversation_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let artifact_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM conversation_artifacts a \
+             INNER JOIN conversations c ON c.id = a.conversation_id \
+             WHERE c.user_id = ? AND a.conversation_id = ?",
+        )
+        .bind(user_id)
+        .bind(conversation_id)
+        .fetch_one(&self.pool)
+        .await?;
+        let artifact_latest = sqlx::query_as::<_, (String, TimestampMs)>(
+            "SELECT a.id, a.created_at FROM conversation_artifacts a \
+             INNER JOIN conversations c ON c.id = a.conversation_id \
+             WHERE c.user_id = ? AND a.conversation_id = ? \
+             ORDER BY a.created_at DESC, a.id DESC LIMIT 1",
+        )
+        .bind(user_id)
+        .bind(conversation_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(GoalProgressEvidence {
+            tool_count,
+            tool_latest_id: tool_latest.as_ref().map(|row| row.0.clone()),
+            tool_latest_created_at: tool_latest.as_ref().map(|row| row.1),
+            tool_latest_content: tool_latest.map(|row| row.2),
+            artifact_count,
+            artifact_latest_id: artifact_latest.as_ref().map(|row| row.0.clone()),
+            artifact_latest_created_at: artifact_latest.map(|row| row.1),
+        })
     }
 
     async fn list_messages_page(

@@ -289,7 +289,7 @@ impl McpSupportPolicy {
     }
 }
 
-fn parse_agent_type_from_row(row: &ConversationRow) -> Option<AgentType> {
+pub(crate) fn parse_agent_type_from_row(row: &ConversationRow) -> Option<AgentType> {
     serde_json::from_value::<AgentType>(serde_json::Value::String(row.r#type.clone())).ok()
 }
 
@@ -369,6 +369,17 @@ pub struct ConversationService {
     conversation_repo: Arc<dyn IConversationRepository>,
     agent_metadata_repo: Arc<dyn IAgentMetadataRepository>,
     acp_session_repo: Arc<dyn IAcpSessionRepository>,
+
+    // REQ-055 Phase 2 2A: solo conversation Goal state.
+    pub(crate) goal_repo: Arc<RwLock<Option<Arc<dyn aionui_db::IConversationGoalRepository>>>>,
+    pub(crate) goal_pending: Arc<std::sync::Mutex<HashMap<String, crate::goal::GoalPendingTerminal>>>,
+    pub(crate) goal_inflight: Arc<std::sync::Mutex<HashMap<String, u64>>>,
+    pub(crate) goal_inflight_seq: Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) goal_turn_epochs: Arc<std::sync::Mutex<HashMap<String, i64>>>,
+    pub(crate) goal_notify: Arc<tokio::sync::Notify>,
+    pub(crate) goal_tick_interval_ms: Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) goal_min_continue_interval_ms: Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) goal_watchdog: Arc<std::sync::Mutex<Option<crate::goal::GoalWatchdogHandle>>>,
 }
 
 #[derive(Clone)]
@@ -483,6 +494,19 @@ impl ConversationService {
             conversation_repo,
             agent_metadata_repo,
             acp_session_repo,
+            goal_repo: Arc::new(RwLock::new(None)),
+            goal_pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            goal_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            goal_inflight_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            goal_turn_epochs: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            goal_notify: Arc::new(tokio::sync::Notify::new()),
+            goal_tick_interval_ms: Arc::new(std::sync::atomic::AtomicU64::new(
+                crate::goal::GOAL_TICK_INTERVAL_DEFAULT_MS,
+            )),
+            goal_min_continue_interval_ms: Arc::new(std::sync::atomic::AtomicU64::new(
+                crate::goal::GOAL_MIN_CONTINUE_INTERVAL_DEFAULT_MS,
+            )),
+            goal_watchdog: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -4567,6 +4591,12 @@ impl ConversationService {
 
         reject_deprecated_runtime_row(&row)?;
 
+        // REQ-055 2A: an ordinary visible user message clears Goal pause/stop
+        // and opens a fresh budget epoch before the turn claims anything.
+        if origin == SendOrigin::Rest && !req.hidden {
+            self.note_user_message_for_goal(user_id, conversation_id).await;
+        }
+
         // `@@` references resolve at the same boundary and with the same
         // atomicity as file attachments. Sender workspace comes from the row so
         // the block can state `workspace: same` without the model comparing
@@ -4746,6 +4776,8 @@ impl ConversationService {
                 let was_deleting = turn_claim.release();
                 self.complete_released_turn(user_id, conversation_id, &turn_id, was_deleting, origin)
                     .await;
+                self.goal_on_turn_terminal(user_id, conversation_id, &turn_id, origin, req.hidden, true)
+                    .await;
                 return Ok(self.send_message_response(conversation_id, user_msg_id, turn_id).await);
             }
         };
@@ -4881,6 +4913,15 @@ impl ConversationService {
                     &turn_id,
                     was_deleting,
                     origin,
+                )
+                .await;
+                self.goal_on_turn_terminal(
+                    &request.user_id,
+                    &request.conversation_id,
+                    &turn_id,
+                    origin,
+                    user_message_hidden,
+                    true,
                 )
                 .await;
                 return Ok(ConversationAgentTurnOutcome {
@@ -5133,6 +5174,12 @@ impl ConversationService {
             return Ok(CancelConversationResponse {
                 runtime: self.runtime_summary_for(conversation_id).await,
             });
+        }
+
+        // REQ-055 2A: a user-requested cancel pauses an active Goal as
+        // `user_cancel` (restart/recycle causes do not).
+        if matches!(cause, TurnCancelCause::UserRequested) {
+            self.pause_goal_for_cancel(user_id, conversation_id).await;
         }
 
         let Some(agent) = task_manager.get_task(conversation_id) else {
@@ -5873,7 +5920,7 @@ fn strip_request_fork_spec(extra: &mut serde_json::Value) {
     }
 }
 
-fn team_id_from_extra(extra: &str) -> Option<String> {
+pub(crate) fn team_id_from_extra(extra: &str) -> Option<String> {
     TeamSessionBinding::team_id_marker_from_extra_str(extra)
 }
 

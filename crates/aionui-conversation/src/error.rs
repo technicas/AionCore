@@ -91,6 +91,18 @@ pub enum ConversationError {
     #[error("OpenClaw Gateway is not reachable: {detail}")]
     OpenClawGatewayUnreachable { detail: String },
 
+    #[error("Goal is not supported for this conversation: {reason}")]
+    GoalUnsupported { reason: String },
+
+    #[error("Goal not found")]
+    GoalNotFound,
+
+    #[error("Goal state does not allow this operation: {reason}")]
+    GoalInvalidState { reason: String },
+
+    #[error("Invalid Goal input: {reason}")]
+    GoalInvalidInput { reason: String },
+
     #[error("ACP error")]
     Acp(#[from] AcpError),
 }
@@ -143,6 +155,10 @@ impl ConversationError {
                 AgentError::workspace_path_runtime_unavailable(path.clone())
             }
             Self::OpenClawGatewayUnreachable { detail } => AgentError::bad_gateway(detail.clone()),
+            Self::GoalUnsupported { reason } => AgentError::conflict(reason.clone()),
+            Self::GoalNotFound => AgentError::not_found("Goal not found"),
+            Self::GoalInvalidState { reason } => AgentError::conflict(reason.clone()),
+            Self::GoalInvalidInput { reason } => AgentError::bad_request(reason.clone()),
             Self::Acp(err) => AgentError::bad_gateway(err.to_string()),
         }
     }
@@ -172,6 +188,10 @@ impl ConversationError {
             Self::WorkspaceOutsideProject { .. } => "workspace_outside_project",
             Self::WorkspacePathRuntimeUnavailable { .. } => "WORKSPACE_PATH_RUNTIME_UNAVAILABLE",
             Self::OpenClawGatewayUnreachable { .. } => "USER_AGENT_OPENCLAW_GATEWAY_UNREACHABLE",
+            Self::GoalUnsupported { .. } => "GOAL_UNSUPPORTED_CONVERSATION",
+            Self::GoalNotFound => "GOAL_NOT_FOUND",
+            Self::GoalInvalidState { .. } => "GOAL_INVALID_STATE",
+            Self::GoalInvalidInput { .. } => "GOAL_INVALID_INPUT",
         }
     }
 }

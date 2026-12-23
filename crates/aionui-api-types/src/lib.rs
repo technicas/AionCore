@@ -15,6 +15,7 @@ mod chat_file;
 mod confirmation;
 mod connection_test;
 mod conversation;
+mod conversation_goal;
 mod conversation_tools;
 mod cron;
 mod custom_agent;
@@ -112,6 +113,12 @@ pub use conversation::{
     ListConversationsQuery, ListMessagesQuery, McpRuntimeSnapshot, MessageListResponse, MessageResponse,
     MessageSearchItem, MessageSearchResponse, MessageStatusChangedPayload, PromptCapabilityView, SearchMessagesQuery,
     SendMessageRequest, SendMessageResponse, SessionRef, UpdateConversationArtifactRequest, UpdateConversationRequest,
+};
+pub use conversation_goal::{
+    ConversationGoalDto, ConversationGoalStateResponse, ConversationGoalStatus, CreateOrUpdateConversationGoalRequest,
+    DeleteConversationGoalResponse, GOAL_ERROR_INVALID_INPUT, GOAL_ERROR_INVALID_STATE, GOAL_ERROR_NOT_FOUND,
+    GOAL_ERROR_UNSUPPORTED_CONVERSATION, GOAL_EVENT_CONTINUED, GOAL_EVENT_STATE_CHANGED, GOAL_EVENT_STOPPED,
+    GoalContinuedPayload, GoalStateChangedPayload, GoalStoppedPayload,
 };
 pub use conversation_tools::{
     CONVERSATION_TOOLS_SCHEMA_VERSION, ConversationCliEnvelope, ConversationCliMeta, ConversationCreateAssistant,

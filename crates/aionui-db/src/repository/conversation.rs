@@ -31,6 +31,20 @@ pub struct ConversationChildCounts {
     pub channel_bindings: u64,
 }
 
+/// Working-evidence watermark used by solo Goal no-progress detection
+/// (REQ-055 2A). Covers only visible tool-call messages and artifacts; plain
+/// assistant text, hidden prompts, thinking and tips are deliberately absent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GoalProgressEvidence {
+    pub tool_count: i64,
+    pub tool_latest_id: Option<String>,
+    pub tool_latest_created_at: Option<TimestampMs>,
+    pub tool_latest_content: Option<String>,
+    pub artifact_count: i64,
+    pub artifact_latest_id: Option<String>,
+    pub artifact_latest_created_at: Option<TimestampMs>,
+}
+
 #[async_trait::async_trait]
 pub trait IConversationRepository: Send + Sync {
     // ── Conversation CRUD ───────────────────────────────────────────
@@ -177,6 +191,27 @@ pub trait IConversationRepository: Send + Sync {
     }
 
     // ── Message operations ──────────────────────────────────────────
+
+    /// Returns the raw content JSON of the latest visible left text message
+    /// (the assistant's final text), or `None`. Used by the solo Goal completion
+    /// check (REQ-055 2A).
+    async fn goal_latest_assistant_text(
+        &self,
+        _user_id: &str,
+        _conversation_id: &str,
+    ) -> Result<Option<String>, DbError> {
+        Ok(None)
+    }
+
+    /// Returns the working-evidence watermark for Goal no-progress detection
+    /// (REQ-055 2A). Defaults to empty evidence for lightweight doubles.
+    async fn goal_progress_evidence(
+        &self,
+        _user_id: &str,
+        _conversation_id: &str,
+    ) -> Result<GoalProgressEvidence, DbError> {
+        Ok(GoalProgressEvidence::default())
+    }
 
     /// Returns cursor-paginated messages for a conversation in ascending display order.
     async fn list_messages_page(

@@ -924,6 +924,11 @@ impl IAgentTask for AionrsAgentManager {
                 .live_count_within_ttl(now, LIVE_BACKGROUND_TASK_IDLE_TTL_MS)
     }
 
+    fn internal_busy(&self) -> bool {
+        self.consult_state.consult_in_flight.load(Ordering::SeqCst)
+            || self.consult_state.compact_in_flight.load(Ordering::SeqCst)
+    }
+
     fn subscribe(&self) -> broadcast::Receiver<AgentStreamEvent> {
         self.runtime.subscribe()
     }

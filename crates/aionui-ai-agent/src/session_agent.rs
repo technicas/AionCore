@@ -2378,6 +2378,10 @@ impl IAgentTask for SessionAgentTask {
         self.runtime.live_background_tasks.load(Ordering::Relaxed)
     }
 
+    fn internal_busy(&self) -> bool {
+        self.runtime.consult_in_flight.load(Ordering::SeqCst) || self.runtime.compact_in_flight.load(Ordering::SeqCst)
+    }
+
     fn subscribe(&self) -> broadcast::Receiver<AgentStreamEvent> {
         self.runtime.tx.subscribe()
     }

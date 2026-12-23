@@ -26,19 +26,19 @@ pub use error::{
 pub use instance_lock::{DataDirInstanceGuard, instance_lock_path};
 pub use models::{
     AgentMetadataRow, AssistantDefinitionRow, AssistantOverlayRow, AssistantOverrideRow, AssistantPreferenceRow,
-    AssistantRow, ConversationArtifactRow, ConversationAssistantSnapshotRow, CreateAssistantParams,
-    ExternalUserProjection, FolderRow, OrderItemType, OrderScene, ProjectExplorerRow, ProjectKind, ProjectRow, Role,
-    SkillImportRecordRow, SkillRow, TeamAutonomyStateRow, TeamSkillRequestRow, TurnActivityRow,
-    UpdateAgentAvailabilitySnapshotParams, UpdateAgentHandshakeParams, UpdateAssistantParams,
+    AssistantRow, ConversationArtifactRow, ConversationAssistantSnapshotRow, ConversationGoalRow,
+    CreateAssistantParams, ExternalUserProjection, FolderRow, OrderItemType, OrderScene, ProjectExplorerRow,
+    ProjectKind, ProjectRow, Role, SkillImportRecordRow, SkillRow, TeamAutonomyStateRow, TeamSkillRequestRow,
+    TurnActivityRow, UpdateAgentAvailabilitySnapshotParams, UpdateAgentHandshakeParams, UpdateAssistantParams,
     UpsertAgentMetadataParams, UpsertAssistantDefinitionParams, UpsertAssistantOverlayParams,
     UpsertAssistantPreferenceParams, UpsertConversationAssistantSnapshotParams, UpsertOverrideParams, UserOrderRow,
     UserStatus, UserType,
 };
 pub use repository::channel::UpdatePluginStatusParams;
 pub use repository::conversation::{
-    ConversationChildCounts, ConversationFilters, ConversationRowUpdate, MentionableCandidatesParams,
-    MessagePageCursor, MessagePageDirection, MessagePageParams, MessagePageResult, MessageRowUpdate, MessageSearchRow,
-    SearchMessagesParams, StaleRuntimeMessageRow,
+    ConversationChildCounts, ConversationFilters, ConversationRowUpdate, GoalProgressEvidence,
+    MentionableCandidatesParams, MessagePageCursor, MessagePageDirection, MessagePageParams, MessagePageResult,
+    MessageRowUpdate, MessageSearchRow, SearchMessagesParams, StaleRuntimeMessageRow,
 };
 pub use repository::cron::{
     ClaimCronRunParams, CronRunClaimResult, FinishCronRunParams, RecoverableCronRun, UpdateCronJobParams,
@@ -56,19 +56,20 @@ pub use repository::{
     FeedbackDiagnosticsProfile, FeedbackDiagnosticsProfileResult, FeedbackDiagnosticsRequest,
     FeedbackDiagnosticsResult, IAcpSessionRepository, IAgentMetadataRepository, IAssistantDefinitionRepository,
     IAssistantOverlayRepository, IAssistantOverrideRepository, IAssistantPreferenceRepository, IAssistantRepository,
-    IChannelRepository, IClientPreferenceRepository, IConversationRepository, ICronRepository,
-    IFeedbackDiagnosticsRepository, IMcpServerRepository, IOAuthTokenRepository, IProjectStore, IProviderRepository,
-    IRemoteAgentRepository, ISettingsRepository, ISidebarStore, ISkillRepository, ITeamAutonomyRepository,
-    ITeamRepository, ITeamSkillRequestRepository, ITurnActivityRepository, IUserOrderStore, IUserRepository,
-    MoveOutcome, OrderItemRef, PageDirection, PersistedSessionState, PinOutcome, PinnedCursor, SaveRuntimeStateParams,
-    SidebarConversationThin, SidebarProjectMeta, SidebarTeamThin, SqliteAcpSessionRepository,
+    IChannelRepository, IClientPreferenceRepository, IConversationGoalRepository, IConversationRepository,
+    ICronRepository, IFeedbackDiagnosticsRepository, IMcpServerRepository, IOAuthTokenRepository, IProjectStore,
+    IProviderRepository, IRemoteAgentRepository, ISettingsRepository, ISidebarStore, ISkillRepository,
+    ITeamAutonomyRepository, ITeamRepository, ITeamSkillRequestRepository, ITurnActivityRepository, IUserOrderStore,
+    IUserRepository, MoveOutcome, OrderItemRef, PageDirection, PersistedSessionState, PinOutcome, PinnedCursor,
+    SaveRuntimeStateParams, SidebarConversationThin, SidebarProjectMeta, SidebarTeamThin, SqliteAcpSessionRepository,
     SqliteAgentMetadataRepository, SqliteAssistantDefinitionRepository, SqliteAssistantOverlayRepository,
     SqliteAssistantOverrideRepository, SqliteAssistantPreferenceRepository, SqliteAssistantRepository,
-    SqliteChannelRepository, SqliteClientPreferenceRepository, SqliteConversationRepository, SqliteCronRepository,
-    SqliteFeedbackDiagnosticsRepository, SqliteMcpServerRepository, SqliteOAuthTokenRepository, SqliteProjectStore,
-    SqliteProviderRepository, SqliteRemoteAgentRepository, SqliteSettingsRepository, SqliteSidebarStore,
-    SqliteSkillRepository, SqliteTeamAutonomyRepository, SqliteTeamRepository, SqliteTeamSkillRequestRepository,
-    SqliteTurnActivityRepository, SqliteUserOrderStore, SqliteUserRepository,
+    SqliteChannelRepository, SqliteClientPreferenceRepository, SqliteConversationGoalRepository,
+    SqliteConversationRepository, SqliteCronRepository, SqliteFeedbackDiagnosticsRepository, SqliteMcpServerRepository,
+    SqliteOAuthTokenRepository, SqliteProjectStore, SqliteProviderRepository, SqliteRemoteAgentRepository,
+    SqliteSettingsRepository, SqliteSidebarStore, SqliteSkillRepository, SqliteTeamAutonomyRepository,
+    SqliteTeamRepository, SqliteTeamSkillRequestRepository, SqliteTurnActivityRepository, SqliteUserOrderStore,
+    SqliteUserRepository,
 };
 
 // Re-export sqlx pool type for downstream crates
