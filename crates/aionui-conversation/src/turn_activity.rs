@@ -309,6 +309,40 @@ impl TurnActivityTracker {
         self.dirty = true;
     }
 
+    /// A pending permission was cancelled/retracted without a user allow/deny
+    /// choice (`ResolutionDecision::Unknown`). Closes the block as `Stopped`
+    /// (never fabricating `Done`/`Denied`) and mirrors `resolve_permission`'s
+    /// terminal/duplicate guards and pending-state restoration so a cancelled
+    /// approval cannot linger as `Blocked` in the activity summary.
+    pub fn cancel_permission(&mut self, request_id: &str) {
+        if self.is_terminal() {
+            return;
+        }
+        let now = self.clock.now_ms();
+        let id = format!("perm:{request_id}");
+        let Some(state) = self.blocks.iter_mut().find(|b| b.block.id == id) else {
+            self.pending_permissions.retain(|p| p != request_id);
+            if self.pending_permissions.is_empty() && self.status == TurnActivityStatus::Blocked {
+                self.status = TurnActivityStatus::Running;
+                self.dirty = true;
+            }
+            return;
+        };
+        if !matches!(
+            state.block.status,
+            TurnActivityBlockStatus::Blocked | TurnActivityBlockStatus::Pending
+        ) {
+            return;
+        }
+        state.block.status = TurnActivityBlockStatus::Stopped;
+        state.block.ended_at_ms = Some(now);
+        self.pending_permissions.retain(|p| p != request_id);
+        if self.pending_permissions.is_empty() && self.status == TurnActivityStatus::Blocked {
+            self.status = TurnActivityStatus::Running;
+        }
+        self.dirty = true;
+    }
+
     /// Terminal transition driven by the relay (e.g. channel closed → stopped).
     pub fn finish(&mut self, status: TurnActivityStatus) {
         if self.is_terminal() {
@@ -325,9 +359,11 @@ impl TurnActivityTracker {
         self.close_thinking(block_status, now);
         self.close_text_note(block_status, now);
         self.close_open_tool_calls(block_status, now);
-        // No permission-decision event exists on the stream in stage 1: leave
-        // unresolved permission blocks Blocked (never fabricate Done). Only an
-        // explicit Denied terminal or `resolve_permission` updates them.
+        // Permission blocks are resolved by explicit decision events
+        // (`resolve_permission` allow/deny, `cancel_permission` for cancelled /
+        // retracted Unknown). A finished turn never fabricates Done for an
+        // unresolved block; only an explicit Denied terminal updates pending
+        // blocks directly.
         let pending: Vec<String> = self.pending_permissions.drain(..).collect();
         if status == TurnActivityStatus::Denied {
             for entry in pending {
@@ -3197,6 +3233,95 @@ mod tests {
         assert!(dup.poll().is_none(), "duplicate resolution must not emit");
         assert_eq!(dup.snapshot().blocks[0].status, TurnActivityBlockStatus::Done);
         assert_eq!(dup.revision(), rev);
+    }
+
+    #[test]
+    fn cancel_permission_marks_stopped_and_restores_running() {
+        let mut tracker = new_tracker();
+        observe_and_poll(
+            &mut tracker,
+            AgentStreamEvent::Permission(serde_json::json!({"request_id": "p-cancel"})),
+        );
+        assert_eq!(tracker.snapshot().status, TurnActivityStatus::Blocked);
+
+        tracker.cancel_permission("p-cancel");
+        let snap = tracker.poll().unwrap();
+        assert_eq!(snap.blocks[0].id, "perm:p-cancel");
+        assert_eq!(snap.blocks[0].status, TurnActivityBlockStatus::Stopped);
+        assert!(snap.blocks[0].ended_at_ms.is_some());
+        assert_eq!(snap.status, TurnActivityStatus::Running);
+        assert_ne!(snap.header.title_kind, HeaderTitleKind::WaitingApproval);
+        assert_eq!(snap.header.counts.stopped, 1);
+        assert_eq!(snap.header.counts.blocked, 0);
+        assert!(
+            !tracker.pending_permissions.iter().any(|p| p == "p-cancel"),
+            "cancelled permission must leave pending_permissions"
+        );
+    }
+
+    #[test]
+    fn cancel_permission_keeps_blocked_while_another_permission_is_pending() {
+        let mut tracker = new_tracker();
+        observe_and_poll(
+            &mut tracker,
+            AgentStreamEvent::Permission(serde_json::json!({"request_id": "p-first"})),
+        );
+        observe_and_poll(
+            &mut tracker,
+            AgentStreamEvent::Permission(serde_json::json!({"request_id": "p-second"})),
+        );
+
+        tracker.cancel_permission("p-first");
+        let snap = tracker.poll().unwrap();
+        let first = snap.blocks.iter().find(|b| b.id == "perm:p-first").unwrap();
+        let second = snap.blocks.iter().find(|b| b.id == "perm:p-second").unwrap();
+        assert_eq!(first.status, TurnActivityBlockStatus::Stopped);
+        assert_eq!(second.status, TurnActivityBlockStatus::Blocked);
+        assert_eq!(snap.status, TurnActivityStatus::Blocked);
+        assert_eq!(snap.header.counts.stopped, 1);
+        assert_eq!(snap.header.counts.blocked, 1);
+    }
+
+    #[test]
+    fn cancel_permission_after_terminal_or_duplicate_is_noop() {
+        let mut tracker = new_tracker();
+        observe_and_poll(
+            &mut tracker,
+            AgentStreamEvent::Permission(serde_json::json!({"request_id": "p-late"})),
+        );
+        let done = observe_and_poll(&mut tracker, AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+        let rev = done.revision;
+        tracker.cancel_permission("p-late");
+        assert!(tracker.poll().is_none());
+        let after = tracker.snapshot();
+        assert_eq!(after.revision, rev);
+        assert_eq!(after.blocks[0].status, TurnActivityBlockStatus::Blocked);
+        assert_eq!(after.header.counts.blocked, 1);
+
+        let mut dup = new_tracker();
+        observe_and_poll(
+            &mut dup,
+            AgentStreamEvent::Permission(serde_json::json!({"request_id": "p-dup"})),
+        );
+        dup.resolve_permission("p-dup", true);
+        let snap = dup.poll().unwrap();
+        assert_eq!(snap.blocks[0].status, TurnActivityBlockStatus::Done);
+        let rev = snap.revision;
+        dup.cancel_permission("p-dup");
+        assert!(dup.poll().is_none(), "cancel after allow must not emit");
+        assert_eq!(dup.snapshot().blocks[0].status, TurnActivityBlockStatus::Done);
+        assert_eq!(dup.revision(), rev);
+    }
+
+    #[test]
+    fn cancel_permission_missing_block_clears_pending() {
+        let mut tracker = new_tracker();
+        tracker.pending_permissions.push("ghost".to_owned());
+        tracker.status = TurnActivityStatus::Blocked;
+
+        tracker.cancel_permission("ghost");
+        assert!(tracker.pending_permissions.is_empty());
+        assert_eq!(tracker.status, TurnActivityStatus::Running);
     }
 
     #[test]

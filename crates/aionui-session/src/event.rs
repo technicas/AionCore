@@ -829,8 +829,8 @@ pub enum PermissionKind {
 /// Explicit allow/deny carried by a resolving event (`PermissionResolved` /
 /// `AskResolved`, P5-811). Default `Unknown` keeps pre-P5-811 frames and
 /// producers that cannot observe the user's choice (bookkeeping/cancel)
-/// backward compatible: the turn-activity tracker treats `Unknown` as "no
-/// decision" and leaves the permission block blocked.
+/// backward compatible: AionCore's relay closes the TurnActivity permission
+/// block as `Stopped` (cancelled/retracted) rather than leaving it blocked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResolutionDecision {

@@ -9,7 +9,7 @@ use crate::manager::acp::{AcpSession, AcpSessionEvent, PermissionRouter, Session
 use crate::manager::process_registry::{register_session_process, unregister_agent_process};
 use crate::protocol::acp::{AcpProtocol, PermissionRequest};
 use crate::protocol::error::{AcpError, CloseReason};
-use crate::protocol::events::AgentStreamEvent;
+use crate::protocol::events::{AgentStreamEvent, ConfirmationRemovedData, PermissionResolvedEventData};
 use crate::protocol::npx_cache_repair::CorruptNpxCacheRepair;
 use crate::protocol::send_error::AgentSendError;
 use crate::registry::CatalogSender;
@@ -73,6 +73,29 @@ fn emit_kill_terminal(
         let message = close_reason.user_facing_message();
         record_close_reason(close_reason);
         runtime.emit_error(message);
+    }
+}
+
+/// Announce ACP permissions drained by `PermissionRouter::cancel_all`:
+/// single-owner `ConfirmationRemoved` for the card plus
+/// `PermissionResolved{Unknown}` so the TurnActivity block closes as stopped
+/// instead of lingering blocked after cancel/kill.
+fn emit_cancelled_permission_events(runtime: &AgentRuntime, cancelled: Vec<aionui_common::Confirmation>) {
+    for confirmation in cancelled {
+        let removed = ConfirmationRemovedData {
+            id: confirmation.id,
+            call_id: confirmation.call_id,
+        };
+        let request_id = removed.activity_request_id().to_owned();
+        let _ = runtime
+            .event_sender()
+            .send(AgentStreamEvent::ConfirmationRemoved(removed));
+        let _ = runtime
+            .event_sender()
+            .send(AgentStreamEvent::PermissionResolved(PermissionResolvedEventData {
+                request_id,
+                decision: aionui_session::ResolutionDecision::Unknown,
+            }));
     }
 }
 
@@ -1601,7 +1624,8 @@ impl crate::agent_task::IAgentTask for AcpAgentManager {
             self.protocol
                 .cancel(CancelNotification::new(SessionId::new(sid.as_str())));
         }
-        self.permission_router.cancel_all();
+        let cancelled = self.permission_router.cancel_all();
+        emit_cancelled_permission_events(&self.runtime, cancelled);
 
         {
             let mut session = self.session.write().await;
@@ -1690,7 +1714,8 @@ impl crate::agent_task::IAgentTask for AcpAgentManager {
             }
         });
 
-        self.permission_router.cancel_all();
+        let cancelled = self.permission_router.cancel_all();
+        emit_cancelled_permission_events(&self.runtime, cancelled);
 
         emit_kill_terminal(&self.runtime, reason, |close_reason| {
             if let Ok(mut session) = self.session.try_write() {
@@ -2159,6 +2184,43 @@ mod tests {
         assert_eq!(runtime.status(), None);
         let res = tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await;
         assert!(res.is_err(), "cancel request must not emit a terminal event");
+    }
+
+    #[tokio::test]
+    async fn emit_cancelled_permission_events_sends_removed_and_unknown_resolution() {
+        let runtime = AgentRuntime::new("conv-cancel", "/tmp/workspace", 8);
+        let mut rx = runtime.subscribe();
+        let confirmation = aionui_common::Confirmation {
+            id: "tool-1".into(),
+            call_id: "tool-1".into(),
+            title: Some("edit wants to use: Edit".into()),
+            action: Some("Edit".into()),
+            description: "Edit file".into(),
+            command_type: Some("edit".into()),
+            options: Vec::new(),
+            questions: None,
+            plan: None,
+            elicitation: None,
+        };
+
+        super::emit_cancelled_permission_events(&runtime, vec![confirmation]);
+
+        let mut removed = None;
+        let mut resolved = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                AgentStreamEvent::ConfirmationRemoved(data) => removed = Some(data),
+                AgentStreamEvent::PermissionResolved(data) => resolved.push((data.request_id, data.decision)),
+                other => panic!("unexpected event for a cancelled ACP permission: {other:?}"),
+            }
+        }
+        let removed = removed.expect("cancel must emit ConfirmationRemoved for a drained permission");
+        assert_eq!(removed.id, "tool-1");
+        assert_eq!(removed.call_id, "tool-1");
+        assert_eq!(
+            resolved,
+            vec![("tool-1".to_owned(), aionui_session::ResolutionDecision::Unknown)]
+        );
     }
 
     // ---- augment_with_stderr behavioral tests ------------------------------

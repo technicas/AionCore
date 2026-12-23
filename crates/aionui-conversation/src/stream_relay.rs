@@ -1080,8 +1080,8 @@ impl StreamRelay {
                             // Internal-only removal (approval cancelled / stop):
                             // broadcast `confirmation.remove` only; never a
                             // `message.stream` frame, never persisted. The
-                            // TurnActivity block is left to PermissionResolved
-                            // (Unknown is a no-op in apply_activity_resolution).
+                            // producing path emits `PermissionResolved` with
+                            // `Unknown` alongside it (cancelled → stopped).
                             self.broadcast_confirmation_removed(&data.id, Some(&data.call_id));
                         }
                         AgentStreamEvent::SubagentStep(_) => {
@@ -1362,8 +1362,9 @@ impl StreamRelay {
         }
     }
 
-    /// Apply an explicit allow/deny decision to the tracker. `Unknown` (no
-    /// decision available from the producer) leaves the permission blocked.
+    /// Apply an explicit allow/deny/cancel decision to the tracker. `Unknown`
+    /// means the permission was cancelled/retracted without a user choice, so
+    /// its block closes as `Stopped` instead of lingering `Blocked`.
     async fn apply_activity_resolution(
         &self,
         tracker: &mut Option<TurnActivityTracker>,
@@ -1377,7 +1378,7 @@ impl StreamRelay {
         match decision {
             ResolutionDecision::Allow => tracker_ref.resolve_permission(request_id, true),
             ResolutionDecision::Deny => tracker_ref.resolve_permission(request_id, false),
-            ResolutionDecision::Unknown => {}
+            ResolutionDecision::Unknown => tracker_ref.cancel_permission(request_id),
         }
         self.flush_turn_activity(tracker, activity_db).await;
     }
@@ -4368,7 +4369,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn permission_resolved_unknown_keeps_blocked_and_finish_keeps_blocked() {
+    async fn permission_resolved_unknown_marks_stopped_and_finish_keeps_stopped() {
         use aionui_ai_agent::protocol::events::ResolutionDecision;
         let snapshots = run_activity_events(vec![
             permission_request_event("req-3"),
@@ -4376,13 +4377,65 @@ mod tests {
             AgentStreamEvent::Finish(FinishEventData::default()),
         ])
         .await;
-        assert!(
-            snapshots.iter().all(|s| s["blocks"][0]["status"] == "blocked"),
-            "unknown decision must not fabricate done/denied: {snapshots:?}"
-        );
         let last = snapshots.last().unwrap();
         assert_eq!(last["status"], "done");
-        assert_eq!(last["header"]["counts"]["blocked"], 1);
+        assert_eq!(last["blocks"][0]["id"], "perm:req-3");
+        assert_eq!(
+            last["blocks"][0]["status"], "stopped",
+            "unknown decision is a cancel/retraction and must close the permission block as stopped: {snapshots:?}"
+        );
+        assert_eq!(last["header"]["counts"]["stopped"], 1);
+        assert_eq!(last["header"]["counts"]["blocked"], 0);
+        assert!(
+            snapshots.iter().any(|s| s["status"] == "blocked"),
+            "the permission request itself still starts blocked: {snapshots:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ask_resolved_unknown_marks_permission_stopped() {
+        use aionui_ai_agent::protocol::events::ResolutionDecision;
+        let snapshots = run_activity_events(vec![
+            AgentStreamEvent::Ask(serde_json::json!({
+                "request_id": "ask-cancel",
+                "questions": [{"question": "Continue?", "options": []}]
+            })),
+            ask_resolved_event("ask-cancel", ResolutionDecision::Unknown),
+            AgentStreamEvent::Finish(FinishEventData::default()),
+        ])
+        .await;
+        let last = snapshots.last().unwrap();
+        let perm = last["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["id"] == "perm:ask-cancel")
+            .expect("ask permission block");
+        assert_eq!(perm["status"], "stopped");
+        assert_eq!(last["status"], "done");
+        assert_eq!(last["header"]["counts"]["stopped"], 1);
+        assert_eq!(last["header"]["counts"]["blocked"], 0);
+    }
+
+    #[tokio::test]
+    async fn permission_cancelled_then_late_allow_keeps_stopped() {
+        use aionui_ai_agent::protocol::events::ResolutionDecision;
+        let snapshots = run_activity_events(vec![
+            permission_request_event("req-late"),
+            permission_resolved_event("req-late", ResolutionDecision::Unknown),
+            permission_resolved_event("req-late", ResolutionDecision::Allow),
+            AgentStreamEvent::Finish(FinishEventData::default()),
+        ])
+        .await;
+        let last = snapshots.last().unwrap();
+        assert_eq!(last["status"], "done");
+        assert_eq!(last["blocks"][0]["id"], "perm:req-late");
+        assert_eq!(
+            last["blocks"][0]["status"], "stopped",
+            "a late allow must not flip a cancelled permission back: {snapshots:?}"
+        );
+        assert_eq!(last["header"]["counts"]["stopped"], 1);
+        assert_eq!(last["header"]["counts"]["blocked"], 0);
     }
 
     #[tokio::test]

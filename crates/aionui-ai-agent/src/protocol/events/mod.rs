@@ -342,6 +342,19 @@ pub struct ConfirmationRemovedData {
     pub call_id: String,
 }
 
+impl ConfirmationRemovedData {
+    /// Turn-activity permission block key (`perm:{request_id}`): the tool
+    /// `call_id`, falling back to the confirmation `id` when `call_id` is
+    /// empty (matches `turn_activity::on_acp_permission`).
+    pub(crate) fn activity_request_id(&self) -> &str {
+        if self.call_id.trim().is_empty() {
+            &self.id
+        } else {
+            &self.call_id
+        }
+    }
+}
+
 /// Data for the internal-only [`AgentStreamEvent::AskResolved`] event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AskResolvedEventData {

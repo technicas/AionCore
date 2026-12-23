@@ -871,14 +871,61 @@ async fn aionrs_manager_stop_emits_confirmation_removed_for_pending_permission()
 
     assert!(agent.get_confirmations().is_empty());
     let mut removed = None;
+    let mut resolved = Vec::new();
     while let Ok(event) = rx.try_recv() {
-        if let AgentStreamEvent::ConfirmationRemoved(data) = event {
-            removed = Some(data);
+        match event {
+            AgentStreamEvent::ConfirmationRemoved(data) => removed = Some(data),
+            AgentStreamEvent::PermissionResolved(data) => resolved.push((data.request_id, data.decision)),
+            _ => {}
         }
     }
     let data = removed.expect("stop must emit ConfirmationRemoved for a pending permission");
     assert_eq!(data.id, "c1");
     assert_eq!(data.call_id, "call-1");
+    assert_eq!(
+        resolved,
+        vec![("call-1".to_owned(), aionui_session::ResolutionDecision::Unknown)],
+        "stop must resolve the removed plain permission as Unknown"
+    );
+}
+
+#[tokio::test]
+async fn aionrs_manager_stop_resolves_each_removed_permission_once() {
+    let agent = AionrsAgentManager::new(
+        "conv-perm-resolve-each".into(),
+        "/project".into(),
+        make_test_config(),
+        None,
+    )
+    .await
+    .unwrap();
+    let mut rx = agent.subscribe();
+    {
+        let mut confs = agent.confirmations.write().unwrap();
+        confs.push(plain_permission_confirmation("c1", "call-1"));
+        confs.push(plain_permission_confirmation("c2", "call-2"));
+        confs.push(ask_confirmation("ask-stop"));
+        confs.push(plan_confirmation("plan-stop"));
+        confs.push(elicitation_confirmation("elicit-stop"));
+    }
+    agent.runtime.reset_for_new_turn(ConversationStatus::Running);
+
+    agent.request_stop(None, "test");
+
+    assert!(agent.get_confirmations().is_empty());
+    let (removed, resolved) = drain_removal_events(&mut rx);
+    let mut removed_calls: Vec<&str> = removed.iter().map(|data| data.call_id.as_str()).collect();
+    removed_calls.sort_unstable();
+    assert_eq!(removed_calls, vec!["call-1", "call-2"]);
+    let mut resolved_ids: Vec<&str> = resolved.iter().map(|(id, _)| id.as_str()).collect();
+    resolved_ids.sort_unstable();
+    assert_eq!(resolved_ids, vec!["call-1", "call-2"]);
+    assert!(
+        resolved
+            .iter()
+            .all(|(_, decision)| *decision == aionui_session::ResolutionDecision::Unknown),
+        "removed plain permissions must resolve as Unknown: {resolved:?}"
+    );
 }
 
 #[tokio::test]
@@ -910,6 +957,9 @@ async fn aionrs_manager_stop_does_not_double_remove_ask_plan_elicitation() {
             }
             AgentStreamEvent::ConfirmationRemoved(data) => {
                 panic!("special confirmations must not emit ConfirmationRemoved: {data:?}")
+            }
+            AgentStreamEvent::PermissionResolved(data) => {
+                panic!("special confirmations must not emit PermissionResolved: {data:?}")
             }
             _ => {}
         }
@@ -945,6 +995,26 @@ fn drain_confirmation_removed(
         }
     }
     removed
+}
+
+fn drain_removal_events(
+    rx: &mut tokio::sync::broadcast::Receiver<AgentStreamEvent>,
+) -> (
+    Vec<ConfirmationRemovedData>,
+    Vec<(String, aionui_session::ResolutionDecision)>,
+) {
+    let mut removed = Vec::new();
+    let mut resolved = Vec::new();
+    loop {
+        match rx.try_recv() {
+            Ok(AgentStreamEvent::ConfirmationRemoved(data)) => removed.push(data),
+            Ok(AgentStreamEvent::PermissionResolved(data)) => resolved.push((data.request_id, data.decision)),
+            Ok(_) => {}
+            Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+            Err(TryRecvError::Lagged(_)) => continue,
+        }
+    }
+    (removed, resolved)
 }
 
 fn spin_gate(arrived: &std::sync::atomic::AtomicUsize, go: &std::sync::atomic::AtomicBool) {
@@ -992,18 +1062,26 @@ async fn aionrs_manager_stop_does_not_re_remove_confirmation_already_removed_by_
     })
     .unwrap();
 
-    let sink_removed = drain_confirmation_removed(&mut rx);
+    let (sink_removed, sink_resolved) = drain_removal_events(&mut rx);
     assert_eq!(sink_removed.len(), 1);
     assert_eq!(sink_removed[0].id, "c1");
     assert_eq!(sink_removed[0].call_id, "call-1");
+    assert_eq!(
+        sink_resolved,
+        vec![("call-1".to_owned(), aionui_session::ResolutionDecision::Unknown)]
+    );
 
     agent.request_stop(None, "test");
 
     assert!(agent.get_confirmations().is_empty());
-    let stop_removed = drain_confirmation_removed(&mut rx);
+    let (stop_removed, stop_resolved) = drain_removal_events(&mut rx);
     assert!(
         stop_removed.is_empty(),
         "stop must not re-emit a confirmation already removed by the sink: {stop_removed:?}"
+    );
+    assert!(
+        stop_resolved.is_empty(),
+        "stop must not re-emit PermissionResolved for a confirmation already removed by the sink: {stop_resolved:?}"
     );
 }
 
@@ -1029,13 +1107,22 @@ async fn aionrs_manager_stop_does_not_re_remove_confirmation_already_confirmed()
         .confirm("m1", "call-1", serde_json::json!({ "value": "allow" }), false)
         .unwrap();
     assert!(agent.get_confirmations().is_empty());
+    let (_, confirm_resolved) = drain_removal_events(&mut rx);
+    assert_eq!(
+        confirm_resolved,
+        vec![("call-1".to_owned(), aionui_session::ResolutionDecision::Allow)]
+    );
 
     agent.request_stop(None, "test");
 
-    let removed = drain_confirmation_removed(&mut rx);
+    let (removed, resolved) = drain_removal_events(&mut rx);
     assert!(
         removed.is_empty(),
         "stop must not emit ConfirmationRemoved for a confirmation the user already confirmed: {removed:?}"
+    );
+    assert!(
+        resolved.is_empty(),
+        "stop must not emit PermissionResolved for a confirmation the user already confirmed: {resolved:?}"
     );
 }
 

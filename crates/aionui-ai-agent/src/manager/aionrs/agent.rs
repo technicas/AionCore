@@ -57,7 +57,8 @@ use crate::compact_policy::{
 use crate::dev_prompt_dump::{AgentFinalInputDump, dump_agent_final_input};
 use crate::error::AgentError;
 use crate::protocol::events::{
-    AgentStreamEvent, AskResolvedEventData, ConfirmationRemovedData, FinalTextCandidateData, TipType, TipsEventData,
+    AgentStreamEvent, AskResolvedEventData, ConfirmationRemovedData, FinalTextCandidateData,
+    PermissionResolvedEventData, TipType, TipsEventData,
 };
 use crate::protocol::send_error::AgentSendError;
 use crate::types::{AionrsResolvedConfig, SendMessageData};
@@ -792,10 +793,21 @@ impl AionrsAgentManager {
         };
 
         for data in pending_permissions {
+            // The removed plain permission has no user allow/deny decision:
+            // resolve its TurnActivity block as cancelled (`Unknown` → stopped)
+            // right after the single-owner card removal.
+            let request_id = data.activity_request_id().to_owned();
             let _ = self
                 .runtime
                 .event_sender()
                 .send(AgentStreamEvent::ConfirmationRemoved(data));
+            let _ =
+                self.runtime
+                    .event_sender()
+                    .send(AgentStreamEvent::PermissionResolved(PermissionResolvedEventData {
+                        request_id,
+                        decision: aionui_session::ResolutionDecision::Unknown,
+                    }));
         }
 
         if !pending_ask_ids.is_empty() {

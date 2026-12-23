@@ -205,11 +205,22 @@ impl PermissionRouter {
         Ok((confirmation, decision))
     }
 
-    /// Cancel all pending permission requests. Called during `stop()` and `kill()`.
-    pub fn cancel_all(&self) {
-        for (_, pending) in self.pending_permissions.lock().unwrap().drain() {
-            let _ = pending.responder.send(PermissionDecision::Cancelled);
-        }
+    /// Cancel all pending permission requests. Called during `stop()` and
+    /// `kill()`. Returns the confirmations actually drained under the same
+    /// mutex so the caller can emit their single-owner removal/resolution
+    /// events (a concurrent confirm removes at most one entry).
+    pub fn cancel_all(&self) -> Vec<Confirmation> {
+        let drained: Vec<PendingPermission> = {
+            let mut pending = self.pending_permissions.lock().unwrap();
+            pending.drain().map(|(_, entry)| entry).collect()
+        };
+        drained
+            .into_iter()
+            .map(|pending| {
+                let _ = pending.responder.send(PermissionDecision::Cancelled);
+                pending.confirmation
+            })
+            .collect()
     }
 
     /// Whether a graceful shutdown is in progress.
@@ -589,12 +600,20 @@ mod tests {
     fn cancel_all_removes_pending_confirmations() {
         let (_tx, rx) = mpsc::channel(1);
         let router = PermissionRouter::new(rx);
-        let (response_tx, _response_rx) = oneshot::channel();
+        let (response_tx, mut response_rx) = oneshot::channel();
         router.insert_pending_for_test("tool-1".to_owned(), response_tx, sample_confirmation("tool-1"));
 
-        router.cancel_all();
+        let cancelled = router.cancel_all();
 
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(cancelled[0].id, "tool-1");
+        assert_eq!(cancelled[0].call_id, "tool-1");
         assert!(router.get_confirmations().is_empty());
+        assert!(matches!(response_rx.try_recv(), Ok(PermissionDecision::Cancelled)));
+
+        // A second cancel_all drains nothing: only the first drain owns the
+        // removal broadcast.
+        assert!(router.cancel_all().is_empty());
     }
 
     #[tokio::test]

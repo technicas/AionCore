@@ -12,7 +12,8 @@ use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 
 use crate::protocol::events::{
-    AcpPermissionEventData, AgentStreamEvent, ConfirmationRemovedData, ToolCallEventData, ToolCallStatus,
+    AcpPermissionEventData, AgentStreamEvent, ConfirmationRemovedData, PermissionResolvedEventData, ToolCallEventData,
+    ToolCallStatus,
 };
 
 /// Implements `ProtocolEmitter` for the aioncore context.
@@ -293,7 +294,17 @@ impl ProtocolEmitter for BackendProtocolSink {
                     });
                 }
                 for data in removed {
+                    // The cancelled plain permission has no user allow/deny
+                    // decision: resolve its TurnActivity block as cancelled
+                    // (`Unknown` → stopped) right after the card removal.
+                    let request_id = data.activity_request_id().to_owned();
                     let _ = self.event_tx.send(AgentStreamEvent::ConfirmationRemoved(data));
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::PermissionResolved(PermissionResolvedEventData {
+                            request_id,
+                            decision: aionui_session::ResolutionDecision::Unknown,
+                        }));
                 }
 
                 let _ = self.event_tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
@@ -555,6 +566,15 @@ mod tests {
             other => panic!("Expected ConfirmationRemoved first, got {:?}", other),
         }
 
+        let resolved = rx.try_recv().unwrap();
+        match resolved {
+            AgentStreamEvent::PermissionResolved(data) => {
+                assert_eq!(data.request_id, "c1");
+                assert_eq!(data.decision, aionui_session::ResolutionDecision::Unknown);
+            }
+            other => panic!("Expected PermissionResolved(Unknown) after removal, got {:?}", other),
+        }
+
         let received = rx.try_recv().unwrap();
         match received {
             AgentStreamEvent::ToolCall(data) => {
@@ -621,7 +641,11 @@ mod tests {
         let received = rx.try_recv().unwrap();
         assert!(
             matches!(received, AgentStreamEvent::ToolCall(_)),
-            "a confirmation already removed by confirm must not emit ConfirmationRemoved: {received:?}"
+            "a confirmation already removed by confirm must not emit ConfirmationRemoved or PermissionResolved: {received:?}"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "no PermissionResolved(Unknown) for a confirmation already removed by confirm"
         );
     }
 
@@ -829,9 +853,12 @@ mod tests {
         let event = rx.try_recv().unwrap();
         assert!(
             matches!(event, AgentStreamEvent::ToolCall(_)),
-            "ask confirmations are removed by *Resolved, never ConfirmationRemoved: {event:?}"
+            "ask confirmations are removed by *Resolved, never ConfirmationRemoved or PermissionResolved: {event:?}"
         );
-        assert!(rx.try_recv().is_err(), "no ConfirmationRemoved for an ask confirmation");
+        assert!(
+            rx.try_recv().is_err(),
+            "no ConfirmationRemoved or PermissionResolved for an ask confirmation"
+        );
     }
 
     // ── REQ-048: plan approval ───────────────────────────────────────────
