@@ -1603,11 +1603,41 @@ mod tests {
         assert!(dirs[0].join("aionui.db").exists(), "the main file must be copied");
     }
 
-    #[tokio::test]
-    async fn startup_check_failure_closes_the_pool() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("aionui.db");
-        let db = init_database(&path).await.unwrap();
+    /// BUG-197: bound for waiting on the OS to release the database file
+    /// before a rename check fails. `pool.close().await` closes our SQLite
+    /// handles synchronously; the margin only covers an external process
+    /// (scanner/indexer) holding the freshly written database without
+    /// FILE_SHARE_DELETE under a loaded full-suite gate.
+    const POOL_RELEASE_WAIT_BUDGET: Duration = Duration::from_secs(15);
+
+    /// Wait for the OS to release `path` (bounded by `budget`), then rename it.
+    ///
+    /// A genuinely leaked handle keeps failing and exhausts the budget, so the
+    /// check still locks in "the pool was closed before returning the error";
+    /// only transient external holders longer than the old fixed 50×20ms
+    /// (≈1s) window are tolerated (BUG-197).
+    fn rename_after_pool_close(path: &Path, renamed: &Path, budget: Duration) -> std::io::Result<()> {
+        let deadline = Instant::now() + budget;
+        let mut delay = Duration::from_millis(20);
+        loop {
+            match std::fs::rename(path, renamed) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(error);
+                    }
+                    std::thread::sleep(delay.min(deadline - now));
+                    delay = (delay * 2).min(Duration::from_millis(500));
+                }
+            }
+        }
+    }
+
+    /// Seed a database whose trailing data pages are zeroed. Opening and
+    /// migrations still succeed, but `PRAGMA quick_check` fails.
+    async fn create_database_failing_startup_check(path: &Path) {
+        let db = init_database(path).await.unwrap();
         sqlx::query("CREATE TABLE startup_probe (x INTEGER NOT NULL)")
             .execute(db.pool())
             .await
@@ -1621,19 +1651,26 @@ mod tests {
         }
         db.close().await;
         for side in ["-wal", "-shm"] {
-            let _ = std::fs::remove_file(sqlite_sidecar_path(&path, side));
+            let _ = std::fs::remove_file(sqlite_sidecar_path(path, side));
         }
         // Corrupt only the trailing data pages so opening and migrations still
         // succeed but PRAGMA quick_check fails.
         {
             use std::io::{Seek, SeekFrom, Write};
-            let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+            let mut file = OpenOptions::new().write(true).open(path).unwrap();
             let len = file.metadata().unwrap().len();
             assert!(len > 4096 * 2, "expected multiple pages");
             file.seek(SeekFrom::Start(len - 4096)).unwrap();
             file.write_all(&[0u8; 4096]).unwrap();
             file.sync_all().unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn startup_check_failure_closes_the_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aionui.db");
+        create_database_failing_startup_check(&path).await;
 
         let err = try_init_file_staged(&path)
             .await
@@ -1647,23 +1684,89 @@ mod tests {
         // The failed initialization must not leave an open SQLite handle in the
         // pool; on Windows that would block renaming the file immediately.
         let renamed = dir.path().join("after-failure.db");
-        let mut last_err = None;
-        for _ in 0..50 {
-            match std::fs::rename(&path, &renamed) {
-                Ok(()) => {
-                    last_err = None;
-                    break;
-                }
-                Err(error) => {
-                    last_err = Some(error);
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-            }
-        }
+        let result = rename_after_pool_close(&path, &renamed, POOL_RELEASE_WAIT_BUDGET);
         assert!(
-            last_err.is_none(),
-            "pool must be closed before returning the error: {last_err:?}"
+            result.is_ok(),
+            "pool must be closed before returning the error: {result:?}"
         );
+    }
+
+    /// BUG-197: on Windows an external scanner (or any other process holding
+    /// the freshly written database without FILE_SHARE_DELETE) can keep the
+    /// rename failing with os error 32 for longer than the old fixed 1s
+    /// window, even though `pool.close().await` already closed every SQLite
+    /// handle synchronously.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn startup_check_failure_waits_for_a_delayed_external_handle() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aionui.db");
+        create_database_failing_startup_check(&path).await;
+        try_init_file_staged(&path)
+            .await
+            .expect_err("startup self-check must refuse the damaged database");
+
+        // Simulate an external holder that does not grant FILE_SHARE_DELETE
+        // for longer than the old fixed 1s retry window.
+        let held = Arc::new(AtomicBool::new(false));
+        let held_by_holder = Arc::clone(&held);
+        let holder_path = path.clone();
+        let holder = std::thread::spawn(move || {
+            let file = OpenOptions::new()
+                .read(true)
+                .share_mode(0x1 | 0x2) // FILE_SHARE_READ | FILE_SHARE_WRITE, no DELETE
+                .open(&holder_path)
+                .expect("hold the database like an external scanner");
+            held_by_holder.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(1500));
+            drop(file);
+        });
+        while !held.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let renamed = dir.path().join("after-failure.db");
+        let result = rename_after_pool_close(&path, &renamed, POOL_RELEASE_WAIT_BUDGET);
+        holder.join().unwrap();
+        assert!(
+            result.is_ok(),
+            "a delayed external handle must not fail the pool-closed check: {result:?}"
+        );
+    }
+
+    /// BUG-197 guard: the wider wait must not turn the check into a no-op.
+    /// While a handle without FILE_SHARE_DELETE is still open, the bounded
+    /// rename wait must keep failing with the sharing violation.
+    #[cfg(windows)]
+    #[test]
+    fn rename_wait_fails_while_a_handle_is_still_open() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("held.db");
+        let renamed = dir.path().join("renamed.db");
+        std::fs::write(&path, b"x").unwrap();
+        let holder = OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2) // FILE_SHARE_READ | FILE_SHARE_WRITE, no DELETE
+            .open(&path)
+            .unwrap();
+
+        let err = rename_after_pool_close(&path, &renamed, Duration::from_millis(200))
+            .expect_err("a still-open handle must keep blocking rename");
+        assert_eq!(
+            err.raw_os_error(),
+            Some(32),
+            "expected ERROR_SHARING_VIOLATION from the bounded wait: {err:?}"
+        );
+
+        drop(holder);
+        rename_after_pool_close(&path, &renamed, Duration::from_millis(200))
+            .expect("rename must succeed once the handle is released");
     }
 
     #[tokio::test]
