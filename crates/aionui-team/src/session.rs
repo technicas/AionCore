@@ -229,6 +229,9 @@ pub struct TeamSession {
     /// REQ-055: whether the next AutoContinue batch was scheduled in
     /// long-running mode (set by the watchdog, consumed by the wake payload).
     auto_continue_long_running: AtomicBool,
+    /// P5-1152: last logged team-busy deferral signature (slot:reasons), used
+    /// by the watchdog to log deferred/resumed transitions once.
+    autonomy_busy_signature: Mutex<Option<String>>,
 }
 
 impl TeamSession {
@@ -353,6 +356,7 @@ impl TeamSession {
             autonomy_notify: Arc::new(Notify::new()),
             last_autonomy_terminal: Mutex::new(None),
             auto_continue_long_running: AtomicBool::new(false),
+            autonomy_busy_signature: Mutex::new(None),
         })
     }
 
@@ -402,6 +406,17 @@ impl TeamSession {
 
     pub(crate) fn take_autonomy_terminal(&self) -> Option<crate::autonomy::AutonomyTurnTerminal> {
         self.last_autonomy_terminal.lock().ok().and_then(|mut slot| slot.take())
+    }
+
+    /// P5-1152: swap the last logged team-busy deferral signature, returning
+    /// the previous value so the watchdog logs deferred/resumed transitions
+    /// only when the signature actually changes.
+    pub(crate) fn swap_autonomy_busy_signature(&self, next: Option<String>) -> Option<String> {
+        let mut slot = self
+            .autonomy_busy_signature
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::replace(&mut *slot, next)
     }
 
     /// REQ-055: enqueue one auto-continue turn for the lead slot. No mailbox

@@ -1400,6 +1400,7 @@ mod mock_agent {
         pub event_tx: broadcast::Sender<AgentStreamEvent>,
         pub confirmations: Vec<Confirmation>,
         pub status: Option<std::sync::Arc<std::sync::Mutex<Option<ConversationStatus>>>>,
+        pub live_background_tasks: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl MockAgent {
@@ -1415,6 +1416,19 @@ mod mock_agent {
             Self::with_confirmations_and_status(conversation_id, workspace, confirmations, None)
         }
 
+        /// P5-1152: an agent whose coarse status and live background-task count
+        /// are shared with the test so it can toggle them while a session runs.
+        pub fn with_live_controls(
+            conversation_id: String,
+            workspace: String,
+            status: std::sync::Arc<std::sync::Mutex<Option<ConversationStatus>>>,
+            live_background_tasks: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        ) -> Self {
+            let mut agent = Self::with_confirmations_and_status(conversation_id, workspace, Vec::new(), Some(status));
+            agent.live_background_tasks = live_background_tasks;
+            agent
+        }
+
         fn with_confirmations_and_status(
             conversation_id: String,
             workspace: String,
@@ -1428,6 +1442,7 @@ mod mock_agent {
                 event_tx,
                 confirmations,
                 status,
+                live_background_tasks: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             }
         }
     }
@@ -1448,6 +1463,9 @@ mod mock_agent {
         }
         fn last_activity_at(&self) -> TimestampMs {
             0
+        }
+        fn live_background_tasks(&self) -> usize {
+            self.live_background_tasks.load(std::sync::atomic::Ordering::SeqCst)
         }
         fn subscribe(&self) -> broadcast::Receiver<AgentStreamEvent> {
             self.event_tx.subscribe()
@@ -9027,6 +9045,9 @@ fn setup_autonomy_harness_with_port(
     svc.with_autonomy_repo(autonomy.clone());
     svc.with_client_preference_repo(prefs.clone());
     svc.with_autonomy_tick_interval_ms(tick_ms);
+    // P5-1152: the pacing gate is a production default (30s); tests disable it
+    // so the existing 3-turn no-progress sequence still runs inside wait_until.
+    svc.with_autonomy_min_continue_interval_ms(0);
     AutonomyHarness {
         svc,
         repo: team_repo,
@@ -9040,6 +9061,15 @@ fn setup_scripted_autonomy_harness(
     settings: &[(&str, &str)],
     tick_ms: u64,
 ) -> (AutonomyHarness, Arc<ScriptedAutonomyTurnPort>) {
+    setup_scripted_autonomy_harness_with_factory(actions, settings, tick_ms, success_factory())
+}
+
+fn setup_scripted_autonomy_harness_with_factory(
+    actions: Vec<AutonomyAction>,
+    settings: &[(&str, &str)],
+    tick_ms: u64,
+    factory: AgentFactory,
+) -> (AutonomyHarness, Arc<ScriptedAutonomyTurnPort>) {
     let team_repo = Arc::new(FullMockTeamRepo::new());
     let port = Arc::new(ScriptedAutonomyTurnPort::new(team_repo.clone(), actions));
     let team_repo_dyn: Arc<dyn ITeamRepository> = team_repo.clone();
@@ -9049,7 +9079,7 @@ fn setup_scripted_autonomy_harness(
     let conversation_ports = Arc::new(FakeConversationPorts::new(conv_repo));
     let conversation_port: Arc<dyn TeamConversationProvisioningPort> = conversation_ports.clone();
     let projection_store: Arc<dyn TeamProjectionMessageStore> = conversation_ports.clone();
-    let task_manager: Arc<dyn IWorkerTaskManager> = Arc::new(CountingTaskManager::new(success_factory()));
+    let task_manager: Arc<dyn IWorkerTaskManager> = Arc::new(CountingTaskManager::new(factory));
     let backend_binary_path = Arc::new(std::path::PathBuf::from("/tmp/aioncore-test"));
     let provider_repo: Arc<dyn IProviderRepository> = Arc::new(DefaultProviderRepo);
     let svc = TeamSessionService::new_with_capability_port(
@@ -9076,6 +9106,7 @@ fn setup_scripted_autonomy_harness(
     svc.with_autonomy_repo(autonomy.clone());
     svc.with_client_preference_repo(prefs.clone());
     svc.with_autonomy_tick_interval_ms(tick_ms);
+    svc.with_autonomy_min_continue_interval_ms(0);
     (
         AutonomyHarness {
             svc,
@@ -9275,6 +9306,318 @@ async fn autonomy_stops_after_three_no_progress_turns() {
         state.last_stop_reason,
         Some(aionui_api_types::AutonomyStopReason::NoProgress)
     );
+}
+
+#[derive(Clone)]
+struct MockTaskControls {
+    status: Arc<Mutex<Option<aionui_common::ConversationStatus>>>,
+    live_background_tasks: Arc<AtomicUsize>,
+}
+
+impl MockTaskControls {
+    fn new() -> Self {
+        Self {
+            status: Arc::new(Mutex::new(None)),
+            live_background_tasks: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+/// P5-1152: factory whose MockAgent exposes shared status / live background
+/// task controls per conversation so a test can flip them while the team runs.
+fn controlled_factory(controls: Arc<Mutex<HashMap<String, MockTaskControls>>>) -> AgentFactory {
+    use futures_util::FutureExt;
+    Arc::new(move |opts: BuildTaskOptions| {
+        let controls = Arc::clone(&controls);
+        async move {
+            let conversation_id = opts.context.conversation.conversation_id.clone();
+            let ctrl = controls.lock().unwrap().get(&conversation_id).cloned();
+            let agent = match ctrl {
+                Some(ctrl) => mock_agent::MockAgent::with_live_controls(
+                    conversation_id,
+                    opts.context.workspace.path,
+                    ctrl.status,
+                    ctrl.live_background_tasks,
+                ),
+                None => mock_agent::MockAgent::new(conversation_id, opts.context.workspace.path),
+            };
+            Ok(aionui_ai_agent::AgentInstance::Mock(Arc::new(agent)))
+        }
+        .boxed()
+    })
+}
+
+async fn teammate_of(svc: &Arc<TeamSessionService>, team_id: &str) -> (String, String) {
+    let team = svc.get_team("user1", team_id).await.unwrap();
+    let worker = team
+        .assistants
+        .iter()
+        .find(|agent| agent.role == "teammate")
+        .expect("teammate");
+    (worker.slot_id.clone(), worker.conversation_id.clone())
+}
+
+async fn wait_runtime_ready(recorder: &RecordingBroadcaster, slot_id: &str) {
+    let ready = || {
+        recorder
+            .events_by_name("team.agentRuntimeStatusChanged")
+            .iter()
+            .any(|event| {
+                event.data.get("slot_id").and_then(serde_json::Value::as_str) == Some(slot_id)
+                    && event.data.get("status").and_then(serde_json::Value::as_str) == Some("ready")
+            })
+    };
+    wait_until(ready, "teammate runtime ready").await;
+}
+
+/// P5-1152: turn port that reports `on_started` and then holds any TEAMMATE
+/// turn at a semaphore (active batch) while letting Lead turns complete.
+struct WorkerGatedTurnPort {
+    requests: Mutex<Vec<AgentTurnRequest>>,
+    gate: Arc<tokio::sync::Semaphore>,
+    entered: tokio::sync::mpsc::UnboundedSender<AgentTurnRequest>,
+}
+
+impl WorkerGatedTurnPort {
+    fn requests(&self) -> Vec<AgentTurnRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl AgentTurnExecutionPort for WorkerGatedTurnPort {
+    async fn run_agent_turn(&self, mut request: AgentTurnRequest) -> Result<AgentTurnOutcome, AgentTurnExecutionError> {
+        let turn_id = format!("turn-gated-{}", request.slot_id);
+        if let Some(on_started) = request.on_started.as_ref() {
+            on_started(AgentTurnStarted {
+                team_run_id: request.team_run_id.clone(),
+                slot_id: request.slot_id.clone(),
+                role: request.role.clone(),
+                conversation_id: request.conversation_id.clone(),
+                turn_id: turn_id.clone(),
+            })
+            .await;
+        }
+        if request.role == aionui_api_types::TeamRunTargetRole::Teammate {
+            let _ = self.entered.send(request.clone());
+            let _permit = self.gate.acquire().await.expect("gate open");
+            request.on_started = None;
+        }
+        self.requests.lock().unwrap().push(request.clone());
+        Ok(AgentTurnOutcome {
+            conversation_id: request.conversation_id,
+            turn_id,
+            status: AgentTurnStatus::Completed,
+            runtime: None,
+            saw_tool_or_side_effect: false,
+        })
+    }
+}
+
+#[tokio::test]
+async fn autonomy_defers_while_teammate_has_live_background_tasks() {
+    let controls: Arc<Mutex<HashMap<String, MockTaskControls>>> = Arc::new(Mutex::new(HashMap::new()));
+    let (harness, port) =
+        setup_scripted_autonomy_harness_with_factory(vec![], &[], 20, controlled_factory(controls.clone()));
+    let (team_id, _lead, _lead_conv) = create_autonomy_team(&harness.svc).await;
+    let (worker_slot, worker_conv) = teammate_of(&harness.svc, &team_id).await;
+    let controls_entry = MockTaskControls::new();
+    controls_entry.live_background_tasks.store(1, Ordering::SeqCst);
+    let worker_bg = Arc::clone(&controls_entry.live_background_tasks);
+    controls.lock().unwrap().insert(worker_conv.clone(), controls_entry);
+
+    harness.svc.ensure_session("user1", &team_id).await.unwrap();
+    harness
+        .svc
+        .attach_agent_runtime("user1", &team_id, &worker_slot)
+        .await
+        .unwrap();
+    wait_runtime_ready(&harness.broadcaster, &worker_slot).await;
+    seed_task(&harness.repo, &team_id, "t1");
+
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    assert!(
+        port.requests().is_empty(),
+        "auto-continue must defer while a teammate has live background tasks: {:?}",
+        port.requests()
+    );
+    let state = harness.svc.get_autonomy_state("user1", &team_id).await.unwrap();
+    assert_eq!(state.no_progress_count, 0);
+    assert_eq!(state.turns_used, 0);
+    assert!(
+        state.wall_clock_started_at.is_some(),
+        "first busy deferral must start the wall-clock epoch: {state:?}"
+    );
+
+    worker_bg.store(0, Ordering::SeqCst);
+    wait_until(
+        || {
+            port.requests()
+                .iter()
+                .any(|request| matches!(request.source, AgentTurnSource::AutoContinue))
+        },
+        "auto-continue resumes after teammate background work ends",
+    )
+    .await;
+    let state = harness.svc.get_autonomy_state("user1", &team_id).await.unwrap();
+    assert!(
+        state.turns_used >= 1,
+        "auto-continue turns resumed after background work ended: {state:?}"
+    );
+}
+
+#[tokio::test]
+async fn autonomy_defers_while_teammate_batch_active() {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+    let port = Arc::new(WorkerGatedTurnPort {
+        requests: Mutex::new(Vec::new()),
+        gate: gate.clone(),
+        entered: entered_tx,
+    });
+    let harness = setup_autonomy_harness_with_port(port.clone(), &[], 20);
+    let (team_id, _lead, _lead_conv) = create_autonomy_team(&harness.svc).await;
+    let (worker_slot, _worker_conv) = teammate_of(&harness.svc, &team_id).await;
+
+    harness.svc.ensure_session("user1", &team_id).await.unwrap();
+    harness
+        .svc
+        .attach_agent_runtime("user1", &team_id, &worker_slot)
+        .await
+        .unwrap();
+    wait_runtime_ready(&harness.broadcaster, &worker_slot).await;
+    harness
+        .svc
+        .send_message_to_agent("user1", &team_id, &worker_slot, "run the long gate", None)
+        .await
+        .unwrap();
+    let _worker_request = tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+        .await
+        .expect("teammate turn should start")
+        .expect("teammate turn channel");
+
+    seed_task(&harness.repo, &team_id, "t1");
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    assert!(
+        port.requests()
+            .iter()
+            .all(|request| request.role != aionui_api_types::TeamRunTargetRole::Lead),
+        "auto-continue must defer while a teammate batch/turn is active: {:?}",
+        port.requests()
+    );
+    let state = harness.svc.get_autonomy_state("user1", &team_id).await.unwrap();
+    assert_eq!(state.turns_used, 0);
+
+    gate.add_permits(1);
+    wait_until(
+        || {
+            port.requests().iter().any(|request| {
+                request.role == aionui_api_types::TeamRunTargetRole::Lead
+                    && matches!(request.source, AgentTurnSource::AutoContinue)
+            })
+        },
+        "auto-continue resumes after teammate batch ends",
+    )
+    .await;
+    let state = harness.svc.get_autonomy_state("user1", &team_id).await.unwrap();
+    assert!(
+        state.turns_used >= 1,
+        "auto-continue turns resumed after teammate batch ended: {state:?}"
+    );
+}
+
+#[tokio::test]
+async fn autonomy_min_continue_interval_paces_reschedules() {
+    let (harness, port) = setup_scripted_autonomy_harness(vec![AutonomyAction::Touch("t1")], &[], 20);
+    harness.svc.with_autonomy_min_continue_interval_ms(150);
+    let (team_id, _lead, _lead_conv) = create_autonomy_team(&harness.svc).await;
+    seed_task(&harness.repo, &team_id, "t1");
+    harness.svc.ensure_session("user1", &team_id).await.unwrap();
+
+    wait_until(|| !port.requests().is_empty(), "first auto-continue turn").await;
+    let first_scheduled_at = tokio::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        port.requests().len(),
+        1,
+        "min continue interval must hold the next auto-continue turn"
+    );
+    wait_until(|| port.requests().len() >= 2, "second auto-continue after min interval").await;
+    assert!(
+        first_scheduled_at.elapsed() >= Duration::from_millis(120),
+        "second auto-continue must wait for the min interval, elapsed={:?}",
+        first_scheduled_at.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn autonomy_wall_clock_budget_stops_while_team_busy() {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+    let port = Arc::new(WorkerGatedTurnPort {
+        requests: Mutex::new(Vec::new()),
+        gate: gate.clone(),
+        entered: entered_tx,
+    });
+    let harness = setup_autonomy_harness_with_port(port.clone(), &[("team.autoContinue.maxWallClockHours", "1")], 20);
+    let (team_id, _lead, _lead_conv) = create_autonomy_team(&harness.svc).await;
+    let (worker_slot, _worker_conv) = teammate_of(&harness.svc, &team_id).await;
+    harness.svc.ensure_session("user1", &team_id).await.unwrap();
+    harness
+        .svc
+        .attach_agent_runtime("user1", &team_id, &worker_slot)
+        .await
+        .unwrap();
+    wait_runtime_ready(&harness.broadcaster, &worker_slot).await;
+    harness
+        .svc
+        .send_message_to_agent("user1", &team_id, &worker_slot, "run the long gate", None)
+        .await
+        .unwrap();
+    let _worker_request = tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+        .await
+        .expect("teammate turn should start")
+        .expect("teammate turn channel");
+
+    // The user message to the teammate reset the epoch; seed an expired
+    // wall-clock epoch while the teammate's batch is still active.
+    let now = aionui_common::now_ms();
+    harness
+        .autonomy
+        .upsert_state(&aionui_db::models::TeamAutonomyStateRow {
+            team_id: team_id.clone(),
+            enabled: true,
+            paused: false,
+            pause_reason: None,
+            long_running_mode: false,
+            pending_long_running_request_id: None,
+            pending_long_running_reason: None,
+            pending_long_running_requested_at: None,
+            turns_used: 1,
+            wall_clock_started_at: Some(now - 2 * 60 * 60 * 1000),
+            no_progress_count: 0,
+            last_progress_fingerprint: None,
+            last_continue_at: Some(now - 2 * 60 * 60 * 1000),
+            last_stop_reason: None,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    seed_task(&harness.repo, &team_id, "t1");
+
+    wait_until(
+        || has_stopped_reason(&harness.broadcaster, "max_wall_clock"),
+        "max_wall_clock stop while team busy",
+    )
+    .await;
+    let state = harness.svc.get_autonomy_state("user1", &team_id).await.unwrap();
+    assert_eq!(state.turns_used, 1);
+    assert_eq!(
+        state.last_stop_reason,
+        Some(aionui_api_types::AutonomyStopReason::MaxWallClock)
+    );
+    assert!(!state.long_running_mode);
+    gate.add_permits(1);
 }
 
 #[tokio::test]

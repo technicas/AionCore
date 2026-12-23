@@ -15,7 +15,7 @@ use aionui_api_types::{
     TeamAutonomyContinuedPayload, TeamAutonomyLongRunningRequestedPayload, TeamAutonomyStateResponse,
     TeamAutonomyStoppedPayload, UpdateTeamAutonomyRequest,
 };
-use aionui_common::{generate_id, now_ms};
+use aionui_common::{ConversationStatus, generate_id, now_ms};
 use aionui_db::ITeamAutonomyRepository;
 use tracing::{info, warn};
 
@@ -27,7 +27,16 @@ use crate::events::TeamEventEmitter;
 use crate::service::TeamSessionService;
 use crate::session::TeamSession;
 use crate::types::{Team, TeammateRole};
-use crate::work_coordinator::RuntimeConstraint;
+use crate::work_coordinator::{RuntimeConstraint, SlotPhase};
+
+/// P5-1152: why the team-busy gate is holding auto-continue. `signature` is a
+/// stable sorted string used to deduplicate the deferred/resumed info logs.
+#[derive(Debug, Clone)]
+struct TeamBusyGate {
+    signature: String,
+    slot_ids: Vec<String>,
+    reasons: Vec<&'static str>,
+}
 
 impl TeamSessionService {
     fn autonomy_store(&self) -> Option<Arc<dyn ITeamAutonomyRepository>> {
@@ -496,6 +505,107 @@ impl TeamSessionService {
         }))
     }
 
+    /// P5-1152: inspect non-lead slots (coordinator work + conversation busy +
+    /// confirmation cards) and the lead conversation's busy state. Returns
+    /// `None` when the team is quiescent enough to schedule auto-continue.
+    /// Signal-only `IdleNotification` intents never set `active_batch`,
+    /// `queued_foreground_count` or a non-Ready constraint, so they are not
+    /// counted as busy.
+    async fn team_busy_gate(&self, session: &TeamSession, lead_slot: &str) -> Option<TeamBusyGate> {
+        let mut agents = session.scheduler().list_agents().await;
+        agents.sort_by(|a, b| a.slot_id.cmp(&b.slot_id));
+        let mut signature_parts = Vec::new();
+        let mut slot_ids = Vec::new();
+        let mut all_reasons: Vec<&'static str> = Vec::new();
+        for agent in agents {
+            let is_lead = agent.slot_id == lead_slot;
+            let mut reasons: Vec<&'static str> = Vec::new();
+            let task = self.task_manager.get_task(&agent.conversation_id);
+            if let Some(task) = task.as_ref() {
+                if task.status() == Some(ConversationStatus::Running) {
+                    reasons.push("running_turn");
+                }
+                if task.live_background_tasks() > 0 {
+                    reasons.push("live_background");
+                }
+                if !is_lead && !task.get_confirmations().is_empty() {
+                    reasons.push("pending_confirmation");
+                }
+            }
+            if !is_lead
+                && let Some(snap) = session.work_coordinator().slot_snapshot(&agent.slot_id)
+                && snap.state != SlotPhase::Paused
+            {
+                if snap.active_batch.is_some() || snap.active_turn_id.is_some() {
+                    reasons.push("active_batch");
+                } else if !matches!(snap.runtime_constraint, RuntimeConstraint::Ready) {
+                    reasons.push("runtime_not_ready");
+                } else if snap.queued_foreground_count > 0 {
+                    reasons.push("queued_work");
+                }
+            }
+            if reasons.is_empty() && session.scheduler().is_conversation_busy(&agent.conversation_id) {
+                reasons.push("conversation_busy");
+            }
+            if reasons.is_empty() {
+                continue;
+            }
+            signature_parts.push(format!("{}:{}", agent.slot_id, reasons.join("+")));
+            slot_ids.push(agent.slot_id);
+            for reason in reasons {
+                if !all_reasons.contains(&reason) {
+                    all_reasons.push(reason);
+                }
+            }
+        }
+        if signature_parts.is_empty() {
+            return None;
+        }
+        Some(TeamBusyGate {
+            signature: signature_parts.join(";"),
+            slot_ids,
+            reasons: all_reasons,
+        })
+    }
+
+    /// P5-1152: persist an autonomy stop and broadcast the stopped + state
+    /// events (shared by the state-machine stop and the busy-deferral wall
+    /// clock fallback).
+    #[allow(clippy::too_many_arguments)]
+    async fn persist_and_emit_autonomy_stop(
+        &self,
+        team_id: &str,
+        user_id: &str,
+        lead_conversation: &str,
+        state: &AutonomyState,
+        budget: TeamAutonomyBudget,
+        global_enabled: bool,
+        reason: AutonomyStopReason,
+    ) {
+        if let Err(error) = self.save_autonomy_state(state).await {
+            warn!(team_id, error = %error, "autonomy stop state save failed");
+            return;
+        }
+        let now = now_ms();
+        info!(
+            team_id,
+            reason = reason.as_str(),
+            turns_used = state.turns_used,
+            "auto-continue stopped"
+        );
+        let emitter = self.autonomy_emitter(team_id, user_id);
+        emitter.broadcast_autonomy_stopped(TeamAutonomyStoppedPayload {
+            team_id: team_id.to_owned(),
+            conversation_id: Some(lead_conversation.to_owned()),
+            reason,
+            turns_used: state.turns_used,
+            max_turns: budget.max_turns,
+            long_running_mode: state.long_running_mode,
+            stopped_at: now,
+        });
+        emitter.broadcast_autonomy_state_changed(Self::state_response(state, budget, global_enabled));
+    }
+
     /// One watchdog evaluation for a live session.
     async fn evaluate_autonomy_for_session(&self, team_id: &str, session: &Arc<TeamSession>) {
         if self.autonomy_store().is_none() {
@@ -513,12 +623,73 @@ impl TeamSessionService {
         if !global_enabled || !state.enabled || state.paused || state.last_stop_reason.is_some() {
             // Drop any stale terminal so a later resume does not act on it.
             let _ = session.take_autonomy_terminal();
+            let _ = session.swap_autonomy_busy_signature(None);
             return;
         }
         let Some((lead_slot, lead_conversation)) = session.lead_slot_conversation().await else {
             let _ = session.take_autonomy_terminal();
+            let _ = session.swap_autonomy_busy_signature(None);
             return;
         };
+
+        let now = now_ms();
+        // P5-1152 (A1): defer while any teammate (or the lead conversation)
+        // has active work, so a long teammate task does not burn no_progress.
+        let busy_gate = self.team_busy_gate(session, &lead_slot).await;
+        match busy_gate.as_ref() {
+            Some(gate) => {
+                let previous = session.swap_autonomy_busy_signature(Some(gate.signature.clone()));
+                if previous.as_deref() != Some(gate.signature.as_str()) {
+                    info!(
+                        team_id,
+                        turns_used = state.turns_used,
+                        busy_slot_ids = %gate.slot_ids.join(","),
+                        reasons = %gate.reasons.join(","),
+                        "auto-continue deferred: teammate busy"
+                    );
+                }
+            }
+            None => {
+                let previous = session.swap_autonomy_busy_signature(None);
+                if previous.is_some() {
+                    info!(
+                        team_id,
+                        turns_used = state.turns_used,
+                        "auto-continue resumed after busy deferral"
+                    );
+                }
+            }
+        }
+        if busy_gate.is_some() {
+            // Wall-clock budget remains the hard upper bound while deferred.
+            let wall_clock_expired = state
+                .wall_clock_started_at
+                .is_some_and(|started| now.saturating_sub(started) >= budget.max_wall_clock_ms());
+            if wall_clock_expired {
+                state.last_stop_reason = Some(AutonomyStopReason::MaxWallClock);
+                state.long_running_mode = false;
+                state.updated_at = now;
+                let _ = session.swap_autonomy_busy_signature(None);
+                self.persist_and_emit_autonomy_stop(
+                    team_id,
+                    &user_id,
+                    &lead_conversation,
+                    &state,
+                    budget,
+                    global_enabled,
+                    AutonomyStopReason::MaxWallClock,
+                )
+                .await;
+                return;
+            }
+            if state.wall_clock_started_at.is_none() {
+                state.wall_clock_started_at = Some(now);
+                state.updated_at = now;
+                if let Err(error) = self.save_autonomy_state(&state).await {
+                    warn!(team_id, error = %error, "autonomy busy-deferral wall-clock save failed");
+                }
+            }
+        }
 
         let slot_busy = session
             .work_coordinator()
@@ -536,7 +707,21 @@ impl TeamSessionService {
             .task_manager
             .get_task(&lead_conversation)
             .is_some_and(|task| !task.get_confirmations().is_empty());
-        let blocked = slot_busy || run_active || pending_confirmation;
+        let blocked = slot_busy || run_active || pending_confirmation || busy_gate.is_some();
+        if !blocked {
+            // P5-1152 (B): pace reschedules so a fast lead turn cannot burn
+            // the no-progress budget in seconds. Keep the terminal (do not
+            // take it) until the interval elapses; the next tick re-evaluates.
+            let min_interval_ms = self.autonomy_min_continue_interval_ms.load(Ordering::SeqCst);
+            let min_interval_ms = min_interval_ms.min(i64::MAX as u64) as i64;
+            if min_interval_ms > 0
+                && state
+                    .last_continue_at
+                    .is_some_and(|last| last <= now && now.saturating_sub(last) < min_interval_ms)
+            {
+                return;
+            }
+        }
         let terminal = if blocked {
             None
         } else {
@@ -553,34 +738,22 @@ impl TeamSessionService {
         let before = state.clone();
         let team_enabled = state.enabled;
         state.enabled = team_enabled && global_enabled;
-        let step = evaluate_autonomy(&mut state, &budget, now_ms(), &tasks, terminal, blocked);
+        let step = evaluate_autonomy(&mut state, &budget, now, &tasks, terminal, blocked);
         state.enabled = team_enabled;
 
         match step {
             AutonomyStep::Idle => {}
             AutonomyStep::Stop { reason } => {
-                if let Err(error) = self.save_autonomy_state(&state).await {
-                    warn!(team_id, error = %error, "autonomy stop state save failed");
-                    return;
-                }
-                let now = now_ms();
-                info!(
+                self.persist_and_emit_autonomy_stop(
                     team_id,
-                    reason = reason.as_str(),
-                    turns_used = state.turns_used,
-                    "auto-continue stopped"
-                );
-                let emitter = self.autonomy_emitter(team_id, &user_id);
-                emitter.broadcast_autonomy_stopped(TeamAutonomyStoppedPayload {
-                    team_id: team_id.to_owned(),
-                    conversation_id: Some(lead_conversation),
+                    &user_id,
+                    &lead_conversation,
+                    &state,
+                    budget,
+                    global_enabled,
                     reason,
-                    turns_used: state.turns_used,
-                    max_turns: budget.max_turns,
-                    long_running_mode: state.long_running_mode,
-                    stopped_at: now,
-                });
-                emitter.broadcast_autonomy_state_changed(Self::state_response(&state, budget, global_enabled));
+                )
+                .await;
             }
             AutonomyStep::Continue { long_running_mode } => {
                 if let Err(error) = self.save_autonomy_state(&state).await {

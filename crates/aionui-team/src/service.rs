@@ -67,6 +67,10 @@ use crate::work_source::WorkSource;
 
 /// BUG-193: default display-status reconcile tick.
 const STATUS_RECONCILE_DEFAULT_MS: u64 = 500;
+
+/// P5-1152: default minimum spacing between auto-continue schedules (B).
+/// Aligns with the 30s autonomy watchdog tick; tests inject 0 to disable pacing.
+pub(crate) const AUTONOMY_MIN_CONTINUE_INTERVAL_DEFAULT_MS: u64 = 30_000;
 use crate::workspace::validate_create_workspace_path;
 
 /// Default number of activity items returned when the client omits `limit`.
@@ -221,6 +225,9 @@ pub struct TeamSessionService {
     client_pref_repo: Arc<RwLock<Option<Arc<dyn IClientPreferenceRepository>>>>,
     /// REQ-055 watchdog tick interval in milliseconds (default 30s; tests shrink).
     autonomy_tick_interval_ms: Arc<AtomicU64>,
+    /// P5-1152: minimum spacing between auto-continue schedules (default 30s;
+    /// tests inject 0 to disable pacing and keep the suite fast).
+    autonomy_min_continue_interval_ms: Arc<AtomicU64>,
     /// BUG-193: display-status reconcile tick in milliseconds (default 500ms).
     status_reconcile_tick_ms: Arc<AtomicU64>,
     /// Back-pointer used by [`TeamSession::spawn_agent`] to reach DB-facing
@@ -352,6 +359,7 @@ impl TeamSessionService {
             autonomy_repo: Arc::new(RwLock::new(None)),
             client_pref_repo: Arc::new(RwLock::new(None)),
             autonomy_tick_interval_ms: Arc::new(AtomicU64::new(30_000)),
+            autonomy_min_continue_interval_ms: Arc::new(AtomicU64::new(AUTONOMY_MIN_CONTINUE_INTERVAL_DEFAULT_MS)),
             status_reconcile_tick_ms: Arc::new(AtomicU64::new(STATUS_RECONCILE_DEFAULT_MS)),
             self_ref: weak.clone(),
         })
@@ -518,6 +526,13 @@ impl TeamSessionService {
     pub fn with_autonomy_tick_interval_ms(&self, interval_ms: u64) {
         self.autonomy_tick_interval_ms
             .store(interval_ms.max(20), Ordering::SeqCst);
+    }
+
+    /// Override the P5-1152 minimum spacing between auto-continue schedules
+    /// (production default 30s; tests inject 0 to disable pacing).
+    pub fn with_autonomy_min_continue_interval_ms(&self, interval_ms: u64) {
+        self.autonomy_min_continue_interval_ms
+            .store(interval_ms, Ordering::SeqCst);
     }
 
     /// Override the BUG-193 status reconcile tick (tests shrink it; production
