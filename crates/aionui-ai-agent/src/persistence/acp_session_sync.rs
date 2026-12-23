@@ -338,6 +338,36 @@ mod tests {
         (svc, repo)
     }
 
+    const WAIT_FOR_PERSIST_TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// Poll the persisted runtime state until `predicate` holds or the wait
+    /// budget expires. Used where the consumer writes from a debounced task
+    /// so the exact wall-clock instant of the DB write is scheduling-dependent.
+    async fn wait_for_persisted_state<F>(
+        repo: &Arc<dyn IAcpSessionRepository>,
+        predicate: F,
+    ) -> aionui_db::PersistedSessionState
+    where
+        F: Fn(&aionui_db::PersistedSessionState) -> bool,
+    {
+        let deadline = tokio::time::Instant::now() + WAIT_FOR_PERSIST_TIMEOUT;
+        loop {
+            let state = repo
+                .load_runtime_state_for_user("user-1", "conv-1")
+                .await
+                .unwrap()
+                .unwrap();
+            if predicate(&state) {
+                return state;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out after {WAIT_FOR_PERSIST_TIMEOUT:?} waiting for persisted runtime state: {state:?}"
+            );
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     #[tokio::test]
     async fn load_persisted_round_trips() {
         let (svc, repo) = setup().await;
@@ -377,12 +407,10 @@ mod tests {
             .unwrap();
         assert!(state.current_mode_id.is_none(), "debounce not yet elapsed");
 
-        sleep(Duration::from_millis(400)).await;
-        let state = repo
-            .load_runtime_state_for_user("user-1", "conv-1")
-            .await
-            .unwrap()
-            .unwrap();
+        // The consumer flushes at DEBOUNCE_WINDOW (500ms) on its own task, so
+        // wait for the persisted value instead of sleeping a fixed 400ms
+        // (which left only 100ms of scheduling margin under nextest load).
+        let state = wait_for_persisted_state(&repo, |s| s.current_mode_id.as_deref() == Some("plan")).await;
         assert_eq!(state.current_mode_id.as_deref(), Some("plan"));
     }
 
