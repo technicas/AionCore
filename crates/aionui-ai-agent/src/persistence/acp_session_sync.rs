@@ -429,13 +429,10 @@ mod tests {
                 .unwrap();
             sleep(Duration::from_millis(100)).await;
         }
-        sleep(Duration::from_millis(600)).await;
-
-        let state = repo
-            .load_runtime_state_for_user("user-1", "conv-1")
-            .await
-            .unwrap()
-            .unwrap();
+        // The burst coalesces into one write DEBOUNCE_WINDOW (500ms) after the
+        // last event; wait for it instead of a fixed 600ms sleep (which only
+        // left 100ms of margin and flaked under nextest load).
+        let state = wait_for_persisted_state(&repo, |s| s.current_mode_id.as_deref() == Some("ask")).await;
         assert_eq!(state.current_mode_id.as_deref(), Some("ask"));
     }
 
@@ -472,13 +469,8 @@ mod tests {
             .await
             .unwrap();
         drop(tx);
-        sleep(Duration::from_millis(50)).await;
 
-        let state = repo
-            .load_runtime_state_for_user("user-1", "conv-1")
-            .await
-            .unwrap()
-            .unwrap();
+        let state = wait_for_persisted_state(&repo, |s| s.current_mode_id.as_deref() == Some("plan")).await;
         assert_eq!(
             state.current_mode_id.as_deref(),
             Some("plan"),
@@ -505,12 +497,7 @@ mod tests {
         .await
         .unwrap();
 
-        sleep(Duration::from_millis(700)).await;
-        let state = repo
-            .load_runtime_state_for_user("user-1", "conv-1")
-            .await
-            .unwrap()
-            .unwrap();
+        let state = wait_for_persisted_state(&repo, |s| s.current_model_id.as_deref() == Some("claude-opus-4")).await;
         assert_eq!(state.current_model_id.as_deref(), Some("claude-opus-4"));
     }
 
@@ -581,12 +568,7 @@ mod tests {
         .await
         .unwrap();
 
-        sleep(Duration::from_millis(700)).await;
-        let state = repo
-            .load_runtime_state_for_user("user-1", "conv-1")
-            .await
-            .unwrap()
-            .unwrap();
+        let state = wait_for_persisted_state(&repo, |s| s.context_usage_json.is_some()).await;
         let raw = state.context_usage_json.expect("usage must be persisted");
         let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(parsed["used"], 12345);
