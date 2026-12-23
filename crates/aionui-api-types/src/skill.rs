@@ -39,6 +39,22 @@ pub struct SkillListItemResponse {
     pub is_auto_inject: bool,
     pub is_custom: bool,
     pub source: SkillSourceResponse,
+    // Provenance fields (REQ-056, migration 050). Omitted for local/builtin
+    // skills that have no third-party origin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_scripts: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub third_party: bool,
 }
 
 /// Request body for `POST /api/skills/info`.
@@ -72,6 +88,35 @@ pub struct ImportSkillResponse {
     pub skill_names: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed: Vec<ImportSkillFailureResponse>,
+    // REQ-056 provenance (only set by remote/market imports).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<SkillImportUrlItem>,
+}
+
+/// Per-skill summary returned by `POST /api/skills/import-url`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SkillImportUrlItem {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
+    #[serde(default)]
+    pub has_scripts: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
 }
 
 /// Per-skill failure summary for batch skill import operations.
@@ -117,6 +162,16 @@ pub struct SkillImportRecordResponse {
     pub line: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub column: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
     pub created_at: i64,
 }
 
@@ -279,6 +334,126 @@ pub struct RemoveExternalPathRequest {
     pub path: String,
 }
 
+// ---------------------------------------------------------------------------
+// F. Skills market & URL import (REQ-056)
+// ---------------------------------------------------------------------------
+
+/// Category of a static skills-market source.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SkillMarketSourceKind {
+    Official,
+    Community,
+    Security,
+}
+
+/// Query for `GET /api/skills/market`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SkillMarketListQuery {
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_bool")]
+    pub refresh: Option<bool>,
+}
+
+fn deserialize_optional_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match value {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Bool(value)) => Some(value),
+        Some(serde_json::Value::Number(number)) => Some(number.as_i64().unwrap_or(0) != 0),
+        Some(serde_json::Value::String(text)) => match text.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" => Some(true),
+            "0" | "false" | "no" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// One skill entry in the market catalog (`GET /api/skills/market`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SkillMarketItem {
+    pub name: String,
+    pub description: String,
+    pub source: String,
+    pub source_name: String,
+    pub source_kind: SkillMarketSourceKind,
+    pub url: String,
+    pub repo_url: String,
+    pub path: String,
+    pub version: Option<String>,
+    pub license: Option<String>,
+    pub stars: Option<u32>,
+    pub installed: bool,
+    pub installed_version: Option<String>,
+    pub has_scripts: bool,
+    pub source_ref: Option<String>,
+}
+
+/// Per-source status in the market catalog response.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SkillMarketSourceResponse {
+    pub id: String,
+    pub name: String,
+    pub kind: SkillMarketSourceKind,
+    pub repo_url: String,
+    pub license: Option<String>,
+    pub skill_count: usize,
+    pub fetched_at: Option<i64>,
+    pub stale: bool,
+    pub warning: Option<String>,
+}
+
+/// Response for `GET /api/skills/market`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SkillMarketListResponse {
+    pub items: Vec<SkillMarketItem>,
+    pub sources: Vec<SkillMarketSourceResponse>,
+    pub fetched_at: Option<i64>,
+    pub stale: bool,
+    pub warnings: Vec<String>,
+}
+
+/// Request body for `POST /api/skills/market/install`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SkillMarketInstallRequest {
+    pub name: String,
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+/// Response for `POST /api/skills/market/install`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SkillMarketInstallResponse {
+    pub skill_name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skill_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<ImportSkillFailureResponse>,
+    pub source: String,
+    pub source_url: String,
+    pub source_path: String,
+    pub source_ref: Option<String>,
+    pub version: Option<String>,
+    pub license: Option<String>,
+    pub content_sha256: Option<String>,
+    pub has_scripts: bool,
+    pub overwritten: bool,
+    pub installed_at: i64,
+}
+
+/// Request body for `POST /api/skills/import-url`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ImportSkillUrlRequest {
+    pub url: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,6 +471,13 @@ mod tests {
             is_auto_inject: false,
             is_custom: true,
             source: SkillSourceResponse::Custom,
+            source_url: None,
+            source_version: None,
+            content_sha256: None,
+            license: None,
+            imported_at: None,
+            has_scripts: false,
+            third_party: false,
         };
         let json = serde_json::to_value(&item).unwrap();
         assert_eq!(json["name"], "my-skill");
@@ -320,6 +502,13 @@ mod tests {
             is_auto_inject: true,
             is_custom: false,
             source: SkillSourceResponse::Builtin,
+            source_url: None,
+            source_version: None,
+            content_sha256: None,
+            license: None,
+            imported_at: None,
+            has_scripts: false,
+            third_party: false,
         };
         let json = serde_json::to_value(&item).unwrap();
         // Project-wide wire contract: relative_location stays snake_case.
@@ -493,6 +682,12 @@ mod tests {
                 line: None,
                 column: None,
             }],
+            source_url: None,
+            source_ref: None,
+            version: None,
+            license: None,
+            content_sha256: None,
+            skills: Vec::new(),
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json["skill_name"], "imported-skill");

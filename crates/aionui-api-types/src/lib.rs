@@ -195,11 +195,13 @@ pub use sidebar::{
 };
 pub use skill::{
     AddExternalPathRequest, DeleteSkillRequest, ExportSkillRequest, ExternalSkillSourceResponse,
-    ImportSkillFailureResponse, ImportSkillRequest, ImportSkillResponse, MaterializeSkillsRequest,
-    MaterializeSkillsResponse, MaterializedSkillRef, NamedPathResponse, ReadAssistantRuleRequest,
-    ReadBuiltinResourceRequest, ReadSkillInfoRequest, ReadSkillInfoResponse, RemoveExternalPathRequest,
-    ScanForSkillsRequest, ScanForSkillsResponse, ScannedSkillResponse, SkillImportLimitsResponse,
-    SkillImportRecordResponse, SkillListItemResponse, SkillPathsResponse, SkillSourceResponse,
+    ImportSkillFailureResponse, ImportSkillRequest, ImportSkillResponse, ImportSkillUrlRequest,
+    MaterializeSkillsRequest, MaterializeSkillsResponse, MaterializedSkillRef, NamedPathResponse,
+    ReadAssistantRuleRequest, ReadBuiltinResourceRequest, ReadSkillInfoRequest, ReadSkillInfoResponse,
+    RemoveExternalPathRequest, ScanForSkillsRequest, ScanForSkillsResponse, ScannedSkillResponse,
+    SkillImportLimitsResponse, SkillImportRecordResponse, SkillImportUrlItem, SkillListItemResponse,
+    SkillMarketInstallRequest, SkillMarketInstallResponse, SkillMarketItem, SkillMarketListQuery,
+    SkillMarketListResponse, SkillMarketSourceKind, SkillMarketSourceResponse, SkillPathsResponse, SkillSourceResponse,
     WriteAssistantRuleRequest,
 };
 pub use skill_delivery::{SkillDelivery, SkillDeliveryMode, SkillDeliveryParse, parse_skill_delivery};

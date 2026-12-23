@@ -28,6 +28,17 @@ pub trait ISkillRepository: Send + Sync {
     /// Creates or updates a skill owned by `user_id` and clears soft-delete state.
     async fn upsert_for_user(&self, user_id: &str, params: UpsertSkillParams<'_>) -> Result<SkillRow, DbError>;
 
+    /// Creates or updates a skill owned by `user_id` together with its
+    /// provenance columns (migration 050). `None` provenance clears the
+    /// columns so an overwrite by a local import cannot keep stale remote
+    /// origin metadata.
+    async fn upsert_imported_for_user(
+        &self,
+        user_id: &str,
+        params: UpsertSkillParams<'_>,
+        provenance: SkillProvenanceParams<'_>,
+    ) -> Result<SkillRow, DbError>;
+
     /// Creates or updates a global skill row (`user_id IS NULL`).
     async fn upsert_global(&self, params: UpsertSkillParams<'_>) -> Result<SkillRow, DbError> {
         self.upsert(params).await
@@ -73,6 +84,22 @@ pub struct UpsertSkillParams<'a> {
     pub enabled: bool,
 }
 
+/// Remote-origin provenance for a skill row (migration 050 columns).
+///
+/// Local path imports pass `SkillProvenanceParams::default()` so the
+/// provenance columns are written as NULL / `has_scripts = 0`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SkillProvenanceParams<'a> {
+    pub source_url: Option<&'a str>,
+    pub source_path: Option<&'a str>,
+    pub source_ref: Option<&'a str>,
+    pub source_version: Option<&'a str>,
+    pub content_sha256: Option<&'a str>,
+    pub license: Option<&'a str>,
+    pub has_scripts: bool,
+    pub imported_at: Option<i64>,
+}
+
 /// Parameters for appending a skill import history row.
 #[derive(Debug, Clone)]
 pub struct CreateSkillImportRecordParams<'a> {
@@ -89,4 +116,9 @@ pub struct CreateSkillImportRecordParams<'a> {
     pub limit_bytes: Option<i64>,
     pub line: Option<i64>,
     pub column: Option<i64>,
+    pub source_url: Option<&'a str>,
+    pub source_ref: Option<&'a str>,
+    pub source_version: Option<&'a str>,
+    pub content_sha256: Option<&'a str>,
+    pub license: Option<&'a str>,
 }

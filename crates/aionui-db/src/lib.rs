@@ -47,7 +47,7 @@ pub use repository::mcp_server::{CreateMcpServerParams, UpdateMcpServerParams};
 pub use repository::oauth_token::UpsertOAuthTokenParams;
 pub use repository::provider::{CreateProviderParams, UpdateProviderParams};
 pub use repository::remote_agent::{CreateRemoteAgentParams, UpdateRemoteAgentParams};
-pub use repository::skill::{CreateSkillImportRecordParams, UpsertSkillParams};
+pub use repository::skill::{CreateSkillImportRecordParams, SkillProvenanceParams, UpsertSkillParams};
 pub use repository::team::{UpdateTaskParams, UpdateTeamParams};
 pub use repository::team_skill_request::DecideTeamSkillRequestParams;
 pub use repository::turn_activity::{TurnActivityPageParams, TurnActivityPageResult, UnfinishedTurnActivityRow};

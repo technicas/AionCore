@@ -14,6 +14,15 @@ pub struct SkillRow {
     pub deleted_at: Option<TimestampMs>,
     pub created_at: TimestampMs,
     pub updated_at: TimestampMs,
+    // Provenance columns added by migration 050 (NULL for local path imports).
+    pub source_url: Option<String>,
+    pub source_path: Option<String>,
+    pub source_ref: Option<String>,
+    pub source_version: Option<String>,
+    pub content_sha256: Option<String>,
+    pub license: Option<String>,
+    pub has_scripts: bool,
+    pub imported_at: Option<TimestampMs>,
 }
 
 /// Row mapping for the `skill_import_records` table.
@@ -34,4 +43,10 @@ pub struct SkillImportRecordRow {
     pub line: Option<i64>,
     pub column: Option<i64>,
     pub created_at: TimestampMs,
+    // Provenance columns added by migration 050.
+    pub source_url: Option<String>,
+    pub source_ref: Option<String>,
+    pub source_version: Option<String>,
+    pub content_sha256: Option<String>,
+    pub license: Option<String>,
 }

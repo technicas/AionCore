@@ -23,6 +23,14 @@ async fn migration_creates_skill_management_tables() {
             "deleted_at",
             "created_at",
             "updated_at",
+            "source_url",
+            "source_path",
+            "source_ref",
+            "source_version",
+            "content_sha256",
+            "license",
+            "has_scripts",
+            "imported_at",
         ]
     );
 
@@ -51,6 +59,11 @@ async fn migration_creates_skill_management_tables() {
             "column",
             "created_at",
             "user_id",
+            "source_url",
+            "source_ref",
+            "source_version",
+            "content_sha256",
+            "license",
         ]
     );
 }

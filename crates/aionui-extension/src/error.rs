@@ -110,6 +110,56 @@ pub enum ExtensionError {
     #[error("Invalid skill zip archive: {0}")]
     SkillImportInvalidZip(String),
 
+    // REQ-056: remote URL import errors.
+    #[error("Invalid skill URL: {0}")]
+    SkillImportUrlInvalid(String),
+
+    #[error("Skill URL target is not allowed: {0}")]
+    SkillImportUrlForbiddenTarget(String),
+
+    #[error("Unsupported skill URL: {0}")]
+    SkillImportUrlUnsupported(String),
+
+    #[error("Unsupported skill URL content type: {0}")]
+    SkillImportUrlUnsupportedType(String),
+
+    #[error("Skill URL download exceeds limit: {limit_bytes} bytes")]
+    SkillImportUrlTooLarge {
+        limit_bytes: u64,
+        actual_bytes: Option<u64>,
+    },
+
+    #[error("Skill URL download timed out: {0}")]
+    SkillImportUrlTimeout(String),
+
+    #[error("Skill URL download failed: {0}")]
+    SkillImportUrlFetchFailed(String),
+
+    #[error("Skill contains a disallowed file type: {path}")]
+    SkillImportDisallowedFileType { path: String },
+
+    #[error("Skill contains too many files: {count} (limit {limit})")]
+    SkillImportTooManyFiles { count: usize, limit: usize },
+
+    // REQ-056: skills market errors.
+    #[error("Unknown skills market source: {0}")]
+    SkillMarketSourceUnknown(String),
+
+    #[error("Skill not found in market: {0}")]
+    SkillMarketSkillNotFound(String),
+
+    #[error("Skill name is ambiguous across market sources: {0}")]
+    SkillMarketAmbiguous(String),
+
+    #[error("Skills market fetch failed: {0}")]
+    SkillMarketFetchFailed(String),
+
+    #[error("Skills market is unavailable: {0}")]
+    SkillMarketUnavailable(String),
+
+    #[error("Cannot install built-in skill from market: {0}")]
+    SkillMarketBuiltinConflict(String),
+
     #[error("{0}")]
     Db(#[from] aionui_db::DbError),
 

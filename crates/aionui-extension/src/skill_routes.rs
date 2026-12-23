@@ -5,17 +5,18 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Extension, Json, Path as AxumPath, State};
+use axum::extract::{Extension, Json, Path as AxumPath, Query, State};
 use axum::routing::{delete, get, post};
 use tracing::warn;
 
 use aionui_api_types::{
     AddExternalPathRequest, ApiResponse, ExportSkillRequest, ExternalSkillSourceResponse, ImportSkillFailureResponse,
-    ImportSkillRequest, ImportSkillResponse, MaterializeSkillsRequest, MaterializeSkillsResponse, MaterializedSkillRef,
-    NamedPathResponse, ReadAssistantRuleRequest, ReadBuiltinResourceRequest, ReadSkillInfoRequest,
-    ReadSkillInfoResponse, RemoveExternalPathRequest, ScanForSkillsRequest, ScanForSkillsResponse,
-    ScannedSkillResponse, SkillImportLimitsResponse, SkillImportRecordResponse, SkillListItemResponse,
-    SkillPathsResponse, SkillSourceResponse, WriteAssistantRuleRequest,
+    ImportSkillRequest, ImportSkillResponse, ImportSkillUrlRequest, MaterializeSkillsRequest,
+    MaterializeSkillsResponse, MaterializedSkillRef, NamedPathResponse, ReadAssistantRuleRequest,
+    ReadBuiltinResourceRequest, ReadSkillInfoRequest, ReadSkillInfoResponse, RemoveExternalPathRequest,
+    ScanForSkillsRequest, ScanForSkillsResponse, ScannedSkillResponse, SkillImportLimitsResponse,
+    SkillImportRecordResponse, SkillListItemResponse, SkillMarketInstallRequest, SkillMarketInstallResponse,
+    SkillMarketListQuery, SkillMarketListResponse, SkillPathsResponse, SkillSourceResponse, WriteAssistantRuleRequest,
 };
 use aionui_auth::CurrentUser;
 use aionui_common::ApiError;
@@ -24,6 +25,7 @@ use aionui_db::ISkillRepository;
 use crate::classifier::AssistantRuleDispatcher;
 use crate::error::ExtensionError;
 use crate::external_paths::ExternalPathsManager;
+use crate::skill_market::SkillMarketService;
 use crate::skill_service::{self, SkillPaths, SkillSource};
 
 fn to_source_response(source: SkillSource) -> SkillSourceResponse {
@@ -65,6 +67,9 @@ pub struct SkillRouterState {
     pub assistant_dispatcher: Option<Arc<dyn AssistantRuleDispatcher>>,
     /// REQ-025: optional listener that refreshes running conversations.
     pub assistant_rules_listener: Option<Arc<dyn AssistantRulesUpdateListener>>,
+    /// REQ-056: skills market + URL import service. When `None` the market
+    /// routes return `SKILL_MARKET_UNAVAILABLE`.
+    pub skill_market: Option<Arc<SkillMarketService>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -111,6 +116,9 @@ pub fn skill_routes(state: SkillRouterState) -> Router {
                 .delete(remove_external_path),
         )
         // Skills market
+        .route("/api/skills/market", get(list_market_skills))
+        .route("/api/skills/market/install", post(install_market_skill))
+        .route("/api/skills/import-url", post(import_skill_url))
         .route("/api/skills/market/enable", post(enable_skills_market))
         .route("/api/skills/market/disable", post(disable_skills_market))
         .with_state(state)
@@ -141,6 +149,13 @@ async fn list_skills(
             relative_location: s.relative_location,
             is_custom: s.is_custom,
             source: to_source_response(s.source),
+            source_url: s.source_url,
+            source_version: s.source_version,
+            content_sha256: s.content_sha256,
+            license: s.license,
+            imported_at: s.imported_at,
+            has_scripts: s.has_scripts,
+            third_party: s.third_party,
         })
         .collect();
     Ok(Json(ApiResponse::ok(resp)))
@@ -232,6 +247,12 @@ async fn import_skill(
         skill_name: first_name,
         skill_names: names,
         failed,
+        source_url: None,
+        source_ref: None,
+        version: None,
+        license: None,
+        content_sha256: None,
+        skills: Vec::new(),
     })))
 }
 
@@ -287,6 +308,11 @@ async fn list_import_history(
             limit_bytes: row.limit_bytes,
             line: row.line,
             column: row.column,
+            source_url: row.source_url,
+            source_ref: row.source_ref,
+            source_version: row.source_version,
+            content_sha256: row.content_sha256,
+            license: row.license,
             created_at: row.created_at,
         })
         .collect();
@@ -652,6 +678,54 @@ async fn remove_external_path(
 // Skills market
 // ---------------------------------------------------------------------------
 
+fn market_service(state: &SkillRouterState) -> Result<&Arc<SkillMarketService>, ApiError> {
+    state.skill_market.as_ref().ok_or_else(|| {
+        ExtensionError::SkillMarketUnavailable("skills market service is not configured".to_owned()).into()
+    })
+}
+
+/// `GET /api/skills/market` — list the cached market catalog.
+async fn list_market_skills(
+    State(state): State<SkillRouterState>,
+    Extension(current_user): Extension<CurrentUser>,
+    Query(query): Query<SkillMarketListQuery>,
+) -> Result<Json<ApiResponse<SkillMarketListResponse>>, ApiError> {
+    let service = market_service(&state)?;
+    let resp = service
+        .list(&current_user.id, state.skill_repo.as_ref(), &query)
+        .await?;
+    Ok(Json(ApiResponse::ok(resp)))
+}
+
+/// `POST /api/skills/market/install` — install one skill from the market.
+async fn install_market_skill(
+    State(state): State<SkillRouterState>,
+    Extension(current_user): Extension<CurrentUser>,
+    body: Result<Json<SkillMarketInstallRequest>, JsonRejection>,
+) -> Result<Json<ApiResponse<SkillMarketInstallResponse>>, ApiError> {
+    let Json(req) = body.map_err(ApiError::from)?;
+    let service = market_service(&state)?;
+    let resp = service
+        .install(&current_user.id, state.skill_repo.as_ref(), &req)
+        .await?;
+    Ok(Json(ApiResponse::ok(resp)))
+}
+
+/// `POST /api/skills/import-url` — import skills from a GitHub repo, a
+/// single SKILL.md URL, or a zip URL.
+async fn import_skill_url(
+    State(state): State<SkillRouterState>,
+    Extension(current_user): Extension<CurrentUser>,
+    body: Result<Json<ImportSkillUrlRequest>, JsonRejection>,
+) -> Result<Json<ApiResponse<ImportSkillResponse>>, ApiError> {
+    let Json(req) = body.map_err(ApiError::from)?;
+    let service = market_service(&state)?;
+    let resp = service
+        .import_url(&current_user.id, state.skill_repo.as_ref(), &req.url)
+        .await?;
+    Ok(Json(ApiResponse::ok(resp)))
+}
+
 /// `POST /api/skills/market/enable` — enable the aionui skills market.
 async fn enable_skills_market(State(state): State<SkillRouterState>) -> Result<Json<ApiResponse<()>>, ApiError> {
     state.external_paths_manager.enable_skills_market().await?;
@@ -696,6 +770,7 @@ mod tests {
             external_paths_manager: ext_mgr,
             assistant_dispatcher: None,
             assistant_rules_listener: None,
+            skill_market: None,
         }
     }
 
@@ -703,6 +778,38 @@ mod tests {
     async fn skill_routes_builds_router() {
         let state = make_state().await;
         let _router = skill_routes(state);
+    }
+
+    #[tokio::test]
+    async fn legacy_market_enable_disable_routes_still_succeed() {
+        let state = make_state().await;
+        for path in ["/api/skills/market/enable", "/api/skills/market/disable"] {
+            let response = skill_routes(state.clone())
+                .oneshot(Request::builder().method("POST").uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn market_routes_return_unavailable_when_service_missing() {
+        let state = make_state().await;
+        let router = skill_routes(state).layer(Extension(CurrentUser::local_default()));
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/skills/market")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("SKILL_MARKET_UNAVAILABLE"), "body: {text}");
     }
 
     #[tokio::test]

@@ -19,6 +19,7 @@ pub mod registry;
 mod registry_helpers;
 pub mod resolvers;
 pub mod routes;
+pub mod skill_market;
 pub mod skill_routes;
 pub mod skill_service;
 pub mod skill_view;

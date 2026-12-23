@@ -2,7 +2,9 @@ use sqlx::SqlitePool;
 
 use crate::error::DbError;
 use crate::models::{SkillImportRecordRow, SkillRow};
-use crate::repository::skill::{CreateSkillImportRecordParams, ISkillRepository, UpsertSkillParams};
+use crate::repository::skill::{
+    CreateSkillImportRecordParams, ISkillRepository, SkillProvenanceParams, UpsertSkillParams,
+};
 
 const DEFAULT_USER_ID: &str = "system_default_user";
 
@@ -118,6 +120,71 @@ impl ISkillRepository for SqliteSkillRepository {
             .ok_or_else(|| DbError::NotFound(format!("skill '{}' was not found after upsert", params.name)))
     }
 
+    async fn upsert_imported_for_user(
+        &self,
+        user_id: &str,
+        params: UpsertSkillParams<'_>,
+        provenance: SkillProvenanceParams<'_>,
+    ) -> Result<SkillRow, DbError> {
+        let now = aionui_common::now_ms();
+        let existing = sqlx::query_as::<_, SkillRow>("SELECT * FROM skills WHERE user_id = ? AND name = ?")
+            .bind(user_id)
+            .bind(params.name)
+            .fetch_optional(&self.pool)
+            .await?;
+        let id = existing
+            .as_ref()
+            .map(|row| row.id.clone())
+            .unwrap_or_else(|| aionui_common::generate_prefixed_id("skill"));
+        let created_at = existing.as_ref().map(|row| row.created_at).unwrap_or(now);
+        let imported_at = provenance.imported_at.unwrap_or(now);
+
+        sqlx::query(
+            "INSERT INTO skills \
+                (id, user_id, name, description, path, source, enabled, deleted_at, created_at, updated_at, \
+                 source_url, source_path, source_ref, source_version, content_sha256, license, has_scripts, imported_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(user_id, name) WHERE user_id IS NOT NULL DO UPDATE SET \
+                description = excluded.description, \
+                path = excluded.path, \
+                source = excluded.source, \
+                enabled = excluded.enabled, \
+                deleted_at = NULL, \
+                updated_at = excluded.updated_at, \
+                source_url = excluded.source_url, \
+                source_path = excluded.source_path, \
+                source_ref = excluded.source_ref, \
+                source_version = excluded.source_version, \
+                content_sha256 = excluded.content_sha256, \
+                license = excluded.license, \
+                has_scripts = excluded.has_scripts, \
+                imported_at = excluded.imported_at",
+        )
+        .bind(&id)
+        .bind(user_id)
+        .bind(params.name)
+        .bind(params.description)
+        .bind(params.path)
+        .bind(params.source)
+        .bind(params.enabled)
+        .bind(created_at)
+        .bind(now)
+        .bind(provenance.source_url)
+        .bind(provenance.source_path)
+        .bind(provenance.source_ref)
+        .bind(provenance.source_version)
+        .bind(provenance.content_sha256)
+        .bind(provenance.license)
+        .bind(provenance.has_scripts)
+        .bind(imported_at)
+        .execute(&self.pool)
+        .await?;
+
+        self.find_by_name_any_for_user(user_id, params.name)
+            .await?
+            .ok_or_else(|| DbError::NotFound(format!("skill '{}' was not found after upsert", params.name)))
+    }
+
     async fn upsert_global(&self, params: UpsertSkillParams<'_>) -> Result<SkillRow, DbError> {
         let now = aionui_common::now_ms();
         let existing = sqlx::query_as::<_, SkillRow>("SELECT * FROM skills WHERE user_id IS NULL AND name = ?")
@@ -204,8 +271,9 @@ impl ISkillRepository for SqliteSkillRepository {
         sqlx::query(
             "INSERT INTO skill_import_records \
                 (id, operation_id, source_label, source_path, source_name, skill_id, skill_name, \
-                 status, error_code, error_path, actual_bytes, limit_bytes, line, column, created_at, user_id) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 status, error_code, error_path, actual_bytes, limit_bytes, line, column, created_at, user_id, \
+                 source_url, source_ref, source_version, content_sha256, license) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(params.operation_id)
@@ -223,6 +291,11 @@ impl ISkillRepository for SqliteSkillRepository {
         .bind(params.column)
         .bind(now)
         .bind(user_id)
+        .bind(params.source_url)
+        .bind(params.source_ref)
+        .bind(params.source_version)
+        .bind(params.content_sha256)
+        .bind(params.license)
         .execute(&self.pool)
         .await?;
 
@@ -362,6 +435,11 @@ mod tests {
                 limit_bytes: Some(10_485_760),
                 line: None,
                 column: None,
+                source_url: None,
+                source_ref: None,
+                source_version: None,
+                content_sha256: None,
+                license: None,
             })
             .await
             .unwrap();
@@ -484,6 +562,135 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn migration_050_provenance_roundtrips_and_clears_on_local_overwrite() {
+        let (repo, db) = setup().await;
+
+        // Migration 050 added the provenance columns to both tables.
+        let skill_columns: Vec<(String,)> = sqlx::query_as("SELECT name FROM pragma_table_info('skills')")
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+        let skill_column_names: Vec<&str> = skill_columns.iter().map(|(name,)| name.as_str()).collect();
+        for expected in [
+            "source_url",
+            "source_path",
+            "source_ref",
+            "source_version",
+            "content_sha256",
+            "license",
+            "has_scripts",
+            "imported_at",
+        ] {
+            assert!(skill_column_names.contains(&expected), "missing skills.{expected}");
+        }
+        let record_columns: Vec<(String,)> =
+            sqlx::query_as("SELECT name FROM pragma_table_info('skill_import_records')")
+                .fetch_all(db.pool())
+                .await
+                .unwrap();
+        let record_column_names: Vec<&str> = record_columns.iter().map(|(name,)| name.as_str()).collect();
+        for expected in [
+            "source_url",
+            "source_ref",
+            "source_version",
+            "content_sha256",
+            "license",
+        ] {
+            assert!(
+                record_column_names.contains(&expected),
+                "missing skill_import_records.{expected}"
+            );
+        }
+
+        let params = || UpsertSkillParams {
+            name: "remote-skill",
+            description: Some("Remote"),
+            path: "/tmp/remote-skill",
+            source: "user",
+            enabled: true,
+        };
+        let row = repo
+            .upsert_imported_for_user(
+                USER_A,
+                params(),
+                SkillProvenanceParams {
+                    source_url: Some("https://github.com/owner/repo"),
+                    source_path: Some("skills/remote-skill"),
+                    source_ref: Some("main@abc123"),
+                    source_version: Some("1.0.0"),
+                    content_sha256: Some("deadbeef"),
+                    license: Some("MIT"),
+                    has_scripts: true,
+                    imported_at: Some(12345),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.source_url.as_deref(), Some("https://github.com/owner/repo"));
+        assert_eq!(row.source_path.as_deref(), Some("skills/remote-skill"));
+        assert_eq!(row.source_ref.as_deref(), Some("main@abc123"));
+        assert_eq!(row.source_version.as_deref(), Some("1.0.0"));
+        assert_eq!(row.content_sha256.as_deref(), Some("deadbeef"));
+        assert_eq!(row.license.as_deref(), Some("MIT"));
+        assert!(row.has_scripts);
+        assert_eq!(row.imported_at, Some(12345));
+
+        // A local overwrite passes empty provenance and must clear the
+        // remote-origin columns instead of keeping stale metadata.
+        let cleared = repo
+            .upsert_imported_for_user(USER_A, params(), SkillProvenanceParams::default())
+            .await
+            .unwrap();
+        assert!(cleared.source_url.is_none());
+        assert!(cleared.source_path.is_none());
+        assert!(cleared.source_ref.is_none());
+        assert!(cleared.source_version.is_none());
+        assert!(cleared.content_sha256.is_none());
+        assert!(cleared.license.is_none());
+        assert!(!cleared.has_scripts);
+        assert!(cleared.imported_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn import_records_persist_provenance_columns() {
+        let (repo, _db) = setup().await;
+        let row = repo
+            .create_import_record_for_user(
+                USER_A,
+                CreateSkillImportRecordParams {
+                    operation_id: "op-provenance",
+                    source_label: "Anthropic Skills",
+                    source_path: Some("skills/alpha"),
+                    source_name: "alpha",
+                    skill_id: None,
+                    skill_name: Some("alpha"),
+                    status: "imported",
+                    error_code: None,
+                    error_path: None,
+                    actual_bytes: Some(100),
+                    limit_bytes: None,
+                    line: None,
+                    column: None,
+                    source_url: Some("https://github.com/anthropics/skills"),
+                    source_ref: Some("main@abc123"),
+                    source_version: Some("0.6.21"),
+                    content_sha256: Some("cafebabe"),
+                    license: Some("Apache-2.0"),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.source_url.as_deref(), Some("https://github.com/anthropics/skills"));
+        assert_eq!(row.source_ref.as_deref(), Some("main@abc123"));
+        assert_eq!(row.source_version.as_deref(), Some("0.6.21"));
+        assert_eq!(row.content_sha256.as_deref(), Some("cafebabe"));
+        assert_eq!(row.license.as_deref(), Some("Apache-2.0"));
+        let records = repo.list_import_records_for_user(USER_A, 5).await.unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].content_sha256.as_deref(), Some("cafebabe"));
+    }
+
+    #[tokio::test]
     async fn import_records_are_scoped_by_user() {
         let (repo, _db) = setup().await;
 
@@ -504,6 +711,11 @@ mod tests {
                     limit_bytes: None,
                     line: None,
                     column: None,
+                    source_url: None,
+                    source_ref: None,
+                    source_version: None,
+                    content_sha256: None,
+                    license: None,
                 },
             )
             .await

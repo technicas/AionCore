@@ -274,6 +274,7 @@ async fn fixture() -> Fixture {
         external_paths_manager: ext_paths_mgr,
         assistant_dispatcher: None, // wired below once service is constructed
         assistant_rules_listener: None,
+        skill_market: None,
     };
 
     // Rebuild AssistantService pointing at our temp built-in manifest + temp

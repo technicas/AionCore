@@ -1,4 +1,4 @@
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -6,7 +6,7 @@ use include_dir::{Dir, include_dir};
 use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 
-use aionui_db::{CreateSkillImportRecordParams, ISkillRepository, SkillRow, UpsertSkillParams};
+use aionui_db::{CreateSkillImportRecordParams, ISkillRepository, SkillProvenanceParams, SkillRow, UpsertSkillParams};
 
 use crate::constants::{
     ASSISTANT_RULES_DIR_NAME, ASSISTANT_SKILLS_DIR_NAME, BUILTIN_AUTO_SKILLS_SUBDIR, BUILTIN_RULES_DIR_NAME,
@@ -284,6 +284,14 @@ pub struct SkillListItem {
     pub relative_location: Option<String>,
     pub is_custom: bool,
     pub source: SkillSource,
+    // Provenance (REQ-056).
+    pub source_url: Option<String>,
+    pub source_version: Option<String>,
+    pub content_sha256: Option<String>,
+    pub license: Option<String>,
+    pub imported_at: Option<i64>,
+    pub has_scripts: bool,
+    pub third_party: bool,
 }
 
 /// List all available skills (built-in + user custom), deduplicated.
@@ -382,6 +390,13 @@ async fn list_builtin_skills_from_disk(dir: &Path) -> Vec<SkillListItem> {
                 relative_location: Some(rel),
                 is_custom: false,
                 source: SkillSource::Builtin,
+                source_url: None,
+                source_version: None,
+                content_sha256: None,
+                license: None,
+                imported_at: None,
+                has_scripts: false,
+                third_party: false,
             });
         }
     }
@@ -408,6 +423,13 @@ async fn list_builtin_skills_from_disk(dir: &Path) -> Vec<SkillListItem> {
                 relative_location: Some(rel),
                 is_custom: false,
                 source: SkillSource::Builtin,
+                source_url: None,
+                source_version: None,
+                content_sha256: None,
+                license: None,
+                imported_at: None,
+                has_scripts: false,
+                third_party: false,
             });
         }
     }
@@ -536,7 +558,7 @@ pub async fn import_skill_with_repo_for_user(
     let copied = copy_skill_into_user_dir_for_user(paths, user_id, skill_path).await?;
     let overwritten = repo.find_by_name_for_user(user_id, &copied.name).await?.is_some();
     let row = repo
-        .upsert_for_user(
+        .upsert_imported_for_user(
             user_id,
             UpsertSkillParams {
                 name: &copied.name,
@@ -545,6 +567,9 @@ pub async fn import_skill_with_repo_for_user(
                 source: "user",
                 enabled: true,
             },
+            // Local path imports carry no remote provenance; clearing the
+            // columns prevents stale origin metadata after an overwrite.
+            SkillProvenanceParams::default(),
         )
         .await?;
 
@@ -900,6 +925,11 @@ async fn import_skill_dirs_batch_with_repo(
                         limit_bytes: None,
                         line: None,
                         column: None,
+                        source_url: None,
+                        source_ref: None,
+                        source_version: None,
+                        content_sha256: None,
+                        license: None,
                     },
                 )
                 .await?;
@@ -923,6 +953,11 @@ async fn import_skill_dirs_batch_with_repo(
                         limit_bytes: failure.limit_bytes,
                         line: failure.line,
                         column: failure.column,
+                        source_url: None,
+                        source_ref: None,
+                        source_version: None,
+                        content_sha256: None,
+                        license: None,
                     },
                 )
                 .await?;
@@ -1010,6 +1045,15 @@ fn skill_import_error_code(err: &ExtensionError) -> &'static str {
         ExtensionError::SkillImportFileTooLarge { .. } => "SKILL_IMPORT_FILE_TOO_LARGE",
         ExtensionError::SkillImportTotalTooLarge { .. } => "SKILL_IMPORT_TOTAL_TOO_LARGE",
         ExtensionError::SkillImportInvalidZip(_) => "SKILL_IMPORT_INVALID_ZIP",
+        ExtensionError::SkillImportUrlInvalid(_) => "SKILL_IMPORT_URL_INVALID",
+        ExtensionError::SkillImportUrlForbiddenTarget(_) => "SKILL_IMPORT_URL_FORBIDDEN_TARGET",
+        ExtensionError::SkillImportUrlUnsupported(_) => "SKILL_IMPORT_URL_UNSUPPORTED",
+        ExtensionError::SkillImportUrlUnsupportedType(_) => "SKILL_IMPORT_URL_UNSUPPORTED_TYPE",
+        ExtensionError::SkillImportUrlTooLarge { .. } => "SKILL_IMPORT_URL_TOO_LARGE",
+        ExtensionError::SkillImportUrlTimeout(_) => "SKILL_IMPORT_URL_TIMEOUT",
+        ExtensionError::SkillImportUrlFetchFailed(_) => "SKILL_IMPORT_URL_FETCH_FAILED",
+        ExtensionError::SkillImportDisallowedFileType { .. } => "SKILL_IMPORT_DISALLOWED_FILE_TYPE",
+        ExtensionError::SkillImportTooManyFiles { .. } => "SKILL_IMPORT_TOO_MANY_FILES",
         ExtensionError::PathTraversal(_) => "SKILL_IMPORT_INVALID_NAME",
         _ => "SKILL_IMPORT_FAILED",
     }
@@ -1268,7 +1312,7 @@ pub async fn delete_skill_with_repo_for_user(
 /// Check whether a skill name exists in the built-in corpus — either as
 /// a top-level opt-in skill or under `auto-inject/`. Consults the
 /// on-disk tree at `paths.builtin_skills_dir`.
-fn builtin_skill_exists(paths: &SkillPaths, skill_name: &str) -> bool {
+pub(crate) fn builtin_skill_exists(paths: &SkillPaths, skill_name: &str) -> bool {
     paths.builtin_skills_dir.join(skill_name).is_dir()
         || paths
             .builtin_skills_dir
@@ -1767,6 +1811,7 @@ fn skill_row_to_list_item(paths: &SkillPaths, row: SkillRow, description: String
         SkillSource::Custom | SkillSource::Extension => row.path.clone(),
     };
 
+    let third_party = row.source_url.is_some();
     SkillListItem {
         name: row.name,
         description,
@@ -1774,6 +1819,13 @@ fn skill_row_to_list_item(paths: &SkillPaths, row: SkillRow, description: String
         relative_location,
         is_custom: source == SkillSource::Custom,
         source,
+        source_url: row.source_url,
+        source_version: row.source_version,
+        content_sha256: row.content_sha256,
+        license: row.license,
+        imported_at: row.imported_at,
+        has_scripts: row.has_scripts,
+        third_party,
     }
 }
 
@@ -1817,6 +1869,13 @@ async fn list_user_skills_from_disk(paths: &SkillPaths) -> Result<Vec<SkillListI
             relative_location: None,
             is_custom: true,
             source: SkillSource::Custom,
+            source_url: None,
+            source_version: None,
+            content_sha256: None,
+            license: None,
+            imported_at: None,
+            has_scripts: false,
+            third_party: false,
         })
         .collect())
 }
@@ -1835,7 +1894,7 @@ async fn read_file_or_empty(path: &Path) -> Result<String, ExtensionError> {
 }
 
 /// Validate a filename to prevent path traversal.
-fn validate_filename(name: &str) -> Result<(), ExtensionError> {
+pub(crate) fn validate_filename(name: &str) -> Result<(), ExtensionError> {
     if name.contains('/') || name.contains('\\') || name.contains("..") || name.is_empty() {
         return Err(ExtensionError::PathTraversal(name.to_string()));
     }
@@ -2004,10 +2063,88 @@ async fn collect_skill_dirs_recursive(dir: &Path, result: &mut Vec<PathBuf>) -> 
     Ok(())
 }
 
-fn extract_zip_archive(archive_path: &Path, destination: &Path) -> Result<(), ExtensionError> {
+/// Limits applied while extracting a zip archive (REQ-056: zip-bomb guard).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ZipExtractLimits {
+    pub max_entries: usize,
+    pub max_total_bytes: u64,
+}
+
+impl Default for ZipExtractLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: 5000,
+            max_total_bytes: MAX_SKILL_IMPORT_TOTAL_BYTES,
+        }
+    }
+}
+
+/// Compute the shared top-level directory of every entry, if any.
+///
+/// GitHub codeload archives wrap all entries under `<repo>-<ref>/`; archives
+/// built by hand often have no wrapper. Returns `None` when the entries do
+/// not all share one leading path segment.
+pub(crate) fn archive_root_prefix(names: &[String]) -> Option<String> {
+    let mut first_seg: Option<&str> = None;
+    for name in names {
+        if !name.contains('/') {
+            return None;
+        }
+        let seg = name.split('/').next().unwrap_or("");
+        if seg.is_empty() {
+            return None;
+        }
+        match first_seg {
+            None => first_seg = Some(seg),
+            Some(existing) if existing != seg => return None,
+            _ => {}
+        }
+    }
+    first_seg.map(str::to_owned)
+}
+
+fn write_zip_entry_limited(
+    entry: &mut zip::read::ZipFile<'_>,
+    output_path: &Path,
+    total_written: &mut u64,
+    limits: &ZipExtractLimits,
+) -> Result<(), ExtensionError> {
+    let mut output = std::fs::File::create(output_path)?;
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        let read = entry.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        let next_total = total_written.saturating_add(read as u64);
+        if next_total > limits.max_total_bytes {
+            return Err(ExtensionError::SkillImportTotalTooLarge {
+                total_bytes: next_total,
+                limit_bytes: limits.max_total_bytes,
+            });
+        }
+        output.write_all(&buffer[..read])?;
+        *total_written = next_total;
+    }
+    Ok(())
+}
+
+pub(crate) fn extract_zip_archive_with_limits(
+    archive_path: &Path,
+    destination: &Path,
+    limits: ZipExtractLimits,
+) -> Result<(), ExtensionError> {
     let file = std::fs::File::open(archive_path)?;
     let mut archive = zip::ZipArchive::new(file).map_err(zip_error)?;
+    let entry_count = archive.len();
+    if entry_count > limits.max_entries {
+        return Err(ExtensionError::SkillImportTooManyFiles {
+            count: entry_count,
+            limit: limits.max_entries,
+        });
+    }
 
+    let mut total_written = 0u64;
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index).map_err(zip_error)?;
         let entry_name = entry.name().to_string();
@@ -2023,14 +2160,79 @@ fn extract_zip_archive(archive_path: &Path, destination: &Path) -> Result<(), Ex
         if let Some(parent) = output_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut output = std::fs::File::create(&output_path)?;
-        io::copy(&mut entry, &mut output)?;
+        write_zip_entry_limited(&mut entry, &output_path, &mut total_written, &limits)?;
     }
 
     Ok(())
 }
 
-fn safe_zip_entry_path(name: &str) -> Result<PathBuf, ExtensionError> {
+fn extract_zip_archive(archive_path: &Path, destination: &Path) -> Result<(), ExtensionError> {
+    extract_zip_archive_with_limits(archive_path, destination, ZipExtractLimits::default())
+}
+
+/// Extract only entries under `prefix` (a normalized archive-relative
+/// directory path) from `archive_path` into `destination`, stripping the
+/// prefix. Rejects symlink entries and zip-slip paths.
+pub(crate) fn extract_zip_prefix_from_archive(
+    archive_path: &Path,
+    prefix: &str,
+    destination: &Path,
+    limits: ZipExtractLimits,
+) -> Result<(), ExtensionError> {
+    let file = std::fs::File::open(archive_path)?;
+    let mut archive = zip::ZipArchive::new(file).map_err(zip_error)?;
+    let entry_count = archive.len();
+    if entry_count > limits.max_entries {
+        return Err(ExtensionError::SkillImportTooManyFiles {
+            count: entry_count,
+            limit: limits.max_entries,
+        });
+    }
+    let names: Vec<String> = (0..archive.len())
+        .map(|index| archive.by_index(index).map(|e| e.name().to_string()))
+        .collect::<Result<_, _>>()
+        .map_err(zip_error)?;
+    let root = archive_root_prefix(&names);
+
+    std::fs::create_dir_all(destination)?;
+    let mut total_written = 0u64;
+    let prefix_with_slash = format!("{prefix}/");
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).map_err(zip_error)?;
+        let raw_name = entry.name().to_string();
+        let normalized = match &root {
+            Some(root) => raw_name
+                .strip_prefix(&format!("{root}/"))
+                .map(str::to_owned)
+                .unwrap_or_else(|| raw_name.clone()),
+            None => raw_name.clone(),
+        };
+        let inside = if normalized == prefix {
+            String::new()
+        } else if let Some(rest) = normalized.strip_prefix(&prefix_with_slash) {
+            rest.to_owned()
+        } else {
+            continue;
+        };
+        reject_zip_symlink(&entry)?;
+        if inside.is_empty() {
+            continue;
+        }
+        let relative_path = safe_zip_entry_path(&inside)?;
+        let output_path = destination.join(relative_path);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&output_path)?;
+            continue;
+        }
+        if let Some(parent) = output_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        write_zip_entry_limited(&mut entry, &output_path, &mut total_written, &limits)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn safe_zip_entry_path(name: &str) -> Result<PathBuf, ExtensionError> {
     if name.is_empty() || name.contains('\\') {
         return Err(ExtensionError::PathTraversal(name.to_string()));
     }
@@ -2056,7 +2258,7 @@ fn safe_zip_entry_path(name: &str) -> Result<PathBuf, ExtensionError> {
     Ok(safe_path)
 }
 
-fn reject_zip_symlink(entry: &zip::read::ZipFile<'_>) -> Result<(), ExtensionError> {
+pub(crate) fn reject_zip_symlink(entry: &zip::read::ZipFile<'_>) -> Result<(), ExtensionError> {
     if let Some(mode) = entry.unix_mode()
         && mode & 0o170000 == 0o120000
     {
@@ -2065,7 +2267,7 @@ fn reject_zip_symlink(entry: &zip::read::ZipFile<'_>) -> Result<(), ExtensionErr
     Ok(())
 }
 
-fn zip_error(err: zip::result::ZipError) -> ExtensionError {
+pub(crate) fn zip_error(err: zip::result::ZipError) -> ExtensionError {
     ExtensionError::SkillImportInvalidZip(err.to_string())
 }
 
@@ -2104,7 +2306,7 @@ pub fn parse_frontmatter_fields(content: &str) -> Option<(String, String)> {
     Some((parsed.name.trim().to_string(), description))
 }
 
-fn extract_frontmatter_text(content: &str) -> Option<&str> {
+pub(crate) fn extract_frontmatter_text(content: &str) -> Option<&str> {
     let after_open = content
         .strip_prefix("---\n")
         .or_else(|| content.strip_prefix("---\r\n"))?;
@@ -2167,6 +2369,314 @@ pub(crate) async fn create_symlink(src: &Path, dst: &Path) -> Result<(), Extensi
     } else {
         tokio::fs::symlink_file(src, dst).await.map_err(ExtensionError::Io)
     }
+}
+
+// ---------------------------------------------------------------------------
+// REQ-056: remote (URL / market) skill imports and provenance
+// ---------------------------------------------------------------------------
+
+/// Maximum number of files allowed in one remotely imported skill directory.
+pub(crate) const MAX_REMOTE_SKILL_FILES_PER_SKILL: usize = 500;
+
+const REMOTE_ALLOWED_EXTENSIONS: &[&str] = &[
+    "md", "markdown", "txt", "json", "yaml", "yml", "toml", "csv", "tsv", "xml", "html", "css", "svg", "png", "jpg",
+    "jpeg", "gif", "webp", "ico", "sh", "py", "js", "ts", "rb", "go", "rs", "java", "c", "h", "cpp", "cc", "hpp",
+    "sql",
+];
+
+const REMOTE_ALLOWED_NO_EXTENSION_PREFIXES: &[&str] =
+    &["license", "notice", "readme", "changelog", "copying", "authors"];
+
+const SCRIPT_EXTENSIONS: &[&str] = &["sh", "py", "js", "ts", "rb", "ps1", "bat", "cmd"];
+
+/// Validate a single file path against the remote import type whitelist.
+pub fn validate_remote_file_type(relative_path: &str) -> Result<(), ExtensionError> {
+    let file_name = Path::new(relative_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(relative_path);
+    let lower = file_name.to_ascii_lowercase();
+    if let Some(ext) = Path::new(&lower).extension().and_then(|ext| ext.to_str()) {
+        if REMOTE_ALLOWED_EXTENSIONS.contains(&ext) {
+            return Ok(());
+        }
+    } else if REMOTE_ALLOWED_NO_EXTENSION_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        return Ok(());
+    }
+    Err(ExtensionError::SkillImportDisallowedFileType {
+        path: relative_path.to_owned(),
+    })
+}
+
+async fn collect_relative_files(
+    root: &Path,
+    current: &Path,
+    files: &mut Vec<(String, PathBuf)>,
+) -> Result<(), ExtensionError> {
+    let mut entries = tokio::fs::read_dir(current).await?;
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        let metadata = tokio::fs::symlink_metadata(&path).await?;
+        if metadata.file_type().is_symlink() {
+            return Err(ExtensionError::SkillImportSymlinkEntry(path.display().to_string()));
+        }
+        if metadata.is_dir() {
+            Box::pin(collect_relative_files(root, &path, files)).await?;
+            continue;
+        }
+        if !metadata.is_file() {
+            continue;
+        }
+        let relative = path
+            .strip_prefix(root)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| path.to_string_lossy().into_owned());
+        files.push((relative, path));
+    }
+    Ok(())
+}
+
+/// Validate a skill directory before a remote import: no symlinks, at most
+/// 500 files, and every file must pass the type whitelist.
+pub async fn validate_remote_skill_dir(skill_dir: &Path) -> Result<(), ExtensionError> {
+    let mut files = Vec::new();
+    collect_relative_files(skill_dir, skill_dir, &mut files).await?;
+    if files.len() > MAX_REMOTE_SKILL_FILES_PER_SKILL {
+        return Err(ExtensionError::SkillImportTooManyFiles {
+            count: files.len(),
+            limit: MAX_REMOTE_SKILL_FILES_PER_SKILL,
+        });
+    }
+    for (relative, _) in &files {
+        validate_remote_file_type(relative)?;
+    }
+    Ok(())
+}
+
+/// Compute the deterministic `content_sha256` for a skill directory.
+///
+/// Files are ordered by relative path (forward slashes); each contributes
+/// `path \0 len(LE u64) \0 sha256(file bytes)` to the outer SHA-256.
+pub async fn compute_skill_content_sha256(skill_dir: &Path) -> Result<String, ExtensionError> {
+    let mut files = Vec::new();
+    collect_relative_files(skill_dir, skill_dir, &mut files).await?;
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut hasher = Sha256::new();
+    for (relative, path) in files {
+        let bytes = tokio::fs::read(&path).await?;
+        let file_hash = Sha256::digest(&bytes);
+        hasher.update(relative.as_bytes());
+        hasher.update([0]);
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update([0]);
+        hasher.update(file_hash);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// True when the directory contains any file with a script extension.
+pub async fn skill_dir_has_scripts(skill_dir: &Path) -> Result<bool, ExtensionError> {
+    let mut files = Vec::new();
+    collect_relative_files(skill_dir, skill_dir, &mut files).await?;
+    Ok(files.iter().any(|(relative, _)| {
+        Path::new(relative)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| SCRIPT_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+    }))
+}
+
+/// Optional metadata parsed from a SKILL.md frontmatter block.
+pub(crate) struct SkillFrontmatterMeta {
+    pub name: String,
+    pub description: String,
+    pub version: Option<String>,
+    pub license: Option<String>,
+}
+
+fn yaml_string_value(value: serde_yaml::Value) -> Option<String> {
+    match value {
+        serde_yaml::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        serde_yaml::Value::Number(n) => Some(n.to_string()),
+        serde_yaml::Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+/// Parse name/description/version/license from a SKILL.md body.
+pub(crate) fn parse_skill_frontmatter_meta(content: &str) -> Option<SkillFrontmatterMeta> {
+    #[derive(serde::Deserialize)]
+    struct RawFrontmatter {
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        description: String,
+        #[serde(default)]
+        version: Option<serde_yaml::Value>,
+        #[serde(default)]
+        license: Option<serde_yaml::Value>,
+    }
+    let frontmatter = extract_frontmatter_text(content)?;
+    let parsed = serde_yaml::from_str::<RawFrontmatter>(frontmatter).ok()?;
+    let description = parsed.description.trim().to_string();
+    if description.is_empty() {
+        return None;
+    }
+    Some(SkillFrontmatterMeta {
+        name: parsed.name.trim().to_string(),
+        description,
+        version: parsed.version.and_then(yaml_string_value),
+        license: parsed.license.and_then(yaml_string_value),
+    })
+}
+
+/// Collapse whitespace and truncate a market description to 500 chars.
+pub fn normalize_market_description(input: &str) -> String {
+    let collapsed = input.split_whitespace().collect::<Vec<_>>().join(" ");
+    const MAX_CHARS: usize = 500;
+    if collapsed.chars().count() <= MAX_CHARS {
+        collapsed
+    } else {
+        collapsed.chars().take(MAX_CHARS).collect()
+    }
+}
+
+/// Context shared by all skills imported from one remote operation.
+#[derive(Debug, Clone)]
+pub struct RemoteSkillImportContext {
+    pub operation_id: String,
+    pub source_label: String,
+    pub source_url: String,
+    pub source_ref: Option<String>,
+    /// License to store when the skill's SKILL.md frontmatter has none.
+    pub license_fallback: Option<String>,
+    /// Version to store when the skill's SKILL.md frontmatter has none.
+    pub version_fallback: Option<String>,
+    /// Apply the remote file-type whitelist and per-skill file limit.
+    pub validate_remote: bool,
+}
+
+/// Outcome of importing one remote skill directory.
+#[derive(Debug, Clone)]
+pub struct RemoteImportedSkill {
+    pub name: String,
+    pub skill_id: Option<String>,
+    pub overwritten: bool,
+    pub copied_bytes: u64,
+    pub source_path: Option<String>,
+    pub version: Option<String>,
+    pub license: Option<String>,
+    pub content_sha256: String,
+    pub has_scripts: bool,
+}
+
+/// Copy one remote skill directory into the user's skill storage, persist
+/// provenance columns and append an import-history record.
+pub async fn import_remote_skill_dir_for_user(
+    paths: &SkillPaths,
+    repo: &dyn ISkillRepository,
+    user_id: &str,
+    skill_dir: &Path,
+    source_path: Option<&str>,
+    ctx: &RemoteSkillImportContext,
+) -> Result<RemoteImportedSkill, ExtensionError> {
+    if ctx.validate_remote {
+        validate_remote_skill_dir(skill_dir).await?;
+    }
+
+    let skill_md_path = skill_dir.join(SKILL_MANIFEST_FILE);
+    let content = tokio::fs::read_to_string(&skill_md_path)
+        .await
+        .map_err(|_| ExtensionError::SkillNotFound(skill_dir.display().to_string()))?;
+    let meta = parse_skill_frontmatter_meta(&content)
+        .ok_or_else(|| ExtensionError::SkillInvalidFrontmatter(skill_md_path.display().to_string()))?;
+    let name = if meta.name.is_empty() {
+        skill_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    } else {
+        meta.name.clone()
+    };
+    validate_filename(&name)?;
+
+    let content_sha256 = compute_skill_content_sha256(skill_dir).await?;
+    let has_scripts = skill_dir_has_scripts(skill_dir).await?;
+    let license = meta.license.clone().or_else(|| ctx.license_fallback.clone());
+    let version = meta.version.clone().or_else(|| ctx.version_fallback.clone());
+
+    let copied = copy_skill_into_user_dir_for_user(paths, user_id, skill_dir).await?;
+    let overwritten = repo.find_by_name_for_user(user_id, &copied.name).await?.is_some();
+    let now = aionui_common::now_ms();
+    let row = repo
+        .upsert_imported_for_user(
+            user_id,
+            UpsertSkillParams {
+                name: &copied.name,
+                description: Some(&meta.description),
+                path: copied.target_dir.to_string_lossy().as_ref(),
+                source: "user",
+                enabled: true,
+            },
+            SkillProvenanceParams {
+                source_url: Some(&ctx.source_url),
+                source_path,
+                source_ref: ctx.source_ref.as_deref(),
+                source_version: version.as_deref(),
+                content_sha256: Some(&content_sha256),
+                license: license.as_deref(),
+                has_scripts,
+                imported_at: Some(now),
+            },
+        )
+        .await?;
+
+    repo.create_import_record_for_user(
+        user_id,
+        CreateSkillImportRecordParams {
+            operation_id: &ctx.operation_id,
+            source_label: &ctx.source_label,
+            source_path: source_path.or(Some(&ctx.source_url)),
+            source_name: &copied.name,
+            skill_id: Some(&row.id),
+            skill_name: Some(&copied.name),
+            status: if overwritten { "overwritten" } else { "imported" },
+            error_code: None,
+            error_path: None,
+            actual_bytes: Some(u64_to_i64(copied.copied_bytes)),
+            limit_bytes: None,
+            line: None,
+            column: None,
+            source_url: Some(&ctx.source_url),
+            source_ref: ctx.source_ref.as_deref(),
+            source_version: version.as_deref(),
+            content_sha256: Some(&content_sha256),
+            license: license.as_deref(),
+        },
+    )
+    .await?;
+
+    Ok(RemoteImportedSkill {
+        name: copied.name,
+        skill_id: Some(row.id),
+        overwritten,
+        copied_bytes: copied.copied_bytes,
+        source_path: source_path.map(str::to_owned),
+        version,
+        license,
+        content_sha256,
+        has_scripts,
+    })
 }
 
 #[cfg(test)]
@@ -3585,5 +4095,228 @@ mod tests {
             .unwrap();
         assert!(!paths.data_dir.join("agent-skills").exists());
         assert!(!paths.data_dir.join("conversations").exists());
+    }
+
+    // -----------------------------------------------------------------------
+    // REQ-056: embedded security skills + remote import helpers
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn embedded_security_skills_are_builtin_opt_in_and_synced() {
+        let tmp = TempDir::new().unwrap();
+        let paths = make_embedded_paths(tmp.path()).await;
+        let listed = list_builtin_skills(&paths).await;
+
+        let hardening = listed
+            .iter()
+            .find(|item| item.name == "security-and-hardening")
+            .expect("security-and-hardening builtin skill missing");
+        assert_eq!(hardening.source, SkillSource::Builtin);
+        assert!(!hardening.is_custom);
+        assert_eq!(
+            hardening.relative_location.as_deref(),
+            Some("security-and-hardening/SKILL.md")
+        );
+
+        let sharp = listed
+            .iter()
+            .find(|item| item.name == "sharp-edges")
+            .expect("sharp-edges builtin skill missing");
+        assert_eq!(sharp.source, SkillSource::Builtin);
+        assert!(!sharp.is_custom);
+        assert_eq!(sharp.relative_location.as_deref(), Some("sharp-edges/SKILL.md"));
+        // Neither skill is auto-injected.
+        for item in [hardening, sharp] {
+            assert!(
+                !item
+                    .relative_location
+                    .as_deref()
+                    .is_some_and(|rel| rel.starts_with("auto-inject/"))
+            );
+        }
+
+        let hardening_license =
+            std::fs::read_to_string(paths.builtin_skills_dir.join("security-and-hardening/LICENSE")).unwrap();
+        assert!(hardening_license.contains("MIT License"));
+        assert!(
+            paths
+                .builtin_skills_dir
+                .join("security-and-hardening/UPSTREAM.md")
+                .is_file()
+        );
+        let sharp_license = std::fs::read_to_string(paths.builtin_skills_dir.join("sharp-edges/LICENSE")).unwrap();
+        assert!(sharp_license.contains("Attribution-ShareAlike 4.0 International"));
+        assert!(paths.builtin_skills_dir.join("sharp-edges/UPSTREAM.md").is_file());
+
+        let repo = make_test_skill_repo().await;
+        sync_builtin_skill_catalog_into_repo(&paths, &repo).await.unwrap();
+        let rows = repo.list_for_user(DEFAULT_USER_ID).await.unwrap();
+        for name in ["security-and-hardening", "sharp-edges"] {
+            let row = rows
+                .iter()
+                .find(|row| row.name == name)
+                .unwrap_or_else(|| panic!("missing row {name}"));
+            assert_eq!(row.source, "builtin");
+            assert!(row.user_id.is_none());
+        }
+    }
+
+    #[test]
+    fn remote_file_type_whitelist_allows_docs_scripts_and_attribution() {
+        for allowed in [
+            "SKILL.md",
+            "references/a.md",
+            "scripts/run.py",
+            "scripts/run.sh",
+            "src/lib.rs",
+            "LICENSE",
+            "NOTICE",
+            "README",
+            "img.png",
+            "data.json",
+        ] {
+            validate_remote_file_type(allowed).unwrap_or_else(|err| panic!("{allowed} should be allowed: {err}"));
+        }
+        for bad in [
+            "evil.exe",
+            "lib.dll",
+            "run.ps1",
+            "x.bat",
+            "x.cmd",
+            "lib.so",
+            "x.jar",
+            "x.vbs",
+            "x.7z",
+            "noextension",
+            "x.unknownext",
+            "sub/.DS_Store",
+        ] {
+            let err = validate_remote_file_type(bad).unwrap_err();
+            assert!(
+                matches!(err, ExtensionError::SkillImportDisallowedFileType { .. }),
+                "{bad}: got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_skill_dir_rejects_too_many_files() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("many");
+        std::fs::create_dir_all(dir.join("files")).unwrap();
+        std::fs::write(dir.join("SKILL.md"), "---\nname: many\ndescription: Many\n---\n").unwrap();
+        for index in 0..499 {
+            std::fs::write(dir.join(format!("files/f{index}.txt")), "x").unwrap();
+        }
+        validate_remote_skill_dir(&dir).await.unwrap();
+        std::fs::write(dir.join("files/overflow.txt"), "x").unwrap();
+        let err = validate_remote_skill_dir(&dir).await.unwrap_err();
+        assert!(matches!(
+            err,
+            ExtensionError::SkillImportTooManyFiles { count: 501, limit: 500 }
+        ));
+    }
+
+    #[tokio::test]
+    async fn content_sha256_and_has_scripts_are_deterministic() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("demo");
+        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        std::fs::write(dir.join("SKILL.md"), "---\nname: demo\ndescription: Demo\n---\n").unwrap();
+        std::fs::write(dir.join("scripts/run.py"), "print('x')").unwrap();
+
+        let first = compute_skill_content_sha256(&dir).await.unwrap();
+        let second = compute_skill_content_sha256(&dir).await.unwrap();
+        assert_eq!(first.len(), 64);
+        assert_eq!(first, second);
+        assert!(skill_dir_has_scripts(&dir).await.unwrap());
+
+        let plain = tmp.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(plain.join("SKILL.md"), "---\nname: plain\ndescription: Plain\n---\n").unwrap();
+        assert!(!skill_dir_has_scripts(&plain).await.unwrap());
+        assert_ne!(first, compute_skill_content_sha256(&plain).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn import_remote_skill_records_provenance_and_local_overwrite_clears_it() {
+        let tmp = TempDir::new().unwrap();
+        let paths = make_test_paths(tmp.path());
+        let repo = make_test_skill_repo().await;
+
+        let src = tmp.path().join("remote-src");
+        std::fs::create_dir_all(src.join("scripts")).unwrap();
+        std::fs::write(
+            src.join("SKILL.md"),
+            "---\nname: demo\ndescription: Demo skill\nversion: 2.1.0\nlicense: MIT\n---\n# demo\n",
+        )
+        .unwrap();
+        std::fs::write(src.join("scripts/run.py"), "print('x')").unwrap();
+
+        let ctx = RemoteSkillImportContext {
+            operation_id: "op-remote".to_owned(),
+            source_label: "Test Source".to_owned(),
+            source_url: "https://github.com/owner/repo".to_owned(),
+            source_ref: Some("ref:owner/repo@HEAD".to_owned()),
+            license_fallback: Some("Apache-2.0".to_owned()),
+            version_fallback: Some("main@abc".to_owned()),
+            validate_remote: true,
+        };
+        let imported =
+            import_remote_skill_dir_for_user(&paths, &repo, DEFAULT_USER_ID, &src, Some("skills/demo"), &ctx)
+                .await
+                .unwrap();
+        assert_eq!(imported.name, "demo");
+        assert_eq!(imported.version.as_deref(), Some("2.1.0"));
+        assert_eq!(imported.license.as_deref(), Some("MIT"));
+        assert!(imported.has_scripts);
+        assert_eq!(imported.content_sha256.len(), 64);
+
+        let row = repo
+            .find_by_name_for_user(DEFAULT_USER_ID, "demo")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.source_url.as_deref(), Some("https://github.com/owner/repo"));
+        assert_eq!(row.source_path.as_deref(), Some("skills/demo"));
+        assert_eq!(row.source_ref.as_deref(), Some("ref:owner/repo@HEAD"));
+        assert_eq!(row.source_version.as_deref(), Some("2.1.0"));
+        assert_eq!(row.content_sha256.as_deref(), Some(imported.content_sha256.as_str()));
+        assert_eq!(row.license.as_deref(), Some("MIT"));
+        assert!(row.has_scripts);
+        assert!(row.imported_at.is_some());
+
+        let records = repo.list_import_records_for_user(DEFAULT_USER_ID, 10).await.unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].status, "imported");
+        assert_eq!(records[0].source_url.as_deref(), Some("https://github.com/owner/repo"));
+        assert_eq!(records[0].source_path.as_deref(), Some("skills/demo"));
+        assert_eq!(
+            records[0].content_sha256.as_deref(),
+            Some(imported.content_sha256.as_str())
+        );
+        assert_eq!(records[0].license.as_deref(), Some("MIT"));
+
+        // A local path import with the same name clears remote provenance.
+        let local = tmp.path().join("local-src");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(
+            local.join("SKILL.md"),
+            "---\nname: demo\ndescription: Local demo\n---\n",
+        )
+        .unwrap();
+        import_skill_with_repo_for_user(&paths, &repo, DEFAULT_USER_ID, &local)
+            .await
+            .unwrap();
+        let cleared = repo
+            .find_by_name_for_user(DEFAULT_USER_ID, "demo")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(cleared.source_url.is_none());
+        assert!(cleared.source_path.is_none());
+        assert!(cleared.content_sha256.is_none());
+        assert!(cleared.license.is_none());
+        assert!(!cleared.has_scripts);
     }
 }

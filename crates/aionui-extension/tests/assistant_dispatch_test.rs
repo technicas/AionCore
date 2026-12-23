@@ -174,6 +174,7 @@ async fn router_with_dispatcher(dispatcher: Arc<FakeDispatcher>) -> axum::Router
         external_paths_manager: ext_mgr,
         assistant_dispatcher: Some(dispatcher),
         assistant_rules_listener: None,
+        skill_market: None,
     };
     skill_routes(state).layer(Extension(CurrentUser {
         id: "user-current".into(),
