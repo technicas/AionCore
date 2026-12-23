@@ -917,6 +917,191 @@ async fn aionrs_manager_stop_does_not_double_remove_ask_plan_elicitation() {
     assert!(ask_resolved && plan_resolved && elicitation_resolved);
 }
 
+fn plain_permission_confirmation(id: &str, call_id: &str) -> aionui_common::Confirmation {
+    aionui_common::Confirmation {
+        id: id.to_owned(),
+        call_id: call_id.to_owned(),
+        title: Some("edit wants to use: Edit".to_owned()),
+        action: Some("Edit".to_owned()),
+        description: "Edit file".to_owned(),
+        command_type: Some("edit".to_owned()),
+        options: Vec::new(),
+        questions: None,
+        plan: None,
+        elicitation: None,
+    }
+}
+
+fn drain_confirmation_removed(
+    rx: &mut tokio::sync::broadcast::Receiver<AgentStreamEvent>,
+) -> Vec<ConfirmationRemovedData> {
+    let mut removed = Vec::new();
+    loop {
+        match rx.try_recv() {
+            Ok(AgentStreamEvent::ConfirmationRemoved(data)) => removed.push(data),
+            Ok(_) => {}
+            Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+            Err(TryRecvError::Lagged(_)) => continue,
+        }
+    }
+    removed
+}
+
+fn spin_gate(arrived: &std::sync::atomic::AtomicUsize, go: &std::sync::atomic::AtomicBool) {
+    use std::sync::atomic::Ordering;
+
+    if arrived.fetch_add(1, Ordering::AcqRel) == 1 {
+        go.store(true, Ordering::Release);
+    } else {
+        while !go.load(Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+#[tokio::test]
+async fn aionrs_manager_stop_does_not_re_remove_confirmation_already_removed_by_sink() {
+    use aion_protocol::events::ProtocolEvent;
+    use aion_protocol::writer::ProtocolEmitter;
+
+    let agent = AionrsAgentManager::new(
+        "conv-perm-sink-removed".into(),
+        "/project".into(),
+        make_test_config(),
+        None,
+    )
+    .await
+    .unwrap();
+    let mut rx = agent.subscribe();
+    agent
+        .confirmations
+        .write()
+        .unwrap()
+        .push(plain_permission_confirmation("c1", "call-1"));
+    agent.runtime.reset_for_new_turn(ConversationStatus::Running);
+
+    let sink = BackendProtocolSink::new(
+        agent.runtime.event_sender(),
+        Arc::clone(&agent.confirmations),
+        "conv-perm-sink-removed",
+    );
+    sink.emit(&ProtocolEvent::ToolCancelled {
+        msg_id: "m1".into(),
+        call_id: "call-1".into(),
+        reason: "User denied".into(),
+    })
+    .unwrap();
+
+    let sink_removed = drain_confirmation_removed(&mut rx);
+    assert_eq!(sink_removed.len(), 1);
+    assert_eq!(sink_removed[0].id, "c1");
+    assert_eq!(sink_removed[0].call_id, "call-1");
+
+    agent.request_stop(None, "test");
+
+    assert!(agent.get_confirmations().is_empty());
+    let stop_removed = drain_confirmation_removed(&mut rx);
+    assert!(
+        stop_removed.is_empty(),
+        "stop must not re-emit a confirmation already removed by the sink: {stop_removed:?}"
+    );
+}
+
+#[tokio::test]
+async fn aionrs_manager_stop_does_not_re_remove_confirmation_already_confirmed() {
+    let agent = AionrsAgentManager::new(
+        "conv-perm-confirmed".into(),
+        "/project".into(),
+        make_test_config(),
+        None,
+    )
+    .await
+    .unwrap();
+    let mut rx = agent.subscribe();
+    agent
+        .confirmations
+        .write()
+        .unwrap()
+        .push(plain_permission_confirmation("c1", "call-1"));
+    agent.runtime.reset_for_new_turn(ConversationStatus::Running);
+
+    agent
+        .confirm("m1", "call-1", serde_json::json!({ "value": "allow" }), false)
+        .unwrap();
+    assert!(agent.get_confirmations().is_empty());
+
+    agent.request_stop(None, "test");
+
+    let removed = drain_confirmation_removed(&mut rx);
+    assert!(
+        removed.is_empty(),
+        "stop must not emit ConfirmationRemoved for a confirmation the user already confirmed: {removed:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aionrs_manager_stop_and_tool_cancelled_race_removes_each_confirmation_once() {
+    use aion_protocol::events::ProtocolEvent;
+    use aion_protocol::writer::ProtocolEmitter;
+
+    let agent = AionrsAgentManager::new("conv-perm-race".into(), "/project".into(), make_test_config(), None)
+        .await
+        .unwrap();
+    let mut rx = agent.subscribe();
+    let sink = Arc::new(BackendProtocolSink::new(
+        agent.runtime.event_sender(),
+        Arc::clone(&agent.confirmations),
+        "conv-perm-race",
+    ));
+    let agent = Arc::new(agent);
+
+    for i in 0..64 {
+        let id = format!("c-race-{i}");
+        let call_id = format!("call-race-{i}");
+        agent
+            .confirmations
+            .write()
+            .unwrap()
+            .push(plain_permission_confirmation(&id, &call_id));
+
+        // Spin barrier keeps both threads hot on separate cores so the two
+        // paths truly overlap instead of one finishing before the other wakes.
+        let arrived = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let go = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_agent = Arc::clone(&agent);
+        let stop_arrived = Arc::clone(&arrived);
+        let stop_go = Arc::clone(&go);
+        let stop_task = tokio::task::spawn_blocking(move || {
+            spin_gate(&stop_arrived, &stop_go);
+            stop_agent.request_stop(None, "test");
+        });
+        let sink_task = {
+            let sink = Arc::clone(&sink);
+            let cancel = ProtocolEvent::ToolCancelled {
+                msg_id: "m1".into(),
+                call_id: call_id.clone(),
+                reason: "User denied".into(),
+            };
+            tokio::task::spawn_blocking(move || {
+                spin_gate(&arrived, &go);
+                sink.emit(&cancel).unwrap();
+            })
+        };
+        stop_task.await.unwrap();
+        sink_task.await.unwrap();
+
+        let removed = drain_confirmation_removed(&mut rx);
+        assert_eq!(
+            removed.len(),
+            1,
+            "iteration {i} must emit exactly one ConfirmationRemoved, got {removed:?}"
+        );
+        assert_eq!(removed[0].id, id);
+        assert_eq!(removed[0].call_id, call_id);
+        assert!(agent.get_confirmations().is_empty());
+    }
+}
+
 // ── REQ-048 plan approval ──────────────────────────────────────────────────
 
 use aion_protocol::PlanDecision;

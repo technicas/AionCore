@@ -760,14 +760,16 @@ impl AionrsAgentManager {
                     .collect()
             })
             .unwrap_or_default();
-        // Pending ordinary tool permissions removed by this stop. Ask / plan /
-        // elicitation cards have their own `*Resolved` events and must not
-        // also produce `ConfirmationRemoved` (that would double-remove).
-        let pending_permissions: Vec<ConfirmationRemovedData> = self
-            .confirmations
-            .read()
-            .map(|confs| {
-                confs
+        // Pending ordinary tool permissions are collected inside the same write
+        // critical section that clears the map, so only entries actually
+        // removed here emit `ConfirmationRemoved` (a concurrent sink
+        // ToolCancelled or user confirm that already removed an entry owns its
+        // removal and must not be double-emitted). Ask / plan / elicitation
+        // cards have their own `*Resolved` events and must not also produce
+        // `ConfirmationRemoved` (that would double-remove).
+        let pending_permissions: Vec<ConfirmationRemovedData> = match self.confirmations.write() {
+            Ok(mut confs) => {
+                let removed: Vec<ConfirmationRemovedData> = confs
                     .iter()
                     .filter(|c| {
                         c.questions.is_none()
@@ -782,13 +784,12 @@ impl AionrsAgentManager {
                         id: c.id.clone(),
                         call_id: c.call_id.clone(),
                     })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        if let Ok(mut confs) = self.confirmations.write() {
-            confs.clear();
-        }
+                    .collect();
+                confs.clear();
+                removed
+            }
+            Err(_) => Vec::new(),
+        };
 
         for data in pending_permissions {
             let _ = self
