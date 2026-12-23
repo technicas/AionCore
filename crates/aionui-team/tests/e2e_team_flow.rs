@@ -506,8 +506,8 @@ impl IMockAgent for RecordingAgent {
         let _ = approval_key(Some(action), command_type);
         false
     }
-    fn confirm(&self, _: &str, _: &str, _: Value, _: bool) -> Result<(), AgentError> {
-        Ok(())
+    fn confirm(&self, _: &str, _: &str, _: Value, _: bool) -> Result<Option<Confirmation>, AgentError> {
+        Ok(None)
     }
     async fn mode(&self) -> Result<AgentModeResponse, AgentError> {
         Ok(AgentModeResponse {

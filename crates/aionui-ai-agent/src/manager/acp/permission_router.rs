@@ -169,33 +169,40 @@ impl PermissionRouter {
     }
 
     /// Resolve a pending permission request with the user's selected option.
-    /// Returns the allow/deny classification derived from the offered option
-    /// kinds so callers can propagate the explicit decision to TurnActivity.
+    /// Returns the removed confirmation plus the allow/deny classification
+    /// derived from the offered option kinds so callers can propagate the
+    /// explicit decision to TurnActivity. The removed confirmation identifies
+    /// the single owner of the `confirmation.remove` broadcast: a concurrent
+    /// cancel_all or second confirm removes at most one entry.
     pub fn confirm(
         &self,
         call_id: &str,
         option_id: String,
         conversation_id: &str,
-    ) -> Result<aionui_session::ResolutionDecision, AgentError> {
+    ) -> Result<(Confirmation, aionui_session::ResolutionDecision), AgentError> {
         let pending = self
             .pending_permissions
             .lock()
             .unwrap()
             .remove(call_id)
             .ok_or_else(|| AgentError::bad_request(format!("Pending ACP permission not found: {call_id}")))?;
-        let decision = if pending.allow_option_ids.iter().any(|id| id == &option_id) {
+        let PendingPermission {
+            responder,
+            confirmation,
+            allow_option_ids,
+        } = pending;
+        let decision = if allow_option_ids.iter().any(|id| id == &option_id) {
             aionui_session::ResolutionDecision::Allow
         } else {
             aionui_session::ResolutionDecision::Deny
         };
 
-        pending
-            .responder
+        responder
             .send(PermissionDecision::Selected { option_id })
             .map_err(|_| AgentError::bad_request(format!("Pending ACP permission expired: {call_id}")))?;
 
         debug!(conversation_id = %conversation_id, call_id, ?decision, "ACP permission response forwarded");
-        Ok(decision)
+        Ok((confirmation, decision))
     }
 
     /// Cancel all pending permission requests. Called during `stop()` and `kill()`.
@@ -419,15 +426,28 @@ mod tests {
         let (response_tx, mut response_rx) = oneshot::channel();
         router.insert_pending_for_test("tool-1".to_owned(), response_tx, sample_confirmation("tool-1"));
 
-        router
+        let (confirmation, decision) = router
             .confirm("tool-1", "allow_once".to_owned(), "conv-1")
             .expect("confirm should succeed");
 
+        assert_eq!(confirmation.id, "tool-1");
+        assert_eq!(confirmation.call_id, "tool-1");
+        assert_eq!(decision, aionui_session::ResolutionDecision::Allow);
         assert!(router.get_confirmations().is_empty());
         assert!(matches!(
             response_rx.try_recv(),
             Ok(PermissionDecision::Selected { option_id }) if option_id == "allow_once"
         ));
+
+        // A second confirm for the same call_id removes nothing and fails, so
+        // the service never broadcasts a second confirmation.remove.
+        let second = router
+            .confirm("tool-1", "allow_once".to_owned(), "conv-1")
+            .expect_err("second confirm must fail once the pending entry is gone");
+        assert!(
+            second.to_string().contains("Pending ACP permission not found: tool-1"),
+            "unexpected second-confirm error: {second}"
+        );
     }
 
     #[test]
@@ -619,9 +639,11 @@ mod tests {
         assert_eq!(confirmations[0].call_id, "tool-1");
         assert_eq!(confirmations[0].command_type.as_deref(), Some("edit"));
 
-        let decision = router
+        let (confirmation, decision) = router
             .confirm("tool-1", "allow_once".to_owned(), "conv-1")
             .expect("confirm should resolve routed request");
+        assert_eq!(confirmation.id, "tool-1");
+        assert_eq!(confirmation.call_id, "tool-1");
         assert_eq!(decision, aionui_session::ResolutionDecision::Allow);
 
         assert!(router.get_confirmations().is_empty());
@@ -657,9 +679,10 @@ mod tests {
             .expect("permission event should be emitted")
             .expect("permission event channel should stay open");
 
-        let decision = router
+        let (confirmation, decision) = router
             .confirm("tool-2", "reject_once".to_owned(), "conv-1")
             .expect("confirm should resolve routed request");
+        assert_eq!(confirmation.call_id, "tool-2");
         assert_eq!(decision, aionui_session::ResolutionDecision::Deny);
     }
 
@@ -809,9 +832,11 @@ mod tests {
         assert_eq!(router.get_confirmations().len(), 1);
         assert!(response_rx.try_recv().is_err(), "must wait for the user decision");
 
-        let decision = router
+        let (confirmation, decision) = router
             .confirm("tool-write", "allow_once".to_owned(), "conv-channel")
             .expect("confirm should resolve routed request");
+        assert_eq!(confirmation.id, "tool-write");
+        assert_eq!(confirmation.call_id, "tool-write");
         assert_eq!(decision, aionui_session::ResolutionDecision::Allow);
     }
 

@@ -13,7 +13,7 @@
 //! pattern (deleted in PR #8c).
 use std::sync::Arc;
 
-use aionui_common::{AgentKillReason, AgentType, ConversationStatus, TimestampMs};
+use aionui_common::{AgentKillReason, AgentType, Confirmation, ConversationStatus, TimestampMs};
 use tokio::sync::broadcast;
 
 use crate::error::AgentError;
@@ -27,9 +27,6 @@ use aionui_api_types::{
     GetConfigOptionsResponse, GetModelInfoResponse, ModelInfoEntry, ModelInfoPayload, SetConfigOptionResponse,
     SideQuestionRequest, SideQuestionResponse, SlashCommandItem,
 };
-
-#[cfg(any(test, feature = "test-support"))]
-use aionui_common::Confirmation;
 
 /// Ten-method public surface every agent type implements identically.
 ///
@@ -131,8 +128,8 @@ pub trait IMockAgent: IAgentTask {
         _call_id: &str,
         _data: serde_json::Value,
         _always_allow: bool,
-    ) -> Result<(), AgentError> {
-        Ok(())
+    ) -> Result<Option<Confirmation>, AgentError> {
+        Ok(None)
     }
     /// Answer a structured question card (AskUserQuestion) — the DEDICATED
     /// channel, separate from the permission confirm path (2026-08-05 ruling).
@@ -386,13 +383,18 @@ impl AgentInstance {
     }
 
     /// Submit a confirmation response for a pending tool call.
+    ///
+    /// Returns the pending `Confirmation` actually removed by this call, or
+    /// `None` when nothing was pending anymore (already removed by a stop,
+    /// tool cancellation, or an earlier confirm). Only the call that removed
+    /// the entry owns the `confirmation.remove` broadcast.
     pub fn confirm(
         &self,
         msg_id: &str,
         call_id: &str,
         data: serde_json::Value,
         always_allow: bool,
-    ) -> Result<(), AgentError> {
+    ) -> Result<Option<Confirmation>, AgentError> {
         match self {
             Self::Acp(m) => m.confirm(msg_id, call_id, data, always_allow),
             Self::Aionrs(m) => m.confirm(msg_id, call_id, data, always_allow),

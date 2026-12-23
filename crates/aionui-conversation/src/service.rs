@@ -3953,19 +3953,22 @@ impl ConversationService {
                 conversation_id: conversation_id.to_owned(),
             })?;
 
-        let confirmations = agent.get_confirmations();
-        let conf_id = confirmations
-            .iter()
-            .find(|c| c.call_id == call_id)
-            .map(|c| c.id.clone());
+        // Only the call that actually removed the pending confirmation owns
+        // the `confirmation.remove` broadcast: a concurrent stop / tool
+        // cancellation / earlier confirm (or its ConfirmationRemoved event)
+        // already removed the card and broadcast its own removal.
+        let removed = agent.confirm(&req.msg_id, call_id, req.data, req.always_allow)?;
 
-        agent.confirm(&req.msg_id, call_id, req.data, req.always_allow)?;
-
-        if let Some(conf_id) = conf_id {
+        if let Some(conf) = removed {
+            let call_id = if conf.call_id.is_empty() {
+                call_id
+            } else {
+                conf.call_id.as_str()
+            };
             let payload = serde_json::json!({
                 "user_id": user_id,
                 "conversation_id": conversation_id,
-                "id": conf_id,
+                "id": conf.id,
                 "call_id": call_id,
             });
             let msg = WebSocketMessage::new("confirmation.remove", payload);

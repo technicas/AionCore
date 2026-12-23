@@ -3337,6 +3337,10 @@ struct MockAgent {
     confirmations: Mutex<Vec<Confirmation>>,
     approval_memory: Mutex<std::collections::HashMap<String, bool>>,
     allow_direct_confirm: bool,
+    /// Simulates a concurrent removal (stop / tool cancellation) that won
+    /// before `confirm`: the call succeeds but removes nothing and returns
+    /// `None`, so the service must not broadcast `confirmation.remove`.
+    confirm_removes: bool,
     /// Optional workspace override; falls back to "/tmp/test" when `None`.
     workspace_override: Option<String>,
 }
@@ -3376,6 +3380,7 @@ impl MockAgent {
             confirmations: Mutex::new(vec![]),
             approval_memory: Mutex::new(std::collections::HashMap::new()),
             allow_direct_confirm: false,
+            confirm_removes: true,
             workspace_override: None,
         }
     }
@@ -3395,6 +3400,7 @@ impl MockAgent {
             confirmations: Mutex::new(confirmations),
             approval_memory: Mutex::new(std::collections::HashMap::new()),
             allow_direct_confirm: false,
+            confirm_removes: true,
             workspace_override: None,
         }
     }
@@ -3414,8 +3420,14 @@ impl MockAgent {
             confirmations: Mutex::new(vec![]),
             approval_memory: Mutex::new(std::collections::HashMap::new()),
             allow_direct_confirm: true,
+            confirm_removes: true,
             workspace_override: None,
         }
+    }
+
+    fn without_confirm_removal(mut self) -> Self {
+        self.confirm_removes = false;
+        self
     }
 
     fn with_config_options(self, options: Vec<AcpConfigOptionDto>) -> Self {
@@ -3493,7 +3505,7 @@ impl IMockAgent for MockAgent {
         call_id: &str,
         _data: serde_json::Value,
         always_allow: bool,
-    ) -> Result<(), AgentError> {
+    ) -> Result<Option<Confirmation>, AgentError> {
         let mut confs = self.confirmations.lock().unwrap();
         let existed = confs.iter().any(|c| c.call_id == call_id);
         if !existed && !self.allow_direct_confirm {
@@ -3507,8 +3519,15 @@ impl IMockAgent for MockAgent {
             };
             self.approval_memory.lock().unwrap().insert(key, true);
         }
-        confs.retain(|c| c.call_id != call_id);
-        Ok(())
+        let removed = if self.confirm_removes {
+            confs
+                .iter()
+                .position(|c| c.call_id == call_id)
+                .map(|index| confs.remove(index))
+        } else {
+            None
+        };
+        Ok(removed)
     }
 
     async fn mode(&self) -> Result<AgentModeResponse, AgentError> {
@@ -8408,6 +8427,45 @@ async fn confirm_nonexistent_call_id_returns_not_found() {
         .await
         .unwrap_err();
     assert!(matches!(err, ConversationError::NotFoundReason { .. }));
+}
+
+#[tokio::test]
+async fn confirm_skips_broadcast_when_agent_removes_nothing() {
+    let (svc, broadcaster, _repo, _task_mgr) = make_service();
+    let task_mgr = Arc::new(MockTaskManager::new());
+
+    let conv = svc.create("user_1", make_create_req()).await.unwrap();
+    broadcaster.take_events();
+
+    let agent = AgentInstance::Mock(Arc::new(
+        MockAgent::with_confirmations(&conv.id, make_test_confirmations()).without_confirm_removal(),
+    ));
+    task_mgr.insert_agent(&conv.id, agent);
+
+    let req = aionui_api_types::ConfirmRequest {
+        msg_id: "msg-1".into(),
+        data: json!({ "value": "allow" }),
+        always_allow: false,
+    };
+    svc.confirm(
+        "user_1",
+        &conv.id,
+        "call-1",
+        req,
+        &(task_mgr.clone() as Arc<dyn IWorkerTaskManager>),
+    )
+    .await
+    .unwrap();
+
+    // The pending card was already removed by a concurrent stop / tool
+    // cancellation: the confirm call removed nothing, so it must not emit a
+    // second `confirmation.remove` (single-owner broadcast).
+    let events = broadcaster.take_events();
+    assert!(
+        events.is_empty(),
+        "confirm must not broadcast when it removed nothing (got {} events)",
+        events.len()
+    );
 }
 
 #[tokio::test]

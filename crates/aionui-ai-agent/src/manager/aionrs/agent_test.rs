@@ -1102,6 +1102,102 @@ async fn aionrs_manager_stop_and_tool_cancelled_race_removes_each_confirmation_o
     }
 }
 
+#[tokio::test]
+async fn aionrs_confirm_returns_removed_confirmation_once() {
+    let agent = AionrsAgentManager::new("conv-confirm-once".into(), "/project".into(), make_test_config(), None)
+        .await
+        .unwrap();
+    let mut rx = agent.subscribe();
+    agent
+        .confirmations
+        .write()
+        .unwrap()
+        .push(plain_permission_confirmation("c1", "call-1"));
+    agent.runtime.reset_for_new_turn(ConversationStatus::Running);
+
+    let first = agent
+        .confirm("m1", "call-1", serde_json::json!({ "value": "allow" }), false)
+        .unwrap()
+        .expect("first confirm must return the removed confirmation");
+    assert_eq!(first.id, "c1");
+    assert_eq!(first.call_id, "call-1");
+    assert!(agent.get_confirmations().is_empty());
+
+    let second = agent
+        .confirm("m1", "call-1", serde_json::json!({ "value": "allow" }), false)
+        .unwrap();
+    assert!(second.is_none(), "second confirm must not remove anything");
+
+    let mut allow_decisions = 0;
+    while let Ok(event) = rx.try_recv() {
+        if let AgentStreamEvent::PermissionResolved(data) = event {
+            assert_eq!(data.request_id, "call-1");
+            assert_eq!(data.decision, aionui_session::ResolutionDecision::Allow);
+            allow_decisions += 1;
+        }
+    }
+    assert_eq!(allow_decisions, 2, "both confirm calls still emit PermissionResolved");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aionrs_confirm_and_stop_race_removes_confirmation_once() {
+    let agent = Arc::new(
+        AionrsAgentManager::new(
+            "conv-confirm-stop-race".into(),
+            "/project".into(),
+            make_test_config(),
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    let mut rx = agent.subscribe();
+
+    for i in 0..64 {
+        let id = format!("c-confirm-race-{i}");
+        let call_id = format!("call-confirm-race-{i}");
+        agent
+            .confirmations
+            .write()
+            .unwrap()
+            .push(plain_permission_confirmation(&id, &call_id));
+
+        let arrived = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let go = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let stop_agent = Arc::clone(&agent);
+        let stop_arrived = Arc::clone(&arrived);
+        let stop_go = Arc::clone(&go);
+        let stop_task = tokio::task::spawn_blocking(move || {
+            spin_gate(&stop_arrived, &stop_go);
+            stop_agent.request_stop(None, "test");
+        });
+
+        let confirm_agent = Arc::clone(&agent);
+        let confirm_arrived = Arc::clone(&arrived);
+        let confirm_go = Arc::clone(&go);
+        let confirm_call_id = call_id.clone();
+        let confirm_task = tokio::task::spawn_blocking(move || {
+            spin_gate(&confirm_arrived, &confirm_go);
+            confirm_agent
+                .confirm("m1", &confirm_call_id, serde_json::json!({ "value": "allow" }), false)
+                .unwrap()
+                .is_some()
+        });
+
+        stop_task.await.unwrap();
+        let confirm_removed = confirm_task.await.unwrap();
+
+        let removed_events = drain_confirmation_removed(&mut rx);
+        let removals = usize::from(confirm_removed) + removed_events.len();
+        assert_eq!(
+            removals, 1,
+            "iteration {i}: exactly one owner must broadcast a removal (confirm={confirm_removed}, events={removed_events:?})"
+        );
+        assert!(agent.get_confirmations().is_empty());
+    }
+}
+
 // ── REQ-048 plan approval ──────────────────────────────────────────────────
 
 use aion_protocol::PlanDecision;

@@ -1743,13 +1743,13 @@ impl AcpAgentManager {
         call_id: &str,
         data: serde_json::Value,
         _always_allow: bool,
-    ) -> Result<(), AgentError> {
+    ) -> Result<Option<aionui_common::Confirmation>, AgentError> {
         let option_id = confirm_option_id(&data)
             .ok_or_else(|| AgentError::bad_request("ACP confirmation requires an option_id string"))?;
 
-        let decision = self
-            .permission_router
-            .confirm(call_id, option_id, &self.params.conversation_id)?;
+        let (confirmation, decision) =
+            self.permission_router
+                .confirm(call_id, option_id, &self.params.conversation_id)?;
         // Internal-only explicit decision frame: the relay folds it into the
         // TurnActivity permission block (allow→done, deny→denied).
         let _ = self.runtime.event_sender().send(AgentStreamEvent::PermissionResolved(
@@ -1758,7 +1758,7 @@ impl AcpAgentManager {
                 decision,
             },
         ));
-        Ok(())
+        Ok(Some(confirmation))
     }
 }
 

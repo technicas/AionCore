@@ -1850,14 +1850,24 @@ impl SessionAgentTask {
     }
 
     /// `always_allow` (legacy flag) forces AllowAlways regardless.
+    ///
+    /// The host has no atomic pending-confirmation store for the session
+    /// backend: pending state lives in the CLI. The returned confirmation is
+    /// the best-effort pre-dispatch match, which preserves the existing
+    /// "broadcast only when a recovery card existed" behaviour; a concurrent
+    /// retraction can still race this read (documented residual, P5-1259).
     pub fn confirm(
         &self,
         _msg_id: &str,
         call_id: &str,
         data: serde_json::Value,
         always_allow: bool,
-    ) -> Result<(), AgentError> {
+    ) -> Result<Option<aionui_common::Confirmation>, AgentError> {
         use aionui_session::PermissionDecision;
+        let removed = self
+            .get_confirmations()
+            .into_iter()
+            .find(|confirmation| confirmation.call_id == call_id);
         let picked = confirm_option_id(&data);
         let (decision, selected) = if always_allow {
             (PermissionDecision::AllowAlways, None)
@@ -1903,7 +1913,7 @@ impl SessionAgentTask {
                 ),
             }
         });
-        Ok(())
+        Ok(removed)
     }
 
     /// Resolve the catalog to serve: the backend's LIVE `capabilities()` when it has

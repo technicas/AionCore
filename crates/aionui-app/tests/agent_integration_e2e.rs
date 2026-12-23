@@ -106,13 +106,22 @@ impl IMockAgent for MockAgent {
         self.approvals.lock().unwrap().get(action).copied().unwrap_or(false)
     }
 
-    fn confirm(&self, _msg_id: &str, call_id: &str, _data: Value, always_allow: bool) -> Result<(), AgentError> {
+    fn confirm(
+        &self,
+        _msg_id: &str,
+        call_id: &str,
+        _data: Value,
+        always_allow: bool,
+    ) -> Result<Option<Confirmation>, AgentError> {
         let mut confs = self.confirmations.lock().unwrap();
-        confs.retain(|c| c.call_id != call_id);
+        let removed = confs
+            .iter()
+            .position(|c| c.call_id == call_id)
+            .map(|index| confs.remove(index));
         if always_allow {
             self.approvals.lock().unwrap().insert("test_action".to_owned(), true);
         }
-        Ok(())
+        Ok(removed)
     }
 }
 

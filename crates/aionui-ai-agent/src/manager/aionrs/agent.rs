@@ -1569,10 +1569,24 @@ impl AionrsAgentManager {
 /// Aionrs-specific operations reached through `AgentInstance::Aionrs(..)`
 /// matches in the routes + services.
 impl AionrsAgentManager {
-    pub fn confirm(&self, _msg_id: &str, call_id: &str, data: Value, always_allow: bool) -> Result<(), AgentError> {
-        if let Ok(mut confs) = self.confirmations.write() {
-            confs.retain(|c| c.call_id != call_id);
-        }
+    pub fn confirm(
+        &self,
+        _msg_id: &str,
+        call_id: &str,
+        data: Value,
+        always_allow: bool,
+    ) -> Result<Option<Confirmation>, AgentError> {
+        // Remove and return the pending confirmation inside one write critical
+        // section: only the call that actually removed it owns the
+        // `confirmation.remove` broadcast (a concurrent stop/sink removal
+        // already emitted its own removal).
+        let removed = match self.confirmations.write() {
+            Ok(mut confs) => confs
+                .iter()
+                .position(|c| c.call_id == call_id)
+                .map(|index| confs.remove(index)),
+            Err(_) => None,
+        };
 
         let value = data.get("value").and_then(|v| v.as_str()).unwrap_or("cancel");
 
@@ -1614,7 +1628,7 @@ impl AionrsAgentManager {
                 decision,
             },
         ));
-        Ok(())
+        Ok(removed)
     }
 
     pub fn get_confirmations(&self) -> Vec<Confirmation> {
