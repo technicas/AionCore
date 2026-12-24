@@ -9,17 +9,19 @@ use tracing::{debug, info, warn};
 
 use crate::constants::{WEIXIN_MAX_BACKOFF, WEIXIN_MAX_FILE_SIZE, WEIXIN_POLL_TIMEOUT};
 use crate::error::ChannelError;
+use crate::inbound::InboundAttachmentResolver;
 use crate::plugin::{ChannelPlugin, PluginCallbacks};
 use crate::types::{
     BotInfo, ChannelCapabilities, MediaKind, MessageContentType, OutboundAttachment, PluginConfig, PluginStatus,
-    PluginType, UnifiedIncomingMessage, UnifiedMessageContent, UnifiedOutgoingMessage, UnifiedUser,
+    PluginType, UnifiedAttachment, UnifiedIncomingMessage, UnifiedMessageContent, UnifiedOutgoingMessage, UnifiedUser,
 };
 
 use super::api::{OutgoingMedia, WeixinApi};
 use super::crypto;
+use super::inbound::WeixinInboundResolver;
 use super::types::{
-    GetUploadUrlRequest, ITEM_TYPE_TEXT, ITEM_TYPE_VOICE, UPLOAD_MEDIA_TYPE_FILE, UPLOAD_MEDIA_TYPE_IMAGE,
-    WeixinRawItem, WeixinRawMessage,
+    GetUploadUrlRequest, ITEM_TYPE_FILE, ITEM_TYPE_IMAGE, ITEM_TYPE_TEXT, ITEM_TYPE_VOICE, MediaItemData,
+    UPLOAD_MEDIA_TYPE_FILE, UPLOAD_MEDIA_TYPE_IMAGE, WeixinRawItem, WeixinRawMessage,
 };
 
 /// Default base URL for the iLink Bot API.
@@ -205,6 +207,13 @@ impl ChannelPlugin for WeixinPlugin {
             file_send: true,
             image_send: true,
         }
+    }
+
+    /// BUG-087 inbound: download incoming image/file media from the iLink CDN
+    /// into the managed temp upload root before dispatch.
+    fn inbound_attachment_resolver(&self) -> Option<Arc<dyn InboundAttachmentResolver>> {
+        let api = self.api.as_ref()?;
+        Some(Arc::new(WeixinInboundResolver::new(Arc::clone(api))))
     }
 
     /// Upload one attachment (AES-128-ECB ciphertext) to the iLink CDN and send
@@ -439,9 +448,9 @@ async fn handle_message(
     }
 
     let items = msg.item_list.as_deref().unwrap_or_default();
-    let (content_type, text, _has_media) = extract_content(items);
+    let (content_type, text, attachments) = extract_content(items);
 
-    if text.is_empty() {
+    if text.is_empty() && attachments.is_none() {
         return;
     }
 
@@ -465,7 +474,7 @@ async fn handle_message(
         content: UnifiedMessageContent {
             content_type,
             text,
-            attachments: None,
+            attachments,
         },
         timestamp: chrono_now(),
         reply_to_message_id: None,
@@ -476,12 +485,19 @@ async fn handle_message(
     let _ = message_tx.send(unified).await;
 }
 
-/// Extract text content from item_list.
+/// Extract content from item_list.
 ///
-/// Returns (content_type, combined_text, has_media_items).
-fn extract_content(items: &[WeixinRawItem]) -> (MessageContentType, String, bool) {
+/// Returns `(content_type, combined_text, attachments)`. Image (2) and file
+/// (4) items become [`UnifiedAttachment`]s carrying the CDN
+/// `encrypt_query_param` (`file_id`) and the normalized hex AES key
+/// (`encryption_key`) needed by the inbound resolver; items without an
+/// `encrypt_query_param` are skipped. Text/voice-transcript extraction is
+/// unchanged.
+fn extract_content(items: &[WeixinRawItem]) -> (MessageContentType, String, Option<Vec<UnifiedAttachment>>) {
     let mut text_parts: Vec<&str> = Vec::new();
-    let mut has_media = false;
+    let mut attachments: Vec<UnifiedAttachment> = Vec::new();
+    let mut has_image = false;
+    let mut has_file = false;
 
     for item in items {
         match item.item_type {
@@ -505,8 +521,17 @@ fn extract_content(items: &[WeixinRawItem]) -> (MessageContentType, String, bool
                     }
                 }
             }
-            Some(2) | Some(4) => {
-                has_media = true;
+            Some(ITEM_TYPE_IMAGE) => {
+                if let Some(attachment) = media_attachment(item.image_item.as_ref(), Some("image/jpeg")) {
+                    has_image = true;
+                    attachments.push(attachment);
+                }
+            }
+            Some(ITEM_TYPE_FILE) => {
+                if let Some(attachment) = media_attachment(item.file_item.as_ref(), None) {
+                    has_file = true;
+                    attachments.push(attachment);
+                }
             }
             _ => {}
         }
@@ -514,13 +539,52 @@ fn extract_content(items: &[WeixinRawItem]) -> (MessageContentType, String, bool
 
     let text = text_parts.join("\n\n");
 
-    let content_type = if text.starts_with('/') {
-        MessageContentType::Command
+    let content_type = if !text.is_empty() {
+        if text.starts_with('/') {
+            MessageContentType::Command
+        } else {
+            MessageContentType::Text
+        }
+    } else if has_image {
+        MessageContentType::Photo
+    } else if has_file {
+        MessageContentType::Document
     } else {
         MessageContentType::Text
     };
 
-    (content_type, text, has_media)
+    let attachments = (!attachments.is_empty()).then_some(attachments);
+    (content_type, text, attachments)
+}
+
+/// Build one attachment from an image/file media item. `mime_type` is only a
+/// placeholder hint; the resolver sniffs the decrypted bytes.
+fn media_attachment(data: Option<&MediaItemData>, mime_type: Option<&str>) -> Option<UnifiedAttachment> {
+    let data = data?;
+    let encrypt_query_param = data
+        .media
+        .as_ref()
+        .and_then(|media| media.encrypt_query_param.as_deref())
+        .map(str::trim)
+        .filter(|param| !param.is_empty())?;
+    let encryption_key = crypto::decode_media_aes_key(
+        data.aeskey.as_deref(),
+        data.media.as_ref().and_then(|media| media.aes_key.as_deref()),
+    )
+    .map(hex::encode);
+    Some(UnifiedAttachment {
+        file_id: Some(encrypt_query_param.to_owned()),
+        file_name: data
+            .file_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned),
+        mime_type: mime_type.map(str::to_owned),
+        file_size: None,
+        url: None,
+        encryption_key,
+    })
 }
 
 fn chrono_now() -> i64 {
@@ -594,10 +658,10 @@ mod tests {
     #[test]
     fn extract_text_only() {
         let items = vec![make_text_item("Hello world")];
-        let (ct, text, has_media) = extract_content(&items);
+        let (ct, text, attachments) = extract_content(&items);
         assert_eq!(ct, MessageContentType::Text);
         assert_eq!(text, "Hello world");
-        assert!(!has_media);
+        assert!(attachments.is_none());
     }
 
     #[test]
@@ -651,17 +715,128 @@ mod tests {
             }),
             ..Default::default()
         }];
-        let (_, text, has_media) = extract_content(&items);
+        let (_, text, attachments) = extract_content(&items);
         assert!(text.is_empty());
-        assert!(has_media);
+        let attachments = attachments.expect("image item with encrypt_query_param yields an attachment");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].file_id.as_deref(), Some("enc"));
+        assert_eq!(attachments[0].mime_type.as_deref(), Some("image/jpeg"));
+    }
+
+    #[test]
+    fn extract_image_item_carries_encrypt_param_and_normalized_key() {
+        let hex_key = "00112233445566778899aabbccddeeff";
+        let items = vec![WeixinRawItem {
+            item_type: Some(ITEM_TYPE_IMAGE),
+            image_item: Some(MediaItemData {
+                media: Some(super::super::types::MediaEncryptInfo {
+                    encrypt_query_param: Some("enc-img".into()),
+                    aes_key: Some(crypto::message_aes_key(hex_key)),
+                }),
+                aeskey: Some(hex_key.into()),
+                file_name: None,
+            }),
+            ..Default::default()
+        }];
+        let (ct, text, attachments) = extract_content(&items);
+        assert_eq!(ct, MessageContentType::Photo);
+        assert!(text.is_empty());
+        let attachments = attachments.expect("image attachment");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].file_id.as_deref(), Some("enc-img"));
+        assert_eq!(attachments[0].mime_type.as_deref(), Some("image/jpeg"));
+        assert_eq!(attachments[0].encryption_key.as_deref(), Some(hex_key));
+        assert!(attachments[0].file_name.is_none());
+        assert!(attachments[0].url.is_none());
+
+        // media.aes_key (base64 of the ASCII hex key) normalizes without aeskey.
+        let items = vec![WeixinRawItem {
+            item_type: Some(ITEM_TYPE_IMAGE),
+            image_item: Some(MediaItemData {
+                media: Some(super::super::types::MediaEncryptInfo {
+                    encrypt_query_param: Some("enc-img-2".into()),
+                    aes_key: Some(crypto::message_aes_key(hex_key)),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }];
+        let (_, _, attachments) = extract_content(&items);
+        assert_eq!(attachments.unwrap()[0].encryption_key.as_deref(), Some(hex_key));
+    }
+
+    #[test]
+    fn extract_file_item_is_document_with_file_name() {
+        let items = vec![WeixinRawItem {
+            item_type: Some(ITEM_TYPE_FILE),
+            file_item: Some(MediaItemData {
+                media: Some(super::super::types::MediaEncryptInfo {
+                    encrypt_query_param: Some("enc-file".into()),
+                    aes_key: None,
+                }),
+                file_name: Some("report.pdf".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }];
+        let (ct, text, attachments) = extract_content(&items);
+        assert_eq!(ct, MessageContentType::Document);
+        assert!(text.is_empty());
+        let attachments = attachments.expect("file attachment");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].file_id.as_deref(), Some("enc-file"));
+        assert_eq!(attachments[0].file_name.as_deref(), Some("report.pdf"));
+        assert!(attachments[0].mime_type.is_none());
+        assert!(attachments[0].encryption_key.is_none());
+    }
+
+    #[test]
+    fn extract_mixed_text_and_media_keeps_text_and_attachments() {
+        let items = vec![
+            make_text_item("look at this"),
+            WeixinRawItem {
+                item_type: Some(ITEM_TYPE_IMAGE),
+                image_item: Some(MediaItemData {
+                    media: Some(super::super::types::MediaEncryptInfo {
+                        encrypt_query_param: Some("enc-mixed".into()),
+                        aes_key: None,
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ];
+        let (ct, text, attachments) = extract_content(&items);
+        assert_eq!(ct, MessageContentType::Text);
+        assert_eq!(text, "look at this");
+        assert_eq!(attachments.expect("attachment").len(), 1);
+    }
+
+    #[test]
+    fn extract_media_without_encrypt_param_is_skipped() {
+        let items = vec![WeixinRawItem {
+            item_type: Some(ITEM_TYPE_IMAGE),
+            image_item: Some(MediaItemData {
+                media: Some(super::super::types::MediaEncryptInfo {
+                    encrypt_query_param: Some("   ".into()),
+                    aes_key: None,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }];
+        let (ct, text, attachments) = extract_content(&items);
+        assert_eq!(ct, MessageContentType::Text);
+        assert!(text.is_empty());
+        assert!(attachments.is_none());
     }
 
     #[test]
     fn extract_empty_items() {
         let items: Vec<WeixinRawItem> = vec![];
-        let (_, text, has_media) = extract_content(&items);
+        let (_, text, attachments) = extract_content(&items);
         assert!(text.is_empty());
-        assert!(!has_media);
+        assert!(attachments.is_none());
     }
 
     // -- WeixinPlugin constructor -----------------------------------------------

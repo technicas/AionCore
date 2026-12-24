@@ -1082,6 +1082,7 @@ fn extract_message_content(
                 mime_type: Some("image/jpeg".into()),
                 file_size: None,
                 url: None,
+                encryption_key: None,
             }];
             (MessageContentType::Photo, String::new(), Some(attachments))
         }
@@ -1094,6 +1095,7 @@ fn extract_message_content(
                 mime_type: None,
                 file_size: None,
                 url: None,
+                encryption_key: None,
             }];
             (MessageContentType::Document, String::new(), Some(attachments))
         }
@@ -1107,6 +1109,7 @@ fn extract_message_content(
                 mime_type: Some("audio/opus".into()),
                 file_size: None,
                 url: None,
+                encryption_key: None,
             }];
             (MessageContentType::Audio, String::new(), Some(attachments))
         }

@@ -138,6 +138,7 @@ mod tests {
             mime_type: Some("image/jpeg".to_owned()),
             file_size: None,
             url: None,
+            encryption_key: None,
         }
     }
 
@@ -243,6 +244,7 @@ mod tests {
             mime_type: None,
             file_size: None,
             url: None,
+            encryption_key: None,
         };
         let err = resolver
             .materialize("owner", PluginType::Lark, "om_1", &doc)

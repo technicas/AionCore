@@ -391,6 +391,11 @@ pub struct UnifiedAttachment {
     pub file_size: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// Platform-specific key material needed to fetch the attachment later
+    /// (WeChat inbound media carries its normalized AES key here; other
+    /// platforms leave it absent). Additive: absent in old payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encryption_key: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -835,6 +840,7 @@ mod tests {
             mime_type: Some("image/jpeg".into()),
             file_size: Some(12345),
             url: None,
+            encryption_key: None,
         };
         let json = serde_json::to_value(&att).unwrap();
         assert_eq!(json["file_id"], "file_1");
@@ -842,6 +848,16 @@ mod tests {
         assert_eq!(json["mime_type"], "image/jpeg");
         assert_eq!(json["file_size"], 12345);
         assert!(json.get("url").is_none());
+        assert!(json.get("encryption_key").is_none());
+        // Old payloads without the additive field still deserialize.
+        let legacy: UnifiedAttachment = serde_json::from_value(serde_json::json!({
+            "file_id": "file_1",
+            "file_name": "photo.jpg",
+            "mime_type": "image/jpeg",
+            "file_size": 12345
+        }))
+        .unwrap();
+        assert_eq!(legacy, att);
     }
 
     // -- G. Outgoing Message -------------------------------------------------

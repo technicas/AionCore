@@ -370,6 +370,7 @@ fn make_image_message(message_id: &str, file_key: &str) -> UnifiedIncomingMessag
                 mime_type: Some("image/jpeg".into()),
                 file_size: None,
                 url: None,
+                encryption_key: None,
             }]),
         },
         // After authorization: `authorized_at` is now; use a future timestamp
@@ -488,7 +489,7 @@ async fn image_message_reaches_agent_with_upload_file() {
             .sender
             .texts()
             .iter()
-            .all(|text| !text.contains("Failed to process") && !text.contains("图片下载失败")),
+            .all(|text| !text.contains("Failed to process") && !text.contains("图片或文件下载失败")),
         "success must not emit an error notice: {:?}",
         harness.sender.texts()
     );
@@ -515,8 +516,8 @@ async fn image_download_failure_replies_friendly_notice_without_dispatch() {
         .await
         .unwrap();
 
-    let notice = wait_for_sender_text(&harness.sender, "图片下载失败").await;
-    assert_eq!(notice, "⚠️ 图片下载失败，请稍后重试");
+    let notice = wait_for_sender_text(&harness.sender, "图片或文件下载失败").await;
+    assert_eq!(notice, "⚠️ 图片或文件下载失败，请稍后重试");
     assert!(!notice.contains("Failed to process"), "{notice}");
     assert!(
         !notice.contains("connection reset"),
@@ -542,7 +543,7 @@ async fn oversized_image_replies_size_notice_without_dispatch() {
         .await
         .unwrap();
 
-    let notice = wait_for_sender_text(&harness.sender, "图片过大").await;
+    let notice = wait_for_sender_text(&harness.sender, "图片或文件过大").await;
     assert!(notice.contains("10MB"), "{notice}");
     assert!(!notice.contains("Failed to process"), "{notice}");
     assert!(
@@ -563,8 +564,8 @@ async fn missing_image_key_replies_notice_without_dispatch() {
         .await
         .unwrap();
 
-    let notice = wait_for_sender_text(&harness.sender, "图片信息缺失").await;
-    assert_eq!(notice, "⚠️ 图片信息缺失，无法下载，请重新发送");
+    let notice = wait_for_sender_text(&harness.sender, "图片或文件信息缺失").await;
+    assert_eq!(notice, "⚠️ 图片或文件信息缺失，无法下载，请重新发送");
     assert!(!notice.contains("Failed to process"), "{notice}");
     assert!(
         harness.task_manager.sent_messages().is_empty(),
@@ -596,7 +597,7 @@ async fn text_message_regression_dispatches_without_files() {
             .sender
             .texts()
             .iter()
-            .all(|text| !text.contains("图片下载失败") && !text.contains("Failed to process")),
+            .all(|text| !text.contains("图片或文件下载失败") && !text.contains("Failed to process")),
         "text message must not show an attachment notice: {:?}",
         harness.sender.texts()
     );

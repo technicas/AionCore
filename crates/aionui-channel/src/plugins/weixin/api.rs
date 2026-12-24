@@ -20,6 +20,16 @@ use super::types::{
 const UPLOAD_MAX_RETRIES: usize = 3;
 /// CDN upload request timeout (legacy WeixinMonitor used 30 s).
 const CDN_UPLOAD_TIMEOUT: Duration = Duration::from_secs(30);
+/// CDN inbound media download timeout (legacy WeixinMonitor used 30 s).
+const CDN_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Failure classes for [`WeixinApi::download_cdn_media`] (BUG-087 inbound).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CdnDownloadError {
+    TooLarge { max_bytes: usize },
+    Empty,
+    Failed(String),
+}
 
 /// Media payload for an outbound media sendmessage item (BUG-087).
 pub(crate) enum OutgoingMedia<'a> {
@@ -47,6 +57,7 @@ enum UploadAttemptError {
 pub(crate) struct WeixinApi {
     client: Client,
     base_url: String,
+    cdn_base_url: String,
     bot_token: String,
     wechat_uin: String,
 }
@@ -62,9 +73,18 @@ impl WeixinApi {
         Self {
             client,
             base_url: base.to_string(),
+            cdn_base_url: CDN_BASE_URL.to_string(),
             bot_token: bot_token.to_string(),
             wechat_uin,
         }
+    }
+
+    /// Test-only override for the CDN base URL so downloads can target a mock
+    /// server; production keeps the constant `CDN_BASE_URL`.
+    #[cfg(test)]
+    pub(crate) fn with_cdn_base_url(mut self, base_url: &str) -> Self {
+        self.cdn_base_url = base_url.trim_end_matches('/').to_owned();
+        self
     }
 
     #[cfg(test)]
@@ -481,6 +501,72 @@ impl WeixinApi {
     }
 }
 
+/// Download encrypted inbound media from the CDN (BUG-087 inbound).
+///
+/// `GET {cdn_base}/download?encrypted_query_param=...`, 30 s timeout, streaming
+/// with a `max_bytes` cap. Returned bytes are still encrypted; the caller
+/// decrypts them with the media item's AES key. The CDN download URL shape is
+/// taken from the legacy reference implementation (not an official protocol
+/// document).
+impl WeixinApi {
+    pub async fn download_cdn_media(
+        &self,
+        encrypt_query_param: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, CdnDownloadError> {
+        let param = encrypt_query_param.trim();
+        if param.is_empty() {
+            return Err(CdnDownloadError::Failed("missing encrypt_query_param".to_owned()));
+        }
+        let url = build_cdn_download_url(&self.cdn_base_url, param)?;
+        let mut response = self
+            .client
+            .get(url)
+            .timeout(CDN_DOWNLOAD_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| CdnDownloadError::Failed(format!("CDN download request failed: {error}")))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(CdnDownloadError::Failed(format!("CDN download HTTP {status}: {body}")));
+        }
+        if let Some(length) = response.content_length()
+            && length > max_bytes as u64
+        {
+            return Err(CdnDownloadError::TooLarge { max_bytes });
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| CdnDownloadError::Failed(format!("CDN download read failed: {error}")))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(CdnDownloadError::TooLarge { max_bytes });
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.is_empty() {
+            return Err(CdnDownloadError::Empty);
+        }
+        debug!(
+            encrypt_query_param = param,
+            bytes = bytes.len(),
+            "WeChat CDN media downloaded"
+        );
+        Ok(bytes)
+    }
+}
+
+fn build_cdn_download_url(cdn_base_url: &str, encrypt_query_param: &str) -> Result<String, CdnDownloadError> {
+    let mut url = reqwest::Url::parse(&format!("{}/download", cdn_base_url.trim_end_matches('/')))
+        .map_err(|error| CdnDownloadError::Failed(format!("invalid CDN download base url: {error}")))?;
+    url.query_pairs_mut()
+        .append_pair("encrypted_query_param", encrypt_query_param);
+    Ok(url.to_string())
+}
+
 fn build_cdn_upload_url(upload: &GetUploadUrlResponse, file_key: &str) -> Result<String, ChannelError> {
     if let Some(full_url) = upload
         .upload_full_url
@@ -729,6 +815,19 @@ mod tests {
 
         assert!(error.to_string().contains("missing x-encrypted-param"), "got: {error}");
         assert_eq!(state.requests().len(), 3);
+    }
+
+    #[test]
+    fn build_cdn_download_url_encodes_query_param() {
+        let url = build_cdn_download_url("https://novac2c.cdn.weixin.qq.com/c2c", "a+b/c=").expect("download url");
+        assert!(
+            url.starts_with("https://novac2c.cdn.weixin.qq.com/c2c/download?"),
+            "{url}"
+        );
+        assert!(url.contains("encrypted_query_param=a%2Bb%2Fc%3D"), "{url}");
+
+        let mock = build_cdn_download_url("http://127.0.0.1:9/c2c/", "p").expect("download url");
+        assert_eq!(mock, "http://127.0.0.1:9/c2c/download?encrypted_query_param=p");
     }
 
     #[test]
