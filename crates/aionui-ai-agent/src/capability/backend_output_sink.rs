@@ -1,8 +1,10 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-use aion_agent::output::{BackgroundTaskUpdateEvent, InfoLevel, OutputSink, SubagentStepEvent, SubagentUpdateEvent};
-use aion_protocol::events::{BackgroundTaskStatus, StepStatus};
+use aion_agent::output::{
+    BackgroundTaskUpdateEvent, HookEventInfo, InfoLevel, OutputSink, SubagentStepEvent, SubagentUpdateEvent,
+};
+use aion_protocol::events::{BackgroundTaskStatus, HookEventLevel, StepStatus};
 use tokio::sync::broadcast;
 
 use crate::capability::background_task_bridge::BackgroundTaskBridge;
@@ -31,6 +33,9 @@ pub struct BackendOutputSink {
     /// results to attach a structured `file_changes` summary to the terminal
     /// `tool_call` frame.
     file_changes: FileChangeTracker,
+    /// REQ-050: conversation id stamped into hook observability logs when the
+    /// production wiring provides it (test sinks may leave it unset).
+    conversation_id: Option<String>,
 }
 
 impl BackendOutputSink {
@@ -44,6 +49,7 @@ impl BackendOutputSink {
             background_tasks: None,
             subagent_bridge: None,
             file_changes: FileChangeTracker::new(),
+            conversation_id: None,
         }
     }
 
@@ -60,6 +66,7 @@ impl BackendOutputSink {
             background_tasks: Some(background_tasks),
             subagent_bridge: None,
             file_changes: FileChangeTracker::new(),
+            conversation_id: None,
         }
     }
 
@@ -76,7 +83,14 @@ impl BackendOutputSink {
             background_tasks: Some(background_tasks),
             subagent_bridge: Some(subagent_bridge),
             file_changes: FileChangeTracker::new(),
+            conversation_id: None,
         }
+    }
+
+    /// Attach the conversation id used by structural hook observability logs.
+    pub fn with_conversation_id(mut self, conversation_id: impl Into<String>) -> Self {
+        self.conversation_id = Some(conversation_id.into());
+        self
     }
 
     fn internal_call_id(tool_use_id: &str) -> Option<String> {
@@ -491,6 +505,37 @@ impl OutputSink for BackendOutputSink {
                     "background task update for unknown or already-settled card; no frame emitted"
                 );
             }
+        }
+    }
+
+    /// REQ-050 phase 1: aionrs hook invocations surface as structured logs only
+    /// (metadata: event/hook/action/level/tool; never prompts, tool input/output,
+    /// hook commands or hook output). No WS/DB/TurnActivity frame is emitted.
+    fn emit_hook_event(&self, event: &HookEventInfo) {
+        let conversation_id = self.conversation_id.as_deref().unwrap_or("");
+        let tool = event.tool.as_deref().unwrap_or("");
+        if matches!(event.level, HookEventLevel::Warn) {
+            tracing::warn!(
+                target: "aionui_ai_agent::hooks",
+                conversation_id = %conversation_id,
+                event = %event.event,
+                hook = %event.hook,
+                action = %event.action,
+                level = %event.level,
+                tool = %tool,
+                "aionrs hook invocation"
+            );
+        } else {
+            tracing::info!(
+                target: "aionui_ai_agent::hooks",
+                conversation_id = %conversation_id,
+                event = %event.event,
+                hook = %event.hook,
+                action = %event.action,
+                level = %event.level,
+                tool = %tool,
+                "aionrs hook invocation"
+            );
         }
     }
 }
@@ -1717,5 +1762,109 @@ mod tests {
             }
             other => panic!("expected SubagentStep, got {other:?}"),
         }
+    }
+
+    // -- REQ-050: HookEvent structured logging ---------------------------------
+
+    fn capture_logs(max_level: tracing::Level, f: impl FnOnce()) -> String {
+        use std::io::Write;
+        use tracing_subscriber::fmt;
+
+        #[derive(Clone)]
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buffer = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let make_writer = {
+            let buffer = Arc::clone(&buffer);
+            move || SharedBuf(Arc::clone(&buffer))
+        };
+        // Keep a second thread-local dispatch registered so a concurrent
+        // subscriber-less thread cannot cache `Interest::never` globally.
+        let _second_dispatch = tracing::Dispatch::new(
+            fmt::Subscriber::builder()
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer(std::io::sink)
+                .finish(),
+        );
+        let subscriber = fmt::Subscriber::builder()
+            .with_max_level(max_level)
+            .with_writer(make_writer)
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            f()
+        });
+        String::from_utf8(buffer.lock().unwrap().clone()).unwrap()
+    }
+
+    #[test]
+    fn emit_hook_event_logs_metadata_for_info_and_warn_without_frames() {
+        use aion_protocol::events::HookEventAction;
+
+        let (sink, mut rx) = make_sink();
+        let sink = sink.with_conversation_id("conv-hook-1");
+        let info = HookEventInfo {
+            event: "post_tool_use".into(),
+            hook: "fmt-check".into(),
+            action: HookEventAction::Ran,
+            level: HookEventLevel::Info,
+            tool: Some("Bash".into()),
+        };
+        let warn_event = HookEventInfo {
+            event: "turn_end".into(),
+            hook: "notify".into(),
+            action: HookEventAction::TimedOut,
+            level: HookEventLevel::Warn,
+            tool: None,
+        };
+        let captured = capture_logs(tracing::Level::INFO, || {
+            sink.emit_hook_event(&info);
+            sink.emit_hook_event(&warn_event);
+        });
+
+        assert!(
+            rx.try_recv().is_err(),
+            "hook events are log-only: no AgentStreamEvent frame may be emitted"
+        );
+        assert!(captured.contains("aionrs hook invocation"), "{captured}");
+        assert!(captured.contains("conversation_id=conv-hook-1"), "{captured}");
+        assert!(captured.contains("event=post_tool_use"), "{captured}");
+        assert!(captured.contains("hook=fmt-check"), "{captured}");
+        assert!(captured.contains("action=ran"), "{captured}");
+        assert!(captured.contains("level=info"), "{captured}");
+        assert!(captured.contains("tool=Bash"), "{captured}");
+        assert!(captured.contains("WARN"), "warn-level event uses warn: {captured}");
+        assert!(captured.contains("event=turn_end"), "{captured}");
+        assert!(captured.contains("hook=notify"), "{captured}");
+        assert!(captured.contains("action=timed_out"), "{captured}");
+        assert!(captured.contains("level=warn"), "{captured}");
+    }
+
+    #[test]
+    fn emit_hook_event_without_conversation_id_still_logs() {
+        let (sink, mut rx) = make_sink();
+        let info = HookEventInfo {
+            event: "session_end".into(),
+            hook: "audit".into(),
+            action: aion_protocol::events::HookEventAction::Ran,
+            level: HookEventLevel::Info,
+            tool: None,
+        };
+        let captured = capture_logs(tracing::Level::INFO, || sink.emit_hook_event(&info));
+        assert!(captured.contains("event=session_end"), "{captured}");
+        assert!(captured.contains("hook=audit"), "{captured}");
+        assert!(rx.try_recv().is_err());
     }
 }

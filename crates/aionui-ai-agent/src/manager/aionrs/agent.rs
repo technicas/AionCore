@@ -423,11 +423,14 @@ impl AionrsAgentManager {
         let runtime = AgentRuntime::new(conversation_id.clone(), workspace.clone(), 256);
         let background_tasks = Arc::new(BackgroundTaskBridge::new());
         let subagent_bridge = Arc::new(SubagentBridge::new());
-        let sink: Arc<dyn OutputSink> = Arc::new(BackendOutputSink::with_bridges(
-            runtime.event_sender(),
-            Arc::clone(&background_tasks),
-            Arc::clone(&subagent_bridge),
-        ));
+        let sink: Arc<dyn OutputSink> = Arc::new(
+            BackendOutputSink::with_bridges(
+                runtime.event_sender(),
+                Arc::clone(&background_tasks),
+                Arc::clone(&subagent_bridge),
+            )
+            .with_conversation_id(conversation_id.clone()),
+        );
         // REQ-052 Phase B: the protocol sink and elicitation manager must exist
         // BEFORE AgentBootstrap::build(), because build() connects MCP servers
         // and installs the EmitterElicitationHandler on each transport.

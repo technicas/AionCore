@@ -443,6 +443,41 @@ impl ProtocolEmitter for BackendProtocolSink {
                 );
             }
 
+            ProtocolEvent::HookEvent {
+                event,
+                hook,
+                action,
+                level,
+                tool,
+            } => {
+                // REQ-050 phase 1: log-only observability (metadata only);
+                // no AgentStreamEvent frame and no confirmation change.
+                let tool = tool.as_deref().unwrap_or("");
+                if matches!(level, aion_protocol::events::HookEventLevel::Warn) {
+                    warn!(
+                        target: "aionui_ai_agent::hooks",
+                        conversation_id = %self.conversation_id,
+                        event = %event,
+                        hook = %hook,
+                        action = %action,
+                        level = %level,
+                        tool = %tool,
+                        "aionrs hook invocation"
+                    );
+                } else {
+                    info!(
+                        target: "aionui_ai_agent::hooks",
+                        conversation_id = %self.conversation_id,
+                        event = %event,
+                        hook = %hook,
+                        action = %action,
+                        level = %level,
+                        tool = %tool,
+                        "aionrs hook invocation"
+                    );
+                }
+            }
+
             _ => {}
         }
         Ok(())
@@ -1125,5 +1160,91 @@ mod tests {
             "no recovery card for a declined request"
         );
         assert_eq!(outcome_rx.await.unwrap(), ElicitationOutcome::decline());
+    }
+
+    // -- REQ-050: HookEvent defensive branch --------------------------------
+
+    fn capture_logs(max_level: tracing::Level, f: impl FnOnce()) -> String {
+        use std::io::Write;
+        use tracing_subscriber::fmt;
+
+        #[derive(Clone)]
+        struct SharedBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buffer = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let make_writer = {
+            let buffer = Arc::clone(&buffer);
+            move || SharedBuf(Arc::clone(&buffer))
+        };
+        let _second_dispatch = tracing::Dispatch::new(
+            fmt::Subscriber::builder()
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer(std::io::sink)
+                .finish(),
+        );
+        let subscriber = fmt::Subscriber::builder()
+            .with_max_level(max_level)
+            .with_writer(make_writer)
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            f()
+        });
+        String::from_utf8(buffer.lock().unwrap().clone()).unwrap()
+    }
+
+    #[test]
+    fn hook_event_logs_metadata_without_frames_or_confirmation_changes() {
+        use aion_protocol::events::{HookEventAction, HookEventLevel};
+
+        let (sink, mut rx, confs) = make_sink();
+        let events = [
+            ProtocolEvent::HookEvent {
+                event: "pre_tool_use".into(),
+                hook: "gate".into(),
+                action: HookEventAction::Blocked,
+                level: HookEventLevel::Warn,
+                tool: Some("Write".into()),
+            },
+            ProtocolEvent::HookEvent {
+                event: "post_tool_use".into(),
+                hook: "fmt".into(),
+                action: HookEventAction::Ran,
+                level: HookEventLevel::Info,
+                tool: None,
+            },
+        ];
+        let captured = capture_logs(tracing::Level::INFO, || {
+            for event in &events {
+                sink.emit(event).expect("hook event emit returns Ok");
+            }
+        });
+
+        assert!(
+            rx.try_recv().is_err(),
+            "HookEvent must not emit any AgentStreamEvent frame"
+        );
+        assert!(confs.read().unwrap().is_empty(), "no confirmation is created");
+        assert!(captured.contains("aionrs hook invocation"), "{captured}");
+        assert!(captured.contains("conversation_id=conv-test"), "{captured}");
+        assert!(captured.contains("event=pre_tool_use"), "{captured}");
+        assert!(captured.contains("hook=gate"), "{captured}");
+        assert!(captured.contains("action=blocked"), "{captured}");
+        assert!(captured.contains("level=warn"), "{captured}");
+        assert!(captured.contains("tool=Write"), "{captured}");
+        assert!(captured.contains("event=post_tool_use"), "{captured}");
+        assert!(captured.contains("action=ran"), "{captured}");
     }
 }
