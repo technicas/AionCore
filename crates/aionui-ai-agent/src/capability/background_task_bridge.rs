@@ -86,6 +86,12 @@ enum PendingTool {
     TaskStop {
         task_id: Option<String>,
     },
+    /// P5-1368: streaming read over a background command's incremental output
+    /// (`b...`). Its result has the same `Task ID:` / `Status:` shape as
+    /// `BashOutput`, so it refreshes or settles the card the same way.
+    Monitor {
+        task_id: Option<String>,
+    },
     ListTasks,
 }
 
@@ -186,6 +192,9 @@ impl BackgroundTaskBridge {
             "TaskStop" => Some(PendingTool::TaskStop {
                 task_id: non_empty_str(input.get("task_id")),
             }),
+            "Monitor" => Some(PendingTool::Monitor {
+                task_id: non_empty_str(input.get("task_id")),
+            }),
             "ListBackgroundTasks" => Some(PendingTool::ListTasks),
             _ => None,
         };
@@ -240,6 +249,19 @@ impl BackgroundTaskBridge {
                 // Sub-agent ids (`sa_...`) are settled by SubagentBridge; the
                 // TaskOutput snapshot for a sub-agent also starts with
                 // `Task ID: sa_...`, so only command ids (`b...`) are handled.
+                if let Some(task_id) = task_id.filter(|id| id.starts_with('b')) {
+                    apply_command_output(&mut state, &mut outcome, Some(task_id), content, now_ms);
+                }
+            }
+            ("Monitor", pending) => {
+                let task_id = pending
+                    .and_then(|pending| match pending {
+                        PendingTool::Monitor { task_id } => task_id,
+                        _ => None,
+                    })
+                    .or_else(|| parse_task_id_line(content));
+                // `sa_...` sub-agent ids belong to SubagentBridge; Monitor only
+                // refreshes/settles background command cards (`b...`).
                 if let Some(task_id) = task_id.filter(|id| id.starts_with('b')) {
                     apply_command_output(&mut state, &mut outcome, Some(task_id), content, now_ms);
                 }

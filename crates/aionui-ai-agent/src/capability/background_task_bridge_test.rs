@@ -340,6 +340,97 @@ mod tests {
     }
 
     #[test]
+    fn monitor_running_result_refreshes_card_activity() {
+        let bridge = BackgroundTaskBridge::new();
+        let _ = open_one(&bridge, 1_000);
+        assert_eq!(
+            bridge.live_count_within_ttl(3_000, 1_000),
+            0,
+            "card is stale before the Monitor call"
+        );
+        bridge.on_tool_call(
+            "aionrs-mon1",
+            "Monitor",
+            &json!({"task_id": "b0000001", "until": "READY", "timeout_ms": 30_000}),
+        );
+        let content = "Task ID: b0000001\nStatus: running\nOutput file: /tmp/b0000001.log\nOutput:\nline 1\n[Monitor: matched \"READY\" after 2.0s]";
+        let outcome = bridge.on_tool_result("aionrs-mon1", "Monitor", false, content, 5_000);
+        assert!(!outcome.keep_result_running);
+        assert_eq!(bridge.live_count(), 1, "Monitor must not open a second card");
+        // The running refresh is throttled; any emitted frame must stay Running.
+        for frame in &outcome.frames {
+            assert_eq!(frame.card.status, ToolCallStatus::Running);
+            assert_eq!(background_task_progress(frame).0, "b0000001");
+        }
+        assert_eq!(
+            bridge.live_count_within_ttl(5_500, 1_000),
+            1,
+            "Monitor activity at 5_000 must refresh the card"
+        );
+    }
+
+    #[test]
+    fn monitor_terminal_result_settles_card() {
+        for (status_line, expected) in [
+            ("Status: completed (exit code 0)", ToolCallStatus::Completed),
+            ("Status: failed (exit code 2)", ToolCallStatus::Error),
+            ("Status: killed", ToolCallStatus::Canceled),
+        ] {
+            let bridge = BackgroundTaskBridge::new();
+            let _ = open_one(&bridge, 1_000);
+            bridge.on_tool_call("aionrs-mon2", "Monitor", &json!({"task_id": "b0000001"}));
+            let content = format!(
+                "Task ID: b0000001\n{status_line}\nOutput file: /tmp/b0000001.log\nOutput:\ndone\n[Monitor: task finished]"
+            );
+            let outcome = bridge.on_tool_result("aionrs-mon2", "Monitor", false, &content, 2_000);
+            assert!(!outcome.keep_result_running);
+            assert_eq!(outcome.frames.len(), 1, "{status_line}");
+            let frame = &outcome.frames[0];
+            assert_eq!(frame.card.call_id, "aionrs-tu1");
+            assert_eq!(frame.card.status, expected, "{status_line}");
+            assert_eq!(background_task_progress(frame).0, "b0000001");
+            assert_eq!(bridge.live_count(), 0, "{status_line}");
+        }
+    }
+
+    #[test]
+    fn monitor_falls_back_to_task_id_line_and_ignores_subagent_ids() {
+        let bridge = BackgroundTaskBridge::new();
+        let _ = open_one(&bridge, 1_000);
+
+        // `sa_...` sub-agent ids are owned by SubagentBridge: ignored here.
+        bridge.on_tool_call("aionrs-mon-sa", "Monitor", &json!({"task_id": "sa_1a2b3c4d"}));
+        let subagent = "Task ID: sa_1a2b3c4d\nStatus: completed (exit code 0)\nOutput:\n[Monitor: task finished]";
+        let outcome = bridge.on_tool_result("aionrs-mon-sa", "Monitor", false, subagent, 2_000);
+        assert!(outcome.frames.is_empty());
+        assert_eq!(bridge.live_count(), 1, "the command card stays open");
+
+        // A missing input task_id falls back to the `Task ID:` line.
+        bridge.on_tool_call("aionrs-mon-fallback", "Monitor", &json!({"until": "READY"}));
+        let content = "Task ID: b0000001\nStatus: completed (exit code 0)\nOutput:\ndone\n[Monitor: task finished]";
+        let outcome = bridge.on_tool_result("aionrs-mon-fallback", "Monitor", false, content, 3_000);
+        assert_eq!(outcome.frames.len(), 1);
+        assert_eq!(outcome.frames[0].card.status, ToolCallStatus::Completed);
+        assert_eq!(bridge.live_count(), 0);
+    }
+
+    #[test]
+    fn monitor_without_card_or_unknown_id_is_noop() {
+        let bridge = BackgroundTaskBridge::new();
+        bridge.on_tool_call("aionrs-mon-missing", "Monitor", &json!({"task_id": "b0000009"}));
+        let content = "Task ID: b0000009\nStatus: completed (exit code 0)\nOutput:\ndone\n[Monitor: task finished]";
+        let outcome = bridge.on_tool_result("aionrs-mon-missing", "Monitor", false, content, 2_000);
+        assert!(outcome.frames.is_empty());
+        assert!(!outcome.keep_result_running);
+        assert_eq!(bridge.live_count(), 0);
+
+        bridge.on_tool_call("aionrs-mon-empty", "Monitor", &json!({"task_id": "b0000009"}));
+        let outcome = bridge.on_tool_result("aionrs-mon-empty", "Monitor", false, "(no new output)", 3_000);
+        assert!(outcome.frames.is_empty());
+        assert_eq!(bridge.live_count(), 0);
+    }
+
+    #[test]
     fn malformed_or_unrelated_results_do_not_open_cards() {
         let bridge = BackgroundTaskBridge::new();
         // Background launch with an error result: no card, result not shielded.
