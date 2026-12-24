@@ -42,6 +42,7 @@ fn subagent_meta(event: &SubagentUpdateEvent) -> TurnActivitySubagent {
         error_excerpt: event.error_excerpt.clone(),
         steps_total: event.steps_total,
         parent_call_id: event.parent_call_id.clone(),
+        agent_type: event.agent_type.clone(),
     }
     .normalized()
 }

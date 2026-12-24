@@ -6007,6 +6007,7 @@ b9"
                         error_excerpt: None,
                         steps_total: Some(2),
                         parent_call_id: None,
+                        agent_type: None,
                     }),
                 }),
                 file_changes: None,

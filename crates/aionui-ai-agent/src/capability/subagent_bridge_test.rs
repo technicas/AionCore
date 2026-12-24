@@ -19,6 +19,7 @@ fn update(status: SubagentStatus) -> SubagentUpdateEvent {
         steps_total: None,
         result_excerpt: None,
         error_excerpt: None,
+        agent_type: None,
     }
 }
 
@@ -246,4 +247,55 @@ fn terminal_update_bounds_long_excerpts_to_1000_chars() {
         .expect("error excerpt");
     assert_eq!(excerpt.chars().count(), aionui_api_types::SUBAGENT_EXCERPT_MAX_CHARS);
     assert!(excerpt.ends_with('…'));
+}
+
+fn subagent_meta_of(frames: &[WorkflowProgressData]) -> &aionui_api_types::TurnActivitySubagent {
+    let Some(ToolProgress::BackgroundTask { subagent, .. }) = frames[0].card.progress.as_ref() else {
+        panic!("expected BackgroundTask progress");
+    };
+    subagent.as_ref().expect("subagent metadata")
+}
+
+#[test]
+fn agent_type_propagates_to_turn_activity_subagent() {
+    let bridge = SubagentBridge::new();
+    let mut running = update(SubagentStatus::Running);
+    running.agent_type = Some("fork".into());
+    let frames = bridge.on_update(&running, 1_000);
+    assert_eq!(subagent_meta_of(&frames).agent_type.as_deref(), Some("fork"));
+
+    let mut completed = update(SubagentStatus::Completed);
+    completed.agent_type = Some("fork".into());
+    let frames = bridge.on_update(&completed, 2_000);
+    assert_eq!(
+        subagent_meta_of(&frames).agent_type.as_deref(),
+        Some("fork"),
+        "terminal frames keep the resolved agent_type"
+    );
+}
+
+#[test]
+fn absent_agent_type_stays_none() {
+    let bridge = SubagentBridge::new();
+    let frames = bridge.on_update(&update(SubagentStatus::Running), 1_000);
+    assert_eq!(subagent_meta_of(&frames).agent_type, None);
+}
+
+#[test]
+fn agent_type_is_normalized_in_bridge() {
+    let long = "x".repeat(40);
+    let cases: [(&str, Option<String>); 5] = [
+        ("general", Some("general".to_owned())),
+        ("  explore  ", Some("explore".to_owned())),
+        (long.as_str(), Some("x".repeat(32))),
+        ("fo\u{1}o\u{7f}bar", Some("foobar".to_owned())),
+        ("  ", None),
+    ];
+    for (raw, expected) in cases {
+        let bridge = SubagentBridge::new();
+        let mut event = update(SubagentStatus::Running);
+        event.agent_type = Some(raw.to_owned());
+        let frames = bridge.on_update(&event, 1_000);
+        assert_eq!(subagent_meta_of(&frames).agent_type, expected, "raw={raw:?}");
+    }
 }

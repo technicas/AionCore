@@ -1175,6 +1175,7 @@ mod tests {
             steps_total: None,
             result_excerpt: None,
             error_excerpt: None,
+            agent_type: Some("verifier".into()),
         };
         sink.emit_subagent_update(&running);
         assert_eq!(subagents.live_count(), 1);
@@ -1187,6 +1188,7 @@ mod tests {
                     Some(crate::protocol::events::tool_call::ToolProgress::BackgroundTask {
                         task_kind,
                         task_id,
+                        subagent,
                         ..
                     }) => {
                         assert_eq!(
@@ -1194,6 +1196,8 @@ mod tests {
                             crate::protocol::events::tool_call::BackgroundTaskKind::Subagent
                         );
                         assert_eq!(task_id, "sa_1");
+                        let meta = subagent.expect("running frame carries subagent metadata");
+                        assert_eq!(meta.agent_type.as_deref(), Some("verifier"));
                     }
                     other => panic!("expected BackgroundTask progress, got {other:?}"),
                 }
@@ -1223,6 +1227,7 @@ mod tests {
                         assert_eq!(meta.tokens_in, Some(10));
                         assert_eq!(meta.tokens_out, Some(5));
                         assert_eq!(meta.elapsed_ms, Some(250));
+                        assert_eq!(meta.agent_type.as_deref(), Some("verifier"));
                     }
                     other => panic!("expected BackgroundTask progress, got {other:?}"),
                 }

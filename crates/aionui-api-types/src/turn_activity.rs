@@ -147,6 +147,29 @@ pub struct TurnActivityBlock {
 /// excerpt. Longer text is truncated to `999 chars + '…'` (1000 total).
 pub const SUBAGENT_EXCERPT_MAX_CHARS: usize = 1000;
 
+/// Maximum length (in Unicode scalar values) of a sub-agent type name.
+pub const AGENT_TYPE_MAX_CHARS: usize = 32;
+
+/// Normalize an `agent_type` value from a sub-agent event: trim, drop C0/C1
+/// control characters, reject empty, and bound to 32 characters. Mirrors
+/// AionUi's `normalizeAgentType` contract; no allowlist so configured
+/// `[agents.<name>]` types and future built-ins pass through.
+pub fn normalize_agent_type(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|ch| {
+            let code = *ch as u32;
+            !(code <= 0x1f || (0x7f..=0x9f).contains(&code))
+        })
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    Some(cleaned.chars().take(AGENT_TYPE_MAX_CHARS).collect())
+}
+
 /// Raw lifecycle status of an aionrs sub-agent (REQ-049 2a).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -185,14 +208,20 @@ pub struct TurnActivitySubagent {
     pub steps_total: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_call_id: Option<String>,
+    /// Resolved sub-agent type (general/explore/verifier/fork or a configured
+    /// agent name, ≤32 chars). Absent on old snapshots/events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_type: Option<String>,
 }
 
 impl TurnActivitySubagent {
-    /// Enforce the excerpt bounds and drop empty excerpts. Call on every value
-    /// before it enters a snapshot (defensive even if the producer forgot).
+    /// Enforce the excerpt bounds and drop empty excerpts, and normalize
+    /// `agent_type`. Call on every value before it enters a snapshot
+    /// (defensive even if the producer forgot).
     pub fn normalized(mut self) -> Self {
         self.result_excerpt = self.result_excerpt.as_deref().and_then(normalize_subagent_excerpt);
         self.error_excerpt = self.error_excerpt.as_deref().and_then(normalize_subagent_excerpt);
+        self.agent_type = self.agent_type.as_deref().and_then(normalize_agent_type);
         self
     }
 }
@@ -668,8 +697,10 @@ mod tests {
             error_excerpt: Some("  ".into()),
             steps_total: Some(7),
             parent_call_id: Some("call_spawn".into()),
+            agent_type: Some("  explore  ".into()),
         }
         .normalized();
+        assert_eq!(meta.agent_type.as_deref(), Some("explore"));
         let value = serde_json::to_value(&meta).unwrap();
         assert_eq!(value["status"], "failed");
         assert_eq!(value["turns"], 2);
@@ -722,6 +753,7 @@ mod tests {
             error_excerpt: None,
             steps_total: None,
             parent_call_id: Some("call_spawn".into()),
+            agent_type: None,
         });
         let value = serde_json::to_value(&block).unwrap();
         assert_eq!(value["subagent"]["status"], "completed");
@@ -736,5 +768,94 @@ mod tests {
         assert!(value["subagent"].get("notified_parent").is_none());
         let round_trip: TurnActivityBlock = serde_json::from_value(value).unwrap();
         assert_eq!(round_trip, block);
+    }
+
+    #[test]
+    fn normalize_agent_type_trims_filters_controls_and_bounds_length() {
+        assert_eq!(normalize_agent_type("  explore  ").as_deref(), Some("explore"));
+        assert_eq!(normalize_agent_type("general").as_deref(), Some("general"));
+        assert_eq!(normalize_agent_type("fork").as_deref(), Some("fork"));
+        assert_eq!(normalize_agent_type("verifier").as_deref(), Some("verifier"));
+        // Custom configured agent names pass through (no allowlist).
+        assert_eq!(
+            normalize_agent_type("my-custom_agent").as_deref(),
+            Some("my-custom_agent")
+        );
+        assert_eq!(normalize_agent_type("多字节类型").as_deref(), Some("多字节类型"));
+
+        assert_eq!(normalize_agent_type(""), None);
+        assert_eq!(normalize_agent_type("   \t\n "), None);
+        assert_eq!(normalize_agent_type("\u{0}\u{1f}\u{7f}\u{9f}"), None);
+        assert_eq!(normalize_agent_type("fo\u{1}o\u{7f}bar").as_deref(), Some("foobar"));
+        assert_eq!(
+            normalize_agent_type("\u{80}  ex\u{9f}plore \u{85}").as_deref(),
+            Some("explore")
+        );
+
+        let long = "x".repeat(40);
+        let bounded = normalize_agent_type(&long).expect("long type stays non-empty");
+        assert_eq!(bounded.chars().count(), AGENT_TYPE_MAX_CHARS);
+        assert_eq!(bounded, "x".repeat(AGENT_TYPE_MAX_CHARS));
+        let multi = "类".repeat(40);
+        assert_eq!(
+            normalize_agent_type(&multi).unwrap().chars().count(),
+            AGENT_TYPE_MAX_CHARS
+        );
+    }
+
+    #[test]
+    fn turn_activity_subagent_agent_type_serde_roundtrip_and_legacy_default() {
+        // Legacy payload (no agent_type) still deserializes to None.
+        let legacy = json!({
+            "status": "completed",
+            "turns": 2,
+            "parent_call_id": "call_spawn"
+        });
+        let parsed: TurnActivitySubagent = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.agent_type, None);
+
+        // Some(agent_type) serializes and round-trips.
+        let with_type = TurnActivitySubagent {
+            status: TurnActivitySubagentStatus::Running,
+            turns: None,
+            tokens_in: None,
+            tokens_out: None,
+            elapsed_ms: None,
+            result_excerpt: None,
+            error_excerpt: None,
+            steps_total: None,
+            parent_call_id: Some("call_spawn".into()),
+            agent_type: Some("fork".into()),
+        }
+        .normalized();
+        let value = serde_json::to_value(&with_type).unwrap();
+        assert_eq!(value["agent_type"], "fork");
+        let round_trip: TurnActivitySubagent = serde_json::from_value(value).unwrap();
+        assert_eq!(round_trip, with_type);
+
+        // None omits the field entirely (no null in serialized output).
+        let without_type = TurnActivitySubagent {
+            agent_type: None,
+            ..with_type.clone()
+        }
+        .normalized();
+        let value = serde_json::to_value(&without_type).unwrap();
+        assert!(value.get("agent_type").is_none(), "None agent_type is omitted: {value}");
+        let round_trip: TurnActivitySubagent = serde_json::from_value(value).unwrap();
+        assert_eq!(round_trip, without_type);
+
+        // `normalized()` also bounds/normalizes a raw agent_type.
+        let bounded = TurnActivitySubagent {
+            agent_type: Some("  \u{1}explore  ".into()),
+            ..with_type.clone()
+        }
+        .normalized();
+        assert_eq!(bounded.agent_type.as_deref(), Some("explore"));
+        let empty = TurnActivitySubagent {
+            agent_type: Some("  \u{9f} ".into()),
+            ..with_type
+        }
+        .normalized();
+        assert_eq!(empty.agent_type, None);
     }
 }

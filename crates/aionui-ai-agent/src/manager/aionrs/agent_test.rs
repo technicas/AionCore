@@ -1476,6 +1476,7 @@ fn subagent_update(status: SubagentStatus) -> SubagentUpdateEvent {
         steps_total: None,
         result_excerpt: None,
         error_excerpt: None,
+        agent_type: None,
     }
 }
 

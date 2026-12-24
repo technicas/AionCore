@@ -2948,6 +2948,7 @@ mod tests {
             error_excerpt: None,
             steps_total: None,
             parent_call_id: Some("call_spawn".into()),
+            agent_type: None,
         };
         let card = |status: ToolCallStatus, elapsed_ms: u64, subagent: TurnActivitySubagent| ToolCallEventData {
             call_id: "sa_1".into(),
@@ -3002,6 +3003,7 @@ mod tests {
             error_excerpt: Some(long_error.clone()),
             steps_total: Some(7),
             parent_call_id: Some("call_spawn".into()),
+            agent_type: None,
         };
         let snap = observe_and_poll(
             &mut tracker,
@@ -3052,6 +3054,7 @@ mod tests {
                     error_excerpt: None,
                     steps_total: None,
                     parent_call_id: Some("spawn-call".into()),
+                    agent_type: None,
                 }),
             });
         }
@@ -3067,6 +3070,130 @@ mod tests {
             .expect("metadata attached via background task path");
         assert_eq!(meta.status, aionui_api_types::TurnActivitySubagentStatus::Completed);
         assert_eq!(meta.result_excerpt.as_deref(), Some("done"));
+    }
+
+    #[test]
+    fn subagent_block_keeps_agent_type_from_background_update() {
+        let mut tracker = new_tracker();
+        let card = ToolCallEventData {
+            call_id: "sa_fork".into(),
+            name: "Spawn".into(),
+            args: serde_json::json!({"name": "worker", "description": "fork task"}),
+            status: ToolCallStatus::Running,
+            input: None,
+            output: None,
+            description: Some("worker · subagent sa_fork".into()),
+            parent_call_id: None,
+            image: None,
+            label: None,
+            progress: Some(ToolProgress::BackgroundTask {
+                task_kind: SourceBgKind::Subagent,
+                task_id: "sa_fork".into(),
+                description: Some("worker".into()),
+                elapsed_ms: 10,
+                subagent: Some(TurnActivitySubagent {
+                    status: aionui_api_types::TurnActivitySubagentStatus::Running,
+                    turns: Some(1),
+                    tokens_in: None,
+                    tokens_out: None,
+                    elapsed_ms: None,
+                    result_excerpt: None,
+                    error_excerpt: None,
+                    steps_total: None,
+                    parent_call_id: Some("call_spawn".into()),
+                    agent_type: Some("fork".into()),
+                }),
+            }),
+            file_changes: None,
+        };
+        let snap = observe_and_poll(
+            &mut tracker,
+            AgentStreamEvent::WorkflowProgress(WorkflowProgressData {
+                card,
+                agents: Vec::new(),
+                settle_only: false,
+            }),
+        )
+        .unwrap();
+        let block = snap.blocks.iter().find(|b| b.id == "sa_fork").expect("subagent block");
+        let meta = block.subagent.as_ref().expect("subagent metadata");
+        assert_eq!(meta.agent_type.as_deref(), Some("fork"));
+        let value = serde_json::to_value(block.subagent.as_ref().unwrap()).unwrap();
+        assert_eq!(value["agent_type"], "fork");
+    }
+
+    #[test]
+    fn subagent_block_keeps_agent_type_from_tool_call_progress() {
+        let mut tracker = new_tracker();
+        let mut event = tool_running("spawn-fork", "Spawn", None);
+        if let AgentStreamEvent::ToolCall(data) = &mut event {
+            data.progress = Some(ToolProgress::BackgroundTask {
+                task_kind: SourceBgKind::Subagent,
+                task_id: "sa_fork_bg".into(),
+                description: Some("worker".into()),
+                elapsed_ms: 50,
+                subagent: Some(TurnActivitySubagent {
+                    status: aionui_api_types::TurnActivitySubagentStatus::Running,
+                    turns: None,
+                    tokens_in: None,
+                    tokens_out: None,
+                    elapsed_ms: Some(50),
+                    result_excerpt: None,
+                    error_excerpt: None,
+                    steps_total: None,
+                    parent_call_id: Some("spawn-fork".into()),
+                    agent_type: Some("  fork  ".into()),
+                }),
+            });
+        }
+        let snap = observe_and_poll(&mut tracker, event).unwrap();
+        let block = snap
+            .blocks
+            .iter()
+            .find(|b| b.id == "bg:sa_fork_bg")
+            .expect("background task block");
+        let meta = block.subagent.as_ref().expect("subagent metadata");
+        assert_eq!(meta.agent_type.as_deref(), Some("fork"));
+    }
+
+    #[test]
+    fn subagent_without_agent_type_serializes_without_field() {
+        let mut tracker = new_tracker();
+        let mut event = tool_running("spawn-plain", "Spawn", None);
+        if let AgentStreamEvent::ToolCall(data) = &mut event {
+            data.progress = Some(ToolProgress::BackgroundTask {
+                task_kind: SourceBgKind::Subagent,
+                task_id: "sa_plain".into(),
+                description: Some("worker".into()),
+                elapsed_ms: 20,
+                subagent: Some(TurnActivitySubagent {
+                    status: aionui_api_types::TurnActivitySubagentStatus::Completed,
+                    turns: None,
+                    tokens_in: None,
+                    tokens_out: None,
+                    elapsed_ms: Some(20),
+                    result_excerpt: None,
+                    error_excerpt: None,
+                    steps_total: None,
+                    parent_call_id: None,
+                    agent_type: None,
+                }),
+            });
+        }
+        let snap = observe_and_poll(&mut tracker, event).unwrap();
+        let block = snap
+            .blocks
+            .iter()
+            .find(|b| b.id == "bg:sa_plain")
+            .expect("background task block");
+        let value = serde_json::to_value(&block.subagent).unwrap();
+        assert!(
+            value.get("agent_type").is_none(),
+            "None agent_type must be omitted from snapshots: {value}"
+        );
+        // Legacy snapshot payload without the field deserializes to None.
+        let old: TurnActivitySubagent = serde_json::from_value(serde_json::json!({"status": "completed"})).unwrap();
+        assert_eq!(old.agent_type, None);
     }
 
     #[test]
@@ -4206,6 +4333,7 @@ mod tests {
                     error_excerpt: None,
                     steps_total: Some(2),
                     parent_call_id: Some("call_spawn".into()),
+                    agent_type: None,
                 }),
             }),
             file_changes: None,
