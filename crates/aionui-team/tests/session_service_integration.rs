@@ -9600,6 +9600,7 @@ async fn autonomy_wall_clock_budget_stops_while_team_busy() {
             last_continue_at: Some(now - 2 * 60 * 60 * 1000),
             last_stop_reason: None,
             updated_at: now,
+            empty_board_backoff_level: 0,
         })
         .await
         .unwrap();
@@ -9650,6 +9651,7 @@ async fn seed_autonomy_row(
             last_continue_at: None,
             last_stop_reason: last_stop_reason.map(|reason| reason.as_str().to_owned()),
             updated_at: now,
+            empty_board_backoff_level: 0,
         })
         .await
         .unwrap();
@@ -10206,6 +10208,192 @@ async fn long_running_decision_without_attached_session_skips_notice() {
 }
 
 #[tokio::test]
+async fn long_running_user_message_resets_empty_board_backoff_without_touching_budget() {
+    let (harness, _port) = setup_scripted_autonomy_harness(vec![], &[], 40);
+    let (team_id, _lead, _lead_conv) = create_autonomy_team(&harness.svc).await;
+    harness.svc.ensure_session("user1", &team_id).await.unwrap();
+    harness.svc.with_autonomy_min_continue_interval_ms(600_000);
+    let now = aionui_common::now_ms();
+    let old_wall = now - 1_800_000;
+    harness
+        .autonomy
+        .upsert_state(&aionui_db::models::TeamAutonomyStateRow {
+            team_id: team_id.clone(),
+            enabled: true,
+            paused: false,
+            pause_reason: None,
+            long_running_mode: true,
+            pending_long_running_request_id: None,
+            pending_long_running_reason: None,
+            pending_long_running_requested_at: None,
+            turns_used: 2,
+            wall_clock_started_at: Some(old_wall),
+            no_progress_count: 0,
+            last_progress_fingerprint: Some("fp-empty".into()),
+            last_continue_at: Some(now),
+            last_stop_reason: None,
+            updated_at: now,
+            empty_board_backoff_level: 4,
+        })
+        .await
+        .unwrap();
+
+    harness
+        .svc
+        .send_message("user1", &team_id, "继续干", None)
+        .await
+        .unwrap();
+
+    let state = harness.svc.get_autonomy_state("user1", &team_id).await.unwrap();
+    let persisted = harness.autonomy.get_state(&team_id).await.unwrap().unwrap();
+    assert_eq!(
+        persisted.empty_board_backoff_level, 0,
+        "user message must reset the backoff"
+    );
+    assert_eq!(state.turns_used, 2, "BUG-196: user message must not reset budget turns");
+    assert_eq!(
+        state.wall_clock_started_at,
+        Some(old_wall),
+        "BUG-196: user message must not reset the wall clock"
+    );
+    assert!(state.long_running_mode);
+}
+
+#[tokio::test]
+async fn member_report_resets_long_running_empty_board_backoff_without_touching_budget() {
+    let (harness, _port) = setup_scripted_autonomy_harness(vec![], &[], 600_000);
+    let (team_id, lead_slot, _lead_conv) = create_autonomy_team(&harness.svc).await;
+    let (worker_slot, _worker_conv) = teammate_of(&harness.svc, &team_id).await;
+    harness.svc.ensure_session("user1", &team_id).await.unwrap();
+    let now = aionui_common::now_ms();
+    let old_wall = now - 1_800_000;
+    harness
+        .autonomy
+        .upsert_state(&aionui_db::models::TeamAutonomyStateRow {
+            team_id: team_id.clone(),
+            enabled: true,
+            paused: true,
+            pause_reason: Some("user_stop".into()),
+            long_running_mode: true,
+            pending_long_running_request_id: None,
+            pending_long_running_reason: None,
+            pending_long_running_requested_at: None,
+            turns_used: 2,
+            wall_clock_started_at: Some(old_wall),
+            no_progress_count: 0,
+            last_progress_fingerprint: Some("fp-empty".into()),
+            last_continue_at: Some(now),
+            last_stop_reason: None,
+            updated_at: now,
+            empty_board_backoff_level: 3,
+        })
+        .await
+        .unwrap();
+
+    harness
+        .svc
+        .send_agent_message_from_agent(&team_id, &worker_slot, &lead_slot, "成员报告", None, None)
+        .await
+        .unwrap();
+
+    let state = harness.svc.get_autonomy_state("user1", &team_id).await.unwrap();
+    let persisted = harness.autonomy.get_state(&team_id).await.unwrap().unwrap();
+    assert_eq!(
+        persisted.empty_board_backoff_level, 0,
+        "member report must reset the backoff"
+    );
+    assert_eq!(state.turns_used, 2, "member report must not reset budget turns");
+    assert_eq!(state.wall_clock_started_at, Some(old_wall));
+}
+
+#[tokio::test]
+async fn backoff_wait_stops_immediately_when_turns_budget_exhausted() {
+    let (harness, _port) = setup_scripted_autonomy_harness(vec![], &[], 40);
+    let (team_id, _lead, _lead_conv) = create_autonomy_team(&harness.svc).await;
+    harness.svc.with_autonomy_min_continue_interval_ms(600_000);
+    let now = aionui_common::now_ms();
+    harness
+        .autonomy
+        .upsert_state(&aionui_db::models::TeamAutonomyStateRow {
+            team_id: team_id.clone(),
+            enabled: true,
+            paused: false,
+            pause_reason: None,
+            long_running_mode: true,
+            pending_long_running_request_id: None,
+            pending_long_running_reason: None,
+            pending_long_running_requested_at: None,
+            turns_used: 50,
+            wall_clock_started_at: Some(now - 1_000),
+            no_progress_count: 0,
+            last_progress_fingerprint: Some("fp-empty".into()),
+            last_continue_at: Some(now),
+            last_stop_reason: None,
+            updated_at: now,
+            empty_board_backoff_level: 4,
+        })
+        .await
+        .unwrap();
+    harness.svc.ensure_session("user1", &team_id).await.unwrap();
+
+    wait_until(
+        || has_stopped_reason(&harness.broadcaster, "max_turns"),
+        "max_turns stop while waiting out a backoff interval",
+    )
+    .await;
+    let state = harness.svc.get_autonomy_state("user1", &team_id).await.unwrap();
+    assert_eq!(
+        state.last_stop_reason,
+        Some(aionui_api_types::AutonomyStopReason::MaxTurns)
+    );
+    assert!(!state.long_running_mode);
+    assert_eq!(state.turns_used, 50);
+}
+
+#[tokio::test]
+async fn backoff_wait_stops_immediately_when_wall_clock_budget_exhausted() {
+    let (harness, _port) = setup_scripted_autonomy_harness(vec![], &[], 40);
+    let (team_id, _lead, _lead_conv) = create_autonomy_team(&harness.svc).await;
+    harness.svc.with_autonomy_min_continue_interval_ms(600_000);
+    let now = aionui_common::now_ms();
+    harness
+        .autonomy
+        .upsert_state(&aionui_db::models::TeamAutonomyStateRow {
+            team_id: team_id.clone(),
+            enabled: true,
+            paused: false,
+            pause_reason: None,
+            long_running_mode: true,
+            pending_long_running_request_id: None,
+            pending_long_running_reason: None,
+            pending_long_running_requested_at: None,
+            turns_used: 1,
+            wall_clock_started_at: Some(now - 4 * 60 * 60 * 1000 - 1_000),
+            no_progress_count: 0,
+            last_progress_fingerprint: Some("fp-empty".into()),
+            last_continue_at: Some(now),
+            last_stop_reason: None,
+            updated_at: now,
+            empty_board_backoff_level: 4,
+        })
+        .await
+        .unwrap();
+    harness.svc.ensure_session("user1", &team_id).await.unwrap();
+
+    wait_until(
+        || has_stopped_reason(&harness.broadcaster, "max_wall_clock"),
+        "max_wall_clock stop while waiting out a backoff interval",
+    )
+    .await;
+    let state = harness.svc.get_autonomy_state("user1", &team_id).await.unwrap();
+    assert_eq!(
+        state.last_stop_reason,
+        Some(aionui_api_types::AutonomyStopReason::MaxWallClock)
+    );
+    assert!(!state.long_running_mode);
+}
+
+#[tokio::test]
 async fn long_running_user_message_does_not_shift_wall_clock_expiry() {
     let (harness, _port) = setup_scripted_autonomy_harness(vec![], &[], 600_000);
     let (team_id, _lead, _lead_conv) = create_autonomy_team(&harness.svc).await;
@@ -10359,6 +10547,7 @@ async fn autonomy_stops_when_wall_clock_budget_is_exceeded() {
             last_continue_at: Some(now - 2 * 60 * 60 * 1000),
             last_stop_reason: None,
             updated_at: now,
+            empty_board_backoff_level: 0,
         })
         .await
         .unwrap();
@@ -10529,6 +10718,9 @@ async fn long_running_request_is_idempotent_and_approval_persists_and_continues(
     let (harness, port) = setup_scripted_autonomy_harness(vec![], &[], 40);
     let (team_id, lead_slot, _conv) = create_autonomy_team(&harness.svc).await;
     harness.svc.ensure_session("user1", &team_id).await.unwrap();
+    // Pace turns so several empty-board auto-continues can be observed before
+    // the hard MaxTurns budget (50) stops the run.
+    harness.svc.with_autonomy_min_continue_interval_ms(20);
 
     let first = harness
         .svc
@@ -10593,14 +10785,56 @@ async fn long_running_request_is_idempotent_and_approval_persists_and_continues(
         first_auto.content
     );
 
-    // Empty board + long-running: 3 consecutive no-progress turns then stop.
+    // REQ-058 a: empty board + long-running keeps continuing past the ordinary
+    // no_progress limit (default 3) without stopping or counting no_progress.
     wait_until(
-        || has_stopped_reason(&harness.broadcaster, "no_progress"),
-        "long-running no_progress stop",
+        || {
+            port.requests()
+                .iter()
+                .filter(|request| matches!(request.source, AgentTurnSource::AutoContinue))
+                .count()
+                >= 4
+        },
+        "long-running keeps auto-continuing past max_no_progress",
     )
     .await;
+    assert!(
+        !has_stopped_reason(&harness.broadcaster, "no_progress"),
+        "long-running empty board must not stop with no_progress"
+    );
+    let state = harness.svc.get_autonomy_state("user1", &team_id).await.unwrap();
+    assert!(state.long_running_mode, "long-running stays active on an empty board");
+    assert_eq!(state.last_stop_reason, None);
+    assert_eq!(
+        state.no_progress_count, 0,
+        "long-running must not accumulate no_progress"
+    );
+    assert!(
+        state.turns_used >= 4,
+        "empty-board long-running must keep scheduling turns: {}",
+        state.turns_used
+    );
+    let persisted = harness.autonomy.get_state(&team_id).await.unwrap().unwrap();
+    assert!(
+        persisted.empty_board_backoff_level >= 1,
+        "empty-board long-running must raise the backoff level: {}",
+        persisted.empty_board_backoff_level
+    );
+
+    // Explicit Lead stop still ends long-running immediately.
+    let stopped = harness
+        .svc
+        .stop_long_running_from_agent(&team_id, &lead_slot)
+        .await
+        .unwrap();
+    assert_eq!(stopped["status"], "stopped");
     let state = harness.svc.get_autonomy_state("user1", &team_id).await.unwrap();
     assert!(!state.long_running_mode, "stop clears long_running_mode");
+    assert_eq!(
+        state.last_stop_reason,
+        Some(aionui_api_types::AutonomyStopReason::UserStop)
+    );
+    assert!(has_stopped_reason(&harness.broadcaster, "user_stop"));
 }
 
 #[tokio::test]

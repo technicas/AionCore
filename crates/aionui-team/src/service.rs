@@ -3809,9 +3809,13 @@ impl TeamSessionService {
                 .ok_or_else(|| TeamError::SessionNotFound(team_id.into()))?;
             Arc::clone(&entry.session)
         };
-        session
+        let result = session
             .send_agent_message_from_agent(from_slot_id, to_slot_id, content, files, task_id)
-            .await
+            .await?;
+        // REQ-058 b (Q4): a fresh member report / mailbox message clears the
+        // long-running empty-board backoff without touching the budget.
+        self.reset_autonomy_empty_board_backoff(team_id).await;
+        Ok(result)
     }
 
     /// Current slot work payload for the bounded-start wait in `team_send_message`.

@@ -115,6 +115,8 @@ pub struct TeamAutonomyStateRow {
     pub last_continue_at: Option<TimestampMs>,
     pub last_stop_reason: Option<String>,
     pub updated_at: TimestampMs,
+    /// REQ-058 b: long-running empty-board / no-progress backoff level.
+    pub empty_board_backoff_level: i64,
 }
 
 #[cfg(test)]

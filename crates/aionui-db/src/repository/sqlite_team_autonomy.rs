@@ -29,8 +29,8 @@ impl ITeamAutonomyRepository for SqliteTeamAutonomyRepository {
                 (team_id, enabled, paused, pause_reason, long_running_mode, \
                  pending_long_running_request_id, pending_long_running_reason, pending_long_running_requested_at, \
                  turns_used, wall_clock_started_at, no_progress_count, last_progress_fingerprint, \
-                 last_continue_at, last_stop_reason, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 last_continue_at, last_stop_reason, updated_at, empty_board_backoff_level) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(team_id) DO UPDATE SET \
                 enabled = excluded.enabled, \
                 paused = excluded.paused, \
@@ -45,7 +45,8 @@ impl ITeamAutonomyRepository for SqliteTeamAutonomyRepository {
                 last_progress_fingerprint = excluded.last_progress_fingerprint, \
                 last_continue_at = excluded.last_continue_at, \
                 last_stop_reason = excluded.last_stop_reason, \
-                updated_at = excluded.updated_at",
+                updated_at = excluded.updated_at, \
+                empty_board_backoff_level = excluded.empty_board_backoff_level",
         )
         .bind(&row.team_id)
         .bind(row.enabled)
@@ -62,6 +63,7 @@ impl ITeamAutonomyRepository for SqliteTeamAutonomyRepository {
         .bind(row.last_continue_at)
         .bind(&row.last_stop_reason)
         .bind(row.updated_at)
+        .bind(row.empty_board_backoff_level)
         .execute(&self.pool)
         .await?;
         Ok(())

@@ -20,7 +20,8 @@ use aionui_db::ITeamAutonomyRepository;
 use tracing::{info, warn};
 
 use crate::autonomy::{
-    AutonomyState, AutonomyStep, PAUSE_REASON_USER_CANCEL, PAUSE_REASON_USER_STOP, actionable_tasks, evaluate_autonomy,
+    AutonomyState, AutonomyStep, PAUSE_REASON_USER_CANCEL, PAUSE_REASON_USER_STOP, actionable_tasks,
+    autonomy_continue_interval_ms, evaluate_autonomy,
 };
 use crate::error::TeamError;
 use crate::events::TeamEventEmitter;
@@ -405,6 +406,18 @@ impl TeamSessionService {
         // no-progress budget. Recovery after Stop/pause keeps the existing
         // resume_epoch behaviour below (ordinary mode is unchanged).
         if state.is_active_long_running() {
+            // REQ-058 b: a new user message clears the empty-board backoff so
+            // the lead is prompted again at the base interval; budget stays.
+            if state.empty_board_backoff_level != 0 {
+                state.empty_board_backoff_level = 0;
+                state.updated_at = now_ms();
+                if let Err(error) = self.save_autonomy_state(&state).await {
+                    warn!(team_id, error = %error, "autonomy backoff reset save failed");
+                    return;
+                }
+                let (budget, global_enabled) = self.load_autonomy_budget(user_id).await;
+                self.emit_state_changed(team_id, user_id, &state, budget, global_enabled);
+            }
             return;
         }
         let engaged = state.turns_used > 0
@@ -421,6 +434,35 @@ impl TeamSessionService {
         }
         let (budget, global_enabled) = self.load_autonomy_budget(user_id).await;
         self.emit_state_changed(team_id, user_id, &state, budget, global_enabled);
+    }
+
+    /// REQ-058 b (Q4): a fresh member report / mailbox message from an agent
+    /// clears the long-running empty-board backoff without touching the
+    /// budget. No-op when the level is already 0 or no state is stored.
+    pub(crate) async fn reset_autonomy_empty_board_backoff(&self, team_id: &str) {
+        if self.autonomy_store().is_none() {
+            return;
+        }
+        let mut state = match self.load_autonomy_state(team_id).await {
+            Ok(state) => state,
+            Err(error) => {
+                warn!(team_id, error = %error, "autonomy backoff reset load failed");
+                return;
+            }
+        };
+        if state.empty_board_backoff_level == 0 {
+            return;
+        }
+        state.empty_board_backoff_level = 0;
+        state.updated_at = now_ms();
+        if let Err(error) = self.save_autonomy_state(&state).await {
+            warn!(team_id, error = %error, "autonomy backoff reset save failed");
+            return;
+        }
+        if let Ok(user_id) = self.team_owner_user_id(team_id).await {
+            let (budget, global_enabled) = self.load_autonomy_budget(&user_id).await;
+            self.emit_state_changed(team_id, &user_id, &state, budget, global_enabled);
+        }
     }
 
     /// Explicit team-run cancel → paused (`user_cancel`).
@@ -741,13 +783,48 @@ impl TeamSessionService {
             // P5-1152 (B): pace reschedules so a fast lead turn cannot burn
             // the no-progress budget in seconds. Keep the terminal (do not
             // take it) until the interval elapses; the next tick re-evaluates.
-            let min_interval_ms = self.autonomy_min_continue_interval_ms.load(Ordering::SeqCst);
-            let min_interval_ms = min_interval_ms.min(i64::MAX as u64) as i64;
-            if min_interval_ms > 0
+            // REQ-058 b: long-running empty-board / no-progress backoff uses
+            // `min(base << level, 15 min)`; ordinary mode keeps the base.
+            let base_interval_ms = self.autonomy_min_continue_interval_ms.load(Ordering::SeqCst);
+            let interval_ms = autonomy_continue_interval_ms(
+                base_interval_ms,
+                state.long_running_mode,
+                state.empty_board_backoff_level,
+            );
+            let interval_ms = interval_ms.min(i64::MAX as u64) as i64;
+            if interval_ms > 0
                 && state
                     .last_continue_at
-                    .is_some_and(|last| last <= now && now.saturating_sub(last) < min_interval_ms)
+                    .is_some_and(|last| last <= now && now.saturating_sub(last) < interval_ms)
             {
+                // REQ-058 b: a backoff wait must not delay budget stops. Check
+                // the hard budgets before returning; if exhausted, stop now.
+                let budget_reason = if state.turns_used >= budget.max_turns {
+                    Some(AutonomyStopReason::MaxTurns)
+                } else if state
+                    .wall_clock_started_at
+                    .is_some_and(|started| now.saturating_sub(started) >= budget.max_wall_clock_ms())
+                {
+                    Some(AutonomyStopReason::MaxWallClock)
+                } else {
+                    None
+                };
+                if let Some(reason) = budget_reason {
+                    state.last_stop_reason = Some(reason);
+                    state.long_running_mode = false;
+                    state.updated_at = now;
+                    let _ = session.take_autonomy_terminal();
+                    self.persist_and_emit_autonomy_stop(
+                        team_id,
+                        &user_id,
+                        &lead_conversation,
+                        &state,
+                        budget,
+                        global_enabled,
+                        reason,
+                    )
+                    .await;
+                }
                 return;
             }
         }
@@ -806,6 +883,18 @@ impl TeamSessionService {
                 match session.enqueue_auto_continue().await {
                     Ok(team_run_id) => {
                         let now = now_ms();
+                        if long_running_mode && state.empty_board_backoff_level != before.empty_board_backoff_level {
+                            let base_ms = self.autonomy_min_continue_interval_ms.load(Ordering::SeqCst);
+                            let interval_ms =
+                                autonomy_continue_interval_ms(base_ms, true, state.empty_board_backoff_level);
+                            info!(
+                                team_id,
+                                level = state.empty_board_backoff_level,
+                                interval_ms,
+                                turns_used = state.turns_used,
+                                "auto-continue backoff"
+                            );
+                        }
                         info!(
                             team_id,
                             turns_used = state.turns_used,

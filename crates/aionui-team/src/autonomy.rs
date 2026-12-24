@@ -18,6 +18,25 @@ use crate::types::{TaskStatus, TeamTask};
 pub const PAUSE_REASON_USER_STOP: &str = "user_stop";
 pub const PAUSE_REASON_USER_CANCEL: &str = "user_cancel";
 
+/// REQ-058 b: maximum long-running empty-board / no-progress backoff level.
+/// Level 5 with the default 30s base yields 30s << 5 = 16 min, capped at 15.
+pub(crate) const AUTONOMY_EMPTY_BOARD_BACKOFF_MAX_LEVEL: u32 = 5;
+/// REQ-058 b: upper bound of the long-running empty-board backoff interval.
+pub(crate) const AUTONOMY_EMPTY_BOARD_BACKOFF_CAP_MS: u64 = 15 * 60 * 1000;
+
+/// REQ-058 b: effective auto-continue interval for a long-running mode level.
+/// Ordinary mode always uses the base interval; long-running mode waits
+/// `min(base << level, 15 min)` (30s → 60s → 120s → 240s → 480s → 900s).
+pub(crate) fn autonomy_continue_interval_ms(base_ms: u64, long_running: bool, level: u32) -> u64 {
+    if !long_running {
+        return base_ms;
+    }
+    let shift = level.min(AUTONOMY_EMPTY_BOARD_BACKOFF_MAX_LEVEL);
+    base_ms
+        .saturating_mul(1u64 << shift)
+        .min(AUTONOMY_EMPTY_BOARD_BACKOFF_CAP_MS)
+}
+
 /// Last lead-turn terminal observed by the watchdog. Consumed on evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AutonomyTurnTerminal {
@@ -56,6 +75,9 @@ pub(crate) struct AutonomyState {
     pub last_continue_at: Option<TimestampMs>,
     pub last_stop_reason: Option<AutonomyStopReason>,
     pub updated_at: TimestampMs,
+    /// REQ-058 b: long-running empty-board / no-progress backoff level
+    /// (0 = base interval, capped at [`AUTONOMY_EMPTY_BOARD_BACKOFF_MAX_LEVEL`]).
+    pub empty_board_backoff_level: u32,
 }
 
 impl AutonomyState {
@@ -76,6 +98,7 @@ impl AutonomyState {
             last_continue_at: None,
             last_stop_reason: None,
             updated_at: now_ms,
+            empty_board_backoff_level: 0,
         }
     }
 
@@ -96,6 +119,7 @@ impl AutonomyState {
             last_continue_at: row.last_continue_at,
             last_stop_reason: row.last_stop_reason.as_deref().and_then(AutonomyStopReason::parse),
             updated_at: row.updated_at,
+            empty_board_backoff_level: u32::try_from(row.empty_board_backoff_level).unwrap_or(u32::MAX),
         }
     }
 
@@ -116,6 +140,7 @@ impl AutonomyState {
             last_continue_at: self.last_continue_at,
             last_stop_reason: self.last_stop_reason.map(|reason| reason.as_str().to_owned()),
             updated_at: self.updated_at,
+            empty_board_backoff_level: i64::from(self.empty_board_backoff_level),
         }
     }
 
@@ -157,6 +182,7 @@ impl AutonomyState {
         self.wall_clock_started_at = None;
         self.no_progress_count = 0;
         self.last_progress_fingerprint = None;
+        self.empty_board_backoff_level = 0;
     }
 
     /// Clear pause/stop state and start a fresh epoch (ordinary user message
@@ -270,7 +296,9 @@ pub(crate) fn evaluate_autonomy(
     }
 
     let fingerprint = board_fingerprint(tasks);
-    let actionable = !actionable_tasks(tasks).is_empty();
+    let empty_board = actionable_tasks(tasks).is_empty();
+    let actionable = !empty_board;
+    let progress_changed = state.last_progress_fingerprint.as_deref() != Some(fingerprint.as_str());
 
     if let Some(terminal) = terminal {
         if terminal.slot_id_was_lead && terminal.is_error {
@@ -284,9 +312,12 @@ pub(crate) fn evaluate_autonomy(
             }
             return AutonomyStep::Idle;
         }
-        if terminal.was_auto_continue {
-            let changed = state.last_progress_fingerprint.as_deref() != Some(fingerprint.as_str());
-            if changed {
+        // REQ-058 a: `no_progress` counting/stopping is ordinary-mode only.
+        // Long-running mode keeps `no_progress_count` at zero and keeps going
+        // on an empty/stagnant board; empty-board backoff and the hard budgets
+        // (turns / wall clock) bound it instead.
+        if terminal.was_auto_continue && !state.long_running_mode {
+            if progress_changed {
                 state.no_progress_count = 0;
             } else {
                 state.no_progress_count = state.no_progress_count.saturating_add(1);
@@ -336,6 +367,26 @@ pub(crate) fn evaluate_autonomy(
 
     if state.wall_clock_started_at.is_none() {
         state.wall_clock_started_at = Some(now_ms);
+    }
+    // REQ-058 b: long-running empty-board / no-progress backoff. An empty
+    // board or an unchanged board fingerprint raises the level (capped); board
+    // progress with actionable work resets it to the base interval. Ordinary
+    // mode always stays at level 0.
+    if state.long_running_mode {
+        // REQ-058 a: long-running mode never accumulates no_progress.
+        state.no_progress_count = 0;
+        // REQ-058 b: empty board or unchanged fingerprint raises the backoff
+        // level (capped); board progress with actionable work resets it.
+        if empty_board || !progress_changed {
+            state.empty_board_backoff_level = state
+                .empty_board_backoff_level
+                .saturating_add(1)
+                .min(AUTONOMY_EMPTY_BOARD_BACKOFF_MAX_LEVEL);
+        } else {
+            state.empty_board_backoff_level = 0;
+        }
+    } else {
+        state.empty_board_backoff_level = 0;
     }
     state.turns_used = state.turns_used.saturating_add(1);
     state.last_continue_at = Some(now_ms);
@@ -487,48 +538,186 @@ mod tests {
     }
 
     #[test]
-    fn long_running_mode_keeps_continuing_on_empty_board_until_no_progress() {
+    fn long_running_mode_keeps_continuing_on_empty_board_past_no_progress_limit() {
         let mut state = AutonomyState::defaults("t1", 0);
         state.long_running_mode = true;
-        // Turn 1 scheduled with an empty board.
-        let step = evaluate_autonomy(&mut state, &budget(), 1000, &[], terminal(false, false), false);
+        // REQ-058 a: long-running mode never accumulates no_progress and never
+        // stops with NoProgress, even past max_no_progress (3).
+        for turn in 1..=6u32 {
+            let step = evaluate_autonomy(
+                &mut state,
+                &budget(),
+                1_000 * i64::from(turn),
+                &[],
+                terminal(turn > 1, false),
+                false,
+            );
+            assert_eq!(
+                step,
+                AutonomyStep::Continue {
+                    long_running_mode: true
+                },
+                "long-running empty board must keep continuing on turn {turn}"
+            );
+            assert_eq!(state.turns_used, turn);
+            assert_eq!(state.no_progress_count, 0, "long-running must not count no_progress");
+            assert!(state.long_running_mode);
+            assert_eq!(state.last_stop_reason, None);
+        }
+    }
+
+    #[test]
+    fn long_running_backoff_level_increments_on_empty_board_and_caps() {
+        let mut state = AutonomyState::defaults("t1", 0);
+        state.long_running_mode = true;
+        let expected_levels: [u32; 7] = [1, 2, 3, 4, 5, 5, 5];
+        for (index, expected) in expected_levels.into_iter().enumerate() {
+            let step = evaluate_autonomy(
+                &mut state,
+                &budget(),
+                1_000 * (index as i64 + 1),
+                &[],
+                terminal(index > 0, false),
+                false,
+            );
+            assert!(matches!(step, AutonomyStep::Continue { .. }));
+            assert_eq!(
+                state.empty_board_backoff_level,
+                expected,
+                "empty-board backoff level after turn {}",
+                index + 1
+            );
+        }
+    }
+
+    #[test]
+    fn long_running_backoff_increments_on_unchanged_stagnant_board() {
+        let mut state = AutonomyState::defaults("t1", 0);
+        state.long_running_mode = true;
+        let tasks = vec![task("a", TaskStatus::InProgress, 1, &[])];
+        // First continue records the fingerprint baseline.
+        assert!(matches!(
+            evaluate_autonomy(&mut state, &budget(), 1_000, &tasks, None, false),
+            AutonomyStep::Continue { .. }
+        ));
+        assert_eq!(state.empty_board_backoff_level, 0, "actionable board starts at base");
+        // Same actionable board unchanged → no progress → backoff level rises.
+        assert!(matches!(
+            evaluate_autonomy(&mut state, &budget(), 2_000, &tasks, terminal(true, false), false),
+            AutonomyStep::Continue { .. }
+        ));
+        assert_eq!(state.empty_board_backoff_level, 1);
+        assert_eq!(state.no_progress_count, 0, "long-running still ignores no_progress");
+        assert!(matches!(
+            evaluate_autonomy(&mut state, &budget(), 3_000, &tasks, terminal(true, false), false),
+            AutonomyStep::Continue { .. }
+        ));
+        assert_eq!(state.empty_board_backoff_level, 2);
+    }
+
+    #[test]
+    fn long_running_backoff_resets_on_board_progress() {
+        let mut state = AutonomyState::defaults("t1", 0);
+        state.long_running_mode = true;
+        state.empty_board_backoff_level = 4;
+        // Actionable board whose fingerprint differs from the baseline.
+        state.last_progress_fingerprint = Some("stale-fingerprint".into());
+        let tasks = vec![task("a", TaskStatus::Pending, 1, &[])];
+        let step = evaluate_autonomy(&mut state, &budget(), 1_000, &tasks, terminal(true, false), false);
+        assert!(matches!(step, AutonomyStep::Continue { .. }));
+        assert_eq!(
+            state.empty_board_backoff_level, 0,
+            "board change with actionable work resets the backoff"
+        );
+    }
+
+    #[test]
+    fn ordinary_mode_backoff_level_stays_zero_and_interval_uses_base() {
+        let mut state = AutonomyState::defaults("t1", 0);
+        state.empty_board_backoff_level = 3;
+        let tasks = vec![task("a", TaskStatus::InProgress, 1, &[])];
+        let step = evaluate_autonomy(&mut state, &budget(), 1_000, &tasks, None, false);
         assert_eq!(
             step,
             AutonomyStep::Continue {
-                long_running_mode: true
+                long_running_mode: false
             }
         );
-        assert_eq!(state.turns_used, 1);
+        assert_eq!(state.empty_board_backoff_level, 0);
+        assert_eq!(autonomy_continue_interval_ms(30_000, false, 5), 30_000);
+    }
 
-        // Terminal of turn 1: board unchanged → no_progress 1 → continue.
-        let step = evaluate_autonomy(&mut state, &budget(), 2000, &[], terminal(true, false), false);
-        assert_eq!(
-            step,
-            AutonomyStep::Continue {
-                long_running_mode: true
-            }
-        );
-        assert_eq!(state.no_progress_count, 1);
+    #[test]
+    fn backoff_interval_sequence_matches_design() {
+        assert_eq!(autonomy_continue_interval_ms(30_000, true, 0), 30_000);
+        assert_eq!(autonomy_continue_interval_ms(30_000, true, 1), 60_000);
+        assert_eq!(autonomy_continue_interval_ms(30_000, true, 2), 120_000);
+        assert_eq!(autonomy_continue_interval_ms(30_000, true, 3), 240_000);
+        assert_eq!(autonomy_continue_interval_ms(30_000, true, 4), 480_000);
+        assert_eq!(autonomy_continue_interval_ms(30_000, true, 5), 900_000);
+        assert_eq!(autonomy_continue_interval_ms(30_000, true, 99), 900_000);
+        // Tests inject a small base; the sequence scales from it and stays
+        // under the 15-minute cap.
+        assert_eq!(autonomy_continue_interval_ms(10, true, 0), 10);
+        assert_eq!(autonomy_continue_interval_ms(10, true, 1), 20);
+        assert_eq!(autonomy_continue_interval_ms(10, true, 4), 160);
+        assert_eq!(autonomy_continue_interval_ms(10, true, 5), 320);
+        // A larger base is still clamped by the 15-minute cap.
+        assert_eq!(autonomy_continue_interval_ms(60_000, true, 5), 900_000);
+    }
 
-        // Terminal of turn 2: no_progress 2 → continue (turn 3).
-        let step = evaluate_autonomy(&mut state, &budget(), 3000, &[], terminal(true, false), false);
-        assert_eq!(
-            step,
-            AutonomyStep::Continue {
-                long_running_mode: true
-            }
-        );
-        assert_eq!(state.no_progress_count, 2);
+    #[test]
+    fn reset_epoch_and_resume_epoch_clear_backoff_level() {
+        let mut state = AutonomyState::defaults("t1", 0);
+        state.empty_board_backoff_level = 4;
+        state.reset_epoch();
+        assert_eq!(state.empty_board_backoff_level, 0);
 
-        // Terminal of turn 3: no_progress 3 → stop, long-running cleared.
-        let step = evaluate_autonomy(&mut state, &budget(), 4000, &[], terminal(true, false), false);
+        state.empty_board_backoff_level = 3;
+        state.paused = true;
+        state.resume_epoch(2_000);
+        assert_eq!(state.empty_board_backoff_level, 0);
+    }
+
+    #[test]
+    fn long_running_stops_on_error_terminal_and_hard_budgets() {
+        let tasks = vec![task("a", TaskStatus::Pending, 1, &[])];
+        let mut state = AutonomyState::defaults("t1", 0);
+        state.long_running_mode = true;
+        state.turns_used = 1;
+        let step = evaluate_autonomy(&mut state, &budget(), 2_000, &tasks, terminal(false, true), false);
         assert_eq!(
             step,
             AutonomyStep::Stop {
-                reason: AutonomyStopReason::NoProgress
+                reason: AutonomyStopReason::ErrorTerminal
+            },
+            "ErrorTerminal still stops long-running mode (Q5)"
+        );
+        assert!(!state.long_running_mode);
+
+        let mut state = AutonomyState::defaults("t1", 0);
+        state.long_running_mode = true;
+        state.turns_used = 50;
+        let step = evaluate_autonomy(&mut state, &budget(), 2_000, &tasks, None, false);
+        assert_eq!(
+            step,
+            AutonomyStep::Stop {
+                reason: AutonomyStopReason::MaxTurns
             }
         );
-        assert_eq!(state.last_stop_reason, Some(AutonomyStopReason::NoProgress));
+        assert!(!state.long_running_mode);
+
+        let mut state = AutonomyState::defaults("t1", 0);
+        state.long_running_mode = true;
+        state.wall_clock_started_at = Some(1_000);
+        state.turns_used = 1;
+        let step = evaluate_autonomy(&mut state, &budget(), 1_000 + 4 * 60 * 60 * 1000, &tasks, None, false);
+        assert_eq!(
+            step,
+            AutonomyStep::Stop {
+                reason: AutonomyStopReason::MaxWallClock
+            }
+        );
         assert!(!state.long_running_mode);
     }
 
