@@ -69,6 +69,13 @@ fn make_cli_args(project_dir: PathBuf, provider: &str, model: &str) -> CliArgs {
 }
 
 #[test]
+fn send_message_origin_maps_to_aionrs_turn_origin() {
+    assert_eq!(turn_origin_for(SendMessageOrigin::User), TurnOrigin::User);
+    assert_eq!(turn_origin_for(SendMessageOrigin::AutoContinue), TurnOrigin::System);
+    assert_eq!(turn_origin_for(SendMessageOrigin::TeamMailbox), TurnOrigin::System);
+}
+
+#[test]
 fn resolve_aionui_config_discards_standalone_max_token_settings() {
     let project = tempfile::tempdir().unwrap();
     fs::write(
@@ -159,6 +166,7 @@ fn aionrs_final_input_dump_value_contains_raw_split_input_and_context() {
         turn_id: Some("turn-aionrs-final".to_owned()),
         files: Vec::new(),
         inject_skills: Vec::new(),
+        origin: SendMessageOrigin::User,
     };
 
     let value = build_aionrs_final_input_dump_value("conv-aionrs", "/workspace", &context, &data);
@@ -360,6 +368,7 @@ fn compact_turn_data(conversation: &str) -> SendMessageData {
         turn_id: Some(format!("turn-{conversation}")),
         files: Vec::new(),
         inject_skills: Vec::new(),
+        origin: SendMessageOrigin::User,
     }
 }
 
@@ -1766,6 +1775,7 @@ async fn session_start_hook_runs_once_on_first_send_message_startup() {
         turn_id: None,
         files: Vec::new(),
         inject_skills: Vec::new(),
+        origin: SendMessageOrigin::User,
     };
     let _first = agent.send_message(data.clone()).await;
     let _second = agent.send_message(data).await;
@@ -1812,6 +1822,7 @@ async fn session_start_hook_source_is_resume_on_resumed_session() {
         turn_id: None,
         files: Vec::new(),
         inject_skills: Vec::new(),
+        origin: SendMessageOrigin::User,
     };
     let _result = agent.send_message(data).await;
 
@@ -2456,6 +2467,7 @@ fn consult_user_msg(conv: &str, text: &str, seq: &AtomicUsize) -> SendMessageDat
         turn_id: Some(format!("turn-{conv}-{index}")),
         files: Vec::new(),
         inject_skills: Vec::new(),
+        origin: SendMessageOrigin::User,
     }
 }
 

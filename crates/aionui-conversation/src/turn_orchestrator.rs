@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
-use aionui_ai_agent::types::{BuildTaskOptions, SendMessageData};
+use aionui_ai_agent::types::{BuildTaskOptions, SendMessageData, SendMessageOrigin};
 use aionui_ai_agent::{
     AgentError, AgentInstance, AgentSendError, AgentSessionKind, IWorkerTaskManager, RequiredFullAutoApplication,
 };
@@ -19,8 +19,20 @@ use crate::service::{
 };
 use crate::stream_relay::{RelayOutcome, StreamRelay, SupersedingTipTotals, TurnAttemptSummary};
 use crate::turn_continuation_policy::{ContinuationDecision, TurnContinuationPolicy};
+use crate::turn_delivery::SendOrigin;
 use crate::turn_recovery_policy::{TurnRecoveryDecision, TurnRecoveryPolicy};
 use aionui_api_types::AgentErrorCode;
+
+/// Map the conversation-layer turn origin to the agent message origin.
+/// Only team-injected turns (auto-continue / mailbox wake-ups) are non-user;
+/// REST, channel and external turns keep the user origin.
+fn send_message_origin(origin: SendOrigin) -> SendMessageOrigin {
+    match origin {
+        SendOrigin::TeamMailbox => SendMessageOrigin::TeamMailbox,
+        SendOrigin::AutoContinue => SendMessageOrigin::AutoContinue,
+        SendOrigin::Rest | SendOrigin::ChannelInbound | SendOrigin::External => SendMessageOrigin::User,
+    }
+}
 
 fn acp_backend_from_build_options(options: &BuildTaskOptions) -> Option<&str> {
     match &options.context.kind {
@@ -470,6 +482,7 @@ impl ConversationTurnOrchestrator {
                             turn_id: Some(input.turn_id.clone()),
                             files: vec![],
                             inject_skills: vec![],
+                            origin: send_message_origin(input.origin),
                         },
                         next_turn_msg_id,
                     ));
@@ -502,6 +515,7 @@ impl ConversationTurnOrchestrator {
             turn_id: Some(turn_id.clone()),
             files: input.files,
             inject_skills: input.inject_skills,
+            origin: send_message_origin(input.origin),
         };
         let mut replayed = false;
         let superseding_tips = SupersedingTipTotals::default();
@@ -1008,6 +1022,21 @@ mod tests {
             },
             attempt: TurnAttemptSummary::default(),
         }
+    }
+
+    #[test]
+    fn send_message_origin_maps_team_turns_and_user_turns() {
+        assert_eq!(send_message_origin(SendOrigin::Rest), SendMessageOrigin::User);
+        assert_eq!(send_message_origin(SendOrigin::ChannelInbound), SendMessageOrigin::User);
+        assert_eq!(send_message_origin(SendOrigin::External), SendMessageOrigin::User);
+        assert_eq!(
+            send_message_origin(SendOrigin::AutoContinue),
+            SendMessageOrigin::AutoContinue
+        );
+        assert_eq!(
+            send_message_origin(SendOrigin::TeamMailbox),
+            SendMessageOrigin::TeamMailbox
+        );
     }
 
     // ELECTRON-3Q0: cron forces codex's canonical full-access id (`agent-full-access`,

@@ -14,7 +14,7 @@ use aionui_ai_agent::protocol::events::{
 };
 use aionui_ai_agent::types::{
     AIONUI_BASE_URL_ENV, AIONUI_HELPER_BIN_ENV, AIONUI_RUNTIME_TOKEN_ENV, BuildTaskOptions,
-    CONVERSATION_RUNTIME_CONTEXT_VERSION, SendMessageData,
+    CONVERSATION_RUNTIME_CONTEXT_VERSION, SendMessageData, SendMessageOrigin,
 };
 use aionui_ai_agent::{
     AcpError, AgentAvailabilityFeedbackPort, AgentError, AgentSendError, AgentSessionKind, IWorkerTaskManager,
@@ -4254,6 +4254,7 @@ struct ScriptedAgent {
     event_tx: broadcast::Sender<AgentStreamEvent>,
     scripts: Mutex<VecDeque<Vec<AgentStreamEvent>>>,
     sent_contents: Mutex<Vec<String>>,
+    sent_origins: Mutex<Vec<SendMessageOrigin>>,
     send_error: Option<AgentSendError>,
 }
 
@@ -4267,6 +4268,7 @@ impl ScriptedAgent {
             event_tx,
             scripts: Mutex::new(VecDeque::from(scripts)),
             sent_contents: Mutex::new(vec![]),
+            sent_origins: Mutex::new(vec![]),
             send_error: None,
         }
     }
@@ -4288,6 +4290,10 @@ impl ScriptedAgent {
 
     fn sent_contents(&self) -> Vec<String> {
         self.sent_contents.lock().unwrap().clone()
+    }
+
+    fn sent_origins(&self) -> Vec<SendMessageOrigin> {
+        self.sent_origins.lock().unwrap().clone()
     }
 }
 
@@ -4318,6 +4324,7 @@ impl IAgentTask for ScriptedAgent {
     }
 
     async fn send_message(&self, data: SendMessageData) -> Result<(), AgentSendError> {
+        self.sent_origins.lock().unwrap().push(data.origin);
         self.sent_contents.lock().unwrap().push(data.content);
         let script = self
             .scripts
@@ -5065,6 +5072,157 @@ async fn run_agent_turn_injects_conversation_runtime_context() {
     let options = task_mgr.captured_options();
     assert_eq!(options.len(), 1);
     assert_conversation_runtime_context(&options[0], "user_1", &conv.id);
+}
+
+struct DemoSkillResolver {
+    source: PathBuf,
+}
+
+#[async_trait::async_trait]
+impl SkillResolver for DemoSkillResolver {
+    async fn auto_inject_names(&self) -> Vec<String> {
+        vec!["demo".to_owned()]
+    }
+
+    async fn resolve_skills(&self, names: &[String]) -> Vec<ResolvedAgentSkill> {
+        names
+            .iter()
+            .filter(|name| name.as_str() == "demo")
+            .map(|name| ResolvedAgentSkill {
+                name: name.clone(),
+                source_path: self.source.clone(),
+            })
+            .collect()
+    }
+}
+
+async fn run_turn_for_origin(origin: SendOrigin) -> (Vec<SendMessageOrigin>, Vec<String>) {
+    let agent = Arc::new(ScriptedAgent::new(
+        "placeholder",
+        vec![vec![AgentStreamEvent::Finish(FinishEventData::default())]],
+    ));
+    let task_mgr = Arc::new(RebuildingScriptedTaskManager::new(vec![AgentInstance::Mock(
+        agent.clone(),
+    )]));
+    let task_mgr_dyn: Arc<dyn IWorkerTaskManager> = task_mgr.clone();
+    let repo = Arc::new(MockRepo::new());
+    let service = ConversationService::new(
+        std::env::temp_dir(),
+        Arc::new(MockBroadcaster::new()),
+        Arc::new(FixedSkillResolver { names: vec![] }),
+        task_mgr_dyn,
+        repo,
+        Arc::new(StubAgentMetadataRepo),
+        Arc::new(StubAcpSessionRepo::default()),
+    );
+    let conv = service.create("user_1", make_create_req()).await.unwrap();
+    let outcome = service
+        .run_agent_turn(ConversationAgentTurnRequest {
+            user_id: "user_1".into(),
+            conversation_id: conv.id.clone(),
+            content: "team turn".into(),
+            files: Vec::new(),
+            inject_skills: Vec::new(),
+            required_runtime_mode: None,
+            persist_user_message: true,
+            user_message_hidden: true,
+            on_started: None,
+            origin,
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome.status, ConversationAgentTurnStatus::Completed);
+    (agent.sent_origins(), agent.sent_contents())
+}
+
+#[tokio::test]
+async fn run_agent_turn_maps_origin_to_send_message_data() {
+    for (origin, expected) in [
+        (SendOrigin::Rest, SendMessageOrigin::User),
+        (SendOrigin::ChannelInbound, SendMessageOrigin::User),
+        (SendOrigin::External, SendMessageOrigin::User),
+        (SendOrigin::AutoContinue, SendMessageOrigin::AutoContinue),
+        (SendOrigin::TeamMailbox, SendMessageOrigin::TeamMailbox),
+    ] {
+        let (origins, contents) = run_turn_for_origin(origin).await;
+        assert_eq!(origins, vec![expected], "origin {origin:?}");
+        assert_eq!(contents, vec!["team turn".to_owned()]);
+    }
+}
+
+#[tokio::test]
+async fn run_agent_turn_keeps_origin_on_system_response_continuation() {
+    let skill_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        skill_dir.path().join("SKILL.md"),
+        "---\nname: demo\ndescription: Demo skill\n---\nDemo body from disk",
+    )
+    .unwrap();
+    let agent = Arc::new(ScriptedAgent::new(
+        "placeholder",
+        vec![
+            vec![
+                AgentStreamEvent::Text(TextEventData {
+                    content: "[LOAD_SKILL: demo]".into(),
+                }),
+                AgentStreamEvent::Finish(FinishEventData::default()),
+            ],
+            vec![AgentStreamEvent::Finish(FinishEventData::default())],
+        ],
+    ));
+    let task_mgr = Arc::new(RebuildingScriptedTaskManager::new(vec![AgentInstance::Mock(
+        agent.clone(),
+    )]));
+    let task_mgr_dyn: Arc<dyn IWorkerTaskManager> = task_mgr.clone();
+    let repo = Arc::new(MockRepo::new());
+    let service = ConversationService::new(
+        std::env::temp_dir(),
+        Arc::new(MockBroadcaster::new()),
+        Arc::new(DemoSkillResolver {
+            source: skill_dir.path().to_path_buf(),
+        }),
+        task_mgr_dyn,
+        repo,
+        Arc::new(StubAgentMetadataRepo),
+        Arc::new(StubAcpSessionRepo::default()),
+    );
+    let workspace = ensure_test_workspace_path();
+    let create_req: CreateConversationRequest = serde_json::from_value(json!({
+        "type": "acp",
+        "extra": { "workspace": workspace, "skills": ["demo"] }
+    }))
+    .unwrap();
+    let conv = service.create("user_1", create_req).await.unwrap();
+    let outcome = service
+        .run_agent_turn(ConversationAgentTurnRequest {
+            user_id: "user_1".into(),
+            conversation_id: conv.id.clone(),
+            content: "go".into(),
+            files: Vec::new(),
+            inject_skills: Vec::new(),
+            required_runtime_mode: None,
+            persist_user_message: true,
+            user_message_hidden: true,
+            on_started: None,
+            origin: SendOrigin::AutoContinue,
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome.status, ConversationAgentTurnStatus::Completed);
+    let origins = agent.sent_origins();
+    assert_eq!(
+        origins,
+        vec![SendMessageOrigin::AutoContinue, SendMessageOrigin::AutoContinue],
+        "continuation must keep the turn origin"
+    );
+    let contents = agent.sent_contents();
+    assert_eq!(contents.len(), 2);
+    assert_eq!(contents[0], "go");
+    assert!(
+        contents[1].contains("Demo body from disk"),
+        "continuation carries the skill body: {}",
+        contents[1]
+    );
 }
 
 #[tokio::test]

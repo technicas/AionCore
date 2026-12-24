@@ -4330,6 +4330,7 @@ impl ConversationService {
             turn_id: Some(active_turn_id.clone()),
             files: resolved.files.clone(),
             inject_skills,
+            origin: aionui_ai_agent::types::SendMessageOrigin::User,
         };
         match agent.deliver_midturn(data).await {
             Ok(()) => {
@@ -4463,6 +4464,7 @@ impl ConversationService {
             turn_id: Some(active_turn_id.clone()),
             files,
             inject_skills: Vec::new(),
+            origin: aionui_ai_agent::types::SendMessageOrigin::User,
         };
         if let Err(error) = agent.deliver_midturn(data).await {
             if steer_rejection_is_turn_ended(&error) {

@@ -32,7 +32,7 @@ use crate::protocol::events::{
 use crate::protocol::send_error::AgentSendError;
 use crate::shared_kernel::PersistedSessionState;
 use crate::tool_images::ToolImageStore;
-use crate::types::{PromptMediaCaps, SendMessageData};
+use crate::types::{PromptMediaCaps, SendMessageData, SendMessageOrigin};
 use aionui_api_types::{AcpBuildExtra, TEAM_MCP_SERVER_NAME};
 use aionui_common::AgentType;
 use aionui_db::{IAcpSessionRepository, IMcpServerRepository, SaveRuntimeStateParams};
@@ -1234,6 +1234,7 @@ impl SessionAgentTask {
                         turn_id: None,
                         files: Vec::new(),
                         inject_skills: Vec::new(),
+                        origin: SendMessageOrigin::User,
                     };
                     if let Err(error) = IAgentTask::send_message(&*task, data).await {
                         task.runtime.compact_in_flight.store(false, Ordering::SeqCst);
@@ -9223,6 +9224,7 @@ mod persist_tests {
                 turn_id: None,
                 files: Vec::new(),
                 inject_skills: Vec::new(),
+                origin: SendMessageOrigin::User,
             },
         )
         .await
@@ -9682,6 +9684,7 @@ mod pump_tests {
             turn_id: Some("turn-1".into()),
             files: Vec::new(),
             inject_skills: Vec::new(),
+            origin: SendMessageOrigin::User,
         }
     }
 
@@ -10111,6 +10114,7 @@ mod pump_tests {
                 turn_id: None,
                 files: Vec::new(),
                 inject_skills: Vec::new(),
+                origin: SendMessageOrigin::User,
             },
         )
         .await
@@ -10448,6 +10452,7 @@ mod pump_tests {
             turn_id: None,
             files: Vec::new(),
             inject_skills: Vec::new(),
+            origin: SendMessageOrigin::User,
         })
         .await
         .expect("steer dispatch");
@@ -10756,6 +10761,7 @@ mod pump_tests {
             turn_id: None,
             files: Vec::new(),
             inject_skills: Vec::new(),
+            origin: SendMessageOrigin::User,
         })
         .await
         .expect("team steer dispatch");
@@ -11035,6 +11041,7 @@ mod pump_tests {
                 turn_id: None,
                 files: Vec::new(),
                 inject_skills: Vec::new(),
+                origin: SendMessageOrigin::User,
             },
         );
         let (result, ()) = tokio::join!(send, settle);
@@ -11181,6 +11188,7 @@ mod pump_tests {
                 turn_id: None,
                 files: Vec::new(),
                 inject_skills: Vec::new(),
+                origin: SendMessageOrigin::User,
             },
         )
         .await
@@ -11262,6 +11270,7 @@ mod pump_tests {
             turn_id: None,
             files: Vec::new(),
             inject_skills: Vec::new(),
+            origin: SendMessageOrigin::User,
         })
         .await
         .unwrap();
@@ -11330,6 +11339,7 @@ mod pump_tests {
                 turn_id: None,
                 files: vec![img.clone(), pdf.clone()],
                 inject_skills: Vec::new(),
+                origin: SendMessageOrigin::User,
             },
         )
         .await
@@ -11402,6 +11412,7 @@ mod pump_tests {
                 turn_id: None,
                 files: vec![img.clone()],
                 inject_skills: Vec::new(),
+                origin: SendMessageOrigin::User,
             },
         )
         .await
@@ -11466,6 +11477,7 @@ mod pump_tests {
                 turn_id: None,
                 files: vec![img.clone()],
                 inject_skills: Vec::new(),
+                origin: SendMessageOrigin::User,
             },
         )
         .await
@@ -12344,6 +12356,7 @@ mod pump_tests {
                 turn_id: None,
                 files: Vec::new(),
                 inject_skills: Vec::new(),
+                origin: SendMessageOrigin::User,
             },
         )
         .await
@@ -12399,6 +12412,7 @@ mod pump_tests {
                 turn_id: None,
                 files: Vec::new(),
                 inject_skills: Vec::new(),
+                origin: SendMessageOrigin::User,
             },
         )
         .await
@@ -12482,6 +12496,7 @@ mod pump_tests {
                 turn_id: None,
                 files: Vec::new(),
                 inject_skills: Vec::new(),
+                origin: SendMessageOrigin::User,
             },
         )
         .await
@@ -15435,7 +15450,7 @@ mod pump_tests {
 mod force_kill_tests {
     use super::*;
     use crate::agent_task::{AgentInstance, IAgentTask};
-    use crate::types::SendMessageData;
+    use crate::types::{SendMessageData, SendMessageOrigin};
     use aionui_common::{AgentKillReason, ConversationStatus};
     use aionui_session::{
         Admission, BackendError, Capabilities, Command, CommandReceipt, SessionBackend, SessionEnvelope,
@@ -15549,6 +15564,7 @@ mod force_kill_tests {
                 turn_id: None,
                 files: Vec::new(),
                 inject_skills: Vec::new(),
+                origin: SendMessageOrigin::User,
             },
         )
         .await

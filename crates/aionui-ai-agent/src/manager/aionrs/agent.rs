@@ -10,7 +10,7 @@ use aion_agent::bootstrap::AgentBootstrap;
 use aion_agent::cancel::CancelFlag;
 use aion_agent::context_usage::ContextUsageSource;
 use aion_agent::elicitation::EmitterElicitationHandler;
-use aion_agent::engine::{AgentEngine, AgentResult};
+use aion_agent::engine::{AgentEngine, AgentResult, TurnOrigin};
 use aion_agent::error::AgentError as AionrsAgentError;
 use aion_agent::output::OutputSink;
 use aion_agent::session::Session;
@@ -61,7 +61,7 @@ use crate::protocol::events::{
     PermissionResolvedEventData, TipType, TipsEventData,
 };
 use crate::protocol::send_error::AgentSendError;
-use crate::types::{AionrsResolvedConfig, SendMessageData};
+use crate::types::{AionrsResolvedConfig, SendMessageData, SendMessageOrigin};
 use crate::workflow_progress::CardStatus;
 
 use super::content::{build_content_blocks, prompt_media_caps_for_image_input};
@@ -74,6 +74,16 @@ use super::error::{aionrs_engine_error_to_send_error, aionrs_runtime_error_summa
 /// TTL only prevents a lost terminal event from pinning the agent forever.
 /// Realistic builds can run for hours, so keep this generous (6h).
 const LIVE_BACKGROUND_TASK_IDLE_TTL_MS: i64 = 6 * 60 * 60 * 1000;
+
+/// Map the host message origin to the aionrs per-turn origin. Team-injected
+/// turns (auto-continue / mailbox wake-ups) are system turns so per-turn side
+/// features such as memory recall skip them; everything else stays `User`.
+fn turn_origin_for(origin: SendMessageOrigin) -> TurnOrigin {
+    match origin {
+        SendMessageOrigin::User => TurnOrigin::User,
+        SendMessageOrigin::AutoContinue | SendMessageOrigin::TeamMailbox => TurnOrigin::System,
+    }
+}
 
 /// Merge host-resolved skill names into `config.tools.skills.allow` without
 /// dropping user-configured entries (BUG-122 option B). Order is preserved and
@@ -1057,6 +1067,7 @@ impl IAgentTask for AionrsAgentManager {
             engine.run_session_start_hooks(self.session_start_source).await;
         }
         engine.set_next_turn_id(Some(turn_anchor));
+        engine.set_next_turn_origin(turn_origin_for(data.origin));
 
         let result = tokio::select! {
             res = engine.run_with_blocks(content_blocks, &data.msg_id) => Some(res),

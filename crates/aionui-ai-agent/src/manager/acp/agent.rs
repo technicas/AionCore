@@ -2002,6 +2002,7 @@ mod tests {
             turn_id: Some("turn-acp-final".into()),
             files: Vec::new(),
             inject_skills: Vec::new(),
+            origin: crate::types::SendMessageOrigin::User,
         };
         let resolved_context = serde_json::json!({
             "agent_id": "agent-claude",

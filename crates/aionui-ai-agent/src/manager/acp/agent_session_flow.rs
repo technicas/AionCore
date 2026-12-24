@@ -938,7 +938,7 @@ mod tests {
     use crate::manager::acp::{AcpSession, AcpSessionEvent};
     use crate::protocol::error::AcpError;
     use crate::shared_kernel::SessionId as DomainSessionId;
-    use crate::types::SendMessageData;
+    use crate::types::{SendMessageData, SendMessageOrigin};
     use agent_client_protocol::schema::v1::{
         AgentCapabilities, ContentBlock, Cost, PromptResponse, Usage, UsageUpdate,
     };
@@ -1692,6 +1692,7 @@ mod tests {
             turn_id: None,
             files: vec![img],
             inject_skills: vec![],
+            origin: SendMessageOrigin::User,
         };
         let blocks = super::build_prompt_blocks(&data, crate::types::PromptMediaCaps::default()).await;
         assert_eq!(blocks.len(), 1);
@@ -1722,6 +1723,7 @@ mod tests {
             turn_id: None,
             files: vec![img.clone(), pdf.clone()],
             inject_skills: vec![],
+            origin: SendMessageOrigin::User,
         };
         let caps = crate::types::PromptMediaCaps {
             image: true,
@@ -1774,6 +1776,7 @@ mod tests {
             turn_id: None,
             files: vec![img.clone()],
             inject_skills: vec![],
+            origin: SendMessageOrigin::User,
         };
         let caps = crate::types::PromptMediaCaps {
             image: true,
@@ -1806,6 +1809,7 @@ mod tests {
             turn_id: None,
             files: vec![img_path.clone()],
             inject_skills: vec![],
+            origin: SendMessageOrigin::User,
         };
         let caps = crate::types::PromptMediaCaps {
             image: true,

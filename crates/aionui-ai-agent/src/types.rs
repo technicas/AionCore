@@ -7,6 +7,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::session_context::AgentSessionContext;
 
+/// Origin of a message handed to an agent task. Host-assigned, never taken
+/// from a client request body. Default: `User` (backward compatible).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SendMessageOrigin {
+    #[default]
+    User,
+    AutoContinue,
+    TeamMailbox,
+}
+
 /// Data payload for sending a user message to an Agent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SendMessageData {
@@ -23,6 +34,9 @@ pub struct SendMessageData {
     /// Skills to inject into this message turn.
     #[serde(default)]
     pub inject_skills: Vec<String>,
+    /// Who injected this turn. Host-assigned; absent/older payloads mean `User`.
+    #[serde(default)]
+    pub origin: SendMessageOrigin,
 }
 
 /// Prompt media capabilities an agent declared (ACP `promptCapabilities`
@@ -425,6 +439,7 @@ mod tests {
             turn_id: Some("turn-001".into()),
             files: vec!["/tmp/a.txt".into()],
             inject_skills: vec!["review".into()],
+            origin: SendMessageOrigin::AutoContinue,
         };
         let json = serde_json::to_value(&data).unwrap();
         assert_eq!(json["content"], "Hello");
@@ -432,11 +447,13 @@ mod tests {
         assert_eq!(json["turn_id"], "turn-001");
         assert_eq!(json["files"], json!(["/tmp/a.txt"]));
         assert_eq!(json["inject_skills"], json!(["review"]));
+        assert_eq!(json["origin"], "auto_continue");
 
         let parsed: SendMessageData = serde_json::from_value(json).unwrap();
         assert_eq!(parsed.content, "Hello");
         assert_eq!(parsed.msg_id, "msg-001");
         assert_eq!(parsed.turn_id.as_deref(), Some("turn-001"));
+        assert_eq!(parsed.origin, SendMessageOrigin::AutoContinue);
     }
 
     #[test]
@@ -446,6 +463,22 @@ mod tests {
         assert!(data.turn_id.is_none());
         assert!(data.files.is_empty());
         assert!(data.inject_skills.is_empty());
+        assert_eq!(data.origin, SendMessageOrigin::User, "old payloads default to user");
+    }
+
+    #[test]
+    fn send_message_origin_serializes_snake_case() {
+        assert_eq!(serde_json::to_value(SendMessageOrigin::User).unwrap(), json!("user"));
+        assert_eq!(
+            serde_json::to_value(SendMessageOrigin::AutoContinue).unwrap(),
+            json!("auto_continue")
+        );
+        assert_eq!(
+            serde_json::to_value(SendMessageOrigin::TeamMailbox).unwrap(),
+            json!("team_mailbox")
+        );
+        let parsed: SendMessageOrigin = serde_json::from_value(json!("team_mailbox")).unwrap();
+        assert_eq!(parsed, SendMessageOrigin::TeamMailbox);
     }
 
     #[test]
