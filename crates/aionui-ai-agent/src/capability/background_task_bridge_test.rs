@@ -49,9 +49,59 @@ mod tests {
             None
         );
         // P5-1312: a foreground command promoted to the background has a note
-        // line before the launch prefix; the parser scans later lines too.
+        // line before the launch prefix.
         let promoted = "Command still running after 30000ms; moved to the background automatically (foreground auto-background).\nCommand running in background with ID: b0000002\nStatus: running";
         assert_eq!(parse_background_task_id(promoted).as_deref(), Some("b0000002"));
+    }
+
+    #[test]
+    fn parse_background_task_id_rejects_later_lines_non_promoted_and_invalid_ids() {
+        // Prefix on line 3 (two ordinary lines first) must not match.
+        let line_three =
+            "exit code: 0\nstdout follows\nCommand running in background with ID: b0000003\nStatus: running";
+        assert_eq!(parse_background_task_id(line_three), None);
+        // Prefix on line 2 only matches when line 1 is the promotion note.
+        let second_line_plain =
+            "some ordinary output\nCommand running in background with ID: b0000004\nStatus: running";
+        assert_eq!(parse_background_task_id(second_line_plain), None);
+        let promoted_wrong_marker =
+            "Command still running after 30000ms; something else\nCommand running in background with ID: b0000005";
+        assert_eq!(parse_background_task_id(promoted_wrong_marker), None);
+        let promoted_wrong_prefix = "ran too long; moved to the background automatically (foreground auto-background).\nCommand running in background with ID: b0000006";
+        assert_eq!(parse_background_task_id(promoted_wrong_prefix), None);
+        // Prefix on line 1 but an invalid id shape (not `b` + 7 lowercase hex).
+        for bad_id in ["not-an-id", "bzzzzzzz", "b123", "b00000001", "B0000001", "b000000g"] {
+            let content = format!("Command running in background with ID: {bad_id}\nStatus: running");
+            assert_eq!(
+                parse_background_task_id(&content),
+                None,
+                "invalid id must not parse: {bad_id}"
+            );
+            let promoted = format!(
+                "Command still running after 30000ms; moved to the background automatically (foreground auto-background).\nCommand running in background with ID: {bad_id}\nStatus: running"
+            );
+            assert_eq!(
+                parse_background_task_id(&promoted),
+                None,
+                "invalid promoted id must not parse: {bad_id}"
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_foreground_output_with_embedded_launch_prefix_does_not_open_card() {
+        let bridge = BackgroundTaskBridge::new();
+        bridge.on_tool_call("aionrs-echo", "ExecCommand", &json!({"cmd": "cat log.txt"}));
+        let outcome = bridge.on_tool_result(
+            "aionrs-echo",
+            "ExecCommand",
+            false,
+            "log line 1\nCommand running in background with ID: b0000009\nStatus: running",
+            1_000,
+        );
+        assert!(!outcome.keep_result_running);
+        assert!(outcome.frames.is_empty());
+        assert_eq!(bridge.live_count(), 0);
     }
 
     #[test]

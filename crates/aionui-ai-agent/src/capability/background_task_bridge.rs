@@ -452,17 +452,52 @@ fn summarize_command(command: &str) -> Option<String> {
     Some(summary)
 }
 
-/// Extract the `b...` task id from a launch result. Scans every line because
-/// an auto-promoted foreground command prefixes a `moved to the background`
-/// note before the `Command running in background with ID: ` line. Only a
-/// line starting with the exact launch prefix matches (inline text does not).
+/// Prefix of the note line an auto-promoted foreground command puts before
+/// the regular launch prefix line.
+const PROMOTED_NOTE_PREFIX: &str = "Command still running after ";
+const PROMOTED_NOTE_MARKER: &str = "moved to the background automatically (foreground auto-background).";
+/// aionrs task ids are `b{seq:07x}` (8 characters).
+const BACKGROUND_ID_LEN: usize = 8;
+
+/// Extract the `b...` task id from a launch result.
+///
+/// Only two shapes are accepted:
+/// - explicit background launch: line 0 starts with the launch prefix;
+/// - auto-promoted foreground command: line 0 is the promotion note and line 1
+///   starts with the launch prefix.
+///
+/// Later lines and inline text never match, so ordinary foreground output that
+/// happens to echo the prefix cannot open a card. The id must look like
+/// aionrs' `b{seq:07x}` (8 characters: `b` + 7 lowercase hex digits).
 pub(crate) fn parse_background_task_id(content: &str) -> Option<String> {
-    content
-        .lines()
-        .find_map(|line| line.strip_prefix(LAUNCH_PREFIX))
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(str::to_owned)
+    let mut lines = content.lines();
+    let first = lines.next()?;
+    let id_line = if first.starts_with(LAUNCH_PREFIX) {
+        first
+    } else if is_promoted_note(first) {
+        let second = lines.next()?;
+        if second.starts_with(LAUNCH_PREFIX) {
+            second
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+    let id = id_line.strip_prefix(LAUNCH_PREFIX)?.trim();
+    is_background_task_id(id).then(|| id.to_owned())
+}
+
+fn is_promoted_note(line: &str) -> bool {
+    line.starts_with(PROMOTED_NOTE_PREFIX) && line.contains(PROMOTED_NOTE_MARKER)
+}
+
+fn is_background_task_id(id: &str) -> bool {
+    id.len() == BACKGROUND_ID_LEN
+        && id.as_bytes().first() == Some(&b'b')
+        && id.as_bytes()[1..]
+            .iter()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn parse_task_id_line(content: &str) -> Option<String> {
