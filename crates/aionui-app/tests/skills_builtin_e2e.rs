@@ -31,9 +31,18 @@ struct Fixture {
     _tmp: TempDir,
 }
 
-/// Build an app whose skill state points at a freshly materialized
-/// builtin-skills tree rooted at a temp `data_dir`. `write_skill` can
-/// still seed user skills under `{data_dir}/skills/`.
+/// Shared read-only root for the embedded builtin corpus (P5-1469 A3-a).
+/// `materialize_if_needed` takes a file lock and writes atomically, so sibling
+/// test processes materialize once and then hit the `.version` gate; the
+/// per-test TempDir still holds user data/skills and the paths file.
+fn shared_builtin_data_dir() -> &'static std::path::Path {
+    static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| std::env::temp_dir().join("aionui-app-builtin-skills-corpus-v1"))
+}
+
+/// Build an app whose skill state points at a shared materialized
+/// builtin-skills tree. `write_skill` can still seed user skills under the
+/// per-test `{data_dir}/skills/`.
 async fn fixture_embedded() -> Fixture {
     // Ensure no env override interferes.
     // SAFETY: tests in this file may mutate this env var across async
@@ -48,11 +57,16 @@ async fn fixture_embedded() -> Fixture {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().to_path_buf();
 
-    // Materialize the embedded corpus onto the temp data dir so the
+    // Materialize the embedded corpus into the shared read-only root so the
     // per-test router can read it just like production would.
-    aionui_extension::materialize_if_needed(&data_dir, aionui_extension::builtin_skills_corpus(), "test-fixture")
-        .await
-        .expect("failed to materialize embedded builtin skills for test fixture");
+    let shared_data_dir = shared_builtin_data_dir();
+    aionui_extension::materialize_if_needed(
+        shared_data_dir,
+        aionui_extension::builtin_skills_corpus(),
+        "test-fixture",
+    )
+    .await
+    .expect("failed to materialize embedded builtin skills for test fixture");
 
     let db = init_database_memory().await.unwrap();
     let services = aionui_app::AppServices::from_config_for_tests(db, &aionui_app::AppConfig::default())
@@ -67,7 +81,7 @@ async fn fixture_embedded() -> Fixture {
         data_dir: data_dir.clone(),
         user_skills_dir: data_dir.join("skills"),
         cron_skills_dir: data_dir.join("cron").join("skills"),
-        builtin_skills_dir: data_dir.join("builtin-skills"),
+        builtin_skills_dir: shared_data_dir.join("builtin-skills"),
         builtin_rules_dir: data_dir.join("builtin-rules"),
         assistant_rules_dir: data_dir.join("assistant-rules"),
         assistant_skills_dir: data_dir.join("assistant-skills"),
