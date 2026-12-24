@@ -3243,8 +3243,12 @@ pub async fn build_session_instance(
     // Claude: `--disallowed-tools` is a hard deny — live-probed on claude
     // 2.1.347, `--permission-mode bypassPermissions --disallowed-tools
     // Bash,PowerShell` drops both tools from the session's `tools[]` list and
-    // the model cannot invoke them (ToolSearch finds nothing). Appended after
-    // the init flags: `claude_conn` prepends init args before extra_args.
+    // the model cannot invoke them (ToolSearch finds nothing). The same deny
+    // value also lists `Monitor` explicitly as hardening (P5-1377; on claude
+    // 2.1.347 denying Bash already cascades to remove Monitor, but the
+    // explicit entry guards against versions or configs without that
+    // cascade). Appended after the init flags: `claude_conn` prepends init
+    // args before extra_args.
     if backend_label == "claude" && channel_session {
         let denied = aionui_common::channel_tool_policy::claude_channel_disallowed_tools_value();
         session_config
@@ -7048,7 +7052,10 @@ mod build_mapping_tests {
             .iter()
             .position(|arg| arg == "--disallowed-tools")
             .expect("channel claude spawn must carry --disallowed-tools");
-        assert_eq!(args.get(disallowed + 1).map(String::as_str), Some("Bash,PowerShell"));
+        assert_eq!(
+            args.get(disallowed + 1).map(String::as_str),
+            Some("Bash,PowerShell,Monitor")
+        );
         let mode = args
             .iter()
             .position(|arg| arg == "--permission-mode")

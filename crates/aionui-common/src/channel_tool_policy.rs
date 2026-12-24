@@ -40,7 +40,14 @@ pub const CHANNEL_DENIED_SHELL_TOOLS_AIONRS: &[&str] = &[
 ];
 
 /// Claude Code CLI shell/exec tool names denied in channel sessions.
-pub const CHANNEL_DENIED_SHELL_TOOLS_CLAUDE: &[&str] = &["Bash", "PowerShell"];
+///
+/// P5-1377 hardening (P5-1380 live probe): on claude 2.1.347, denying `Bash`
+/// already cascades to remove `Monitor` from the session's `tools[]` (and
+/// `PowerShell` under the default config). Listing `Monitor` explicitly is
+/// defense-in-depth for versions or configurations without that cascade, since
+/// its `command` input executes shell commands/scripts. `TaskStop` only stops
+/// tasks and does not execute commands, so it stays out of this list.
+pub const CHANNEL_DENIED_SHELL_TOOLS_CLAUDE: &[&str] = &["Bash", "PowerShell", "Monitor"];
 
 /// Antigravity hook tool names denied in channel sessions.
 pub const CHANNEL_DENIED_SHELL_TOOLS_ANTIGRAVITY: &[&str] = &["run_command"];
@@ -328,6 +335,10 @@ mod tests {
                     "source={source:?} chat_id={chat_id:?} tool={tool}"
                 );
             }
+            assert!(
+                is_channel_denied_shell_tool(source, chat_id, ChannelShellBackend::Claude, "Monitor"),
+                "source={source:?} chat_id={chat_id:?} tool=Monitor"
+            );
             assert!(is_channel_denied_shell_tool(
                 source,
                 chat_id,
@@ -369,7 +380,36 @@ mod tests {
 
     #[test]
     fn claude_disallowed_tools_value_lists_every_shell_tool() {
-        assert_eq!(claude_channel_disallowed_tools_value(), "Bash,PowerShell");
+        assert_eq!(claude_channel_disallowed_tools_value(), "Bash,PowerShell,Monitor");
+    }
+
+    #[test]
+    fn claude_channel_deny_includes_monitor_and_desktop_allows_it() {
+        assert!(
+            CHANNEL_DENIED_SHELL_TOOLS_CLAUDE.contains(&"Monitor"),
+            "Monitor must be in the Claude channel deny list"
+        );
+        assert_eq!(
+            claude_channel_disallowed_tools_value(),
+            "Bash,PowerShell,Monitor",
+            "the --disallowed-tools value must carry Monitor"
+        );
+        assert!(is_channel_denied_shell_tool(
+            Some("lark"),
+            None,
+            ChannelShellBackend::Claude,
+            "Monitor"
+        ));
+        assert!(is_channel_denied_shell_tool(
+            None,
+            Some("chat:1"),
+            ChannelShellBackend::Claude,
+            "Monitor"
+        ));
+        assert!(
+            !is_channel_denied_shell_tool(None, None, ChannelShellBackend::Claude, "Monitor"),
+            "desktop sessions must keep Monitor"
+        );
     }
 
     #[test]
