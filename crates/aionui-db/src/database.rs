@@ -2,12 +2,13 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use fs2::FileExt;
 use sqlx::migrate::Migrator;
 use sqlx::pool::PoolOptions;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteOwnedBuf};
 use sqlx::{Connection, Sqlite, SqlitePool};
 use tracing::{error, info, warn};
 
@@ -197,25 +198,234 @@ pub async fn init_database_staged_with_options(
 ///
 /// Uses a single connection to ensure all queries share the same in-memory database.
 /// Note: WAL journal mode is not available for in-memory databases.
+///
+/// The fully migrated schema (migrations + system user) is built once and then
+/// reused: a process caches the serialized image in `MEMORY_TEMPLATE` and
+/// publishes it to a cache file keyed by the migration set so sibling test
+/// processes (cargo-nextest runs one process per test) can deserialize the same
+/// image instead of replaying every migration. Each caller still gets its own
+/// independent copy; any failure to build/read/deserialize falls back to the
+/// full migration path.
 pub async fn init_database_memory() -> Result<Database, DbError> {
-    let opts = SqliteConnectOptions::from_str("sqlite::memory:")
-        .map_err(|e| DbError::Init(format!("Invalid memory connection string: {e}")))?
-        .foreign_keys(true)
-        .busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS));
+    if let Some(template) = memory_template().await {
+        match init_database_memory_from_template(&template).await {
+            Ok(db) => {
+                info!("In-memory database initialized from template");
+                return Ok(db);
+            }
+            Err(error) => {
+                warn!(
+                    error = %error,
+                    "In-memory database template could not be applied; falling back to full migrations"
+                );
+                // A bad cache image must not poison later calls in this process.
+                clear_memory_template();
+            }
+        }
+    }
 
-    let pool = PoolOptions::<Sqlite>::new()
+    let db = init_database_memory_fresh().await?;
+    info!("In-memory database initialized");
+    Ok(db)
+}
+
+/// Format version of the serialized in-memory template. Bump when the template
+/// contents change so stale cache files are ignored.
+const MEMORY_TEMPLATE_FORMAT_VERSION: u32 = 1;
+const SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
+
+/// In-process cache of the serialized migrated template.
+static MEMORY_TEMPLATE: Mutex<Option<Arc<Vec<u8>>>> = Mutex::new(None);
+
+fn memory_template_slot() -> MutexGuard<'static, Option<Arc<Vec<u8>>>> {
+    MEMORY_TEMPLATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn clear_memory_template() {
+    *memory_template_slot() = None;
+}
+
+fn memory_connect_options() -> Result<SqliteConnectOptions, DbError> {
+    SqliteConnectOptions::from_str("sqlite::memory:")
+        .map_err(|e| DbError::Init(format!("Invalid memory connection string: {e}")))
+        .map(|opts| {
+            opts.foreign_keys(true)
+                .busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
+        })
+}
+
+async fn connect_memory_pool() -> Result<SqlitePool, DbError> {
+    let opts = memory_connect_options()?;
+    PoolOptions::<Sqlite>::new()
         .max_connections(1)
         .connect_with(opts)
         .await
-        .map_err(DbError::Query)?;
+        .map_err(DbError::Query)
+}
 
+/// Full setup path: open a fresh memory database and replay migrations.
+async fn init_database_memory_fresh() -> Result<Database, DbError> {
+    let pool = connect_memory_pool().await?;
     // In-memory DBs are not shared across processes, so no advisory lock is
     // needed (and there is no on-disk path we could create one against).
     run_migrations(&pool).await?;
     ensure_system_user(&pool).await?;
-
-    info!("In-memory database initialized");
     Ok(Database { pool })
+}
+
+/// Apply a serialized template to a fresh in-memory connection.
+async fn init_database_memory_from_template(template: &[u8]) -> Result<Database, DbError> {
+    if !template.starts_with(SQLITE_HEADER) {
+        return Err(DbError::Init(
+            "In-memory template does not start with the SQLite header".into(),
+        ));
+    }
+    let pool = connect_memory_pool().await?;
+    let mut conn = pool.acquire().await.map_err(DbError::Query)?;
+    let buf = SqliteOwnedBuf::try_from(template)
+        .map_err(|e| DbError::Init(format!("Invalid in-memory template buffer: {e}")))?;
+    conn.deserialize(None, buf, false).await.map_err(DbError::Query)?;
+    drop(conn);
+    // Confirm the image really carries the full embedded migration set before
+    // handing it to a test.
+    let applied: Option<i64> = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+        .fetch_one(&pool)
+        .await
+        .map_err(DbError::Query)?;
+    if applied != latest_known_migration_version() {
+        pool.close().await;
+        return Err(DbError::Init(format!(
+            "In-memory template schema version {applied:?} does not match the embedded migrator"
+        )));
+    }
+    // A fresh init stamps the system user with "now" (`ensure_system_user` runs
+    // INSERT OR IGNORE on the new database); a cached template carries the
+    // build-time value, so refresh it to keep the observable state identical.
+    refresh_system_user_timestamps(&pool).await?;
+    Ok(Database { pool })
+}
+
+async fn refresh_system_user_timestamps(pool: &SqlitePool) -> Result<(), DbError> {
+    let now = aionui_common::now_ms();
+    let result = sqlx::query("UPDATE users SET created_at = ?, updated_at = ? WHERE id = ?")
+        .bind(now)
+        .bind(now)
+        .bind("system_default_user")
+        .execute(pool)
+        .await
+        .map_err(DbError::Query)?;
+    if result.rows_affected() == 0 {
+        ensure_system_user(pool).await?;
+    }
+    Ok(())
+}
+
+/// Obtain the serialized migrated template, building it on first use.
+///
+/// Order: process cache -> cross-process cache file -> full migration build
+/// (published to the cache file for sibling processes). Returns `None` when the
+/// caller should fall back to a fresh migration run.
+async fn memory_template() -> Option<Arc<Vec<u8>>> {
+    if let Some(template) = memory_template_slot().clone() {
+        return Some(template);
+    }
+    let cache_path = memory_template_cache_path();
+    if let Some(bytes) = read_memory_template_file(&cache_path) {
+        let template = Arc::new(bytes);
+        *memory_template_slot() = Some(Arc::clone(&template));
+        return Some(template);
+    }
+
+    match build_memory_template().await {
+        Ok(bytes) => {
+            let template = Arc::new(bytes);
+            publish_memory_template_file(&cache_path, &template);
+            *memory_template_slot() = Some(Arc::clone(&template));
+            Some(template)
+        }
+        Err(error) => {
+            warn!(
+                error = %error,
+                "Failed to build the in-memory database template; falling back to full migrations"
+            );
+            None
+        }
+    }
+}
+
+/// Run migrations once on a fresh memory database and serialize the result.
+async fn build_memory_template() -> Result<Vec<u8>, DbError> {
+    let db = init_database_memory_fresh().await?;
+    let mut conn = db.pool().acquire().await.map_err(DbError::Query)?;
+    let buf = conn.serialize(None).await.map_err(DbError::Query)?;
+    let template = buf.as_ref().to_vec();
+    drop(conn);
+    db.close().await;
+    Ok(template)
+}
+
+/// Stable 64-bit FNV-1a hash (no external dependency, deterministic across
+/// processes and Rust versions).
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Cache-file name derived from the embedded migration set (versions +
+/// checksums) and the template format version, so schema changes invalidate it.
+fn memory_template_cache_path() -> PathBuf {
+    let mut key = format!("format:{MEMORY_TEMPLATE_FORMAT_VERSION};");
+    for migration in DB_MIGRATOR.iter() {
+        key.push_str(&format!("{}:{:?};", migration.version, migration.checksum));
+    }
+    let hash = fnv1a64(key.as_bytes());
+    std::env::temp_dir()
+        .join("aionui-db-memory-templates")
+        .join(format!("template-v{MEMORY_TEMPLATE_FORMAT_VERSION}-{hash:016x}.sqlite"))
+}
+
+fn read_memory_template_file(path: &Path) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(path).ok()?;
+    bytes.starts_with(SQLITE_HEADER).then_some(bytes)
+}
+
+fn publish_memory_template_file(path: &Path, template: &[u8]) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if let Err(error) = std::fs::create_dir_all(parent) {
+        warn!(error = %error, path = %parent.display(), "could not create template cache directory");
+        return;
+    }
+    let unique = format!(
+        ".tmp-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default()
+    );
+    let tmp_path = parent.join(unique);
+    if let Err(error) = std::fs::write(&tmp_path, template) {
+        warn!(error = %error, path = %tmp_path.display(), "could not write template cache file");
+        return;
+    }
+    // Atomic publish: readers either see no file or a complete image. A rename
+    // race with a sibling process is harmless (both images are identical).
+    if let Err(error) = std::fs::rename(&tmp_path, path) {
+        if !path.exists() {
+            warn!(error = %error, path = %path.display(), "could not publish template cache file");
+        }
+        if let Err(remove_error) = std::fs::remove_file(&tmp_path) {
+            warn!(error = %remove_error, path = %tmp_path.display(), "could not remove temporary template file");
+        }
+    }
 }
 
 /// Snapshot the legacy `aionui.db` to the new target path if it does not exist.
@@ -1408,6 +1618,100 @@ mod tests {
         .unwrap();
 
         assert_eq!(fk_table, "conversations");
+    }
+
+    // P5-1441 A1: init_database_memory reuses a serialized migrated template.
+    #[tokio::test]
+    async fn memory_template_carries_full_schema_and_isolated_copies() {
+        clear_memory_template();
+        let first = init_database_memory().await.unwrap();
+        let second = init_database_memory().await.unwrap();
+
+        for db in [&first, &second] {
+            let pool = db.pool();
+            let latest: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            assert_eq!(Some(latest), latest_known_migration_version());
+            let applied: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            assert_eq!(applied as usize, DB_MIGRATOR.iter().count());
+            let system_user: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE id = 'system_default_user'")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            assert_eq!(system_user, 1, "template must include the system user");
+            let fk_on: i64 = sqlx::query_scalar("PRAGMA foreign_keys").fetch_one(pool).await.unwrap();
+            assert_eq!(fk_on, 1, "foreign_keys must stay enabled on deserialized connections");
+        }
+
+        // Each caller receives an independent copy: writes never leak across DBs.
+        sqlx::query("INSERT INTO users (id, username, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?)")
+            .bind("template_iso_user")
+            .bind("template_iso_user")
+            .bind("")
+            .bind(1_000_i64)
+            .bind(1_000_i64)
+            .execute(first.pool())
+            .await
+            .unwrap();
+        let leaked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE id = ?")
+            .bind("template_iso_user")
+            .fetch_one(second.pool())
+            .await
+            .unwrap();
+        assert_eq!(leaked, 0, "deserialized copies must not share state");
+    }
+
+    #[tokio::test]
+    async fn memory_template_rejects_invalid_or_stale_images() {
+        let err = init_database_memory_from_template(b"not a database").await.unwrap_err();
+        assert!(err.to_string().contains("SQLite header"), "{err}");
+
+        // Valid header, corrupt body: either deserialize or the schema-version
+        // check must reject it so callers fall back to full migrations.
+        let mut corrupt = SQLITE_HEADER.to_vec();
+        corrupt.extend_from_slice(&[0u8; 256]);
+        assert!(init_database_memory_from_template(&corrupt).await.is_err());
+
+        // A real template validates against the embedded migrator.
+        let template = build_memory_template().await.unwrap();
+        let db = init_database_memory_from_template(&template).await.unwrap();
+        let latest: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(Some(latest), latest_known_migration_version());
+    }
+
+    #[tokio::test]
+    async fn memory_template_is_safe_for_concurrent_first_use() {
+        clear_memory_template();
+        let (a, b, c, d) = tokio::join!(
+            init_database_memory(),
+            init_database_memory(),
+            init_database_memory(),
+            init_database_memory()
+        );
+        for db in [a.unwrap(), b.unwrap(), c.unwrap(), d.unwrap()] {
+            let user: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE id = 'system_default_user'")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+            assert_eq!(user, 1);
+        }
+    }
+
+    #[test]
+    fn memory_template_cache_path_tracks_migration_set() {
+        let path = memory_template_cache_path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with(&format!("template-v{MEMORY_TEMPLATE_FORMAT_VERSION}-")));
+        assert!(name.ends_with(".sqlite"));
+        assert_eq!(path, memory_template_cache_path(), "deterministic across calls");
     }
 
     #[test]
