@@ -41,6 +41,20 @@ pub const MAX_DESCRIPTION: usize = 256;
 /// BUG-210: defensive cap on the terminal note mirrored into the V2 background
 /// task progress ("exit 0", "exit code 2", "failed", "killed" are all short).
 pub const MAX_BG_NOTE_CHARS: usize = 40;
+/// P5-1458 A1: two running tools belong to the same parallel batch only when
+/// their start times are within this window (measured from the group start for
+/// joins). A long-running member can keep a group open, but later serial tools
+/// fall outside the window and stay top-level instead of being swallowed.
+pub const PARALLEL_JOIN_WINDOW_MS: i64 = 2_000;
+
+/// P5-1458 A2: background-task tool-call shells never seed, join, or stay in a
+/// parallel group; the task is represented by its own `bg:` block.
+fn is_background_task_shell(block: &TurnActivityBlock) -> bool {
+    matches!(
+        &block.progress,
+        Some(ActivityProgress::Tool(ActivityToolProgress::BackgroundTask { .. }))
+    )
+}
 
 /// Leading `[subagent <name>]` label aionrs puts on a sub-agent tool's
 /// description. Returns the bracketed label only (including both brackets);
@@ -750,9 +764,15 @@ impl TurnActivityTracker {
             .then(|| b.block.id.clone())
         });
         let group_id = if let Some(id) = workflow_group {
-            id
+            Some(id)
         } else {
-            self.ensure_parallel_group_for_entries(entries, now)
+            // P5-1458 A2: background-task shells never enter a parallel group;
+            // skip group creation when every entry is such a shell.
+            let attachable = entries.iter().any(|entry| {
+                self.find_block_index(&entry.call_id)
+                    .is_none_or(|index| !is_background_task_shell(&self.blocks[index].block))
+            });
+            attachable.then(|| self.ensure_parallel_group_for_entries(entries, now))
         };
         for entry in entries {
             let status = map_tool_group_status(entry.status);
@@ -760,7 +780,10 @@ impl TurnActivityTracker {
             if let Some(index) = self.find_block_index(&entry.call_id) {
                 let block = &mut self.blocks[index].block;
                 block.status = status;
-                if block.parent_id.is_none() {
+                if block.parent_id.is_none()
+                    && !is_background_task_shell(block)
+                    && let Some(group_id) = group_id.as_ref()
+                {
                     block.parent_id = Some(group_id.clone());
                 }
                 if let Some(description) = description {
@@ -780,7 +803,7 @@ impl TurnActivityTracker {
                     status,
                     started_at_ms: now,
                     ended_at_ms: status.is_terminal_status().then_some(now),
-                    parent_id: Some(group_id.clone()),
+                    parent_id: group_id.clone(),
                     title_kind: Some(HeaderTitleKind::ToolStep),
                     title_text: None,
                     label: None,
@@ -1358,25 +1381,35 @@ impl TurnActivityTracker {
             _ => None,
         };
         if let Some(index) = self.find_block_index(&id) {
-            let block = &mut self.blocks[index].block;
-            block.status = status;
-            if let Some(label) = label {
-                block.label = Some(label);
+            {
+                let block = &mut self.blocks[index].block;
+                block.status = status;
+                if let Some(label) = label {
+                    block.label = Some(label);
+                }
+                if let Some(raw_name) = raw_name {
+                    block.raw_name = Some(raw_name);
+                }
+                if let Some(description) = description {
+                    block.description = Some(description);
+                }
+                if progress.is_some() {
+                    block.progress = progress;
+                }
+                if subagent.is_some() {
+                    block.subagent = subagent;
+                }
+                if status.is_terminal_status() && block.ended_at_ms.is_none() {
+                    block.ended_at_ms = Some(now);
+                }
             }
-            if let Some(raw_name) = raw_name {
-                block.raw_name = Some(raw_name);
-            }
-            if let Some(description) = description {
-                block.description = Some(description);
-            }
-            if progress.is_some() {
-                block.progress = progress;
-            }
-            if subagent.is_some() {
-                block.subagent = subagent;
-            }
-            if status.is_terminal_status() && block.ended_at_ms.is_none() {
-                block.ended_at_ms = Some(now);
+            // P5-1458 A2: the card may reveal that an existing tool-call shell
+            // is a background task after it was already grouped; detach it —
+            // background tasks live in their own `bg:` block, never a group.
+            if self.blocks[index].block.kind == TurnActivityBlockKind::ToolCall
+                && is_background_task_shell(&self.blocks[index].block)
+            {
+                self.detach_from_parallel_group(index);
             }
             return;
         }
@@ -1472,29 +1505,68 @@ impl TurnActivityTracker {
         }
     }
 
+    /// P5-1458 A2: remove a background-task tool-call shell from a parallel
+    /// group. A group left with fewer than two members is dissolved so the
+    /// surviving tool returns to the top level instead of lingering in a
+    /// one-child "parallel" container.
+    fn detach_from_parallel_group(&mut self, index: usize) {
+        let Some(parent_id) = self.blocks[index].block.parent_id.clone() else {
+            return;
+        };
+        let parent_is_parallel = self.blocks.iter().any(|b| {
+            b.block.id == parent_id
+                && b.block.kind == TurnActivityBlockKind::ToolGroup
+                && b.block.group_kind == Some(ToolGroupKind::ParallelTasks)
+        });
+        if !parent_is_parallel {
+            return;
+        }
+        self.blocks[index].block.parent_id = None;
+        let remaining_children: Vec<String> = self
+            .blocks
+            .iter()
+            .filter(|b| b.block.parent_id.as_deref() == Some(parent_id.as_str()))
+            .map(|b| b.block.id.clone())
+            .collect();
+        if remaining_children.len() <= 1 {
+            for child_id in &remaining_children {
+                if let Some(child_index) = self.find_block_index(child_id) {
+                    self.blocks[child_index].block.parent_id = None;
+                }
+            }
+            self.blocks.retain(|b| b.block.id != parent_id);
+        }
+    }
+
     fn maybe_group_running_tool(&mut self, call_id: &str, now: i64) {
         let Some(index) = self.find_block_index(call_id) else {
             return;
         };
-        if self.blocks[index].block.parent_id.is_some() {
+        if self.blocks[index].block.parent_id.is_some() || is_background_task_shell(&self.blocks[index].block) {
             return;
         }
-        // Join an already-open parallel group if one exists.
-        if let Some(group_id) = self.blocks.iter().find_map(|b| {
-            (b.block.kind == TurnActivityBlockKind::ToolGroup
+        let current_started = self.blocks[index].block.started_at_ms;
+        // Join an already-open parallel group only when this tool started
+        // within the batch window measured from the group's start (P5-1458 A1).
+        if let Some(group_index) = self.blocks.iter().position(|b| {
+            b.block.kind == TurnActivityBlockKind::ToolGroup
                 && b.block.group_kind == Some(ToolGroupKind::ParallelTasks)
-                && b.block.status == TurnActivityBlockStatus::Running)
-                .then(|| b.block.id.clone())
+                && b.block.status == TurnActivityBlockStatus::Running
+                && current_started.abs_diff(b.block.started_at_ms) <= PARALLEL_JOIN_WINDOW_MS as u64
         }) {
+            let group_id = self.blocks[group_index].block.id.clone();
             self.blocks[index].block.parent_id = Some(group_id);
             return;
         }
-        // Otherwise group with another concurrently running top-level tool.
+        // Otherwise group with another concurrently running top-level non-bg
+        // tool that started in the same batch window (P5-1458 A1 + A2).
         let other = self.blocks.iter().position(|b| {
             b.block.id != call_id
                 && b.block.kind == TurnActivityBlockKind::ToolCall
                 && b.block.status == TurnActivityBlockStatus::Running
                 && b.block.parent_id.is_none()
+                && !is_background_task_shell(&b.block)
+                && current_started.abs_diff(b.block.started_at_ms) <= PARALLEL_JOIN_WINDOW_MS as u64
         });
         let Some(other_index) = other else {
             return;
@@ -1532,10 +1604,14 @@ impl TurnActivityTracker {
     }
 
     fn ensure_parallel_group_for_entries(&mut self, entries: &[ToolGroupEntry], now: i64) -> String {
+        // P5-1458 A1: ToolGroup entries carry no per-entry timestamps, so stay
+        // conservative: reuse a running group only while `now` is still inside
+        // its batch window; otherwise start a fresh group.
         if let Some(group_id) = self.blocks.iter().find_map(|b| {
             (b.block.kind == TurnActivityBlockKind::ToolGroup
                 && b.block.group_kind == Some(ToolGroupKind::ParallelTasks)
-                && b.block.status == TurnActivityBlockStatus::Running)
+                && b.block.status == TurnActivityBlockStatus::Running
+                && now.abs_diff(b.block.started_at_ms) <= PARALLEL_JOIN_WINDOW_MS as u64)
                 .then(|| b.block.id.clone())
         }) {
             return group_id;
@@ -2767,6 +2843,357 @@ mod tests {
         assert_eq!(snap.header.counts.failed, 1);
         assert_eq!(snap.header.counts.done, 1);
         assert_eq!(snap.header.step_count, 2);
+    }
+
+    fn background_task_progress(task_id: &str) -> ToolProgress {
+        ToolProgress::BackgroundTask {
+            task_kind: SourceBgKind::BgTask,
+            task_id: task_id.into(),
+            description: Some("run tests".into()),
+            elapsed_ms: 0,
+            subagent: None,
+            note: None,
+        }
+    }
+
+    fn bg_tool_running(call_id: &str, task_id: &str) -> AgentStreamEvent {
+        let mut event = tool_running(call_id, "ExecCommand", None);
+        if let AgentStreamEvent::ToolCall(data) = &mut event {
+            data.progress = Some(background_task_progress(task_id));
+        }
+        event
+    }
+
+    fn bg_workflow_card(call_id: &str, task_id: &str, status: ToolCallStatus) -> AgentStreamEvent {
+        AgentStreamEvent::WorkflowProgress(WorkflowProgressData {
+            card: ToolCallEventData {
+                call_id: call_id.into(),
+                name: "ExecCommand".into(),
+                args: serde_json::Value::Null,
+                status,
+                input: None,
+                output: None,
+                description: Some(format!("run tests · bg task {task_id} · 00:01")),
+                parent_call_id: None,
+                image: None,
+                label: None,
+                progress: Some(background_task_progress(task_id)),
+                file_changes: None,
+            },
+            agents: vec![],
+            settle_only: false,
+        })
+    }
+
+    fn step(
+        clock: &FakeClock,
+        tracker: &mut TurnActivityTracker,
+        advance_ms: i64,
+        event: AgentStreamEvent,
+    ) -> TurnActivity {
+        clock.advance(advance_ms);
+        tracker.observe(&event);
+        tracker.snapshot()
+    }
+
+    fn block_by_id<'a>(snap: &'a TurnActivity, id: &str) -> &'a TurnActivityBlock {
+        snap.blocks
+            .iter()
+            .find(|b| b.id == id)
+            .unwrap_or_else(|| panic!("missing block {id}"))
+    }
+
+    fn parallel_groups(snap: &TurnActivity) -> Vec<&TurnActivityBlock> {
+        snap.blocks
+            .iter()
+            .filter(|b| {
+                b.kind == TurnActivityBlockKind::ToolGroup && b.group_kind == Some(ToolGroupKind::ParallelTasks)
+            })
+            .collect()
+    }
+
+    // P5-1458 A2: a background-task tool-call shell never joins or seeds a
+    // parallel group; its `bg:` block still hangs off it as before.
+    #[test]
+    fn background_task_tool_call_is_not_grouped() {
+        let clock = FakeClock::new(1_000);
+        let mut tracker = tracker_with(clock.clone());
+        let _ = step(&clock, &mut tracker, 0, tool_running("c-plain", "Bash", None));
+        let _ = step(&clock, &mut tracker, 100, bg_tool_running("c-bg", "b-task-1"));
+        let snap = tracker.snapshot();
+        assert!(
+            parallel_groups(&snap).is_empty(),
+            "background shell must not form or join a parallel group: {:?}",
+            snap.blocks
+        );
+        assert_eq!(block_by_id(&snap, "c-bg").parent_id, None);
+        assert_eq!(block_by_id(&snap, "c-plain").parent_id, None);
+        let bg = block_by_id(&snap, "bg:b-task-1");
+        assert_eq!(bg.kind, TurnActivityBlockKind::BackgroundTask);
+        assert_eq!(
+            bg.parent_id.as_deref(),
+            Some("c-bg"),
+            "bg row still hangs off its shell"
+        );
+    }
+
+    // P5-1458 A1 + A2: a long-running background task can no longer keep an
+    // open group and swallow later serial tools; same-batch plain tools still
+    // group among themselves.
+    #[test]
+    fn long_running_background_task_does_not_swallow_later_serial_tools() {
+        let clock = FakeClock::new(1_000);
+        let mut tracker = tracker_with(clock.clone());
+        let _ = step(&clock, &mut tracker, 0, bg_tool_running("c-bg", "b-long"));
+        let snap = tracker.snapshot();
+        assert_eq!(block_by_id(&snap, "c-bg").status, TurnActivityBlockStatus::Running);
+
+        let _ = step(&clock, &mut tracker, 482, tool_running("c-b", "Bash", None));
+        let snap = tracker.snapshot();
+        assert!(
+            parallel_groups(&snap).is_empty(),
+            "a background shell and a same-batch tool must not group together"
+        );
+
+        let _ = step(&clock, &mut tracker, 184, tool_running("c-c", "Read", None));
+        let snap = tracker.snapshot();
+        let groups = parallel_groups(&snap);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(
+            groups[0].children.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            vec!["c-b", "c-c"],
+            "same-batch plain tools group without the background shell"
+        );
+
+        // +12s serial tool: outside the join window, must stay top-level even
+        // though the group is still open (c-b / c-c running).
+        let _ = step(&clock, &mut tracker, 12_000, tool_running("c-d", "Bash", None));
+        let snap = tracker.snapshot();
+        assert_eq!(block_by_id(&snap, "c-d").parent_id, None);
+
+        // A failed serial tool and the background task settling must not
+        // affect the parallel group's status.
+        let _ = step(&clock, &mut tracker, 500, tool_done("c-d", ToolCallStatus::Error));
+        let _ = step(&clock, &mut tracker, 100, tool_done("c-bg", ToolCallStatus::Completed));
+        let snap = tracker.snapshot();
+        assert_eq!(block_by_id(&snap, "c-bg").parent_id, None);
+        assert_eq!(block_by_id(&snap, "c-bg").status, TurnActivityBlockStatus::Done);
+        assert_eq!(block_by_id(&snap, "c-d").status, TurnActivityBlockStatus::Failed);
+        let group = parallel_groups(&snap).into_iter().next().unwrap();
+        assert_eq!(group.children.len(), 2);
+        assert_ne!(
+            group.status,
+            TurnActivityBlockStatus::Failed,
+            "a failed serial tool must not fail the parallel group"
+        );
+
+        let _ = step(&clock, &mut tracker, 100, tool_done("c-b", ToolCallStatus::Completed));
+        let _ = step(&clock, &mut tracker, 100, tool_done("c-c", ToolCallStatus::Completed));
+        let snap = tracker.snapshot();
+        assert_eq!(parallel_groups(&snap)[0].status, TurnActivityBlockStatus::Done);
+    }
+
+    #[test]
+    fn same_batch_parallel_tools_still_group() {
+        let clock = FakeClock::new(1_000);
+        let mut tracker = tracker_with(clock.clone());
+        let _ = step(&clock, &mut tracker, 0, tool_running("a", "Read", None));
+        let _ = step(&clock, &mut tracker, 300, tool_running("b", "Read", None));
+        let _ = step(&clock, &mut tracker, 500, tool_running("c", "Read", None));
+        let snap = tracker.snapshot();
+        let groups = parallel_groups(&snap);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(
+            groups[0].children.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b", "c"]
+        );
+        let _ = step(&clock, &mut tracker, 100, tool_done("a", ToolCallStatus::Completed));
+        let _ = step(&clock, &mut tracker, 100, tool_done("b", ToolCallStatus::Completed));
+        let snap = tracker.snapshot();
+        assert_eq!(parallel_groups(&snap)[0].status, TurnActivityBlockStatus::Running);
+        let _ = step(&clock, &mut tracker, 100, tool_done("c", ToolCallStatus::Error));
+        let snap = tracker.snapshot();
+        assert_eq!(
+            parallel_groups(&snap)[0].status,
+            TurnActivityBlockStatus::Failed,
+            "aggregate_group_status semantics stay unchanged"
+        );
+    }
+
+    #[test]
+    fn serial_tools_after_group_closed_stay_top_level() {
+        let clock = FakeClock::new(1_000);
+        let mut tracker = tracker_with(clock.clone());
+        let _ = step(&clock, &mut tracker, 0, tool_running("g1", "Read", None));
+        let _ = step(&clock, &mut tracker, 100, tool_running("g2", "Read", None));
+        let _ = step(&clock, &mut tracker, 100, tool_done("g1", ToolCallStatus::Completed));
+        let _ = step(&clock, &mut tracker, 100, tool_done("g2", ToolCallStatus::Completed));
+        let snap = tracker.snapshot();
+        assert_eq!(parallel_groups(&snap)[0].status, TurnActivityBlockStatus::Done);
+        let _ = step(&clock, &mut tracker, 12_000, tool_running("s1", "Bash", None));
+        let _ = step(&clock, &mut tracker, 100, tool_done("s1", ToolCallStatus::Completed));
+        let snap = tracker.snapshot();
+        assert_eq!(block_by_id(&snap, "s1").parent_id, None);
+        assert_eq!(parallel_groups(&snap).len(), 1);
+    }
+
+    // P5-1458 A2 (real aionrs order): the launch ToolCall frame has no progress
+    // yet, so a same-batch partner can group with it before the background card
+    // arrives. Once the card marks the shell as a background task, the shell is
+    // detached and a singleton group is dissolved.
+    #[test]
+    fn background_task_card_detaches_shell_grouped_before_progress_known() {
+        let clock = FakeClock::new(1_000);
+        let mut tracker = tracker_with(clock.clone());
+        let _ = step(&clock, &mut tracker, 0, tool_running("c-bg", "ExecCommand", None));
+        let _ = step(&clock, &mut tracker, 50, tool_running("c-other", "Read", None));
+        let snap = tracker.snapshot();
+        assert_eq!(
+            parallel_groups(&snap).len(),
+            1,
+            "grouped before the background card arrived"
+        );
+
+        let _ = step(
+            &clock,
+            &mut tracker,
+            50,
+            bg_workflow_card("c-bg", "b-real", ToolCallStatus::Running),
+        );
+        let snap = tracker.snapshot();
+        assert!(
+            parallel_groups(&snap).is_empty(),
+            "the one-child parallel group is dissolved: {:?}",
+            snap.blocks
+        );
+        assert_eq!(block_by_id(&snap, "c-bg").parent_id, None);
+        assert_eq!(block_by_id(&snap, "c-other").parent_id, None);
+
+        let _ = step(&clock, &mut tracker, 50, tool_running("c-late", "Read", None));
+        let snap = tracker.snapshot();
+        let groups = parallel_groups(&snap);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(
+            groups[0].children.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            vec!["c-other", "c-late"],
+            "the background shell is never used as a running partner"
+        );
+        assert_eq!(block_by_id(&snap, "c-bg").parent_id, None);
+    }
+
+    // P5-1458 A1/A2 guard for the ToolGroup-entry path: no timestamps per entry,
+    // so a stale open group is not reused, and background shells are not attached.
+    #[test]
+    fn tool_group_entries_do_not_reuse_stale_group_or_attach_background_shell() {
+        let clock = FakeClock::new(1_000);
+        let mut tracker = tracker_with(clock.clone());
+        let _ = step(&clock, &mut tracker, 0, tool_running("a", "Read", None));
+        let _ = step(&clock, &mut tracker, 100, tool_running("b", "Read", None));
+        assert_eq!(parallel_groups(&tracker.snapshot()).len(), 1);
+
+        clock.advance(5_000);
+        tracker.observe(&AgentStreamEvent::ToolGroup(vec![ToolGroupEntry {
+            call_id: "g-entry".into(),
+            name: "run".into(),
+            status: ToolGroupStatus::Executing,
+            description: None,
+            progress: None,
+            file_changes: None,
+        }]));
+        let snap = tracker.snapshot();
+        let groups = parallel_groups(&snap);
+        assert_eq!(groups.len(), 2, "the stale open group is not reused");
+        let fresh = groups.iter().find(|g| g.id != "parallel:1").unwrap();
+        assert_eq!(
+            fresh.children.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            vec!["g-entry"]
+        );
+
+        let bg_clock = FakeClock::new(1_000);
+        let mut bg_tracker = tracker_with(bg_clock.clone());
+        let _ = step(&bg_clock, &mut bg_tracker, 0, bg_tool_running("c-bg", "b-grp"));
+        bg_tracker.observe(&AgentStreamEvent::ToolGroup(vec![ToolGroupEntry {
+            call_id: "c-bg".into(),
+            name: "ExecCommand".into(),
+            status: ToolGroupStatus::Executing,
+            description: None,
+            progress: None,
+            file_changes: None,
+        }]));
+        let snap = bg_tracker.snapshot();
+        assert!(
+            parallel_groups(&snap).is_empty(),
+            "an all-background ToolGroup event must not create a parallel group"
+        );
+        assert_eq!(block_by_id(&snap, "c-bg").parent_id, None);
+    }
+
+    // P5-1458 replay fixture (desensitized shape of turn 811124ce/turn_cba899a9):
+    // a 5m20s background task, a same-batch pair (+482/+666ms), a failed serial
+    // step (+13s), and many later serial steps must no longer collapse into one
+    // 27-child parallel group; the failed serial step stays on its own row.
+    #[test]
+    fn replayed_turn_with_long_background_task_does_not_form_one_parallel_group() {
+        let clock = FakeClock::new(10_000);
+        let mut tracker = tracker_with(clock.clone());
+        // Launch frame (progress unknown) then the background card updates it.
+        let _ = step(&clock, &mut tracker, 0, tool_running("c-bg", "ExecCommand", None));
+        let _ = step(
+            &clock,
+            &mut tracker,
+            1,
+            bg_workflow_card("c-bg", "b91plkzo", ToolCallStatus::Running),
+        );
+        let _ = step(&clock, &mut tracker, 481, tool_running("c-2", "Bash", None));
+        let _ = step(&clock, &mut tracker, 184, tool_running("c-3", "Read", None));
+        let _ = step(&clock, &mut tracker, 1_400, tool_done("c-2", ToolCallStatus::Completed));
+        let _ = step(&clock, &mut tracker, 2_300, tool_done("c-3", ToolCallStatus::Completed));
+        // Serial tools from +12.5s; one fails (~4.7s).
+        let _ = step(&clock, &mut tracker, 8_000, tool_running("c-4", "Bash", None));
+        let _ = step(&clock, &mut tracker, 500, tool_done("c-4", ToolCallStatus::Completed));
+        let _ = step(&clock, &mut tracker, 90, tool_running("c-5", "Bash", None));
+        let _ = step(&clock, &mut tracker, 4_700, tool_done("c-5", ToolCallStatus::Error));
+        for index in 0..12 {
+            let id = format!("c-s{index}");
+            let _ = step(&clock, &mut tracker, 5_000, tool_running(&id, "Bash", None));
+            let _ = step(&clock, &mut tracker, 1_000, tool_done(&id, ToolCallStatus::Completed));
+        }
+        // Background task settles after ~5m20s.
+        let _ = step(
+            &clock,
+            &mut tracker,
+            200_000,
+            bg_workflow_card("c-bg", "b91plkzo", ToolCallStatus::Completed),
+        );
+        let snap = tracker.snapshot();
+        let groups = parallel_groups(&snap);
+        assert_eq!(
+            groups.len(),
+            1,
+            "only the same-batch pair forms a parallel group: {:?}",
+            groups
+                .iter()
+                .map(|g| (g.id.clone(), g.children.len()))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            groups[0].children.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            vec!["c-2", "c-3"]
+        );
+        assert_eq!(
+            groups[0].status,
+            TurnActivityBlockStatus::Done,
+            "the failed serial step must not fail the group"
+        );
+        assert_eq!(block_by_id(&snap, "c-bg").parent_id, None);
+        assert_eq!(block_by_id(&snap, "c-bg").status, TurnActivityBlockStatus::Done);
+        assert_eq!(block_by_id(&snap, "c-5").parent_id, None);
+        assert_eq!(block_by_id(&snap, "c-5").status, TurnActivityBlockStatus::Failed);
+        for index in 0..12 {
+            let id = format!("c-s{index}");
+            assert_eq!(block_by_id(&snap, &id).parent_id, None, "{id} must stay top-level");
+        }
+        assert!(groups.iter().all(|g| g.children.len() == 2));
     }
 
     #[test]
