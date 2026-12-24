@@ -1858,7 +1858,8 @@ mod tests {
         .await
         .unwrap();
         let db = aionui_db::init_database_memory().await.unwrap();
-        let services = AppServices::from_config_for_tests(db, &config)
+        // Needs the startup skill catalog sync for the channel-file-send skill.
+        let services = AppServices::from_config_for_tests_with_skill_sync(db, &config)
             .await
             .unwrap()
             .with_worker_task_manager(mock_worker_task_manager());

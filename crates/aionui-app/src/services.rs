@@ -149,31 +149,53 @@ impl AppServices {
             config,
             backend_binary_path,
             aionui_ai_agent::ProbePolicy::default(),
+            false,
         )
         .await
     }
 
     /// Test-support variant of [`Self::from_config`] that skips builtin CLI
-    /// `--version` probes (PATH resolution still runs). Production code must
-    /// keep using [`Self::from_config`].
+    /// `--version` probes (PATH resolution still runs) and also skips the
+    /// startup skill catalog sync + orphan skill-view cleanup (P5-1469 A3-c):
+    /// tests use isolated data dirs without a pre-existing catalog, so the
+    /// global scan is pure per-test overhead. Tests that exercise the startup
+    /// skill sync use [`Self::from_config_for_tests_with_skill_sync`] instead.
     pub async fn from_config_for_tests(database: Database, config: &AppConfig) -> anyhow::Result<Self> {
         let backend_binary_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("aioncore"));
-        Self::from_config_with_backend_binary_path_for_tests(database, config, backend_binary_path).await
+        Self::from_config_with_backend_binary_path_for_tests_impl(database, config, backend_binary_path, true).await
+    }
+
+    /// Test-support variant of [`Self::from_config_for_tests`] that keeps the
+    /// startup skill catalog sync and orphan skill-view cleanup, for tests
+    /// that specifically depend on a synced catalog.
+    pub async fn from_config_for_tests_with_skill_sync(database: Database, config: &AppConfig) -> anyhow::Result<Self> {
+        let backend_binary_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("aioncore"));
+        Self::from_config_with_backend_binary_path_for_tests_impl(database, config, backend_binary_path, false).await
     }
 
     /// Test-support variant of [`Self::from_config`] that skips builtin CLI
-    /// `--version` probes (PATH resolution still runs). Production code must
-    /// keep using [`Self::from_config`].
+    /// `--version` probes (PATH resolution still runs) and the startup skill
+    /// scan, with an explicitly resolved backend binary.
     pub async fn from_config_with_backend_binary_path_for_tests(
         database: Database,
         config: &AppConfig,
         backend_binary_path: PathBuf,
+    ) -> anyhow::Result<Self> {
+        Self::from_config_with_backend_binary_path_for_tests_impl(database, config, backend_binary_path, true).await
+    }
+
+    async fn from_config_with_backend_binary_path_for_tests_impl(
+        database: Database,
+        config: &AppConfig,
+        backend_binary_path: PathBuf,
+        skip_skill_startup: bool,
     ) -> anyhow::Result<Self> {
         Self::from_config_with_backend_binary_path_and_probe_policy(
             database,
             config,
             backend_binary_path,
             aionui_ai_agent::ProbePolicy::skip_version_probes(),
+            skip_skill_startup,
         )
         .await
     }
@@ -193,6 +215,7 @@ impl AppServices {
             config,
             backend_binary_path,
             aionui_ai_agent::ProbePolicy::default(),
+            false,
         )
         .await
     }
@@ -202,6 +225,7 @@ impl AppServices {
         config: &AppConfig,
         backend_binary_path: PathBuf,
         probe_policy: aionui_ai_agent::ProbePolicy,
+        skip_skill_startup: bool,
     ) -> anyhow::Result<Self> {
         // `dunce`, not `std::fs`: this path is embedded into agent-facing config
         // files (e.g. antigravity's `.agents/hooks.json` command line, executed
@@ -352,17 +376,19 @@ impl AppServices {
             .and_then(|p| p.parent().map(|pp| pp.to_path_buf()))
             .unwrap_or_else(|| std::path::PathBuf::from("."));
         let skill_paths = Arc::new(aionui_extension::resolve_skill_paths(&app_resource_dir, &data_dir));
-        if identity_mode.is_local() {
-            aionui_extension::sync_skill_catalog_into_repo(skill_paths.as_ref(), skill_repo.as_ref())
-                .await
-                .map_err(|e| anyhow::anyhow!("Failed to synchronize skill catalog: {e}"))?;
-        } else {
-            // AionPro: never ingest the legacy shared skill directory — its
-            // files carry no account attribution and would only create rows
-            // for the never-logged-in local default user.
-            aionui_extension::sync_builtin_skill_catalog_into_repo(skill_paths.as_ref(), skill_repo.as_ref())
-                .await
-                .map_err(|e| anyhow::anyhow!("Failed to synchronize skill catalog: {e}"))?;
+        if !skip_skill_startup {
+            if identity_mode.is_local() {
+                aionui_extension::sync_skill_catalog_into_repo(skill_paths.as_ref(), skill_repo.as_ref())
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Failed to synchronize skill catalog: {e}"))?;
+            } else {
+                // AionPro: never ingest the legacy shared skill directory — its
+                // files carry no account attribution and would only create rows
+                // for the never-logged-in local default user.
+                aionui_extension::sync_builtin_skill_catalog_into_repo(skill_paths.as_ref(), skill_repo.as_ref())
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Failed to synchronize skill catalog: {e}"))?;
+            }
         }
 
         // Reap per-conversation skill view directories whose conversation is gone.
@@ -372,23 +398,25 @@ impl AppServices {
         // Keyed by the (user, conversation) PAIR: two Core users can hold
         // same-shaped conversation ids, and reaping by id alone would delete one
         // user's view because the other's conversation was deleted.
-        match conversation_repo.list_all_conversation_ids().await {
-            Ok(live) => {
-                let live: std::collections::HashSet<(String, String)> = live.into_iter().collect();
-                match aionui_extension::skill_view::cleanup_orphan_views(&data_dir, &live).await {
-                    Ok(removed) if removed > 0 => {
-                        tracing::info!(removed, "startup: reaped orphan skill view directories");
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        tracing::warn!(error = %error, "startup: orphan skill view cleanup failed");
+        if !skip_skill_startup {
+            match conversation_repo.list_all_conversation_ids().await {
+                Ok(live) => {
+                    let live: std::collections::HashSet<(String, String)> = live.into_iter().collect();
+                    match aionui_extension::skill_view::cleanup_orphan_views(&data_dir, &live).await {
+                        Ok(removed) if removed > 0 => {
+                            tracing::info!(removed, "startup: reaped orphan skill view directories");
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            tracing::warn!(error = %error, "startup: orphan skill view cleanup failed");
+                        }
                     }
                 }
-            }
-            // Reaping nothing is the safe direction: a leaked view costs disk,
-            // a wrongly-deleted one costs a session its skills.
-            Err(error) => {
-                tracing::warn!(error = %error, "startup: could not list conversations; skipped skill view cleanup");
+                // Reaping nothing is the safe direction: a leaked view costs disk,
+                // a wrongly-deleted one costs a session its skills.
+                Err(error) => {
+                    tracing::warn!(error = %error, "startup: could not list conversations; skipped skill view cleanup");
+                }
             }
         }
 

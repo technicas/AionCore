@@ -13,9 +13,26 @@ use aionui_extension::{ExternalPathsManager, SkillPaths, SkillRouterState};
 use aionui_file::FileService;
 use aionui_system::VersionCheckService;
 
+/// Per-process temp root for tests that do not need a specific data dir
+/// (P5-1469 A3-c): replaces the shared relative `data` directory so concurrent
+/// tests never share `extension-states.json` or other on-disk state.
+fn process_test_app_config() -> AppConfig {
+    static ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    let root = ROOT.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("aionui-app-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create per-process test data dir");
+        dir
+    });
+    AppConfig {
+        data_dir: root.clone(),
+        work_dir: root.clone(),
+        ..Default::default()
+    }
+}
+
 pub async fn build_app() -> (axum::Router, AppServices) {
     let db = aionui_db::init_database_memory().await.unwrap();
-    let services = AppServices::from_config_for_tests(db, &AppConfig::default())
+    let services = AppServices::from_config_for_tests(db, &process_test_app_config())
         .await
         .unwrap();
     let router = create_router(&services).await.expect("build router");
@@ -98,7 +115,7 @@ pub async fn sync_skill_catalog_for_test(services: &AppServices, paths: &SkillPa
 
 pub async fn build_app_with_noop_opener() -> (axum::Router, AppServices) {
     let db = aionui_db::init_database_memory().await.unwrap();
-    let services = AppServices::from_config_for_tests(db, &AppConfig::default())
+    let services = AppServices::from_config_for_tests(db, &process_test_app_config())
         .await
         .unwrap();
     let (mut states, _) = build_module_states(&services).await.expect("build module states");
@@ -111,7 +128,7 @@ pub async fn build_app_with_noop_opener() -> (axum::Router, AppServices) {
 
 pub async fn build_app_with_file_roots(allowed_roots: Vec<std::path::PathBuf>) -> (axum::Router, AppServices) {
     let db = aionui_db::init_database_memory().await.unwrap();
-    let services = AppServices::from_config_for_tests(db, &AppConfig::default())
+    let services = AppServices::from_config_for_tests(db, &process_test_app_config())
         .await
         .unwrap();
     let (mut states, _) = build_module_states(&services).await.expect("build module states");
@@ -125,7 +142,7 @@ pub async fn build_app_with_mock_version(
     mock_server: &MockServer,
 ) -> (axum::Router, AppServices) {
     let db = aionui_db::init_database_memory().await.unwrap();
-    let services = AppServices::from_config_for_tests(db, &AppConfig::default())
+    let services = AppServices::from_config_for_tests(db, &process_test_app_config())
         .await
         .unwrap();
     let (mut states, _) = build_module_states(&services).await.expect("build module states");
@@ -157,7 +174,7 @@ pub async fn build_app_with_mock_agents() -> (axum::Router, AppServices) {
     });
     let wtm: std::sync::Arc<dyn aionui_ai_agent::IWorkerTaskManager> =
         std::sync::Arc::new(WorkerTaskManagerImpl::new(factory));
-    let services = AppServices::from_config_for_tests(db, &AppConfig::default())
+    let services = AppServices::from_config_for_tests(db, &process_test_app_config())
         .await
         .unwrap()
         .with_worker_task_manager(wtm);
