@@ -506,12 +506,47 @@ mod tests {
             description.contains("bg task b0000001") && description.ends_with("exit 0"),
             "terminal note must render: {description:?}"
         );
+        match frame.card.progress.as_ref() {
+            Some(ToolProgress::BackgroundTask { note, .. }) => {
+                assert_eq!(note.as_deref(), Some("exit 0"), "BUG-210: note mirrors into progress");
+            }
+            other => panic!("expected BackgroundTask progress, got {other:?}"),
+        }
         assert_eq!(bridge.live_count(), 0);
         assert!(
             bridge
                 .settle_task("b0000001", CardStatus::Errored, None, 3_000)
                 .is_none(),
             "a second terminal update must not emit twice"
+        );
+    }
+
+    #[test]
+    fn settle_task_without_note_leaves_progress_note_absent() {
+        let bridge = BackgroundTaskBridge::new();
+        let running = open_one(&bridge, 1_000);
+        match running.card.progress.as_ref() {
+            Some(ToolProgress::BackgroundTask { note, .. }) => {
+                assert_eq!(note.as_deref(), None, "running card has no note");
+                let v = serde_json::to_value(&running.card).unwrap();
+                assert!(v["progress"].get("note").is_none(), "running frame omits note: {v}");
+            }
+            other => panic!("expected BackgroundTask progress, got {other:?}"),
+        }
+
+        let frame = bridge
+            .settle_task("b0000001", CardStatus::Errored, None, 2_000)
+            .expect("terminal update settles the card");
+        match frame.card.progress.as_ref() {
+            Some(ToolProgress::BackgroundTask { note, .. }) => {
+                assert_eq!(note.as_deref(), None, "no note supplied leaves note absent");
+            }
+            other => panic!("expected BackgroundTask progress, got {other:?}"),
+        }
+        let v = serde_json::to_value(&frame.card).unwrap();
+        assert!(
+            v["progress"].get("note").is_none(),
+            "settled frame omits absent note: {v}"
         );
     }
 

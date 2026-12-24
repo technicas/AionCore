@@ -1494,6 +1494,14 @@ mod tests {
                 description.contains("bg task b0000001") && description.ends_with(note),
                 "{status:?}: {description:?}"
             );
+            match data.card.progress.as_ref() {
+                Some(crate::protocol::events::tool_call::ToolProgress::BackgroundTask {
+                    note: progress_note, ..
+                }) => {
+                    assert_eq!(progress_note.as_deref(), Some(note), "{status:?}: BUG-210 note mirror");
+                }
+                other => panic!("{status:?}: expected BackgroundTask progress, got {other:?}"),
+            }
             assert_eq!(bridge.live_count(), 0, "{status:?}");
         }
     }

@@ -38,6 +38,9 @@ pub const MAX_HEADER_TITLE_TEXT: usize = 200;
 pub const MAX_TEXT_NOTE: usize = 512;
 pub const MAX_ERROR_TEXT: usize = 1024;
 pub const MAX_DESCRIPTION: usize = 256;
+/// BUG-210: defensive cap on the terminal note mirrored into the V2 background
+/// task progress ("exit 0", "exit code 2", "failed", "killed" are all short).
+pub const MAX_BG_NOTE_CHARS: usize = 40;
 
 /// Leading `[subagent <name>]` label aionrs puts on a sub-agent tool's
 /// description. Returns the bracketed label only (including both brackets);
@@ -1271,6 +1274,7 @@ impl TurnActivityTracker {
             description,
             elapsed_ms,
             subagent,
+            note,
         }) = &data.progress
         else {
             return;
@@ -1291,6 +1295,7 @@ impl TurnActivityTracker {
             task_id: task_id.clone(),
             description: description.map(|d| truncate_chars(d, MAX_DESCRIPTION)),
             elapsed_ms,
+            note: note.as_deref().map(|n| truncate_chars(n, MAX_BG_NOTE_CHARS)),
         });
         if let Some(index) = self.find_block_index(&id) {
             let block = &mut self.blocks[index].block;
@@ -2404,6 +2409,7 @@ fn convert_progress(progress: &ToolProgress) -> ActivityProgress {
             task_id,
             description,
             elapsed_ms,
+            note,
             ..
         } => ActivityProgress::Tool(ActivityToolProgress::BackgroundTask {
             task_kind: match task_kind {
@@ -2413,6 +2419,7 @@ fn convert_progress(progress: &ToolProgress) -> ActivityProgress {
             task_id: task_id.clone(),
             description: description.as_deref().map(|d| truncate_chars(d, MAX_DESCRIPTION)),
             elapsed_ms: *elapsed_ms,
+            note: note.as_deref().map(|n| truncate_chars(n, MAX_BG_NOTE_CHARS)),
         }),
         ToolProgress::Workflow {
             phase,
@@ -2844,6 +2851,7 @@ mod tests {
                 description: Some("Sleep 15".into()),
                 elapsed_ms: 900,
                 subagent: None,
+                note: None,
             });
         }
         let snap = observe_and_poll(&mut bg, event).unwrap();
@@ -2967,6 +2975,7 @@ mod tests {
                 description: Some("worker".into()),
                 elapsed_ms,
                 subagent: Some(subagent),
+                note: None,
             }),
             file_changes: None,
         };
@@ -3044,6 +3053,7 @@ mod tests {
                 task_id: "sa_bg".into(),
                 description: Some("worker".into()),
                 elapsed_ms: 300,
+                note: None,
                 subagent: Some(TurnActivitySubagent {
                     status: aionui_api_types::TurnActivitySubagentStatus::Completed,
                     turns: Some(1),
@@ -3091,6 +3101,7 @@ mod tests {
                 task_id: "sa_fork".into(),
                 description: Some("worker".into()),
                 elapsed_ms: 10,
+                note: None,
                 subagent: Some(TurnActivitySubagent {
                     status: aionui_api_types::TurnActivitySubagentStatus::Running,
                     turns: Some(1),
@@ -3132,6 +3143,7 @@ mod tests {
                 task_id: "sa_fork_bg".into(),
                 description: Some("worker".into()),
                 elapsed_ms: 50,
+                note: None,
                 subagent: Some(TurnActivitySubagent {
                     status: aionui_api_types::TurnActivitySubagentStatus::Running,
                     turns: None,
@@ -3166,6 +3178,7 @@ mod tests {
                 task_id: "sa_plain".into(),
                 description: Some("worker".into()),
                 elapsed_ms: 20,
+                note: None,
                 subagent: Some(TurnActivitySubagent {
                     status: aionui_api_types::TurnActivitySubagentStatus::Completed,
                     turns: None,
@@ -3878,6 +3891,7 @@ mod tests {
                 description: Some("Sleep 15".into()),
                 elapsed_ms: 900,
                 subagent: None,
+                note: None,
             });
         }
         let snapshot = observe_and_poll(&mut tracker, event).unwrap();
@@ -3900,6 +3914,86 @@ mod tests {
 
         assert_eq!(normalized.header.counts, snapshot.header.counts);
         assert_eq!(normalized.header.step_count, snapshot.header.step_count);
+    }
+
+    // BUG-210: the terminal note on ToolProgress::BackgroundTask is mirrored
+    // into the V2 ActivityToolProgress so the V2 snapshot carries it too.
+    #[test]
+    fn background_task_terminal_note_flows_to_v2_progress() {
+        let progress = ToolProgress::BackgroundTask {
+            task_kind: SourceBgKind::BgTask,
+            task_id: "b0000001".into(),
+            description: Some("sleep 30".into()),
+            elapsed_ms: 5_000,
+            subagent: None,
+            note: Some("exit 0".into()),
+        };
+        match convert_progress(&progress) {
+            ActivityProgress::Tool(ActivityToolProgress::BackgroundTask { note, .. }) => {
+                assert_eq!(note.as_deref(), Some("exit 0"));
+            }
+            other => panic!("expected BackgroundTask progress, got {other:?}"),
+        }
+
+        let mut tracker = new_tracker();
+        let mut event = tool_running("c1", "ExecCommand", None);
+        if let AgentStreamEvent::ToolCall(data) = &mut event {
+            data.status = ToolCallStatus::Completed;
+            data.description = Some("bg task b0000001 · 00:05 · exit 0".into());
+            data.progress = Some(progress);
+        }
+        let snap = observe_and_poll(&mut tracker, event).unwrap();
+        let bg = snap
+            .blocks
+            .iter()
+            .find(|b| b.id == "bg:b0000001")
+            .expect("background task block");
+        match &bg.progress {
+            Some(ActivityProgress::Tool(ActivityToolProgress::BackgroundTask { note, .. })) => {
+                assert_eq!(note.as_deref(), Some("exit 0"), "bg block carries the note");
+            }
+            other => panic!("expected BackgroundTask progress, got {other:?}"),
+        }
+        let v = serde_json::to_value(&snap).unwrap();
+        let bg_json = v["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["id"] == "bg:b0000001")
+            .unwrap();
+        assert_eq!(bg_json["progress"]["note"], "exit 0");
+
+        // Overlong notes are capped defensively; absent notes stay absent.
+        let long = ToolProgress::BackgroundTask {
+            task_kind: SourceBgKind::BgTask,
+            task_id: "b0000001".into(),
+            description: None,
+            elapsed_ms: 0,
+            subagent: None,
+            note: Some("x".repeat(100)),
+        };
+        match convert_progress(&long) {
+            ActivityProgress::Tool(ActivityToolProgress::BackgroundTask { note, .. }) => {
+                let note = note.expect("note present");
+                assert_eq!(note.chars().count(), MAX_BG_NOTE_CHARS);
+                assert!(note.ends_with('…'));
+            }
+            other => panic!("expected BackgroundTask progress, got {other:?}"),
+        }
+        let none = ToolProgress::BackgroundTask {
+            task_kind: SourceBgKind::BgTask,
+            task_id: "b0000001".into(),
+            description: None,
+            elapsed_ms: 0,
+            subagent: None,
+            note: None,
+        };
+        match convert_progress(&none) {
+            ActivityProgress::Tool(ActivityToolProgress::BackgroundTask { note, .. }) => {
+                assert_eq!(note, None);
+            }
+            other => panic!("expected BackgroundTask progress, got {other:?}"),
+        }
     }
 
     /// REQ-037 L7: nested child blocks (e.g. parallel group tool calls) are
@@ -4323,6 +4417,7 @@ mod tests {
                 task_id: "sa_1".into(),
                 description: Some("worker".into()),
                 elapsed_ms: 100,
+                note: None,
                 subagent: Some(TurnActivitySubagent {
                     status: meta_status,
                     turns: Some(1),

@@ -136,6 +136,10 @@ pub enum ToolProgress {
         /// background shell tasks and old clients ignore it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subagent: Option<TurnActivitySubagent>,
+        /// Terminal detail for a background card (e.g. "exit 0", "exit code 2",
+        /// "failed", "killed"). Additive; absent while running and for old frames.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     /// A multi-agent workflow container with its full roster.
     Workflow {
@@ -592,6 +596,7 @@ mod tests {
             description: Some("Sleep 15 seconds".into()),
             elapsed_ms: 9_000,
             subagent: None,
+            note: None,
         };
         assert_eq!(
             serde_json::to_value(&bg).unwrap(),
@@ -609,6 +614,7 @@ mod tests {
             description: None,
             elapsed_ms: 0,
             subagent: None,
+            note: None,
         };
         let v = serde_json::to_value(&sub).unwrap();
         assert_eq!(
@@ -667,6 +673,45 @@ mod tests {
                 phases: Vec::new(),
                 agents: Vec::new(),
             }
+        );
+    }
+
+    // BUG-210: the terminal note is additive on BackgroundTask progress; running
+    // frames omit it and old frames without it still deserialize.
+    #[test]
+    fn tool_progress_background_note_is_additive_and_optional() {
+        let with_note = ToolProgress::BackgroundTask {
+            task_kind: BackgroundTaskKind::BgTask,
+            task_id: "b0000001".into(),
+            description: Some("sleep 30".into()),
+            elapsed_ms: 5_000,
+            subagent: None,
+            note: Some("exit 0".into()),
+        };
+        let v = serde_json::to_value(&with_note).unwrap();
+        assert_eq!(v.get("note").and_then(|n| n.as_str()), Some("exit 0"), "{v}");
+
+        let without_note = ToolProgress::BackgroundTask {
+            task_kind: BackgroundTaskKind::BgTask,
+            task_id: "b0000001".into(),
+            description: Some("sleep 30".into()),
+            elapsed_ms: 5_000,
+            subagent: None,
+            note: None,
+        };
+        let v = serde_json::to_value(&without_note).unwrap();
+        assert!(v.get("note").is_none(), "running frames omit note: {v}");
+
+        // Old persisted/WS frames predate the field.
+        let legacy: ToolProgress = serde_json::from_str(
+            r#"{"kind":"background_task","task_kind":"bg_task","task_id":"b0000001","description":"sleep 30","elapsed_ms":5000}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy, without_note);
+        assert_eq!(
+            serde_json::from_value::<ToolProgress>(v).unwrap(),
+            without_note,
+            "round-trip"
         );
     }
 

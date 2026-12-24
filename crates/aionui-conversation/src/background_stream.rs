@@ -2863,6 +2863,7 @@ mod tests {
                         description: Some("sleep 30".into()),
                         elapsed_ms: 900,
                         subagent: None,
+                        note: None,
                     }),
                     file_changes: None,
                 },

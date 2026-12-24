@@ -46,11 +46,13 @@ fn running_update_opens_subagent_card() {
             description: task_description,
             elapsed_ms,
             subagent,
+            note,
         }) => {
             assert_eq!(*task_kind, BackgroundTaskKind::Subagent);
             assert_eq!(task_id, "sa_1");
             assert_eq!(task_description.as_deref(), Some("summarize src/a"));
             assert_eq!(*elapsed_ms, 0);
+            assert_eq!(note, &None, "subagent cards carry no terminal note");
             let meta = subagent.as_ref().expect("subagent metadata");
             assert_eq!(meta.status, aionui_api_types::TurnActivitySubagentStatus::Running);
             assert_eq!(meta.turns, Some(2));

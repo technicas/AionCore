@@ -326,6 +326,10 @@ pub enum ActivityToolProgress {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         description: Option<String>,
         elapsed_ms: u64,
+        /// Terminal detail carried through from `ToolProgress::BackgroundTask`
+        /// ("exit 0" / "exit code 2" / "failed" / "killed"); absent while running.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     Workflow {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -597,6 +601,51 @@ mod tests {
 
         let round_trip: TurnActivity = serde_json::from_value(value).unwrap();
         assert_eq!(round_trip, activity);
+    }
+
+    #[test]
+    fn background_task_progress_note_is_additive_and_optional() {
+        let running = ActivityToolProgress::BackgroundTask {
+            task_kind: BackgroundTaskKind::BgTask,
+            task_id: "b0000001".into(),
+            description: Some("sleep 30".into()),
+            elapsed_ms: 5_000,
+            note: None,
+        };
+        let value = serde_json::to_value(&running).unwrap();
+        assert!(value.get("note").is_none(), "running omits note: {value}");
+        assert_eq!(
+            value,
+            json!({
+                "kind": "background_task",
+                "task_kind": "bg_task",
+                "task_id": "b0000001",
+                "description": "sleep 30",
+                "elapsed_ms": 5_000,
+            })
+        );
+
+        let settled = ActivityToolProgress::BackgroundTask {
+            task_kind: BackgroundTaskKind::BgTask,
+            task_id: "b0000001".into(),
+            description: Some("sleep 30".into()),
+            elapsed_ms: 5_000,
+            note: Some("exit 0".into()),
+        };
+        let value = serde_json::to_value(&settled).unwrap();
+        assert_eq!(value["note"], json!("exit 0"));
+        assert_eq!(serde_json::from_value::<ActivityToolProgress>(value).unwrap(), settled);
+
+        // Old snapshots predate the field.
+        let legacy: ActivityToolProgress = serde_json::from_value(json!({
+            "kind": "background_task",
+            "task_kind": "bg_task",
+            "task_id": "b0000001",
+            "description": "sleep 30",
+            "elapsed_ms": 5_000,
+        }))
+        .unwrap();
+        assert_eq!(legacy, running);
     }
 
     #[test]

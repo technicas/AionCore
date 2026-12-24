@@ -5997,6 +5997,7 @@ b9"
                     task_id: "sa_1".into(),
                     description: Some("worker".into()),
                     elapsed_ms: 10,
+                    note: None,
                     subagent: Some(aionui_api_types::TurnActivitySubagent {
                         status: aionui_api_types::TurnActivitySubagentStatus::Running,
                         turns: Some(1),

@@ -463,6 +463,7 @@ impl WorkflowCard {
                         .subagent_meta
                         .clone()
                         .map(aionui_api_types::TurnActivitySubagent::normalized),
+                    note: self.bg_terminal_note.clone(),
                 }),
             };
         }
@@ -1173,6 +1174,62 @@ mod tests {
         assert!(legacy.contains("bg task b7"), "legacy: {legacy}");
         assert!(legacy.ends_with("00:09"), "legacy: {legacy}");
         assert!(legacy.contains('…'), "legacy headline still elides: {legacy}");
+    }
+
+    // BUG-210: the terminal note mirrors into progress.note so the classic view
+    // (which re-derives its text from progress) keeps it; running frames stay
+    // byte-identical (None omitted).
+    #[test]
+    fn background_progress_carries_terminal_note_only_after_settle() {
+        let mut c = WorkflowCard::new_background(
+            "toolu_bg".into(),
+            "Bash".into(),
+            serde_json::Value::Null,
+            "b0000001",
+            Some("sleep 30".into()),
+            1_000,
+        );
+        let (running, _) = c.take_emission(2_000, true).unwrap();
+        let v = serde_json::to_value(&running).unwrap();
+        assert!(
+            v["progress"].get("note").is_none(),
+            "running frame must not emit note: {v}"
+        );
+
+        for (status, note, expected) in [
+            (CardStatus::Completed, Some("exit 0"), "exit 0"),
+            (CardStatus::Errored, Some("exit code 2"), "exit code 2"),
+            (CardStatus::Cancelled, Some("killed"), "killed"),
+        ] {
+            let mut c = WorkflowCard::new_background(
+                "toolu_bg".into(),
+                "Bash".into(),
+                serde_json::Value::Null,
+                "b0000001",
+                Some("sleep 30".into()),
+                1_000,
+            );
+            c.settle_with_note(status, note.map(str::to_string));
+            let (frame, _) = c.take_emission(5_000, true).unwrap();
+            let v = serde_json::to_value(&frame).unwrap();
+            assert_eq!(v["progress"]["note"], expected, "{status:?}");
+            let legacy = frame.description.as_deref().unwrap();
+            assert!(legacy.ends_with(expected), "{status:?}: {legacy}");
+            assert_eq!(legacy.matches(expected).count(), 1, "note appears once: {legacy}");
+        }
+
+        let mut c = WorkflowCard::new_background(
+            "toolu_bg".into(),
+            "Bash".into(),
+            serde_json::Value::Null,
+            "b0000001",
+            None,
+            1_000,
+        );
+        c.settle_with_note(CardStatus::Completed, None);
+        let (frame, _) = c.take_emission(2_000, true).unwrap();
+        let v = serde_json::to_value(&frame).unwrap();
+        assert!(v["progress"].get("note").is_none(), "no note means no key: {v}");
     }
 
     #[test]
