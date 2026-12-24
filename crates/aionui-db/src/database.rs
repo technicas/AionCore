@@ -207,7 +207,14 @@ pub async fn init_database_staged_with_options(
 /// independent copy; any failure to build/read/deserialize falls back to the
 /// full migration path.
 pub async fn init_database_memory() -> Result<Database, DbError> {
-    if let Some(template) = memory_template().await {
+    init_database_memory_with_cache_dir(&std::env::temp_dir()).await
+}
+
+/// Cache-dir seam for [`init_database_memory`]: lets tests exercise the
+/// stale-cache recovery path in an isolated directory.
+async fn init_database_memory_with_cache_dir(cache_dir: &Path) -> Result<Database, DbError> {
+    let cache_path = memory_template_cache_path_in(cache_dir);
+    if let Some(template) = memory_template(&cache_path).await {
         match init_database_memory_from_template(&template).await {
             Ok(db) => {
                 info!("In-memory database initialized from template");
@@ -218,8 +225,11 @@ pub async fn init_database_memory() -> Result<Database, DbError> {
                     error = %error,
                     "In-memory database template could not be applied; falling back to full migrations"
                 );
-                // A bad cache image must not poison later calls in this process.
+                // A bad cache image must not poison later calls in this process
+                // or keep failing in sibling processes: drop both the in-process
+                // slot and the invalid cache file so the next call rebuilds.
                 clear_memory_template();
+                discard_memory_template_file(&cache_path);
             }
         }
     }
@@ -327,12 +337,11 @@ async fn refresh_system_user_timestamps(pool: &SqlitePool) -> Result<(), DbError
 /// Order: process cache -> cross-process cache file -> full migration build
 /// (published to the cache file for sibling processes). Returns `None` when the
 /// caller should fall back to a fresh migration run.
-async fn memory_template() -> Option<Arc<Vec<u8>>> {
+async fn memory_template(cache_path: &Path) -> Option<Arc<Vec<u8>>> {
     if let Some(template) = memory_template_slot().clone() {
         return Some(template);
     }
-    let cache_path = memory_template_cache_path();
-    if let Some(bytes) = read_memory_template_file(&cache_path) {
+    if let Some(bytes) = read_memory_template_file(cache_path) {
         let template = Arc::new(bytes);
         *memory_template_slot() = Some(Arc::clone(&template));
         return Some(template);
@@ -341,7 +350,7 @@ async fn memory_template() -> Option<Arc<Vec<u8>>> {
     match build_memory_template().await {
         Ok(bytes) => {
             let template = Arc::new(bytes);
-            publish_memory_template_file(&cache_path, &template);
+            publish_memory_template_file(cache_path, &template);
             *memory_template_slot() = Some(Arc::clone(&template));
             Some(template)
         }
@@ -379,15 +388,32 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 
 /// Cache-file name derived from the embedded migration set (versions +
 /// checksums) and the template format version, so schema changes invalidate it.
+#[cfg(test)]
 fn memory_template_cache_path() -> PathBuf {
+    memory_template_cache_path_in(&std::env::temp_dir())
+}
+
+fn memory_template_cache_path_in(dir: &Path) -> PathBuf {
     let mut key = format!("format:{MEMORY_TEMPLATE_FORMAT_VERSION};");
     for migration in DB_MIGRATOR.iter() {
         key.push_str(&format!("{}:{:?};", migration.version, migration.checksum));
     }
     let hash = fnv1a64(key.as_bytes());
-    std::env::temp_dir()
-        .join("aionui-db-memory-templates")
+    dir.join("aionui-db-memory-templates")
         .join(format!("template-v{MEMORY_TEMPLATE_FORMAT_VERSION}-{hash:016x}.sqlite"))
+}
+
+/// Drop an invalid template cache file so the next init rebuilds it.
+/// `NotFound` is benign (another process already removed it); other removal
+/// errors are logged but never block the fallback path.
+fn discard_memory_template_file(path: &Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => info!(path = %path.display(), "discarded invalid in-memory template cache file"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            warn!(error = %error, path = %path.display(), "could not discard invalid template cache file")
+        }
+    }
 }
 
 fn read_memory_template_file(path: &Path) -> Option<Vec<u8>> {
@@ -1712,6 +1738,66 @@ mod tests {
         assert!(name.starts_with(&format!("template-v{MEMORY_TEMPLATE_FORMAT_VERSION}-")));
         assert!(name.ends_with(".sqlite"));
         assert_eq!(path, memory_template_cache_path(), "deterministic across calls");
+    }
+
+    #[test]
+    fn discard_memory_template_file_removes_and_tolerates_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("template.sqlite");
+        std::fs::write(&path, b"garbage").unwrap();
+        assert!(path.exists());
+        discard_memory_template_file(&path);
+        assert!(!path.exists(), "invalid cache file must be removed");
+        // A second call (or a file already removed by a sibling process) is benign.
+        discard_memory_template_file(&path);
+    }
+
+    #[tokio::test]
+    async fn stale_cache_file_is_discarded_and_rebuilt() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = memory_template_cache_path_in(dir.path());
+        std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+        let mut corrupt = SQLITE_HEADER.to_vec();
+        corrupt.extend_from_slice(&[0u8; 256]);
+        std::fs::write(&cache_path, &corrupt).unwrap();
+
+        clear_memory_template();
+        let db = init_database_memory_with_cache_dir(dir.path()).await.unwrap();
+        let latest: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(Some(latest), latest_known_migration_version());
+        assert!(
+            !cache_path.exists(),
+            "the invalid cache file is discarded after falling back to fresh migrations"
+        );
+        db.close().await;
+
+        // The next init rebuilds and publishes a valid template; the one after
+        // reuses that file instead of rewriting it.
+        clear_memory_template();
+        let second = init_database_memory_with_cache_dir(dir.path()).await.unwrap();
+        let user: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE id = 'system_default_user'")
+            .fetch_one(second.pool())
+            .await
+            .unwrap();
+        assert_eq!(user, 1);
+        let rebuilt = std::fs::read(&cache_path).expect("rebuilt cache file must be published");
+        assert!(rebuilt.starts_with(SQLITE_HEADER));
+        let from_file = init_database_memory_from_template(&rebuilt).await.unwrap();
+        from_file.close().await;
+        second.close().await;
+
+        clear_memory_template();
+        let third = init_database_memory_with_cache_dir(dir.path()).await.unwrap();
+        third.close().await;
+        assert_eq!(
+            std::fs::read(&cache_path).unwrap(),
+            rebuilt,
+            "valid cache is reused, not rewritten"
+        );
+        clear_memory_template();
     }
 
     #[test]
