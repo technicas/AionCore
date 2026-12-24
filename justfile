@@ -54,7 +54,9 @@ lint:
     @just _cargo clippy --workspace -- -D warnings
 
 lint-fix:
+    @echo "[$(Get-Date -Format 'yyyy-MM-ddTHH:mm:sszzz')] lint-fix: cargo fix"
     @just _cargo fix --allow-dirty --allow-staged
+    @echo "[$(Get-Date -Format 'yyyy-MM-ddTHH:mm:sszzz')] lint-fix: cargo clippy --fix"
     @just _cargo clippy --fix --workspace --allow-dirty --allow-staged -- -D warnings
 
 # Format code
@@ -79,17 +81,17 @@ run-release *ARGS:
 # Pre-push gate: migration check, format, lint, auto-commit fixes, test, then push
 push *ARGS:
     @{{gate_guard}}
-    @echo "==> [1/6] migration-check"
+    @echo "[$(Get-Date -Format 'yyyy-MM-ddTHH:mm:sszzz')] ==> [1/6] migration-check"
     @just migration-check
-    @echo "==> [2/6] lint-fix"
+    @echo "[$(Get-Date -Format 'yyyy-MM-ddTHH:mm:sszzz')] ==> [2/6] lint-fix"
     @just lint-fix
-    @echo "==> [3/6] fmt"
+    @echo "[$(Get-Date -Format 'yyyy-MM-ddTHH:mm:sszzz')] ==> [3/6] fmt"
     @just fmt
-    @echo "==> [4/6] auto-commit fixes"
+    @echo "[$(Get-Date -Format 'yyyy-MM-ddTHH:mm:sszzz')] ==> [4/6] auto-commit fixes"
     @just _auto-commit-fixes
-    @echo "==> [5/6] test"
+    @echo "[$(Get-Date -Format 'yyyy-MM-ddTHH:mm:sszzz')] ==> [5/6] test"
     @just test
-    @echo "==> [6/6] push"
+    @echo "[$(Get-Date -Format 'yyyy-MM-ddTHH:mm:sszzz')] ==> [6/6] push"
     git push {{ARGS}}
 
 # Auto-commit any formatting/lint fixes if there are changes

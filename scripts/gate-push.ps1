@@ -156,6 +156,7 @@ try {
     Add-Content -LiteralPath $log -Value "ERROR: $($_.Exception.Message)" -Encoding utf8
     $exitCode = 1
 }
+Write-GateLog "finished=$(Get-Date -Format o)"
 Set-Content -LiteralPath "$log.exit" -Value $exitCode -Encoding ascii
 Add-Content -LiteralPath $log -Value "GATE_DONE exit=$exitCode" -Encoding utf8
 Get-Content -LiteralPath $log -Tail 20 | Write-Host
