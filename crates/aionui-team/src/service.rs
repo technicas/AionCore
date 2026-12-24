@@ -1382,12 +1382,14 @@ impl TeamSessionService {
             });
         }
 
-        let old_lead = team
+        let old_leads: Vec<crate::types::TeamAgent> = team
             .agents
             .iter()
-            .find(|agent| agent.role == crate::types::TeammateRole::Lead)
-            .cloned();
-        let old_lead_slot = old_lead.as_ref().map(|agent| agent.slot_id.clone());
+            .filter(|agent| agent.role == crate::types::TeammateRole::Lead)
+            .cloned()
+            .collect();
+        let old_lead_slot = old_leads.first().map(|agent| agent.slot_id.clone());
+        let demoted_leader_count = old_leads.len();
 
         let session = self.sessions.get(team_id).map(|entry| Arc::clone(&entry.session));
         if let Some(session) = &session {
@@ -1416,6 +1418,18 @@ impl TeamSessionService {
                     conversation_id: target.conversation_id.clone(),
                 });
             }
+            // L-d (BUG-099): a paused old leader would never consume its
+            // demotion notice (background membership work does not resume a
+            // paused slot), so reject the swap instead of stranding it.
+            for old_lead in &old_leads {
+                if session.work_coordinator().is_slot_paused(&old_lead.slot_id) {
+                    return Err(TeamError::MemberBusy {
+                        team_id: team_id.to_owned(),
+                        slot_id: old_lead.slot_id.clone(),
+                        conversation_id: old_lead.conversation_id.clone(),
+                    });
+                }
+            }
         }
 
         // P5-724 M2b: reject while the target or the old leader has a running
@@ -1429,14 +1443,14 @@ impl TeamSessionService {
                 conversation_id: target.conversation_id.clone(),
             });
         }
-        if let Some(old_lead) = &old_lead
-            && crate::session::conversation_turn_active(self.task_manager.as_ref(), &old_lead.conversation_id)
-        {
-            return Err(TeamError::MemberBusy {
-                team_id: team_id.to_owned(),
-                slot_id: old_lead.slot_id.clone(),
-                conversation_id: old_lead.conversation_id.clone(),
-            });
+        for old_lead in &old_leads {
+            if crate::session::conversation_turn_active(self.task_manager.as_ref(), &old_lead.conversation_id) {
+                return Err(TeamError::MemberBusy {
+                    team_id: team_id.to_owned(),
+                    slot_id: old_lead.slot_id.clone(),
+                    conversation_id: old_lead.conversation_id.clone(),
+                });
+            }
         }
 
         let previous_agents_json = serde_json::to_string(&team.agents)?;
@@ -1473,6 +1487,7 @@ impl TeamSessionService {
                 team_id,
                 slot_id,
                 previous_leader = old_lead_slot.as_deref().unwrap_or(""),
+                demoted_leader_count,
                 error = %error,
                 "team leader change failed after persistence; rolling back team row"
             );
@@ -1487,6 +1502,7 @@ impl TeamSessionService {
                     team_id,
                     slot_id,
                     previous_leader = old_lead_slot.as_deref().unwrap_or(""),
+                    demoted_leader_count,
                     error = %rollback_error,
                     "team leader rollback failed after set_leader error"
                 );
@@ -1498,7 +1514,7 @@ impl TeamSessionService {
         // rows (the payload carries the full agent, role included).
         let emitter = TeamEventEmitter::new(team_id.to_owned(), user_id.to_owned(), self.broadcaster.clone());
         for agent in &team.agents {
-            if agent.slot_id == slot_id || old_lead_slot.as_deref() == Some(agent.slot_id.as_str()) {
+            if agent.slot_id == slot_id || old_leads.iter().any(|old| old.slot_id == agent.slot_id) {
                 emitter.broadcast_agent_spawned(agent);
             }
         }
@@ -1507,6 +1523,7 @@ impl TeamSessionService {
             team_id,
             slot_id,
             previous_leader = old_lead_slot.as_deref().unwrap_or(""),
+            demoted_leader_count,
             "team leader changed"
         );
         self.build_team_response(user_id, &team).await
@@ -5263,6 +5280,48 @@ mod tests {
         );
         let persisted = svc.load_owned_team("user-test", &created.id).await.unwrap();
         assert_eq!(persisted.lead_agent_id.as_deref(), Some(lead.as_str()));
+    }
+
+    /// L-d (BUG-099): a paused old leader cannot be demoted — its demotion
+    /// notice would sit undelivered (background membership work does not resume
+    /// a paused slot), so the swap is rejected with 409 MemberBusy naming the
+    /// old leader.
+    #[tokio::test]
+    async fn change_leader_rejects_a_paused_old_lead_slot() {
+        let (svc, _repo, _task_manager, _conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+        let created = svc
+            .create_team("user-test", two_agent_team_request("Leader Swap Paused Old Lead"))
+            .await
+            .unwrap();
+        svc.ensure_session("user-test", &created.id).await.unwrap();
+        let lead = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "lead")
+            .unwrap()
+            .clone();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .unwrap()
+            .clone();
+        let session = Arc::clone(&svc.sessions.get(&created.id).unwrap().session);
+        seed_paused_slot(&session, &lead.slot_id);
+
+        let err = svc
+            .change_leader("user-test", &created.id, &worker.slot_id)
+            .await
+            .expect_err("a paused old leader must reject the swap");
+        assert!(
+            matches!(err, TeamError::MemberBusy { ref slot_id, .. } if slot_id == &lead.slot_id),
+            "MemberBusy must name the paused old lead, got {err:?}"
+        );
+        let mut leads = session.scheduler().find_lead_slot_ids().await;
+        leads.sort();
+        assert_eq!(leads, vec![lead.slot_id.clone()]);
+        let persisted = svc.load_owned_team("user-test", &created.id).await.unwrap();
+        assert_eq!(persisted.lead_agent_id.as_deref(), Some(lead.slot_id.as_str()));
     }
 
     /// P5-724 M2b: a running conversation turn (including a non-team-run single

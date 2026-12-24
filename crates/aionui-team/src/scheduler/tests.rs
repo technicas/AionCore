@@ -1937,3 +1937,63 @@ async fn mark_idle_coalesces_unread_idle_rows_per_sender() {
             .any(|m| m.from_agent_id == "worker-2" && m.summary.as_deref() == Some("worker-2 finish"))
     );
 }
+
+#[tokio::test]
+async fn find_lead_slot_ids_returns_all_leads() {
+    let agents = make_team_agents();
+    let (mgr, _) = make_manager(&agents);
+    let mut leads = mgr.find_lead_slot_ids().await;
+    leads.sort();
+    assert_eq!(leads, vec!["lead-1".to_string()]);
+
+    mgr.set_role("worker-1", TeammateRole::Lead).await.unwrap();
+    let mut leads = mgr.find_lead_slot_ids().await;
+    leads.sort();
+    assert_eq!(leads, vec!["lead-1".to_string(), "worker-1".to_string()]);
+    assert!(
+        leads.contains(&mgr.find_lead_slot_id().await.unwrap()),
+        "find_lead_slot_id must stay a member of find_lead_slot_ids"
+    );
+}
+
+#[tokio::test]
+async fn swap_roles_missing_slot_is_atomic() {
+    let agents = make_team_agents();
+    let (mgr, _) = make_manager(&agents);
+    mgr.set_role("worker-1", TeammateRole::Lead).await.unwrap();
+    // Consume role-prompt re-arms from the setup mutation.
+    assert!(mgr.take_needs_role_prompt("worker-1").await);
+    assert!(mgr.take_needs_role_prompt("lead-1").await);
+
+    let err = mgr
+        .swap_roles(&[
+            ("worker-1".into(), TeammateRole::Teammate),
+            ("ghost".into(), TeammateRole::Lead),
+        ])
+        .await
+        .expect_err("a missing slot must reject the whole swap");
+    assert!(
+        matches!(err, TeamError::AgentNotFound(ref id) if id == "ghost"),
+        "{err:?}"
+    );
+    // Zero mutations: roles and role-prompt flags are untouched.
+    assert_eq!(mgr.get_agent("worker-1").await.unwrap().role, TeammateRole::Lead);
+    assert_eq!(mgr.get_agent("lead-1").await.unwrap().role, TeammateRole::Lead);
+    assert!(!mgr.take_needs_role_prompt("worker-1").await);
+    assert!(!mgr.take_needs_role_prompt("lead-1").await);
+
+    let updated = mgr
+        .swap_roles(&[
+            ("worker-2".into(), TeammateRole::Lead),
+            ("lead-1".into(), TeammateRole::Teammate),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(updated.len(), 2);
+    assert_eq!(updated[0].slot_id, "worker-2");
+    assert_eq!(updated[0].role, TeammateRole::Lead);
+    assert_eq!(updated[1].slot_id, "lead-1");
+    assert_eq!(updated[1].role, TeammateRole::Teammate);
+    assert!(mgr.take_needs_role_prompt("worker-2").await);
+    assert!(mgr.take_needs_role_prompt("lead-1").await);
+}

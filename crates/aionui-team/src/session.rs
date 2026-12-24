@@ -542,14 +542,20 @@ impl TeamSession {
     /// mailbox writes happen before any role swap so a failure leaves the live
     /// scheduler on the old leader (P5-724 L1).
     pub(crate) async fn set_leader(&self, slot_id: &str) -> Result<TeamAgent, TeamError> {
-        let previous = self.scheduler.find_lead_slot_id().await.filter(|id| id != slot_id);
-        // Validate both slots before writing anything or mutating roles, so a
-        // failure leaves the live scheduler untouched.
+        let previous_ids: Vec<String> = self
+            .scheduler
+            .find_lead_slot_ids()
+            .await
+            .into_iter()
+            .filter(|id| id != slot_id)
+            .collect();
+        // Validate all involved slots before writing anything or mutating roles,
+        // so a failure leaves the live scheduler untouched.
         let target_before = self.scheduler.get_agent(slot_id).await?;
-        let old_before = match previous.as_deref() {
-            Some(old_id) => Some(self.scheduler.get_agent(old_id).await?),
-            None => None,
-        };
+        let mut old_befores = Vec::with_capacity(previous_ids.len());
+        for old_id in &previous_ids {
+            old_befores.push(self.scheduler.get_agent(old_id).await?);
+        }
 
         let roster = self
             .scheduler
@@ -559,7 +565,7 @@ impl TeamSession {
             .map(|agent| {
                 let role = if agent.slot_id == slot_id {
                     TeammateRole::Lead
-                } else if previous.as_deref() == Some(agent.slot_id.as_str()) {
+                } else if old_befores.iter().any(|old| old.slot_id == agent.slot_id) {
                     TeammateRole::Teammate
                 } else {
                     agent.role
@@ -585,13 +591,15 @@ impl TeamSession {
                 Some("You are now the team leader"),
             )
             .await?;
-        let demoted_notice = if let Some(old_agent) = &old_before {
-            let content = format!(
-                "You are no longer the leader of team \"{}\"; {} now leads. Continue as a teammate.",
-                self.team.name, target_before.name
-            );
-            Some(
-                self.mailbox
+        let demoted_notices = {
+            let mut notices = Vec::with_capacity(old_befores.len());
+            for old_agent in &old_befores {
+                let content = format!(
+                    "You are no longer the leader of team \"{}\"; {} now leads. Continue as a teammate.",
+                    self.team.name, target_before.name
+                );
+                let notice = self
+                    .mailbox
                     .write(
                         &self.team.id,
                         &old_agent.slot_id,
@@ -600,25 +608,44 @@ impl TeamSession {
                         &content,
                         Some("Leadership changed"),
                     )
-                    .await?,
-            )
-        } else {
-            None
+                    .await?;
+                notices.push((old_agent.clone(), notice));
+            }
+            notices
         };
 
-        // Both slots were validated above and membership mutations are
-        // serialized by the service lock. Restore the target's previous role if
-        // the second swap fails unexpectedly.
-        let promoted = self.scheduler.set_role(slot_id, TeammateRole::Lead).await?;
-        if let Some(old_agent) = &old_before
-            && let Err(error) = self
-                .scheduler
-                .set_role(&old_agent.slot_id, TeammateRole::Teammate)
-                .await
-        {
-            let _ = self.scheduler.set_role(slot_id, target_before.role).await;
-            return Err(error);
+        // All slots were validated above and membership mutations are
+        // serialized by the service lock. Swap every role atomically: a failure
+        // leaves the live scheduler on the old roster, so invalidate (mark read)
+        // the notices already written and surface the original error.
+        let mut changes = Vec::with_capacity(1 + old_befores.len());
+        changes.push((slot_id.to_owned(), TeammateRole::Lead));
+        for old_agent in &old_befores {
+            changes.push((old_agent.slot_id.clone(), TeammateRole::Teammate));
         }
+        let promoted = match self.scheduler.swap_roles(&changes).await {
+            Ok(mut updated) => updated.remove(0),
+            Err(error) => {
+                let mut notice_ids = vec![promoted_notice.id.clone()];
+                notice_ids.extend(demoted_notices.iter().map(|(_, notice)| notice.id.clone()));
+                if let Err(mark_error) = self.mailbox.mark_read_batch(&self.team.id, &notice_ids).await {
+                    warn!(
+                        team_id = %self.team.id,
+                        slot_id = %slot_id,
+                        error = %mark_error,
+                        "team leader change failed to invalidate written notices"
+                    );
+                }
+                warn!(
+                    team_id = %self.team.id,
+                    slot_id = %slot_id,
+                    old_leader_slot_ids = ?previous_ids,
+                    error = %error,
+                    "team leader role swap failed; written notices invalidated"
+                );
+                return Err(error);
+            }
+        };
 
         self.project_team_system_message(
             &promoted.slot_id,
@@ -628,7 +655,7 @@ impl TeamSession {
             None,
         )
         .await;
-        if let (Some(old_agent), Some(notice)) = (&old_before, &demoted_notice) {
+        for (old_agent, notice) in &demoted_notices {
             self.project_team_system_message(
                 &old_agent.slot_id,
                 &old_agent.conversation_id,
@@ -639,13 +666,13 @@ impl TeamSession {
             .await;
         }
 
-        // P5-724 M1: wake both leaders. A dormant promoted member is attached
-        // through the existing lazy-attach path; the system enqueue notifies
-        // each event loop (and resumes once a background attach completes).
-        // Failures are logged: the role swap is already committed and the
-        // unread notices remain for the next wake.
+        // P5-724 M1: wake the promoted leader and every demoted old leader. A
+        // dormant promoted member is attached through the existing lazy-attach
+        // path; the system enqueue notifies each event loop (and resumes once a
+        // background attach completes). Failures are logged: the role swap is
+        // already committed and the unread notices remain for the next wake.
         let mut wakes = vec![(promoted.slot_id.clone(), promoted_notice.id)];
-        if let (Some(old_agent), Some(notice)) = (&old_before, &demoted_notice) {
+        for (old_agent, notice) in &demoted_notices {
             wakes.push((old_agent.slot_id.clone(), notice.id.clone()));
         }
         for (slot, notice_id) in wakes {
@@ -1923,6 +1950,10 @@ impl TeamSession {
         slot_id: &str,
         reason: Option<String>,
     ) -> Result<(), TeamError> {
+        // L2 (BUG-099): classify by the slot's CURRENT role, not the role
+        // captured in the queued batch snapshot (stale after a leader swap).
+        let agent = self.scheduler.get_agent(slot_id).await?;
+        let current_role = target_role_for(agent.role);
         let snapshot = self
             .work_coordinator
             .slot_snapshot(slot_id)
@@ -1936,7 +1967,6 @@ impl TeamSession {
             )));
         }
         if let Some(turn_id) = snapshot.active_turn_id {
-            let agent = self.scheduler.get_agent(slot_id).await?;
             self.cancellation_port
                 .cancel_agent_turn(&self.user_id, &agent.conversation_id, &turn_id)
                 .await
@@ -1947,7 +1977,7 @@ impl TeamSession {
                     team_id: self.team.id.clone(),
                     team_run_id: team_run_id.to_owned(),
                     slot_id: slot_id.to_owned(),
-                    role: snapshot.role.clone(),
+                    role: current_role.clone(),
                     conversation_id: agent.conversation_id,
                     turn_id,
                     status: TeamRunStatus::Cancelled,
@@ -1959,7 +1989,7 @@ impl TeamSession {
             );
         }
         self.work_coordinator.cancel_batch(&batch, "child_cancelled");
-        if snapshot.role == TeamRunTargetRole::Teammate {
+        if current_role == TeamRunTargetRole::Teammate {
             self.notify_leader_child_interrupted(slot_id, reason).await?;
         }
         Ok(())
@@ -1971,6 +2001,11 @@ impl TeamSession {
         slot_id: &str,
         reason: Option<String>,
     ) -> Result<(), TeamError> {
+        // L2 (BUG-099): use the slot's CURRENT role for the payload and the
+        // notify-the-leader decision (the queued outcome snapshot goes stale
+        // after a leader swap).
+        let agent = self.scheduler.get_agent(slot_id).await?;
+        let current_role = target_role_for(agent.role);
         if self.team_run_manager.current_active_run_id().as_deref() != Some(team_run_id) {
             return Err(TeamError::InvalidRequest(format!(
                 "team run {team_run_id} is not active"
@@ -1979,7 +2014,6 @@ impl TeamSession {
         let outcome = self.work_coordinator.pause_slot(slot_id);
         if let Some(target) = outcome.cancel_target {
             if let Some(turn_id) = target.turn_id {
-                let agent = self.scheduler.get_agent(slot_id).await?;
                 self.cancellation_port
                     .cancel_agent_turn(&self.user_id, &agent.conversation_id, &turn_id)
                     .await
@@ -1990,7 +2024,7 @@ impl TeamSession {
                         team_id: self.team.id.clone(),
                         team_run_id: team_run_id.to_owned(),
                         slot_id: slot_id.to_owned(),
-                        role: outcome.slot.role.clone(),
+                        role: current_role.clone(),
                         conversation_id: agent.conversation_id,
                         turn_id,
                         status: TeamRunStatus::Cancelled,
@@ -2002,7 +2036,7 @@ impl TeamSession {
                 );
             }
             self.work_coordinator.cancel_batch(&target.batch, "slot_paused");
-            if outcome.slot.role == TeamRunTargetRole::Teammate {
+            if current_role == TeamRunTargetRole::Teammate {
                 self.notify_leader_child_interrupted(slot_id, reason).await?;
             }
         }
@@ -8002,6 +8036,291 @@ mod tests {
         }
         assert!(!session.scheduler().take_needs_role_prompt("lead-1").await);
         assert!(!session.scheduler().take_needs_role_prompt("worker-1").await);
+        session.stop();
+    }
+
+    /// L7 (BUG-099): a malformed multi-lead roster is fully demoted — every
+    /// extra lead loses the role, receives a demotion notice, and is woken.
+    #[tokio::test]
+    async fn set_leader_demotes_every_extra_lead() {
+        let (session, port, repo) = start_session_with_recording_turn_port_and_repo().await;
+        session
+            .add_agent(&TeamAgent {
+                slot_id: "worker-2".into(),
+                name: "Worker2".into(),
+                role: TeammateRole::Teammate,
+                conversation_id: "c3".into(),
+                backend: "acp".into(),
+                model: "claude".into(),
+                assistant_id: None,
+                status: None,
+                conversation_type: None,
+                cli_path: None,
+            })
+            .await;
+        // Force a malformed two-lead roster: lead-1 + worker-1.
+        session
+            .scheduler()
+            .set_role("worker-1", TeammateRole::Lead)
+            .await
+            .unwrap();
+        let _ = session.scheduler().take_needs_role_prompt("worker-1").await;
+        register_test_event_loop(&session, "lead-1");
+        register_test_event_loop(&session, "worker-1");
+        register_test_event_loop(&session, "worker-2");
+
+        let promoted = session.set_leader("worker-2").await.unwrap();
+        assert_eq!(promoted.slot_id, "worker-2");
+        assert_eq!(promoted.role, TeammateRole::Lead);
+        assert_eq!(
+            session.scheduler().find_lead_slot_ids().await,
+            vec!["worker-2".to_string()]
+        );
+        for old in ["lead-1", "worker-1"] {
+            assert_eq!(
+                session.scheduler().get_agent(old).await.unwrap().role,
+                TeammateRole::Teammate,
+                "{old} must be demoted"
+            );
+        }
+        {
+            let state = repo.state.lock().unwrap();
+            for old in ["lead-1", "worker-1"] {
+                assert!(
+                    state.messages.iter().any(|message| message.to_agent_id == old
+                        && message.from_agent_id == "team_system"
+                        && message.content.contains("You are no longer the leader")),
+                    "{old} must receive a persisted demotion notice"
+                );
+            }
+            assert!(
+                state
+                    .messages
+                    .iter()
+                    .any(|message| message.to_agent_id == "worker-2"
+                        && message.content.contains("You are now the leader"))
+            );
+        }
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let requests = port.requests.lock().unwrap().clone();
+            let new_lead = requests.iter().find(|r| r.slot_id == "worker-2");
+            let old_lead = requests.iter().find(|r| r.slot_id == "lead-1");
+            let old_extra = requests.iter().find(|r| r.slot_id == "worker-1");
+            if let (Some(new_lead), Some(old_lead), Some(old_extra)) = (new_lead, old_lead, old_extra) {
+                assert!(
+                    new_lead.content.contains("# You are the Team Leader"),
+                    "{}",
+                    new_lead.content
+                );
+                assert!(
+                    new_lead.content.contains("You are now the leader of team"),
+                    "{}",
+                    new_lead.content
+                );
+                for old in [old_lead, old_extra] {
+                    assert!(old.content.contains("# You are a Team Member"), "{}", old.content);
+                    assert!(
+                        old.content.contains("You are no longer the leader of team"),
+                        "{}",
+                        old.content
+                    );
+                    assert_eq!(old.role, TeamRunTargetRole::Teammate);
+                }
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "every demoted lead and the promoted lead must be woken; requests={}",
+                requests.len()
+            );
+            drop(requests);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        session.stop();
+    }
+
+    /// L2 (BUG-099) helper: model a queued batch whose coordinator role snapshot
+    /// predates a leader swap (set_leader's wake enqueue normally refreshes it).
+    fn seed_stale_coordinator_role(session: &TeamSession, slot_id: &str, role: TeamRunTargetRole) {
+        let coordinator = session.work_coordinator();
+        let lease = coordinator
+            .acquire_enqueue(EnqueueRequest {
+                slot_id: slot_id.to_owned(),
+                role,
+                source: WorkSource::TeamMembershipChanged,
+                binding: CausalBinding::Background,
+            })
+            .expect("stale-role enqueue lease");
+        coordinator
+            .commit_enqueue(&lease, Some(format!("msg-stale-role-{slot_id}")))
+            .expect("stale-role enqueue commit");
+    }
+
+    /// L2 (BUG-099): interrupting a slot after a leader swap classifies by its
+    /// CURRENT role, not the stale role captured when its batch was enqueued.
+    #[tokio::test]
+    async fn interrupt_notifies_current_lead_after_leader_swap() {
+        // Old lead queued as Lead, then demoted → interrupting it notifies the
+        // new leader (old code used the stale Lead snapshot and notified nobody).
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let repo = Arc::new(MockTeamRepo::new());
+        let repo_dyn: Arc<dyn ITeamRepository> = repo.clone();
+        let broadcaster: Arc<dyn EventBroadcaster> = Arc::new(NullBroadcaster);
+        let session = TeamSession::start(
+            make_team(),
+            repo_dyn,
+            broadcaster,
+            backend_path(),
+            empty_task_manager(),
+            Arc::new(BlockingRunningTurnPort::new(started_tx, release_rx)),
+            noop_cancellation_port(),
+            noop_projection_store(),
+            "user-test".into(),
+            Weak::<TeamSessionService>::new(),
+        )
+        .await
+        .unwrap();
+        let session = Arc::new(session);
+        register_test_event_loop(&session, "lead-1");
+        let ack = session.send_message("start team", None).await.unwrap();
+        session.event_loops().notify("lead-1");
+        tokio::time::timeout(std::time::Duration::from_secs(2), started_rx)
+            .await
+            .expect("lead turn should start")
+            .expect("start signal");
+
+        session.set_leader("worker-1").await.unwrap();
+        // Stale snapshot: lead-1's queued batch still records the old Lead role.
+        seed_stale_coordinator_role(&session, "lead-1", TeamRunTargetRole::Lead);
+        session
+            .cancel_child_turn(&ack.run.team_run_id, "lead-1", Some("interrupted by test".into()))
+            .await
+            .unwrap();
+        {
+            let state = repo.state.lock().unwrap();
+            assert!(
+                state.messages.iter().any(|message| message.to_agent_id == "worker-1"
+                    && message.from_agent_id == "lead-1"
+                    && message.content == "interrupted by test"),
+                "new leader must be notified: {:?}",
+                state.messages
+            );
+            assert!(
+                !state.messages.iter().any(|message| message.to_agent_id == "lead-1"
+                    && message.summary.as_deref() == Some("Interrupted by user")),
+                "demoted slot must not be treated as the leader"
+            );
+        }
+        release_tx.send(()).unwrap();
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn interrupt_does_not_self_notify_when_promoted_slot_interrupted() {
+        // Teammate queued as Teammate, then promoted → interrupting it must not
+        // notify the leader (it IS the leader), unlike the stale Teammate snapshot.
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let repo = Arc::new(MockTeamRepo::new());
+        let repo_dyn: Arc<dyn ITeamRepository> = repo.clone();
+        let broadcaster: Arc<dyn EventBroadcaster> = Arc::new(NullBroadcaster);
+        let session = TeamSession::start(
+            make_team(),
+            repo_dyn,
+            broadcaster,
+            backend_path(),
+            empty_task_manager(),
+            Arc::new(BlockingRunningTurnPort::new(started_tx, release_rx)),
+            noop_cancellation_port(),
+            noop_projection_store(),
+            "user-test".into(),
+            Weak::<TeamSessionService>::new(),
+        )
+        .await
+        .unwrap();
+        let session = Arc::new(session);
+        register_test_event_loop(&session, "worker-1");
+        let ack = session
+            .send_message_to_agent("worker-1", "do the work", None)
+            .await
+            .unwrap();
+        session.event_loops().notify("worker-1");
+        tokio::time::timeout(std::time::Duration::from_secs(2), started_rx)
+            .await
+            .expect("worker turn should start")
+            .expect("start signal");
+
+        session.set_leader("worker-1").await.unwrap();
+        // Stale snapshot: worker-1's queued batch still records the old Teammate role.
+        seed_stale_coordinator_role(&session, "worker-1", TeamRunTargetRole::Teammate);
+        session
+            .cancel_child_turn(&ack.run.team_run_id, "worker-1", Some("interrupted by test".into()))
+            .await
+            .unwrap();
+        {
+            let state = repo.state.lock().unwrap();
+            assert!(
+                !state
+                    .messages
+                    .iter()
+                    .any(|message| message.summary.as_deref() == Some("Interrupted by user")),
+                "a promoted leader interrupted by the user must not self-notify: {:?}",
+                state.messages
+            );
+        }
+        release_tx.send(()).unwrap();
+        session.stop();
+    }
+
+    /// L-c (BUG-099): when the atomic role swap fails, the notices already
+    /// written are invalidated (marked read) and the original error is returned
+    /// with roles unchanged.
+    #[tokio::test]
+    async fn set_leader_marks_notices_read_when_swap_fails() {
+        let (session, port, repo) = start_session_with_recording_turn_port_and_repo().await;
+        session.scheduler().arm_swap_roles_failure();
+        let err = session
+            .set_leader("worker-1")
+            .await
+            .expect_err("armed swap failure must surface the original error");
+        assert!(
+            matches!(err, TeamError::AgentNotFound(ref slot_id) if slot_id == "worker-1"),
+            "{err:?}"
+        );
+        assert_eq!(
+            session.scheduler().find_lead_slot_ids().await,
+            vec!["lead-1".to_string()],
+            "roles must be unchanged on swap failure"
+        );
+        assert_eq!(
+            session.scheduler().get_agent("worker-1").await.unwrap().role,
+            TeammateRole::Teammate
+        );
+        {
+            let state = repo.state.lock().unwrap();
+            let system_notices: Vec<_> = state
+                .messages
+                .iter()
+                .filter(|message| message.from_agent_id == "team_system")
+                .collect();
+            assert_eq!(
+                system_notices.len(),
+                2,
+                "promotion + demotion notices were written before the swap"
+            );
+            assert!(
+                system_notices.iter().all(|message| message.read),
+                "failed swap must invalidate (mark read) written notices: {system_notices:?}"
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            port.requests.lock().unwrap().is_empty(),
+            "failed swap must not wake or project notices"
+        );
         session.stop();
     }
 

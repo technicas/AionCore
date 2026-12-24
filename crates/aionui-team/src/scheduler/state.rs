@@ -15,15 +15,46 @@ impl TeammateManager {
     /// prompt so the next wake states the new duties. The caller persists the
     /// same change; this keeps the in-memory roster consistent with the DB.
     pub async fn set_role(&self, slot_id: &str, role: TeammateRole) -> Result<TeamAgent, TeamError> {
+        let mut updated = self.swap_roles(&[(slot_id.to_owned(), role)]).await?;
+        updated
+            .pop()
+            .ok_or_else(|| TeamError::AgentNotFound(slot_id.to_owned()))
+    }
+
+    /// Atomically change several slots' roles under one scheduler lock.
+    ///
+    /// Every slot is validated before any mutation, so a missing slot yields
+    /// `AgentNotFound` with zero changes; on success each slot is re-armed for
+    /// its role prompt and its task-board summary snapshots are cleared (same
+    /// as `set_role`). Returns the updated agents in the order requested.
+    pub async fn swap_roles(&self, changes: &[(String, TeammateRole)]) -> Result<Vec<TeamAgent>, TeamError> {
+        #[cfg(test)]
+        if self
+            .swap_roles_fail_next
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(TeamError::AgentNotFound(
+                changes.first().map(|(slot_id, _)| slot_id.clone()).unwrap_or_default(),
+            ));
+        }
         let mut slots = self.slots.lock().await;
-        let slot = slots
-            .get_mut(slot_id)
-            .ok_or_else(|| TeamError::AgentNotFound(slot_id.to_owned()))?;
-        slot.agent.role = role;
-        slot.needs_role_prompt = true;
-        slot.last_task_board_summary = None;
-        slot.pending_task_board_summary = None;
-        Ok(slot.agent.clone())
+        for (slot_id, _) in changes {
+            if !slots.contains_key(slot_id) {
+                return Err(TeamError::AgentNotFound(slot_id.clone()));
+            }
+        }
+        let mut updated = Vec::with_capacity(changes.len());
+        for (slot_id, role) in changes {
+            let slot = slots
+                .get_mut(slot_id)
+                .ok_or_else(|| TeamError::AgentNotFound(slot_id.clone()))?;
+            slot.agent.role = *role;
+            slot.needs_role_prompt = true;
+            slot.last_task_board_summary = None;
+            slot.pending_task_board_summary = None;
+            updated.push(slot.agent.clone());
+        }
+        Ok(updated)
     }
 
     /// P5-251 (BUG-086): `reason` names the transition for the production log

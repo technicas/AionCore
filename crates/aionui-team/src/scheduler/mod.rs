@@ -139,6 +139,11 @@ pub struct TeammateManager {
     /// the scheduler never started is running; the stored status stays
     /// authoritative. `None` keeps the stored status authoritative everywhere.
     pub(crate) active_turn_probe: Option<Arc<dyn crate::ports::ActiveTurnProbe>>,
+    /// Test-only fault injection for `swap_roles`: when armed, the next call
+    /// fails with `AgentNotFound` without mutating slots, simulating a slot
+    /// disappearing between validation and the swap (covers caller rollback).
+    #[cfg(test)]
+    pub(crate) swap_roles_fail_next: std::sync::atomic::AtomicBool,
 }
 
 impl TeammateManager {
@@ -192,7 +197,15 @@ impl TeammateManager {
             finalized_turns: Arc::new(DashMap::new()),
             wake_timeouts: Arc::new(DashMap::new()),
             active_turn_probe,
+            #[cfg(test)]
+            swap_roles_fail_next: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_swap_roles_failure(&self) {
+        self.swap_roles_fail_next
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// P5-251 (BUG-086): does this conversation have a turn running right now,
@@ -230,10 +243,17 @@ impl TeammateManager {
     }
 
     pub async fn find_lead_slot_id(&self) -> Option<String> {
+        self.find_lead_slot_ids().await.into_iter().next()
+    }
+
+    /// All slots currently holding the Lead role. Order is unspecified; a
+    /// healthy team has 0 or 1, this defensively covers malformed state.
+    pub async fn find_lead_slot_ids(&self) -> Vec<String> {
         let slots = self.slots.lock().await;
         slots
             .values()
-            .find(|s| s.agent.role == TeammateRole::Lead)
+            .filter(|s| s.agent.role == TeammateRole::Lead)
             .map(|s| s.agent.slot_id.clone())
+            .collect()
     }
 }
