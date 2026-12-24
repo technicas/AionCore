@@ -1654,13 +1654,17 @@ use aion_config::hooks::{HookDef, HooksConfig};
 use aion_config::shell::{ShellKind, default_shell};
 
 fn hooks_marker_hook(name: &str, command: &str) -> HookDef {
+    // Match aionrs' default hook timeout (30s). `stop` is a non-blocking hook
+    // event, so a timeout is silently dropped into the hook output list and
+    // the marker stays empty; a loaded Windows gate box can take over 5s just
+    // to start PowerShell and run Add-Content.
     HookDef {
         name: name.to_owned(),
         tool_match: Vec::new(),
         file_match: Vec::new(),
         matcher: None,
         command: command.to_owned(),
-        timeout_ms: 5_000,
+        timeout_ms: 30_000,
     }
 }
 
