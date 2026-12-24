@@ -6391,12 +6391,117 @@ impl ConversationService {
             }
             upsert_conversation_mcp_status(&mut mcp_statuses, &mut status_index_by_name, status.clone());
         }
-        Ok(McpRuntimeSnapshot {
+        let mut snapshot = McpRuntimeSnapshot {
             mcp_server_ids,
             session_mcp_servers: selected_session_servers,
             mcp_servers,
             mcp_statuses,
-        })
+        };
+        self.reconcile_team_cua_snapshot_with_policy(user_id, mcp_support, extra, exclude_cua, &mut snapshot)
+            .await?;
+        Ok(snapshot)
+    }
+
+    /// P5-1325: reconcile the built-in CUA server into a team conversation's
+    /// runtime MCP snapshot. Public entry for callers that only have the
+    /// conversation's `agent_type` (the team adapter's persisted-snapshot
+    /// fallback); resolves the MCP transport support policy like
+    /// `build_runtime_mcp_snapshot` does.
+    pub async fn reconcile_team_cua_snapshot(
+        &self,
+        user_id: &str,
+        agent_type: &AgentType,
+        extra: &serde_json::Value,
+        exclude_cua: bool,
+        snapshot: &mut McpRuntimeSnapshot,
+    ) -> Result<(), ConversationError> {
+        let mcp_support = self.resolve_mcp_support_policy(user_id, agent_type, extra).await?;
+        self.reconcile_team_cua_snapshot_with_policy(user_id, mcp_support, extra, exclude_cua, snapshot)
+            .await
+    }
+
+    /// Single-source team CUA reconciliation:
+    /// - only conversations whose `extra.teamId` is a non-empty string are
+    ///   touched (desktop/assistant conversations keep their exact snapshot);
+    /// - strip every CUA representation first (the `aionui-cua` row id incl.
+    ///   soft-deleted rows, plus name entries in `mcp_servers`,
+    ///   `session_mcp_servers`, `mcp_statuses`);
+    /// - only when `!exclude_cua` (IM channels stay excluded) and the live
+    ///   `aionui-cua` row is `enabled` append it after the user-selected rows
+    ///   (non-builtin → ids/names/statuses; builtin defensive branch → session
+    ///   server + names/statuses).
+    async fn reconcile_team_cua_snapshot_with_policy(
+        &self,
+        user_id: &str,
+        mcp_support: McpSupportPolicy,
+        extra: &serde_json::Value,
+        exclude_cua: bool,
+        snapshot: &mut McpRuntimeSnapshot,
+    ) -> Result<(), ConversationError> {
+        let is_team = extra
+            .get("teamId")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty());
+        if !is_team {
+            return Ok(());
+        }
+        let repo = self
+            .mcp_server_repo
+            .read()
+            .ok()
+            .and_then(|guard| guard.as_ref().cloned());
+        let Some(repo) = repo else {
+            // No MCP repository wired (light test services): still strip
+            // name-based CUA entries so a disabled/absent CUA cannot leak.
+            snapshot.mcp_servers.retain(|name| name != CUA_MCP_SERVER_NAME);
+            snapshot
+                .session_mcp_servers
+                .retain(|server| server.name != CUA_MCP_SERVER_NAME);
+            snapshot
+                .mcp_statuses
+                .retain(|status| status.name != CUA_MCP_SERVER_NAME);
+            return Ok(());
+        };
+        let row_any = repo
+            .find_by_name_any(user_id, CUA_MCP_SERVER_NAME)
+            .await
+            .map_err(|e| ConversationError::internal(format!("Failed to load CUA MCP server: {e}")))?;
+        if let Some(row) = &row_any {
+            snapshot.mcp_server_ids.retain(|id| id != &row.id);
+        }
+        snapshot.mcp_servers.retain(|name| name != CUA_MCP_SERVER_NAME);
+        snapshot
+            .session_mcp_servers
+            .retain(|server| server.name != CUA_MCP_SERVER_NAME);
+        snapshot
+            .mcp_statuses
+            .retain(|status| status.name != CUA_MCP_SERVER_NAME);
+
+        if exclude_cua {
+            return Ok(());
+        }
+        let Some(row) = repo
+            .find_by_name(user_id, CUA_MCP_SERVER_NAME)
+            .await
+            .map_err(|e| ConversationError::internal(format!("Failed to load CUA MCP server: {e}")))?
+        else {
+            return Ok(());
+        };
+        if !row.enabled {
+            return Ok(());
+        }
+        if row.builtin {
+            if let Ok(server) = aionui_ai_agent::mcp_resolve::row_to_session_mcp_server(&row).await {
+                snapshot.session_mcp_servers.push(server);
+                snapshot.mcp_servers.push(CUA_MCP_SERVER_NAME.to_owned());
+                snapshot.mcp_statuses.push(classify_repo_mcp_status(&row, mcp_support));
+            }
+        } else {
+            snapshot.mcp_server_ids.push(row.id.clone());
+            snapshot.mcp_servers.push(CUA_MCP_SERVER_NAME.to_owned());
+            snapshot.mcp_statuses.push(classify_repo_mcp_status(&row, mcp_support));
+        }
+        Ok(())
     }
 
     /// Resolve one assistant's effective MCP binding using the same fixed/auto
@@ -6489,6 +6594,7 @@ impl ConversationService {
         assistant_id: &str,
         agent_type: &AgentType,
         extra: &serde_json::Value,
+        exclude_cua: bool,
     ) -> Result<Option<(McpRuntimeSnapshot, String)>, ConversationError> {
         let Some(selection) = self.resolve_assistant_mcp_selection(user_id, assistant_id).await? else {
             return Ok(None);
@@ -6503,9 +6609,7 @@ impl ConversationService {
                     additional_statuses: &selection.mcp_statuses,
                     agent_type,
                     extra,
-                    // Team conversations are desktop-originated; they keep CUA
-                    // available when the user selected it.
-                    exclude_cua: false,
+                    exclude_cua,
                 },
             )
             .await?;

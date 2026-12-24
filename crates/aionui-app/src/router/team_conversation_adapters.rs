@@ -5,7 +5,7 @@ use aionui_api_types::{
     AssistantConversationRequest, CreateConversationRequest, GetConfigOptionsResponse, McpRuntimeSnapshot,
     SetConfigOptionRequest, SetConfigOptionResponse, TeamMcpSelection, TeamRunTargetRole, TeamSkillCatalogEntry,
 };
-use aionui_common::AgentType;
+use aionui_common::{AgentType, constants::is_channel_conversation};
 use aionui_conversation::{
     ConversationAgentTurnRequest, ConversationAgentTurnStarted, ConversationAgentTurnStatus, ConversationError,
     ConversationService, ConversationSteerOutcome, SendOrigin, SteerAckKind, TeamSkillActorKind, TeamSkillChangeError,
@@ -58,6 +58,25 @@ impl TeamConversationAdapters {
         self.owner_user_id(conversation_id)
             .await?
             .ok_or_else(|| TeamError::InvalidRequest(format!("conversation {conversation_id} not found")))
+    }
+
+    /// Persisted-snapshot fallback (no assistant binding, or the assistant no
+    /// longer resolves) reconciled with the team CUA rule: `aionui-cua` is
+    /// appended when enabled and stripped when disabled/absent or when the
+    /// conversation is an excluded IM channel row. The fingerprint stays `None`.
+    async fn reconciled_persisted_mcp_snapshot(
+        &self,
+        user_id: &str,
+        agent_type: &AgentType,
+        extra: &serde_json::Value,
+        exclude_cua: bool,
+    ) -> Result<TeamMcpSnapshotResolution, TeamError> {
+        let mut resolution = persisted_mcp_snapshot_resolution(extra);
+        self.conversation_service
+            .reconcile_team_cua_snapshot(user_id, agent_type, extra, exclude_cua, &mut resolution.snapshot)
+            .await
+            .map_err(map_conversation_update_error)?;
+        Ok(resolution)
     }
 }
 
@@ -734,8 +753,13 @@ impl TeamConversationProvisioningPort for TeamConversationAdapters {
                 ))
             })?;
         let extra: serde_json::Value = serde_json::from_str(&row.extra).unwrap_or(serde_json::Value::Null);
+        // P5-1325: IM channel conversations (source or channel_chat_id) never
+        // mount aionui-cua, including team conversations.
+        let exclude_cua = is_channel_conversation(row.source.as_deref(), row.channel_chat_id.as_deref());
         let Some(assistant_id) = assistant_id else {
-            return Ok(persisted_mcp_snapshot_resolution(&extra));
+            return self
+                .reconciled_persisted_mcp_snapshot(user_id, &agent_type, &extra, exclude_cua)
+                .await;
         };
         // An assistant that no longer resolves (deleted, or soft-deleted while a
         // team still references it) must NOT fail the attach: the member would
@@ -743,7 +767,7 @@ impl TeamConversationProvisioningPort for TeamConversationAdapters {
         // persisted on the conversation, exactly like the no-assistant path.
         let Some(resolved) = self
             .conversation_service
-            .resolve_assistant_mcp_snapshot(user_id, assistant_id, &agent_type, &extra)
+            .resolve_assistant_mcp_snapshot(user_id, assistant_id, &agent_type, &extra, exclude_cua)
             .await
             .map_err(map_conversation_update_error)?
         else {
@@ -751,7 +775,9 @@ impl TeamConversationProvisioningPort for TeamConversationAdapters {
                 user_id,
                 conversation_id, assistant_id, "assistant MCP binding unavailable; reusing persisted MCP snapshot"
             );
-            return Ok(persisted_mcp_snapshot_resolution(&extra));
+            return self
+                .reconciled_persisted_mcp_snapshot(user_id, &agent_type, &extra, exclude_cua)
+                .await;
         };
         Ok(TeamMcpSnapshotResolution {
             snapshot: resolved.0,

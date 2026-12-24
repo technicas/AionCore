@@ -11620,6 +11620,384 @@ async fn channel_conversation_snapshot_excludes_builtin_cua_mcp_desktop_keeps_it
     assert_eq!(desktop_session_names, vec![CUA_MCP_SERVER_NAME, "aionui-other"]);
 }
 
+struct TeamCuaFixture {
+    svc: ConversationService,
+    mcp_repo: Arc<SqliteMcpServerRepository>,
+    db: aionui_db::Database,
+    cua: Option<aionui_db::models::McpServerRow>,
+    web: aionui_db::models::McpServerRow,
+}
+
+async fn make_team_cua_fixture(cua_enabled: Option<bool>) -> TeamCuaFixture {
+    let (svc, _broadcaster, _repo, _task_mgr) = make_service();
+    let db = init_database_memory().await.unwrap();
+    seed_test_user(db.pool(), "user_1").await;
+    let mcp_repo = Arc::new(SqliteMcpServerRepository::new(db.pool().clone()));
+    let cua = match cua_enabled {
+        Some(enabled) => Some(
+            mcp_repo
+                .create(CreateMcpServerParams {
+                    user_id: "user_1",
+                    name: CUA_MCP_SERVER_NAME,
+                    description: Some("built-in CUA"),
+                    enabled,
+                    transport_type: "stdio",
+                    transport_config: r#"{"command":"node","args":["builtin-mcp-cua.js"]}"#,
+                    tools: None,
+                    original_json: None,
+                    builtin: false,
+                })
+                .await
+                .unwrap(),
+        ),
+        None => None,
+    };
+    let web = mcp_repo
+        .create(CreateMcpServerParams {
+            user_id: "user_1",
+            name: "aionui-websearch",
+            description: Some("built-in websearch"),
+            enabled: true,
+            transport_type: "stdio",
+            transport_config: r#"{"command":"node","args":["builtin-mcp-websearch.js"]}"#,
+            tools: None,
+            original_json: None,
+            builtin: false,
+        })
+        .await
+        .unwrap();
+    svc.with_mcp_server_repo(mcp_repo.clone());
+    TeamCuaFixture {
+        svc,
+        mcp_repo,
+        db,
+        cua,
+        web,
+    }
+}
+
+fn team_create_request(
+    workspace: &str,
+    team_id: &str,
+    selected_ids: &[&str],
+    session_servers: Option<serde_json::Value>,
+    source: Option<&str>,
+    channel_chat_id: Option<&str>,
+) -> CreateConversationRequest {
+    let mut extra = json!({
+        "workspace": workspace,
+        "teamId": team_id,
+        "selected_mcp_server_ids": selected_ids,
+    });
+    if let Some(servers) = session_servers {
+        extra["selected_session_mcp_servers"] = servers;
+    }
+    let mut body = json!({ "type": "acp", "extra": extra });
+    if let Some(source) = source {
+        body["source"] = json!(source);
+    }
+    if let Some(channel_chat_id) = channel_chat_id {
+        body["channel_chat_id"] = json!(channel_chat_id);
+    }
+    serde_json::from_value(body).unwrap()
+}
+
+fn mcp_json_strings(extra: &serde_json::Value, key: &str) -> Vec<String> {
+    extra[key]
+        .as_array()
+        .unwrap_or_else(|| panic!("{key} must be an array: {extra}"))
+        .iter()
+        .filter_map(|value| value.as_str().map(str::to_owned))
+        .collect()
+}
+
+fn mcp_status_names(extra: &serde_json::Value) -> Vec<String> {
+    extra["mcp_statuses"]
+        .as_array()
+        .unwrap_or_else(|| panic!("mcp_statuses must be an array: {extra}"))
+        .iter()
+        .filter_map(|status| status["name"].as_str().map(str::to_owned))
+        .collect()
+}
+
+fn session_server_names(extra: &serde_json::Value) -> Vec<String> {
+    extra["session_mcp_servers"]
+        .as_array()
+        .unwrap_or_else(|| panic!("session_mcp_servers must be an array: {extra}"))
+        .iter()
+        .filter_map(|server| server["name"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[tokio::test]
+async fn team_conversation_snapshot_appends_enabled_cua_after_selected_rows() {
+    let fixture = make_team_cua_fixture(Some(true)).await;
+    let cua = fixture.cua.as_ref().unwrap();
+    let workspace = ensure_test_workspace_path();
+
+    // Team with no selected MCP rows (unbound assistant) still mounts CUA.
+    let req = team_create_request(&workspace, "team-1", &[], None, None, None);
+    let conv = fixture.svc.create("user_1", req).await.unwrap();
+    assert_eq!(conv.extra["mcp_server_ids"], json!([cua.id]));
+    assert_eq!(mcp_json_strings(&conv.extra, "mcp_servers"), vec![CUA_MCP_SERVER_NAME]);
+    assert_eq!(mcp_status_names(&conv.extra), vec![CUA_MCP_SERVER_NAME]);
+    let statuses = conv.extra["mcp_statuses"].as_array().unwrap();
+    assert_eq!(statuses[0]["id"], cua.id);
+    assert_eq!(statuses[0]["status"], "loaded");
+
+    // Team with selected row + session server: original rows kept, CUA appended last.
+    let req = team_create_request(
+        &workspace,
+        "team-1",
+        &[&fixture.web.id],
+        Some(json!([
+            {"id": "s-other", "name": "aionui-other", "transport": {"type": "stdio", "command": "node", "args": ["y.js"]}}
+        ])),
+        None,
+        None,
+    );
+    let conv = fixture.svc.create("user_1", req).await.unwrap();
+    assert_eq!(conv.extra["mcp_server_ids"], json!([fixture.web.id, cua.id]));
+    assert_eq!(
+        mcp_json_strings(&conv.extra, "mcp_servers"),
+        vec!["aionui-websearch", "aionui-other", CUA_MCP_SERVER_NAME]
+    );
+    assert_eq!(
+        mcp_status_names(&conv.extra),
+        vec!["aionui-websearch", "aionui-other", CUA_MCP_SERVER_NAME]
+    );
+    assert_eq!(session_server_names(&conv.extra), vec!["aionui-other"]);
+
+    // Selected ids that already include CUA: CUA appears exactly once.
+    let req = team_create_request(&workspace, "team-1", &[cua.id.as_str()], None, None, None);
+    let conv = fixture.svc.create("user_1", req).await.unwrap();
+    assert_eq!(conv.extra["mcp_server_ids"], json!([cua.id]));
+    assert_eq!(mcp_json_strings(&conv.extra, "mcp_servers"), vec![CUA_MCP_SERVER_NAME]);
+    assert_eq!(mcp_status_names(&conv.extra), vec![CUA_MCP_SERVER_NAME]);
+
+    let req = team_create_request(
+        &workspace,
+        "team-1",
+        &[cua.id.as_str(), fixture.web.id.as_str()],
+        None,
+        None,
+        None,
+    );
+    let conv = fixture.svc.create("user_1", req).await.unwrap();
+    assert_eq!(conv.extra["mcp_server_ids"], json!([fixture.web.id, cua.id]));
+    assert_eq!(
+        mcp_json_strings(&conv.extra, "mcp_servers"),
+        vec!["aionui-websearch", CUA_MCP_SERVER_NAME]
+    );
+    assert_eq!(
+        mcp_status_names(&conv.extra),
+        vec!["aionui-websearch", CUA_MCP_SERVER_NAME]
+    );
+
+    // Non-team conversation with no selection keeps the pre-existing empty snapshot
+    // (CUA is NOT auto-injected outside team conversations).
+    let plain_req: CreateConversationRequest = serde_json::from_value(json!({
+        "type": "acp",
+        "extra": { "workspace": workspace, "selected_mcp_server_ids": [] }
+    }))
+    .unwrap();
+    let plain = fixture.svc.create("user_1", plain_req).await.unwrap();
+    assert_eq!(plain.extra["mcp_server_ids"], json!([]));
+    assert!(mcp_json_strings(&plain.extra, "mcp_servers").is_empty());
+    assert!(mcp_status_names(&plain.extra).is_empty());
+
+    // Non-team explicit CUA selection is unchanged (desktop keeps it).
+    let explicit_req: CreateConversationRequest = serde_json::from_value(json!({
+        "type": "acp",
+        "extra": { "workspace": workspace, "selected_mcp_server_ids": [cua.id] }
+    }))
+    .unwrap();
+    let explicit = fixture.svc.create("user_1", explicit_req).await.unwrap();
+    assert_eq!(explicit.extra["mcp_server_ids"], json!([cua.id]));
+    assert_eq!(
+        mcp_json_strings(&explicit.extra, "mcp_servers"),
+        vec![CUA_MCP_SERVER_NAME]
+    );
+}
+
+#[tokio::test]
+async fn team_conversation_snapshot_strips_disabled_soft_deleted_and_missing_cua() {
+    let fixture = make_team_cua_fixture(Some(true)).await;
+    let cua = fixture.cua.as_ref().unwrap();
+    let workspace = ensure_test_workspace_path();
+
+    // Disabled row: even an explicit CUA selection is stripped for team conversations.
+    sqlx::query("UPDATE mcp_servers SET enabled = 0 WHERE id = ?")
+        .bind(&cua.id)
+        .execute(fixture.db.pool())
+        .await
+        .unwrap();
+    let req = team_create_request(
+        &workspace,
+        "team-1",
+        &[cua.id.as_str(), fixture.web.id.as_str()],
+        None,
+        None,
+        None,
+    );
+    let conv = fixture.svc.create("user_1", req).await.unwrap();
+    assert_eq!(conv.extra["mcp_server_ids"], json!([fixture.web.id]));
+    assert_eq!(mcp_json_strings(&conv.extra, "mcp_servers"), vec!["aionui-websearch"]);
+    assert_eq!(mcp_status_names(&conv.extra), vec!["aionui-websearch"]);
+
+    // Soft-deleted row: same, no CUA entry survives.
+    sqlx::query("UPDATE mcp_servers SET enabled = 1 WHERE id = ?")
+        .bind(&cua.id)
+        .execute(fixture.db.pool())
+        .await
+        .unwrap();
+    fixture.mcp_repo.delete("user_1", &cua.id).await.unwrap();
+    let req = team_create_request(
+        &workspace,
+        "team-1",
+        &[cua.id.as_str(), fixture.web.id.as_str()],
+        None,
+        None,
+        None,
+    );
+    let conv = fixture.svc.create("user_1", req).await.unwrap();
+    assert_eq!(conv.extra["mcp_server_ids"], json!([fixture.web.id]));
+    assert_eq!(mcp_json_strings(&conv.extra, "mcp_servers"), vec!["aionui-websearch"]);
+    assert_eq!(mcp_status_names(&conv.extra), vec!["aionui-websearch"]);
+
+    // Missing row: no CUA id/name/status is added.
+    let missing = make_team_cua_fixture(None).await;
+    let req = team_create_request(
+        &workspace,
+        "team-1",
+        &[missing.web.id.as_str(), "mcp-missing-cua"],
+        None,
+        None,
+        None,
+    );
+    let conv = missing.svc.create("user_1", req).await.unwrap();
+    assert_eq!(conv.extra["mcp_server_ids"], json!([missing.web.id]));
+    assert_eq!(mcp_json_strings(&conv.extra, "mcp_servers"), vec!["aionui-websearch"]);
+    assert_eq!(mcp_status_names(&conv.extra), vec!["aionui-websearch"]);
+}
+
+#[tokio::test]
+async fn channel_team_conversation_snapshot_excludes_cua_for_both_channel_signals() {
+    let fixture = make_team_cua_fixture(Some(true)).await;
+    let cua = fixture.cua.as_ref().unwrap();
+    let workspace = ensure_test_workspace_path();
+    let servers = json!([
+        {"id": "s-cua", "name": CUA_MCP_SERVER_NAME, "transport": {"type": "stdio", "command": "node", "args": ["x.js"]}},
+        {"id": "s-other", "name": "aionui-other", "transport": {"type": "stdio", "command": "node", "args": ["y.js"]}}
+    ]);
+
+    for (source, chat_id) in [(Some("lark"), None), (None, Some("slack:C123"))] {
+        let req = team_create_request(
+            &workspace,
+            "team-1",
+            &[cua.id.as_str(), fixture.web.id.as_str()],
+            Some(servers.clone()),
+            source,
+            chat_id,
+        );
+        let conv = fixture.svc.create("user_1", req).await.unwrap();
+        assert_eq!(
+            conv.extra["mcp_server_ids"],
+            json!([fixture.web.id]),
+            "source={source:?} chat_id={chat_id:?}"
+        );
+        assert_eq!(
+            mcp_json_strings(&conv.extra, "mcp_servers"),
+            vec!["aionui-websearch", "aionui-other"],
+            "source={source:?} chat_id={chat_id:?}"
+        );
+        assert_eq!(
+            mcp_status_names(&conv.extra),
+            vec!["aionui-websearch", "aionui-other"],
+            "source={source:?} chat_id={chat_id:?}"
+        );
+        assert_eq!(
+            session_server_names(&conv.extra),
+            vec!["aionui-other"],
+            "source={source:?} chat_id={chat_id:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn resolve_assistant_mcp_snapshot_team_reconciles_cua_without_changing_fingerprint() {
+    let task_mgr = Arc::new(MockTaskManager::new());
+    let (svc, _broadcaster, _repo, definition_repo, _overlay_repo, _preference_repo) =
+        make_service_with_mock_task_manager_and_assistant_support(task_mgr).await;
+    let db = init_database_memory().await.unwrap();
+    seed_test_user(db.pool(), "user_1").await;
+    let mcp_repo = Arc::new(SqliteMcpServerRepository::new(db.pool().clone()));
+    let cua = mcp_repo
+        .create(CreateMcpServerParams {
+            user_id: "user_1",
+            name: CUA_MCP_SERVER_NAME,
+            description: Some("built-in CUA"),
+            enabled: true,
+            transport_type: "stdio",
+            transport_config: r#"{"command":"node","args":["builtin-mcp-cua.js"]}"#,
+            tools: None,
+            original_json: None,
+            builtin: false,
+        })
+        .await
+        .unwrap();
+    svc.with_mcp_server_repo(mcp_repo);
+    upsert_test_assistant_definition(
+        &definition_repo,
+        "asstdef-cua",
+        "assistant-cua",
+        "2d23ff1c",
+        "auto",
+        "auto",
+    )
+    .await;
+
+    let team_extra = json!({ "teamId": "team-1" });
+    let (snapshot, fingerprint) = svc
+        .resolve_assistant_mcp_snapshot("user_1", "assistant-cua", &AgentType::Aionrs, &team_extra, false)
+        .await
+        .unwrap()
+        .expect("assistant resolves");
+    assert_eq!(snapshot.mcp_server_ids, vec![cua.id.clone()]);
+    assert_eq!(snapshot.mcp_servers, vec![CUA_MCP_SERVER_NAME.to_owned()]);
+    assert_eq!(snapshot.mcp_statuses.len(), 1);
+    assert_eq!(snapshot.mcp_statuses[0].id, cua.id);
+    assert_eq!(snapshot.mcp_statuses[0].name, CUA_MCP_SERVER_NAME);
+    assert_eq!(
+        snapshot.mcp_statuses[0].status,
+        aionui_api_types::ConversationMcpStatusKind::Loaded
+    );
+
+    // exclude_cua=true (IM channel team) removes CUA but keeps the assistant fingerprint.
+    let (excluded, excluded_fingerprint) = svc
+        .resolve_assistant_mcp_snapshot("user_1", "assistant-cua", &AgentType::Aionrs, &team_extra, true)
+        .await
+        .unwrap()
+        .expect("assistant resolves");
+    assert!(excluded.mcp_server_ids.is_empty());
+    assert!(excluded.mcp_servers.is_empty());
+    assert!(excluded.mcp_statuses.is_empty());
+    assert_eq!(
+        fingerprint, excluded_fingerprint,
+        "fingerprint must reflect the assistant binding, not the CUA toggle"
+    );
+
+    // Non-team extra: unchanged (no auto-injected CUA), same fingerprint.
+    let (non_team, non_team_fingerprint) = svc
+        .resolve_assistant_mcp_snapshot("user_1", "assistant-cua", &AgentType::Aionrs, &json!({}), false)
+        .await
+        .unwrap()
+        .expect("assistant resolves");
+    assert!(non_team.mcp_server_ids.is_empty());
+    assert!(non_team.mcp_servers.is_empty());
+    assert_eq!(fingerprint, non_team_fingerprint);
+}
+
 #[tokio::test]
 async fn antigravity_clean_finish_leaves_session_id_alone() {
     let acp_repo = Arc::new(StubAcpSessionRepo::with_session_id("live-session"));

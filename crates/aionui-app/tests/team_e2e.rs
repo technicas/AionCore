@@ -1526,6 +1526,331 @@ async fn es1c_team_conversations_carry_assistant_bound_mcp_snapshot() {
     );
 }
 
+async fn restart_member_runtime(
+    app: &mut axum::Router,
+    services: &aionui_app::AppServices,
+    token: &str,
+    csrf: &str,
+    team_id: &str,
+    slot_id: &str,
+    conversation_id: &str,
+) {
+    // The mock agent reports `/tmp/test` as its workspace; restore a path that
+    // exists on every platform before rebuilding the runtime.
+    let valid_workspace = std::env::current_dir()
+        .expect("current workspace")
+        .to_string_lossy()
+        .to_string();
+    services
+        .conversation_service
+        .update_extra(
+            "system_default_user",
+            conversation_id,
+            json!({ "workspace": valid_workspace }),
+        )
+        .await
+        .expect("restore valid workspace before restart");
+    let req = json_with_token(
+        "POST",
+        &format!("/api/teams/{team_id}/agents/{slot_id}/runtime/restart"),
+        json!({}),
+        token,
+        csrf,
+    );
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let body = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "member runtime restart should succeed: {body}");
+}
+
+#[tokio::test]
+async fn team_conversation_mounts_enabled_cua_and_reconciles_attach_fallback_and_channel() {
+    let (mut app, services) = build_app_with_mock_agents().await;
+    let (token, csrf) = setup_and_login(&mut app, &services, "admin", "StrongP@ss1").await;
+    let pool = services.database.pool().clone();
+    let user_id = "system_default_user";
+    let now = aionui_common::now_ms() as i64;
+    let stdio_command = std::env::current_exe()
+        .expect("test executable path")
+        .to_string_lossy()
+        .to_string();
+
+    sqlx::query(
+        "INSERT INTO mcp_servers \
+         (id, user_id, name, enabled, transport_type, transport_config, builtin, created_at, updated_at) \
+         VALUES ('mcp-e2e-cua', ?, 'aionui-cua', 1, 'stdio', ?, 0, ?, ?)",
+    )
+    .bind(user_id)
+    .bind(serde_json::json!({"command": stdio_command, "args": [], "env": {}}).to_string())
+    .bind(now)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("seed enabled aionui-cua row");
+    sqlx::query(
+        "INSERT INTO mcp_servers \
+         (id, user_id, name, enabled, transport_type, transport_config, builtin, created_at, updated_at) \
+         VALUES ('mcp-e2e-docs', ?, 'mcp-e2e-docs', 1, 'http', ?, 0, ?, ?)",
+    )
+    .bind(user_id)
+    .bind(r#"{"url":"http://127.0.0.1:9999/mcp"}"#)
+    .bind(now)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("seed enabled docs row");
+
+    ensure_default_team_agent_installed(&services).await;
+    let bound_assistant_id = "cua-e2e-bound-assistant";
+    let unbound_assistant_id = "cua-e2e-unbound-assistant";
+    for (id, name, mcp_ids) in [
+        (bound_assistant_id, "CUA Bound Assistant", json!(["mcp-e2e-docs"])),
+        (unbound_assistant_id, "CUA Unbound Assistant", json!([])),
+    ] {
+        let req = json_with_token(
+            "POST",
+            "/api/assistants",
+            json!({
+                "id": id,
+                "name": name,
+                "agent_id": DEFAULT_TEAM_AGENT_ID,
+                "defaults": { "mcps": { "mode": "fixed", "value": mcp_ids } }
+            }),
+            &token,
+            &csrf,
+        );
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+
+    let create_req = json_with_token(
+        "POST",
+        "/api/teams",
+        json!({
+            "name": "CuaTeam",
+            "agents": [
+                {"name": "Lead", "role": "lead", "model": "claude", "assistant_id": bound_assistant_id},
+                {"name": "Worker", "role": "teammate", "model": "claude", "assistant_id": unbound_assistant_id}
+            ]
+        }),
+        &token,
+        &csrf,
+    );
+    let create_resp = app.clone().oneshot(create_req).await.unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let create_body = body_json(create_resp).await;
+    let data = &create_body["data"];
+    let team_id = data["id"].as_str().unwrap().to_owned();
+    let lead_conversation_id = data["assistants"][0]["conversation_id"].as_str().unwrap().to_owned();
+    let lead_slot_id = data["assistants"][0]["slot_id"].as_str().unwrap().to_owned();
+    let worker_conversation_id = data["assistants"][1]["conversation_id"].as_str().unwrap().to_owned();
+
+    // Creation snapshot: CUA appended after the assistant's bound row for the
+    // bound member, and mounted alone for the unbound member.
+    let lead_extra = conversation_extra(&services, &lead_conversation_id).await;
+    assert_eq!(
+        lead_extra["mcp_server_ids"],
+        json!(["mcp-e2e-docs", "mcp-e2e-cua"]),
+        "lead creation snapshot: {lead_extra}"
+    );
+    assert_eq!(
+        lead_extra["mcp_servers"],
+        json!(["mcp-e2e-docs", "aionui-cua"]),
+        "lead creation snapshot: {lead_extra}"
+    );
+    assert_eq!(
+        lead_extra["mcp_statuses"][0]["name"],
+        json!("mcp-e2e-docs"),
+        "lead creation snapshot: {lead_extra}"
+    );
+    assert_eq!(
+        lead_extra["mcp_statuses"][1]["name"],
+        json!("aionui-cua"),
+        "lead creation snapshot: {lead_extra}"
+    );
+    let worker_extra = conversation_extra(&services, &worker_conversation_id).await;
+    assert_eq!(worker_extra["mcp_server_ids"], json!(["mcp-e2e-cua"]));
+    assert_eq!(worker_extra["mcp_servers"], json!(["aionui-cua"]));
+    assert_eq!(worker_extra["mcp_statuses"][0]["name"], json!("aionui-cua"));
+
+    // Ensure session (warmup) then restart the lead runtime: the assistant-bound
+    // attach path re-resolves the same snapshot with CUA.
+    let ensure = json_with_token(
+        "POST",
+        &format!("/api/teams/{team_id}/session"),
+        json!({}),
+        &token,
+        &csrf,
+    );
+    let ensure_resp = app.clone().oneshot(ensure).await.unwrap();
+    assert_eq!(ensure_resp.status(), StatusCode::OK);
+    restart_member_runtime(
+        &mut app,
+        &services,
+        &token,
+        &csrf,
+        &team_id,
+        &lead_slot_id,
+        &lead_conversation_id,
+    )
+    .await;
+    let extra = conversation_extra(&services, &lead_conversation_id).await;
+    assert_eq!(extra["mcp_server_ids"], json!(["mcp-e2e-docs", "mcp-e2e-cua"]));
+    assert_eq!(extra["mcp_servers"], json!(["mcp-e2e-docs", "aionui-cua"]));
+    assert_eq!(extra["mcp_statuses"].as_array().unwrap().len(), 2);
+
+    // Disabling the CUA row removes it from the refreshed snapshot (existing
+    // bound server rows stay).
+    sqlx::query("UPDATE mcp_servers SET enabled = 0 WHERE id = 'mcp-e2e-cua'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    restart_member_runtime(
+        &mut app,
+        &services,
+        &token,
+        &csrf,
+        &team_id,
+        &lead_slot_id,
+        &lead_conversation_id,
+    )
+    .await;
+    let extra = conversation_extra(&services, &lead_conversation_id).await;
+    assert_eq!(
+        extra["mcp_server_ids"],
+        json!(["mcp-e2e-docs"]),
+        "disabled CUA row: {extra}"
+    );
+    assert_eq!(
+        extra["mcp_servers"],
+        json!(["mcp-e2e-docs"]),
+        "disabled CUA row: {extra}"
+    );
+    assert_eq!(extra["mcp_statuses"].as_array().unwrap().len(), 1);
+
+    // Re-enable, then mark the conversation as an IM channel row (source signal):
+    // the assistant attach path passes exclude_cua → CUA stays out.
+    sqlx::query("UPDATE mcp_servers SET enabled = 1 WHERE id = 'mcp-e2e-cua'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE conversations SET source = 'lark' WHERE id = ?")
+        .bind(&lead_conversation_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    restart_member_runtime(
+        &mut app,
+        &services,
+        &token,
+        &csrf,
+        &team_id,
+        &lead_slot_id,
+        &lead_conversation_id,
+    )
+    .await;
+    let extra = conversation_extra(&services, &lead_conversation_id).await;
+    assert_eq!(
+        extra["mcp_server_ids"],
+        json!(["mcp-e2e-docs"]),
+        "channel source: {extra}"
+    );
+    assert_eq!(extra["mcp_servers"], json!(["mcp-e2e-docs"]), "channel source: {extra}");
+    sqlx::query("UPDATE conversations SET source = 'aionui', channel_chat_id = NULL WHERE id = ?")
+        .bind(&lead_conversation_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Persisted-snapshot fallback path: soft-delete the bound assistant and reset
+    // the stored MCP snapshot to empty (simulating an older team conversation).
+    // The next attach falls back to persisted state and reconciles CUA in.
+    sqlx::query("UPDATE assistant_definitions SET deleted_at = ? WHERE assistant_id = ?")
+        .bind(now)
+        .bind(bound_assistant_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    services
+        .conversation_service
+        .update_extra(
+            user_id,
+            &lead_conversation_id,
+            json!({"mcp_server_ids": [], "mcp_servers": [], "mcp_statuses": []}),
+        )
+        .await
+        .unwrap();
+    restart_member_runtime(
+        &mut app,
+        &services,
+        &token,
+        &csrf,
+        &team_id,
+        &lead_slot_id,
+        &lead_conversation_id,
+    )
+    .await;
+    let extra = conversation_extra(&services, &lead_conversation_id).await;
+    assert_eq!(
+        extra["mcp_server_ids"],
+        json!(["mcp-e2e-cua"]),
+        "fallback path must append enabled CUA: {extra}"
+    );
+    assert_eq!(extra["mcp_servers"], json!(["aionui-cua"]), "fallback path: {extra}");
+    assert_eq!(extra["mcp_statuses"][0]["name"], json!("aionui-cua"));
+    assert_eq!(extra["mcp_statuses"][0]["status"], json!("loaded"));
+
+    // Fallback path with CUA disabled: an already-stored CUA entry is stripped.
+    sqlx::query("UPDATE mcp_servers SET enabled = 0 WHERE id = 'mcp-e2e-cua'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    restart_member_runtime(
+        &mut app,
+        &services,
+        &token,
+        &csrf,
+        &team_id,
+        &lead_slot_id,
+        &lead_conversation_id,
+    )
+    .await;
+    let extra = conversation_extra(&services, &lead_conversation_id).await;
+    assert_eq!(extra["mcp_server_ids"], json!([]), "fallback disabled CUA: {extra}");
+    assert_eq!(extra["mcp_servers"], json!([]), "fallback disabled CUA: {extra}");
+    assert_eq!(extra["mcp_statuses"], json!([]), "fallback disabled CUA: {extra}");
+
+    // Fallback path with a channel row (chat_id-only signal): CUA is enabled and
+    // the stored snapshot is empty, yet exclude_cua keeps it out.
+    sqlx::query("UPDATE mcp_servers SET enabled = 1 WHERE id = 'mcp-e2e-cua'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE conversations SET source = 'aionui', channel_chat_id = 'slack:C123' WHERE id = ?")
+        .bind(&lead_conversation_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    restart_member_runtime(
+        &mut app,
+        &services,
+        &token,
+        &csrf,
+        &team_id,
+        &lead_slot_id,
+        &lead_conversation_id,
+    )
+    .await;
+    let extra = conversation_extra(&services, &lead_conversation_id).await;
+    assert_eq!(
+        extra["mcp_server_ids"],
+        json!([]),
+        "fallback channel chat_id must exclude CUA: {extra}"
+    );
+    assert_eq!(extra["mcp_servers"], json!([]), "fallback channel chat_id: {extra}");
+    assert_eq!(extra["mcp_statuses"], json!([]), "fallback channel chat_id: {extra}");
+}
+
 #[tokio::test]
 async fn context_reset_rejects_leader_through_the_http_contract() {
     let (mut app, services) = build_app_with_mock_agents().await;
