@@ -218,6 +218,21 @@ impl ITeamRepository for MockTeamRepo {
             .iter_mut()
             .find(|t| t.team_id == team_id && t.id == task_id)
             .ok_or_else(|| DbError::NotFound(task_id.to_owned()))?;
+        if let Some(ref expected_status) = params.expected_status
+            && task.status != *expected_status
+        {
+            return Err(DbError::NotFound(format!("task {task_id}")));
+        }
+        match &params.expected_owner {
+            None => {}
+            Some(None) if task.owner.is_some() => {
+                return Err(DbError::NotFound(format!("task {task_id}")));
+            }
+            Some(Some(expected)) if task.owner.as_deref() != Some(expected.as_str()) => {
+                return Err(DbError::NotFound(format!("task {task_id}")));
+            }
+            _ => {}
+        }
         if let Some(ref s) = params.status {
             task.status = s.clone();
         }
@@ -232,6 +247,23 @@ impl ITeamRepository for MockTeamRepo {
         }
         if let Some(ref m) = params.metadata {
             task.metadata = Some(m.clone());
+        }
+        if let Some(ref patch) = params.metadata_merge {
+            let mut merged = task
+                .metadata
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                .and_then(|value| value.as_object().cloned())
+                .unwrap_or_default();
+            if let Some(patch_object) = serde_json::from_str::<serde_json::Value>(patch)
+                .ok()
+                .and_then(|value| value.as_object().cloned())
+            {
+                for (key, value) in patch_object {
+                    merged.insert(key, value);
+                }
+            }
+            task.metadata = Some(serde_json::Value::Object(merged).to_string());
         }
         task.updated_at = now_ms();
         Ok(())

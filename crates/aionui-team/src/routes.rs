@@ -49,6 +49,22 @@ impl From<TeamError> for ApiError {
             TeamError::TeamNotFound(msg) => ApiError::NotFound(msg),
             TeamError::AgentNotFound(msg) => ApiError::NotFound(msg),
             TeamError::TaskNotFound(msg) => ApiError::NotFound(msg),
+            TeamError::TaskConflict {
+                current_owner,
+                current_status,
+            } => ApiError::coded(
+                StatusCode::CONFLICT,
+                "TEAM_TASK_CONFLICT",
+                format!(
+                    "task_conflict: current owner={} status={}",
+                    current_owner.as_deref().unwrap_or("none"),
+                    current_status
+                ),
+                Some(serde_json::json!({
+                    "current_owner": current_owner,
+                    "current_status": current_status,
+                })),
+            ),
             TeamError::InvalidRequest(msg) => {
                 if let Some(public) = classify_public_error(&msg) {
                     ApiError::coded(StatusCode::BAD_REQUEST, public.code, msg, public.details)

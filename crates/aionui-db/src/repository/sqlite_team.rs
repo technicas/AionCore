@@ -538,8 +538,18 @@ impl ITeamRepository for SqliteTeamRepository {
         if params.blocked_by.is_some() {
             set_clauses.push("blocked_by = ?");
         }
-        if params.metadata.is_some() {
-            set_clauses.push("metadata = ?");
+        match (&params.metadata, &params.metadata_merge) {
+            (Some(_), Some(_)) => {
+                // Replace then merge the patch (P5-1379 start_task CAS path).
+                set_clauses.push("metadata = json_patch(?, ?)");
+            }
+            (Some(_), None) => set_clauses.push("metadata = ?"),
+            (None, Some(_)) => {
+                // Merge patch into existing metadata (P5-1379): preserves keys
+                // written concurrently instead of replacing the whole column.
+                set_clauses.push("metadata = json_patch(COALESCE(NULLIF(metadata, ''), '{}'), ?)");
+            }
+            (None, None) => {}
         }
 
         if set_clauses.is_empty() {
@@ -547,11 +557,23 @@ impl ITeamRepository for SqliteTeamRepository {
         }
 
         set_clauses.push("updated_at = ?");
+        let mut condition_clauses = vec![
+            "team_id = ?".to_owned(),
+            "id = ?".to_owned(),
+            "EXISTS (SELECT 1 FROM teams t WHERE t.id = team_tasks.team_id AND t.user_id = ?)".to_owned(),
+        ];
+        if params.expected_status.is_some() {
+            condition_clauses.push("status = ?".to_owned());
+        }
+        match &params.expected_owner {
+            None => {}
+            Some(None) => condition_clauses.push("owner IS NULL".to_owned()),
+            Some(Some(_)) => condition_clauses.push("owner = ?".to_owned()),
+        }
         let sql = format!(
-            "UPDATE team_tasks SET {} \
-             WHERE team_id = ? AND id = ? \
-               AND EXISTS (SELECT 1 FROM teams t WHERE t.id = team_tasks.team_id AND t.user_id = ?)",
-            set_clauses.join(", ")
+            "UPDATE team_tasks SET {} WHERE {}",
+            set_clauses.join(", "),
+            condition_clauses.join(" AND ")
         );
 
         let mut query = sqlx::query(&sql);
@@ -570,10 +592,19 @@ impl ITeamRepository for SqliteTeamRepository {
         if let Some(ref metadata) = params.metadata {
             query = query.bind(metadata);
         }
+        if let Some(ref metadata_merge) = params.metadata_merge {
+            query = query.bind(metadata_merge);
+        }
         query = query.bind(now_ms());
         query = query.bind(team_id);
         query = query.bind(task_id);
         query = query.bind(user_id);
+        if let Some(ref expected_status) = params.expected_status {
+            query = query.bind(expected_status);
+        }
+        if let Some(Some(ref expected_owner)) = params.expected_owner {
+            query = query.bind(expected_owner);
+        }
 
         let result = query.execute(&self.pool).await?;
         if result.rows_affected() == 0 {

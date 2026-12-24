@@ -114,6 +114,21 @@ pub struct TaskUpdateInput {
     /// Lead only (REQ-036): replace the task's skill list (`[]` clears).
     #[serde(default)]
     pub skills: Option<Vec<String>>,
+    /// P5-1379 CAS guard: absent = unchecked; `null` = require no owner;
+    /// string = require the current owner to equal that slot id.
+    #[serde(default, deserialize_with = "deserialize_optional_nullable")]
+    pub expected_owner: Option<Option<String>>,
+    /// P5-1379 CAS guard: require the current status to equal this value.
+    #[serde(default)]
+    pub expected_status: Option<String>,
+}
+
+fn deserialize_optional_nullable<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value: Option<String> = Option::deserialize(deserializer)?;
+    Ok(Some(value))
 }
 
 /// Arguments for `team_set_agent_skills` (LeadOnly).

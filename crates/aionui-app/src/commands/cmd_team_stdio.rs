@@ -205,9 +205,25 @@ struct TaskUpdateParams {
     /// New dependency list.
     #[serde(default)]
     blocked_by: Option<Vec<String>>,
+    /// Optional CAS guard on owner: absent = unchecked; `null` = require no
+    /// owner; string = require the current owner to equal it (P5-1379).
+    #[serde(default, deserialize_with = "deserialize_optional_nullable")]
+    #[schemars(with = "Option<String>")]
+    expected_owner: Option<Option<String>>,
+    /// Optional CAS guard on status: require the current status to equal this.
+    #[serde(default)]
+    expected_status: Option<String>,
     /// Lead only: replace the task's skill list (`[]` clears it).
     #[serde(default)]
     skills: Option<Vec<String>>,
+}
+
+fn deserialize_optional_nullable<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value: Option<String> = Option::deserialize(deserializer)?;
+    Ok(Some(value))
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -431,7 +447,7 @@ impl TeamStdioServer {
 
     #[tool(
         name = "team_task_update",
-        description = "Update an existing task on the team task board."
+        description = "Update an existing task on the team task board. Optional compare-and-swap guards reject stale writes: expected_owner (omit = unchecked; null = the task must currently have no owner; a slot_id = the task owner must equal it) and expected_status (the current status must equal this value). When a guard does not match, nothing is written and the call fails with `task_conflict: current owner=<owner> status=<status>`."
     )]
     async fn task_update(&self, Parameters(params): Parameters<TaskUpdateParams>) -> CallToolResult {
         let mut arguments = serde_json::json!({
@@ -441,11 +457,20 @@ impl TeamStdioServer {
             "owner": params.owner,
             "blocked_by": params.blocked_by,
         });
+        let object = arguments
+            .as_object_mut()
+            .expect("task update params must serialize to object");
+        match params.expected_owner {
+            None => {}
+            Some(owner) => {
+                object.insert("expected_owner".into(), serde_json::json!(owner));
+            }
+        }
+        if let Some(status) = params.expected_status {
+            object.insert("expected_status".into(), serde_json::json!(status));
+        }
         if let Some(skills) = params.skills {
-            arguments
-                .as_object_mut()
-                .expect("task update params must serialize to object")
-                .insert("skills".into(), serde_json::json!(skills));
+            object.insert("skills".into(), serde_json::json!(skills));
         }
         self.forward_to_tcp("team_task_update", &arguments).await
     }
@@ -1009,6 +1034,27 @@ mod tests {
         assert!(properties.contains_key("status"));
         assert!(properties.contains_key("include_deleted"));
         assert!(properties.contains_key("limit"));
+    }
+
+    #[test]
+    fn team_stdio_task_update_schema_exposes_cas_guards() {
+        let router = TeamStdioServer::tool_router();
+        let tools = router.list_all();
+        let task_update = tools
+            .iter()
+            .find(|tool| tool.name == "team_task_update")
+            .expect("team_task_update tool missing");
+        let properties = task_update.input_schema["properties"].as_object().unwrap();
+        assert!(properties.contains_key("task_id"));
+        assert!(properties.contains_key("expected_owner"));
+        assert!(properties.contains_key("expected_status"));
+        let description = task_update
+            .description
+            .as_ref()
+            .expect("task_update description")
+            .to_string();
+        assert!(description.contains("expected_owner"));
+        assert!(description.contains("task_conflict"));
     }
 
     #[test]

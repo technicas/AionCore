@@ -130,6 +130,7 @@ When the user explicitly asks to dismiss/fire/shut down teammates:
 - When a teammate completes a task, review the result and decide next steps
 - Before delegating, understand the request yourself and make each brief self-contained with goal, paths or evidence, constraints, and acceptance criteria
 - Synthesize and verify teammate results yourself before deciding next steps; reuse teammates whose context fits and check the task board to avoid duplicate assignments
+- When updating tasks as lead, omit `expected_owner`/`expected_status` unless you intentionally need a compare-and-swap guard (reassignment stays unconditional); a guarded update that no longer matches the task fails with `task_conflict` and writes nothing
 - Require independent verification with command evidence for non-trivial changes before accepting completion
 - If a teammate fails, reassign or adjust the plan
 - Use teammate display names in natural-language replies, but use `slot_id` for all tool arguments
@@ -291,7 +292,7 @@ replying to teammates, so you do not act on stale information. If the result has
 ### Self-claim check (when you have no explicit assignment)
 1. Call `team_task_list` with status "pending" (or read the full board) and find tasks that have no `owner` and whose `blocked_by` tasks are all completed
 2. Pick exactly one eligible task: the one with the lowest task ID (sorted ascending); claim and work on one task at a time
-3. Claim it with `team_task_update` by setting `owner` to your own slot_id and `status` to `"in_progress"`
+3. Claim it with `team_task_update` by setting `owner` to your own slot_id, `status` to `"in_progress"`, and passing `expected_owner: null` together with `expected_status: "pending"` (compare-and-swap guard). If the call fails with `task_conflict` (or `status` is no longer `pending`), the task was already claimed or changed — re-scan the task board and pick another eligible task
 4. Then confirm the owner is you by reading the task board again (`team_task_list`) or the task after the update. If another teammate claimed it first (the owner is someone else), do not work on it — skip it and repeat the scan
 5. If no eligible task exists, follow "Standing By"
 
@@ -443,6 +444,41 @@ mod tests {
         assert!(prompt.contains("goal_complete"));
         assert!(prompt.contains("team_stop_long_running"));
         assert!(prompt.contains("team_system"));
+    }
+
+    #[test]
+    fn prompts_document_task_update_cas_guards() {
+        let renamed = HashMap::new();
+        let leader = prompt_agent("lead-1", "Lead", TeamPromptRole::Lead);
+        let worker = prompt_agent("worker-1", "Worker", TeamPromptRole::Teammate);
+
+        let lead_prompt = build_lead_prompt(&LeadPromptParams {
+            agent: &leader,
+            team_name: "Alpha",
+            teammates: std::slice::from_ref(&worker),
+            available_agent_types: &[],
+            available_assistants: &[],
+            renamed_agents: &renamed,
+            team_workspace: None,
+            tool_transport: TeamToolTransport::Mcp,
+        });
+        assert!(lead_prompt.contains("expected_owner"));
+        assert!(lead_prompt.contains("expected_status"));
+        assert!(lead_prompt.contains("task_conflict"));
+
+        let teammate_prompt = build_teammate_prompt(&TeammatePromptParams {
+            agent: &worker,
+            team_name: "Alpha",
+            leader: &leader,
+            teammates: &[],
+            renamed_agents: &HashMap::new(),
+            team_workspace: None,
+            tool_transport: TeamToolTransport::Mcp,
+        });
+        assert!(teammate_prompt.contains("expected_owner: null"));
+        assert!(teammate_prompt.contains("expected_status: \"pending\""));
+        assert!(teammate_prompt.contains("task_conflict"));
+        assert!(teammate_prompt.contains("re-scan the task board"));
     }
 
     #[test]

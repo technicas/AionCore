@@ -33,6 +33,11 @@ pub struct UpdateTeamParams {
 }
 
 /// Parameters for updating a task record.
+///
+/// `expected_owner` / `expected_status` are optional compare-and-swap guards
+/// (P5-1379): when set, the UPDATE only matches a row whose current column
+/// values satisfy them, and a zero-row match surfaces as `DbError::NotFound`
+/// so the caller can re-read the current row and report a conflict.
 #[derive(Debug, Clone, Default)]
 pub struct UpdateTaskParams {
     pub status: Option<String>,
@@ -40,6 +45,15 @@ pub struct UpdateTaskParams {
     pub owner: Option<String>,
     pub blocked_by: Option<String>,
     pub metadata: Option<String>,
+    /// CAS guard on `owner`: `None` = unchecked, `Some(None)` = require
+    /// `owner IS NULL`, `Some(Some(slot))` = require `owner = slot`.
+    pub expected_owner: Option<Option<String>>,
+    /// CAS guard on `status`: require the current status to equal this value.
+    pub expected_status: Option<String>,
+    /// JSON object merged into the stored `metadata` via `json_patch`
+    /// (preserves existing keys). Applied after any full `metadata` replacement
+    /// when both are set.
+    pub metadata_merge: Option<String>,
 }
 
 /// Data access abstraction for team collaboration tables.

@@ -183,6 +183,9 @@ pub enum TeamToolErrorCode {
     SkillRequestConflict,
     SkillRequestLimit,
     SkillUnsupported,
+    /// P5-1379: a conditional `team_task_update` guard no longer matches the
+    /// task's current owner/status.
+    TaskConflict,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -458,7 +461,7 @@ fn tool_specs() -> Vec<TeamToolSpec> {
         TeamToolSpec {
             name: TeamToolName::TeamTaskUpdate,
             permission: TeamToolPermission::AnyTeamAgent,
-            description: "Update an existing task on the team task board.",
+            description: "Update an existing task on the team task board. Optional compare-and-swap guards reject stale writes: expected_owner (omit = unchecked; null = the task must currently have no owner; a slot_id = the task owner must equal it) and expected_status (the current status must equal this value). When a guard does not match, nothing is written and the call fails with `task_conflict: current owner=<owner> status=<status>`.",
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -468,6 +471,15 @@ fn tool_specs() -> Vec<TeamToolSpec> {
                     "description": { "type": "string", "description": "New description" },
                     "owner": { "type": "string", "description": "New owning agent slotId" },
                     "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "New dependency list" },
+                    "expected_owner": {
+                        "type": ["string", "null"],
+                        "description": "Optional CAS guard on owner: omit to skip the check; null requires the task to currently have no owner; a slot_id requires the current owner to equal it."
+                    },
+                    "expected_status": {
+                        "type": "string",
+                        "enum": ["pending", "in_progress", "completed", "deleted"],
+                        "description": "Optional CAS guard: require the task's current status to equal this value."
+                    },
                     "skills": {
                         "type": "array",
                         "items": { "type": "string" },

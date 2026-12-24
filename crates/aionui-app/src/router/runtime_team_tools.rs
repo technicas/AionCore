@@ -170,6 +170,8 @@ fn status_for_error(code: TeamToolErrorCode) -> StatusCode {
         | TeamToolErrorCode::SkillRequestConflict
         | TeamToolErrorCode::SkillUnsupported => StatusCode::UNPROCESSABLE_ENTITY,
         TeamToolErrorCode::SkillRequestLimit => StatusCode::TOO_MANY_REQUESTS,
-        TeamToolErrorCode::TransportUnavailable | TeamToolErrorCode::RuntimeContextMissing => StatusCode::CONFLICT,
+        TeamToolErrorCode::TransportUnavailable
+        | TeamToolErrorCode::RuntimeContextMissing
+        | TeamToolErrorCode::TaskConflict => StatusCode::CONFLICT,
     }
 }

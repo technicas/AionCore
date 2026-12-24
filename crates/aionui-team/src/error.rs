@@ -13,6 +13,18 @@ pub enum TeamError {
     #[error("Task not found: {0}")]
     TaskNotFound(String),
 
+    /// P5-1379: a conditional task update matched no row because the task's
+    /// current owner/status no longer satisfied the caller's guard.
+    #[error(
+        "task_conflict: current owner={} status={}",
+        current_owner.as_deref().unwrap_or("none"),
+        current_status
+    )]
+    TaskConflict {
+        current_owner: Option<String>,
+        current_status: String,
+    },
+
     #[error("Invalid request: {0}")]
     InvalidRequest(String),
 

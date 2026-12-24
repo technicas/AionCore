@@ -105,9 +105,12 @@ fn map_tool_error(error: ToolCallError) -> TeamToolErrorPayload {
         }
         Some("TEAM_SKILL_REQUEST_LIMIT") => TeamToolErrorCode::SkillRequestLimit,
         Some("TEAM_SKILL_UNSUPPORTED") => TeamToolErrorCode::SkillUnsupported,
+        Some("TEAM_TASK_CONFLICT") => TeamToolErrorCode::TaskConflict,
         _ => {
             if error.message.starts_with("Unknown tool:") {
                 TeamToolErrorCode::UnknownTool
+            } else if error.message.starts_with("task_conflict:") {
+                TeamToolErrorCode::TaskConflict
             } else if error.message.starts_with("Only Lead") {
                 TeamToolErrorCode::PermissionDenied
             } else if error.message.starts_with("Invalid params")

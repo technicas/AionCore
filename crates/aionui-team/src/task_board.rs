@@ -2,9 +2,8 @@ use std::sync::Arc;
 
 use aionui_api_types::TeamTaskChange;
 use aionui_common::{TimestampMs, generate_id, now_ms};
-use aionui_db::ITeamRepository;
-use aionui_db::UpdateTaskParams;
 use aionui_db::models::TeamTaskRow;
+use aionui_db::{DbError, ITeamRepository, UpdateTaskParams};
 use tracing::debug;
 
 use crate::activity_mapping::task_to_response;
@@ -22,6 +21,10 @@ pub struct TaskBoard {
 }
 
 /// Optional fields for task update.
+///
+/// `expected_owner` / `expected_status` are optional compare-and-swap guards
+/// (P5-1379): the update only applies while the stored task still satisfies
+/// them; a stale guard surfaces as [`TeamError::TaskConflict`].
 #[derive(Debug, Clone, Default)]
 pub struct TaskUpdate {
     pub status: Option<TaskStatus>,
@@ -29,6 +32,11 @@ pub struct TaskUpdate {
     pub owner: Option<String>,
     pub blocked_by: Option<Vec<String>>,
     pub metadata: Option<serde_json::Value>,
+    /// `None` = unchecked; `Some(None)` = require no owner;
+    /// `Some(Some(slot))` = require owner == slot.
+    pub expected_owner: Option<Option<String>>,
+    /// Require the current status to equal this value.
+    pub expected_status: Option<TaskStatus>,
 }
 
 impl TaskBoard {
@@ -116,24 +124,35 @@ impl TaskBoard {
     }
 
     pub async fn update_task(&self, team_id: &str, task_id: &str, update: &TaskUpdate) -> Result<TeamTask, TeamError> {
-        let existing = self
-            .repo
-            .find_task_by_id(&self.user_id, team_id, task_id)
-            .await?
-            .ok_or_else(|| TeamError::TaskNotFound(task_id.to_owned()))?;
-
+        let conditional = update.expected_owner.is_some() || update.expected_status.is_some();
         let params = UpdateTaskParams {
             status: update.status.map(|s| s.to_string()),
             description: update.description.clone(),
             owner: update.owner.clone(),
             blocked_by: update.blocked_by.as_ref().map(serde_json::to_string).transpose()?,
             metadata: update.metadata.as_ref().map(serde_json::to_string).transpose()?,
+            expected_owner: update.expected_owner.clone(),
+            expected_status: update.expected_status.map(|s| s.to_string()),
+            metadata_merge: None,
         };
 
-        self.repo.update_task(&self.user_id, team_id, task_id, &params).await?;
-
-        if update.status == Some(TaskStatus::Completed) {
-            self.check_unblocks(team_id, task_id, &existing).await?;
+        if let Err(error) = self.repo.update_task(&self.user_id, team_id, task_id, &params).await {
+            return match error {
+                DbError::NotFound(_) if conditional => {
+                    // P5-1379: a conditional UPDATE matched no row. Re-read the
+                    // current row: absent → TaskNotFound; present → the guard
+                    // was stale → TaskConflict carrying the current state.
+                    match self.repo.find_task_by_id(&self.user_id, team_id, task_id).await? {
+                        Some(current) => Err(TeamError::TaskConflict {
+                            current_owner: current.owner,
+                            current_status: current.status,
+                        }),
+                        None => Err(TeamError::TaskNotFound(task_id.to_owned())),
+                    }
+                }
+                DbError::NotFound(_) => Err(TeamError::TaskNotFound(task_id.to_owned())),
+                other => Err(other.into()),
+            };
         }
 
         let updated = self
@@ -141,6 +160,10 @@ impl TaskBoard {
             .find_task_by_id(&self.user_id, team_id, task_id)
             .await?
             .ok_or_else(|| TeamError::TaskNotFound(task_id.to_owned()))?;
+
+        if update.status == Some(TaskStatus::Completed) {
+            self.check_unblocks(team_id, task_id, &updated).await?;
+        }
 
         debug!(team_id, task_id, "task updated");
 
@@ -173,20 +196,39 @@ impl TaskBoard {
             return Ok(Some(task));
         }
 
-        let mut metadata = task
-            .metadata
-            .clone()
-            .unwrap_or_else(|| serde_json::Value::Object(Default::default()));
-        if let Some(object) = metadata.as_object_mut() {
-            object.insert("started_at_ms".to_owned(), serde_json::json!(started_at_ms));
-        }
-
-        let update = TaskUpdate {
-            status: Some(TaskStatus::InProgress),
-            metadata: Some(metadata),
-            ..TaskUpdate::default()
+        // P5-1379: status-only CAS (`status = 'pending'`) so a concurrent
+        // transition cannot be overwritten. `started_at_ms` is merged into the
+        // stored metadata with json_patch so concurrent metadata keys survive.
+        let patch = serde_json::json!({ "started_at_ms": started_at_ms }).to_string();
+        let params = UpdateTaskParams {
+            status: Some(TaskStatus::InProgress.to_string()),
+            metadata_merge: Some(patch),
+            expected_status: Some(TaskStatus::Pending.to_string()),
+            ..UpdateTaskParams::default()
         };
-        self.update_task(team_id, task_id, &update).await.map(Some)
+        match self.repo.update_task(&self.user_id, team_id, task_id, &params).await {
+            Ok(()) => {
+                let updated = self
+                    .repo
+                    .find_task_by_id(&self.user_id, team_id, task_id)
+                    .await?
+                    .ok_or_else(|| TeamError::TaskNotFound(task_id.to_owned()))?;
+                let task = TeamTask::from_row(&updated).map_err(TeamError::Json)?;
+                if let Some(events) = &self.events {
+                    events.broadcast_task_changed(task_to_response(&task), TeamTaskChange::Updated);
+                }
+                Ok(Some(task))
+            }
+            Err(DbError::NotFound(_)) => {
+                // CAS lost: another writer moved the task out of pending —
+                // return its current state without overwriting it.
+                let current = self.repo.find_task_by_id(&self.user_id, team_id, task_id).await?;
+                current
+                    .map(|row| TeamTask::from_row(&row).map_err(TeamError::Json))
+                    .transpose()
+            }
+            Err(other) => Err(other.into()),
+        }
     }
 
     pub async fn list_tasks(&self, team_id: &str) -> Result<Vec<TeamTask>, TeamError> {

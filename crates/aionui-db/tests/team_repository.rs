@@ -724,6 +724,174 @@ async fn update_task_description_and_owner() {
 }
 
 #[tokio::test]
+async fn update_task_conditional_guards_match_and_reject_stale_rows() {
+    let (repo, _db) = repo().await;
+    repo.create_team(&make_team("t1", "Team")).await.unwrap();
+    repo.create_task(DEFAULT_USER_ID, &make_task("tk1", "t1", "Task"))
+        .await
+        .unwrap();
+
+    // expected_owner: Some(None) matches an unowned task; expected_status matches.
+    repo.update_task(
+        DEFAULT_USER_ID,
+        "t1",
+        "tk1",
+        &UpdateTaskParams {
+            owner: Some("agent-1".into()),
+            status: Some("in_progress".into()),
+            expected_owner: Some(None),
+            expected_status: Some("pending".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let current = repo
+        .find_task_by_id(DEFAULT_USER_ID, "t1", "tk1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.owner.as_deref(), Some("agent-1"));
+    assert_eq!(current.status, "in_progress");
+
+    // Stale guard: expected_owner null no longer matches; the row stays unchanged
+    // and the current row remains readable for conflict reporting.
+    let stale = repo
+        .update_task(
+            DEFAULT_USER_ID,
+            "t1",
+            "tk1",
+            &UpdateTaskParams {
+                status: Some("completed".into()),
+                expected_owner: Some(None),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(matches!(stale, Err(DbError::NotFound(_))));
+    let current = repo
+        .find_task_by_id(DEFAULT_USER_ID, "t1", "tk1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.status, "in_progress");
+    assert_eq!(current.owner.as_deref(), Some("agent-1"));
+
+    // Owner mismatch and status mismatch are both rejected.
+    let wrong_owner = repo
+        .update_task(
+            DEFAULT_USER_ID,
+            "t1",
+            "tk1",
+            &UpdateTaskParams {
+                owner: Some("agent-2".into()),
+                expected_owner: Some(Some("agent-9".into())),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(matches!(wrong_owner, Err(DbError::NotFound(_))));
+    let wrong_status = repo
+        .update_task(
+            DEFAULT_USER_ID,
+            "t1",
+            "tk1",
+            &UpdateTaskParams {
+                status: Some("completed".into()),
+                expected_status: Some("pending".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(matches!(wrong_status, Err(DbError::NotFound(_))));
+    let current = repo
+        .find_task_by_id(DEFAULT_USER_ID, "t1", "tk1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.owner.as_deref(), Some("agent-1"));
+    assert_eq!(current.status, "in_progress");
+
+    // Matching owner + status guards succeed.
+    repo.update_task(
+        DEFAULT_USER_ID,
+        "t1",
+        "tk1",
+        &UpdateTaskParams {
+            status: Some("completed".into()),
+            expected_owner: Some(Some("agent-1".into())),
+            expected_status: Some("in_progress".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let current = repo
+        .find_task_by_id(DEFAULT_USER_ID, "t1", "tk1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.status, "completed");
+}
+
+#[tokio::test]
+async fn update_task_metadata_merge_preserves_existing_keys() {
+    let (repo, _db) = repo().await;
+    repo.create_team(&make_team("t1", "Team")).await.unwrap();
+    let mut task = make_task("tk1", "t1", "Task");
+    task.metadata = Some(r#"{"skills":["cron"],"note":"keep"}"#.into());
+    repo.create_task(DEFAULT_USER_ID, &task).await.unwrap();
+
+    repo.update_task(
+        DEFAULT_USER_ID,
+        "t1",
+        "tk1",
+        &UpdateTaskParams {
+            status: Some("in_progress".into()),
+            metadata_merge: Some(r#"{"started_at_ms":1234}"#.into()),
+            expected_status: Some("pending".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let updated = repo
+        .find_task_by_id(DEFAULT_USER_ID, "t1", "tk1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.status, "in_progress");
+    let metadata: serde_json::Value = serde_json::from_str(updated.metadata.as_deref().unwrap()).unwrap();
+    assert_eq!(metadata["skills"], serde_json::json!(["cron"]));
+    assert_eq!(metadata["note"], "keep");
+    assert_eq!(metadata["started_at_ms"], serde_json::json!(1234));
+
+    // Merging into a NULL metadata column starts a fresh object.
+    let mut bare = make_task("tk2", "t1", "Bare");
+    bare.metadata = None;
+    repo.create_task(DEFAULT_USER_ID, &bare).await.unwrap();
+    repo.update_task(
+        DEFAULT_USER_ID,
+        "t1",
+        "tk2",
+        &UpdateTaskParams {
+            metadata_merge: Some(r#"{"started_at_ms":99}"#.into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let updated = repo
+        .find_task_by_id(DEFAULT_USER_ID, "t1", "tk2")
+        .await
+        .unwrap()
+        .unwrap();
+    let metadata: serde_json::Value = serde_json::from_str(updated.metadata.as_deref().unwrap()).unwrap();
+    assert_eq!(metadata["started_at_ms"], serde_json::json!(99));
+}
+
+#[tokio::test]
 async fn update_nonexistent_task_returns_not_found() {
     let (repo, _db) = repo().await;
     let result = repo

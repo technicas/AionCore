@@ -951,6 +951,109 @@ async fn ttu3_update_nonexistent_task() {
     env.server.stop();
 }
 
+#[tokio::test]
+async fn ttu_cas_guards_reject_stale_claim_with_task_conflict_text() {
+    let env = setup().await;
+    let mut stream = connect_and_init(env.server.port(), "test-token-123", "lead-1").await;
+    let task_id = create_task(&mut stream, 2, "Claim me", None).await;
+
+    // First claim with both CAS guards (expected_owner null, expected_status pending).
+    let claim = call_tool(
+        &mut stream,
+        3,
+        "team_task_update",
+        json!({
+            "task_id": task_id,
+            "owner": "worker-1",
+            "status": "in_progress",
+            "expected_owner": null,
+            "expected_status": "pending"
+        }),
+    )
+    .await;
+    assert!(!is_error_response(&claim), "first claim must pass the guards: {claim}");
+    let payload: Value = serde_json::from_str(&extract_text(&claim)).unwrap();
+    assert_eq!(payload["status"], "ok");
+    assert_eq!(payload["task"]["owner"], "worker-1");
+    assert_eq!(payload["task"]["status"], "in_progress");
+
+    // A stale second claimant using the same guards is rejected with readable text.
+    let stale = call_tool(
+        &mut stream,
+        4,
+        "team_task_update",
+        json!({
+            "task_id": task_id,
+            "owner": "lead-1",
+            "status": "in_progress",
+            "expected_owner": null,
+            "expected_status": "pending"
+        }),
+    )
+    .await;
+    assert!(is_error_response(&stale), "stale claim must be rejected: {stale}");
+    assert!(
+        extract_text(&stale).contains("task_conflict: current owner=worker-1 status=in_progress"),
+        "unexpected conflict text: {}",
+        extract_text(&stale)
+    );
+
+    // Wrong expected_owner value is rejected too; the stored task is untouched.
+    let wrong_owner = call_tool(
+        &mut stream,
+        5,
+        "team_task_update",
+        json!({
+            "task_id": task_id,
+            "description": "should not apply",
+            "expected_owner": "lead-1",
+            "expected_status": "in_progress"
+        }),
+    )
+    .await;
+    assert!(is_error_response(&wrong_owner));
+    assert!(extract_text(&wrong_owner).contains("task_conflict: current owner=worker-1 status=in_progress"));
+    let list_resp = call_tool(&mut stream, 6, "team_task_list", json!({})).await;
+    let tasks: Vec<Value> = serde_json::from_str(&extract_text(&list_resp)).unwrap();
+    assert_eq!(tasks[0]["owner"], "worker-1");
+    assert_eq!(tasks[0]["status"], "in_progress");
+
+    // A matching guard still succeeds (owner=worker-1, status=in_progress).
+    let completed = call_tool(
+        &mut stream,
+        7,
+        "team_task_update",
+        json!({
+            "task_id": task_id,
+            "status": "completed",
+            "expected_owner": "worker-1",
+            "expected_status": "in_progress"
+        }),
+    )
+    .await;
+    assert!(
+        !is_error_response(&completed),
+        "matching guards must succeed: {completed}"
+    );
+
+    // Invalid expected_status is rejected as invalid params.
+    let invalid = call_tool(
+        &mut stream,
+        8,
+        "team_task_update",
+        json!({ "task_id": task_id, "expected_status": "bogus" }),
+    )
+    .await;
+    assert!(is_error_response(&invalid));
+    assert!(
+        extract_text(&invalid).contains("Invalid params: invalid expected_status 'bogus'"),
+        "unexpected invalid status text: {}",
+        extract_text(&invalid)
+    );
+
+    env.server.stop();
+}
+
 // ---------------------------------------------------------------------------
 // Tests: team_members (TM-1)
 // ---------------------------------------------------------------------------

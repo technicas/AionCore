@@ -551,6 +551,16 @@ impl ToolCallError {
                 (Some("TEAM_SKILL_REQUEST_LIMIT"), Some(json!({ "reason": reason })))
             }
             TeamError::SkillUnsupported(reason) => (Some("TEAM_SKILL_UNSUPPORTED"), Some(json!({ "reason": reason }))),
+            TeamError::TaskConflict {
+                current_owner,
+                current_status,
+            } => (
+                Some("TEAM_TASK_CONFLICT"),
+                Some(json!({
+                    "current_owner": current_owner,
+                    "current_status": current_status,
+                })),
+            ),
             _ => (None, None),
         };
         Self {
@@ -1570,6 +1580,15 @@ async fn exec_task_update(
         None => None,
     };
 
+    let expected_status = match input.expected_status.as_deref() {
+        Some(raw) => Some(TaskStatus::parse(raw).ok_or_else(|| {
+            ToolCallError::from_message(format!(
+                "Invalid params: invalid expected_status '{raw}' (expected pending, in_progress, completed, or deleted)"
+            ))
+        })?),
+        None => None,
+    };
+
     let task = scheduler
         .update_task_with_metadata(
             &input.task_id,
@@ -1578,9 +1597,11 @@ async fn exec_task_update(
             input.owner,
             input.blocked_by,
             metadata,
+            input.expected_owner,
+            expected_status,
         )
         .await
-        .map_err(|e| ToolCallError::from_message(e.to_string()))?;
+        .map_err(ToolCallError::from_team_error)?;
 
     // REQ-058 b (Q4): a task edit changes the board; clear the long-running
     // empty-board backoff eagerly so the next evaluation is not held back by

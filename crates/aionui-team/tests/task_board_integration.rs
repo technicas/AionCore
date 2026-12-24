@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use aionui_common::now_ms;
 use aionui_db::{ITeamRepository, SqliteTeamRepository, init_database_memory};
-use aionui_team::{TaskBoard, TaskStatus, TaskUpdate};
+use aionui_team::{TaskBoard, TaskStatus, TaskUpdate, TeamError};
 
 async fn setup() -> (TaskBoard, aionui_db::Database) {
     let db = init_database_memory().await.unwrap();
@@ -336,4 +336,218 @@ async fn dc4_blocked_by_blocks_bidirectional_consistency() {
     let b_found = tasks.iter().find(|t| t.id == b.id).unwrap();
     assert!(a_found.blocks.contains(&b.id));
     assert!(b_found.blocked_by.contains(&a.id));
+}
+
+// -- P5-1379: conditional task updates (CAS) ---------------------------------
+
+#[tokio::test]
+async fn concurrent_claims_on_a_pending_task_have_exactly_one_winner() {
+    let (board, _db) = setup().await;
+    let task = board.create_task("t1", "Claim me", None, None, &[]).await.unwrap();
+    let first_update = TaskUpdate {
+        owner: Some("worker-a".into()),
+        status: Some(TaskStatus::InProgress),
+        expected_owner: Some(None),
+        expected_status: Some(TaskStatus::Pending),
+        ..Default::default()
+    };
+    let second_update = TaskUpdate {
+        owner: Some("worker-b".into()),
+        status: Some(TaskStatus::InProgress),
+        expected_owner: Some(None),
+        expected_status: Some(TaskStatus::Pending),
+        ..Default::default()
+    };
+
+    let (first, second) = tokio::join!(
+        board.update_task("t1", &task.id, &first_update),
+        board.update_task("t1", &task.id, &second_update)
+    );
+    let winners = usize::from(first.is_ok()) + usize::from(second.is_ok());
+    assert_eq!(
+        winners, 1,
+        "exactly one concurrent claim must win: first={first:?}, second={second:?}"
+    );
+    let winner = if first.is_ok() { "worker-a" } else { "worker-b" };
+    let conflict = if first.is_err() { &first } else { &second };
+    match conflict {
+        Err(TeamError::TaskConflict {
+            current_owner,
+            current_status,
+        }) => {
+            assert_eq!(current_owner.as_deref(), Some(winner));
+            assert_eq!(current_status, "in_progress");
+        }
+        other => panic!("expected TaskConflict for the losing claim, got {other:?}"),
+    }
+
+    let stored = board.get_task("t1", &task.id).await.unwrap().unwrap();
+    assert_eq!(stored.owner.as_deref(), Some(winner));
+    assert_eq!(stored.status, TaskStatus::InProgress);
+}
+
+#[tokio::test]
+async fn stale_conditional_updates_are_rejected_with_task_conflict() {
+    let (board, _db) = setup().await;
+    let task = board.create_task("t1", "Work", None, None, &[]).await.unwrap();
+    let claimed = board
+        .update_task(
+            "t1",
+            &task.id,
+            &TaskUpdate {
+                owner: Some("worker-a".into()),
+                status: Some(TaskStatus::InProgress),
+                expected_owner: Some(None),
+                expected_status: Some(TaskStatus::Pending),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(claimed.owner.as_deref(), Some("worker-a"));
+
+    // A stale claimant that still saw owner=None / status=pending is rejected.
+    let stale_claim = board
+        .update_task(
+            "t1",
+            &task.id,
+            &TaskUpdate {
+                owner: Some("worker-b".into()),
+                status: Some(TaskStatus::InProgress),
+                expected_owner: Some(None),
+                expected_status: Some(TaskStatus::Pending),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    match stale_claim {
+        TeamError::TaskConflict {
+            current_owner,
+            current_status,
+        } => {
+            assert_eq!(current_owner.as_deref(), Some("worker-a"));
+            assert_eq!(current_status, "in_progress");
+        }
+        other => panic!("expected TaskConflict, got {other:?}"),
+    }
+
+    // A stale completion with mismatched expected_status is rejected.
+    let stale_complete = board
+        .update_task(
+            "t1",
+            &task.id,
+            &TaskUpdate {
+                status: Some(TaskStatus::Completed),
+                expected_owner: Some(Some("worker-a".into())),
+                expected_status: Some(TaskStatus::Pending),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(stale_complete, TeamError::TaskConflict { .. }));
+
+    // Matching guards succeed; a stale writer then cannot regress completed.
+    let completed = board
+        .update_task(
+            "t1",
+            &task.id,
+            &TaskUpdate {
+                status: Some(TaskStatus::Completed),
+                expected_owner: Some(Some("worker-a".into())),
+                expected_status: Some(TaskStatus::InProgress),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(completed.status, TaskStatus::Completed);
+    let regression = board
+        .update_task(
+            "t1",
+            &task.id,
+            &TaskUpdate {
+                status: Some(TaskStatus::InProgress),
+                expected_status: Some(TaskStatus::InProgress),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(regression, TeamError::TaskConflict { .. }));
+
+    let stored = board.get_task("t1", &task.id).await.unwrap().unwrap();
+    assert_eq!(stored.status, TaskStatus::Completed);
+    assert_eq!(stored.owner.as_deref(), Some("worker-a"));
+}
+
+#[tokio::test]
+async fn conditional_update_for_missing_task_is_task_not_found() {
+    let (board, _db) = setup().await;
+    let err = board
+        .update_task(
+            "t1",
+            "missing",
+            &TaskUpdate {
+                owner: Some("worker-a".into()),
+                expected_owner: Some(None),
+                expected_status: Some(TaskStatus::Pending),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, TeamError::TaskNotFound(_)), "got {err:?}");
+}
+
+#[tokio::test]
+async fn start_task_if_pending_merges_metadata_and_never_regresses_terminal_tasks() {
+    let (board, _db) = setup().await;
+    let metadata = serde_json::json!({"skills": ["cron"], "custom": {"k": 1}});
+    let task = board
+        .create_task_with_metadata("t1", "Work", None, None, &[], Some(metadata))
+        .await
+        .unwrap();
+    let started = board
+        .start_task_if_pending("t1", &task.id, 1_234)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(started.status, TaskStatus::InProgress);
+    let meta = started.metadata.clone().expect("metadata");
+    assert_eq!(
+        meta["skills"],
+        serde_json::json!(["cron"]),
+        "existing keys must survive"
+    );
+    assert_eq!(
+        meta["custom"],
+        serde_json::json!({"k": 1}),
+        "existing keys must survive"
+    );
+    assert_eq!(meta["started_at_ms"], serde_json::json!(1_234));
+
+    board
+        .update_task(
+            "t1",
+            &task.id,
+            &TaskUpdate {
+                status: Some(TaskStatus::Completed),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let after = board
+        .start_task_if_pending("t1", &task.id, 9_999)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.status, TaskStatus::Completed, "completed task must not regress");
+    assert_eq!(
+        after.metadata.as_ref().unwrap()["started_at_ms"],
+        serde_json::json!(1_234),
+        "a non-pending task must not be re-stamped"
+    );
 }

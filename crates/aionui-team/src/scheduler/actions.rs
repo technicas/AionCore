@@ -36,12 +36,16 @@ impl TeammateManager {
         owner: Option<String>,
         blocked_by: Option<Vec<String>>,
     ) -> Result<crate::types::TeamTask, TeamError> {
-        self.update_task_with_metadata(task_id, status, description, owner, blocked_by, None)
+        self.update_task_with_metadata(task_id, status, description, owner, blocked_by, None, None, None)
             .await
     }
 
     /// REQ-036: update a task and optionally replace its metadata (used for
     /// task `skills`). Existing metadata keys must be merged by the caller.
+    ///
+    /// P5-1379: `expected_owner` / `expected_status` are optional CAS guards
+    /// (see [`crate::task_board::TaskUpdate`]).
+    #[allow(clippy::too_many_arguments)]
     pub async fn update_task_with_metadata(
         &self,
         task_id: &str,
@@ -50,6 +54,8 @@ impl TeammateManager {
         owner: Option<String>,
         blocked_by: Option<Vec<String>>,
         metadata: Option<serde_json::Value>,
+        expected_owner: Option<Option<String>>,
+        expected_status: Option<crate::types::TaskStatus>,
     ) -> Result<crate::types::TeamTask, TeamError> {
         use crate::task_board::TaskUpdate;
         use crate::types::TaskStatus;
@@ -60,6 +66,8 @@ impl TeammateManager {
             owner,
             blocked_by,
             metadata,
+            expected_owner,
+            expected_status,
         };
         self.task_board.update_task(&self.team_id, task_id, &update).await
     }
