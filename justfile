@@ -54,8 +54,8 @@ lint:
     @just _cargo clippy --workspace -- -D warnings
 
 lint-fix:
-    @echo "[$(Get-Date -Format 'yyyy-MM-ddTHH:mm:sszzz')] lint-fix: cargo fix"
-    @just _cargo fix --allow-dirty --allow-staged
+    # `cargo clippy --fix` applies rustc machine-applicable suggestions too, so
+    # one pass covers the previous `cargo fix` + `clippy --fix` two-pass lint.
     @echo "[$(Get-Date -Format 'yyyy-MM-ddTHH:mm:sszzz')] lint-fix: cargo clippy --fix"
     @just _cargo clippy --fix --workspace --allow-dirty --allow-staged -- -D warnings
 
