@@ -271,7 +271,7 @@ impl TeamSessionService {
                     remaining_turns: budget.max_turns.saturating_sub(state.turns_used),
                 }
             } else {
-                LongRunningDecision::Declined
+                LongRunningDecision::Declined { decided_at: now }
             };
             if let Err(error) = session.notify_long_running_decision(decision).await {
                 warn!(team_id, error = %error, "long-running decision notice failed (non-fatal)");

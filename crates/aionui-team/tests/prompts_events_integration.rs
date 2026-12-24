@@ -179,6 +179,7 @@ async fn projection_inserts_user_visible_bubble_with_stripped_system_notes() {
         files: vec![],
         visibility: TeamVisibilityPolicy::user_message(),
         dedupe_key: None,
+        notice: None,
     };
 
     let projected = projection.project(req).await.unwrap();

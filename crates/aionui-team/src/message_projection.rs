@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use aionui_api_types::WebSocketMessage;
+use aionui_api_types::{TeamLongRunGuidanceNotice, WebSocketMessage};
 use aionui_db::models::MessageRow;
 use aionui_realtime::EventBroadcaster;
 use async_trait::async_trait;
@@ -35,6 +35,9 @@ pub struct TeamProjectionRequest {
     pub files: Vec<String>,
     pub visibility: TeamVisibilityPolicy,
     pub dedupe_key: Option<String>,
+    /// P5-1399: optional structured `team_notice` payload written alongside
+    /// the readable `content` text for `TeamSystem` rows (additive metadata).
+    pub notice: Option<TeamLongRunGuidanceNotice>,
 }
 
 impl TeamProjectionRequest {
@@ -56,6 +59,7 @@ impl TeamProjectionRequest {
             files,
             visibility: TeamVisibilityPolicy::user_message(),
             dedupe_key: None,
+            notice: None,
         }
     }
 
@@ -88,6 +92,7 @@ impl TeamProjectionRequest {
             content: content.into(),
             files: Vec::new(),
             visibility: TeamVisibilityPolicy::teammate_message(),
+            notice: None,
         }
     }
 
@@ -112,7 +117,26 @@ impl TeamProjectionRequest {
             content: content.into(),
             files: Vec::new(),
             visibility: TeamVisibilityPolicy::teammate_message(),
+            notice: None,
         }
+    }
+
+    /// P5-1399: `team_system` projection carrying an optional structured
+    /// `team_notice` payload alongside the readable `content` text.
+    #[allow(clippy::too_many_arguments)]
+    pub fn team_system_visible_with_notice(
+        user_id: impl Into<String>,
+        team_id: impl Into<String>,
+        slot_id: impl Into<String>,
+        conversation_id: impl Into<String>,
+        content: impl Into<String>,
+        mailbox_message_id: impl Into<String>,
+        notice: Option<TeamLongRunGuidanceNotice>,
+    ) -> Self {
+        let mut request =
+            Self::team_system_visible(user_id, team_id, slot_id, conversation_id, content, mailbox_message_id);
+        request.notice = notice;
+        request
     }
 
     fn should_insert_visible_bubble(&self) -> bool {
@@ -277,16 +301,23 @@ where
                     }),
                 )
             }
-            TeamProjectionSource::TeamSystem => (
-                "left",
-                serde_json::json!({
+            TeamProjectionSource::TeamSystem => {
+                let mut content = serde_json::json!({
                     "content": request.content,
                     "teammate_message": true,
                     "sender_name": "team_system",
                     "sender_backend": null,
                     "sender_conversation_id": null,
-                }),
-            ),
+                });
+                if let Some(notice) = &request.notice
+                    && let Some(object) = content.as_object_mut()
+                {
+                    // P5-1399: additive structured metadata; the readable text
+                    // in `content` remains the fallback for older clients.
+                    object.insert("team_notice".into(), serde_json::to_value(notice)?);
+                }
+                ("left", content)
+            }
             TeamProjectionSource::Teammate {
                 from_slot_id: _,
                 from_name,
@@ -316,5 +347,85 @@ where
             created_at,
             backend_turn_id: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aionui_api_types::TeamAutonomyBudget;
+
+    #[test]
+    fn build_message_row_attaches_team_notice_additively_for_team_system() {
+        let budget = TeamAutonomyBudget {
+            max_turns: 50,
+            max_wall_clock_hours: 4,
+            max_no_progress: 3,
+        };
+        let notice = TeamLongRunGuidanceNotice::approved(1_798_108_500_000, budget);
+        let request = TeamProjectionRequest::team_system_visible_with_notice(
+            "user-1",
+            "team-1",
+            "lead-1",
+            "conv-lead",
+            "引导文本",
+            "mailbox-1",
+            Some(notice),
+        );
+        let row =
+            TeamMessageProjection::<dyn TeamProjectionMessageStore>::build_message_row(&request, "msg-1", 123).unwrap();
+        assert_eq!(row.position.as_deref(), Some("left"));
+        let content: serde_json::Value = serde_json::from_str(&row.content).unwrap();
+        assert_eq!(content["content"], "引导文本");
+        assert_eq!(content["teammate_message"], true);
+        assert_eq!(content["sender_name"], "team_system");
+        assert_eq!(content["team_notice"]["kind"], "long_running_guidance");
+        assert_eq!(content["team_notice"]["decision"], "approved");
+        assert_eq!(content["team_notice"]["budget"]["max_turns"], 50);
+        assert_eq!(content["team_notice"]["budget"]["max_wall_clock_hours"], 4);
+        assert_eq!(content["team_notice"]["budget"]["max_no_progress"], 3);
+        assert_eq!(content["team_notice"]["decided_at"], 1_798_108_500_000_i64);
+        assert_eq!(
+            content["team_notice"]["deadline_at"],
+            1_798_108_500_000_i64 + 4 * 3_600_000
+        );
+
+        // Without a notice the row keeps the legacy five-key shape.
+        let plain = TeamProjectionRequest::team_system_visible(
+            "user-1",
+            "team-1",
+            "lead-1",
+            "conv-lead",
+            "plain text",
+            "mailbox-2",
+        );
+        let row =
+            TeamMessageProjection::<dyn TeamProjectionMessageStore>::build_message_row(&plain, "msg-2", 123).unwrap();
+        let content: serde_json::Value = serde_json::from_str(&row.content).unwrap();
+        assert_eq!(content["content"], "plain text");
+        assert!(content.get("team_notice").is_none());
+    }
+
+    #[test]
+    fn declined_notice_omits_budget_and_deadline_in_row_content() {
+        let notice = TeamLongRunGuidanceNotice::declined(1_798_108_500_000);
+        let request = TeamProjectionRequest::team_system_visible_with_notice(
+            "user-1",
+            "team-1",
+            "lead-1",
+            "conv-lead",
+            "拒绝文本",
+            "mailbox-3",
+            Some(notice),
+        );
+        let row =
+            TeamMessageProjection::<dyn TeamProjectionMessageStore>::build_message_row(&request, "msg-3", 123).unwrap();
+        let content: serde_json::Value = serde_json::from_str(&row.content).unwrap();
+        assert_eq!(content["content"], "拒绝文本");
+        assert_eq!(content["team_notice"]["kind"], "long_running_guidance");
+        assert_eq!(content["team_notice"]["decision"], "declined");
+        assert_eq!(content["team_notice"]["decided_at"], 1_798_108_500_000_i64);
+        assert!(content["team_notice"].get("budget").is_none());
+        assert!(content["team_notice"].get("deadline_at").is_none());
     }
 }

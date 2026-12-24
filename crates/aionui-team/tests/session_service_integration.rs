@@ -9003,6 +9003,7 @@ struct AutonomyHarness {
     repo: Arc<FullMockTeamRepo>,
     broadcaster: Arc<RecordingBroadcaster>,
     autonomy: Arc<MemoryAutonomyRepo>,
+    conversations: Arc<MockConversationRepo>,
 }
 
 fn setup_autonomy_harness_with_port(
@@ -9015,7 +9016,7 @@ fn setup_autonomy_harness_with_port(
     let conv_repo = Arc::new(MockConversationRepo::new());
     let recorder = Arc::new(RecordingBroadcaster::new());
     let broadcaster: Arc<dyn EventBroadcaster> = recorder.clone();
-    let conversation_ports = Arc::new(FakeConversationPorts::new(conv_repo));
+    let conversation_ports = Arc::new(FakeConversationPorts::new(conv_repo.clone()));
     let conversation_port: Arc<dyn TeamConversationProvisioningPort> = conversation_ports.clone();
     let projection_store: Arc<dyn TeamProjectionMessageStore> = conversation_ports.clone();
     let task_manager: Arc<dyn IWorkerTaskManager> = Arc::new(CountingTaskManager::new(success_factory()));
@@ -9053,6 +9054,7 @@ fn setup_autonomy_harness_with_port(
         repo: team_repo,
         broadcaster: recorder,
         autonomy,
+        conversations: conv_repo,
     }
 }
 
@@ -9076,7 +9078,7 @@ fn setup_scripted_autonomy_harness_with_factory(
     let conv_repo = Arc::new(MockConversationRepo::new());
     let recorder = Arc::new(RecordingBroadcaster::new());
     let broadcaster: Arc<dyn EventBroadcaster> = recorder.clone();
-    let conversation_ports = Arc::new(FakeConversationPorts::new(conv_repo));
+    let conversation_ports = Arc::new(FakeConversationPorts::new(conv_repo.clone()));
     let conversation_port: Arc<dyn TeamConversationProvisioningPort> = conversation_ports.clone();
     let projection_store: Arc<dyn TeamProjectionMessageStore> = conversation_ports.clone();
     let task_manager: Arc<dyn IWorkerTaskManager> = Arc::new(CountingTaskManager::new(factory));
@@ -9113,6 +9115,7 @@ fn setup_scripted_autonomy_harness_with_factory(
             repo: team_repo,
             broadcaster: recorder,
             autonomy,
+            conversations: conv_repo,
         },
         port,
     )
@@ -10007,11 +10010,13 @@ async fn long_running_approve_notifies_lead_with_guidance_and_projection() {
         .await
         .unwrap();
     let request_id = requested["request_id"].as_str().unwrap().to_owned();
+    let before = aionui_common::now_ms();
     let approved = harness
         .svc
         .decide_long_running("user1", &team_id, &request_id, true)
         .await
         .unwrap();
+    let after = aionui_common::now_ms();
     assert!(approved.long_running_mode);
 
     let rows = harness.repo.list_messages_by_team(&team_id, 200).await.unwrap();
@@ -10060,6 +10065,35 @@ async fn long_running_approve_notifies_lead_with_guidance_and_projection() {
         "approve notice must be projected into the lead conversation: {events:?}"
     );
 
+    // P5-1399: the stored team_system row keeps the readable text and adds the
+    // structured team_notice metadata for the localized renderer.
+    let projected = harness.conversations.messages_for(&lead_conv);
+    let (projected_row, projected_content) = projected
+        .iter()
+        .find_map(|row| {
+            let content: serde_json::Value = serde_json::from_str(&row.content).ok()?;
+            content.get("team_notice").is_some().then_some((row, content))
+        })
+        .unwrap_or_else(|| panic!("approve projection must carry team_notice: {projected:?}"));
+    assert_eq!(projected_row.position.as_deref(), Some("left"));
+    assert_eq!(projected_content["content"], notice.content);
+    assert_eq!(projected_content["teammate_message"], true);
+    assert_eq!(projected_content["sender_name"], "team_system");
+    assert_eq!(projected_content["team_notice"]["kind"], "long_running_guidance");
+    assert_eq!(projected_content["team_notice"]["decision"], "approved");
+    assert_eq!(projected_content["team_notice"]["budget"]["max_turns"], 50);
+    assert_eq!(projected_content["team_notice"]["budget"]["max_wall_clock_hours"], 4);
+    assert_eq!(projected_content["team_notice"]["budget"]["max_no_progress"], 3);
+    let decided_at = projected_content["team_notice"]["decided_at"].as_i64().unwrap();
+    assert!(
+        decided_at >= before && decided_at <= after,
+        "decided_at must be the approval moment: decided_at={decided_at} before={before} after={after}"
+    );
+    assert_eq!(
+        projected_content["team_notice"]["deadline_at"].as_i64().unwrap(),
+        decided_at + 4 * 3_600_000
+    );
+
     wait_until(
         || {
             port.requests()
@@ -10100,11 +10134,13 @@ async fn long_running_decline_notifies_lead_with_guidance_and_rejects_duplicate_
         .await
         .unwrap();
     let request_id = requested["request_id"].as_str().unwrap().to_owned();
+    let before = aionui_common::now_ms();
     let declined = harness
         .svc
         .decide_long_running("user1", &team_id, &request_id, false)
         .await
         .unwrap();
+    let after = aionui_common::now_ms();
     assert!(!declined.long_running_mode);
 
     let rows = harness.repo.list_messages_by_team(&team_id, 200).await.unwrap();
@@ -10135,6 +10171,30 @@ async fn long_running_decline_notifies_lead_with_guidance_and_rejects_duplicate_
         }),
         "decline notice must be projected into the lead conversation: {events:?}"
     );
+
+    // P5-1399: the stored row keeps the declined text and adds the structured
+    // team_notice payload without budget/deadline keys.
+    let projected = harness.conversations.messages_for(&lead_conv);
+    let (projected_row, projected_content) = projected
+        .iter()
+        .find_map(|row| {
+            let content: serde_json::Value = serde_json::from_str(&row.content).ok()?;
+            content.get("team_notice").is_some().then_some((row, content))
+        })
+        .unwrap_or_else(|| panic!("decline projection must carry team_notice: {projected:?}"));
+    assert_eq!(projected_row.position.as_deref(), Some("left"));
+    assert_eq!(projected_content["content"], notice.content);
+    assert_eq!(projected_content["teammate_message"], true);
+    assert_eq!(projected_content["sender_name"], "team_system");
+    assert_eq!(projected_content["team_notice"]["kind"], "long_running_guidance");
+    assert_eq!(projected_content["team_notice"]["decision"], "declined");
+    let decided_at = projected_content["team_notice"]["decided_at"].as_i64().unwrap();
+    assert!(
+        decided_at >= before && decided_at <= after,
+        "decided_at must be the decision moment: decided_at={decided_at} before={before} after={after}"
+    );
+    assert!(projected_content["team_notice"].get("budget").is_none());
+    assert!(projected_content["team_notice"].get("deadline_at").is_none());
 
     wait_until(
         || {

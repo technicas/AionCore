@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use aionui_ai_agent::IWorkerTaskManager;
 use aionui_api_types::{
     TeamAgentRuntimeStatus, TeamAutonomyBudget, TeamChildTurnPayload, TeamContextResetNotice,
-    TeamContextResetRuntimeStatus, TeamInterruptAgentResponse, TeamInterruptOutcome, TeamMessageEnqueueStatus,
-    TeamQueuedPolicy, TeamRunAckResponse, TeamRunStatus, TeamRunTargetRole, TeamSlotWorkPayload, TeamToolTransport,
+    TeamContextResetRuntimeStatus, TeamInterruptAgentResponse, TeamInterruptOutcome, TeamLongRunGuidanceNotice,
+    TeamMessageEnqueueStatus, TeamQueuedPolicy, TeamRunAckResponse, TeamRunStatus, TeamRunTargetRole,
+    TeamSlotWorkPayload, TeamToolTransport,
 };
 use aionui_common::{AgentKillReason, ConversationStatus, TimestampMs, generate_id};
 use aionui_db::ITeamRepository;
@@ -179,7 +180,9 @@ pub(crate) enum LongRunningDecision {
         budget: TeamAutonomyBudget,
         remaining_turns: u32,
     },
-    Declined,
+    Declined {
+        decided_at: TimestampMs,
+    },
 }
 
 pub struct TeamSession {
@@ -429,6 +432,7 @@ impl TeamSession {
             );
             return Ok(());
         };
+        let notice = long_run_guidance_notice(decision);
         let (content, summary) = long_running_decision_message(decision);
         let message = self
             .mailbox
@@ -442,8 +446,14 @@ impl TeamSession {
             )
             .await?;
         let message_id = message.id;
-        self.project_team_system_message(&lead_slot_id, &lead_conversation_id, &message_id, &content)
-            .await;
+        self.project_team_system_message(
+            &lead_slot_id,
+            &lead_conversation_id,
+            &message_id,
+            &content,
+            Some(&notice),
+        )
+        .await;
         self.enqueue_system_work(
             &lead_slot_id,
             WorkSource::LongRunningDecision,
@@ -615,6 +625,7 @@ impl TeamSession {
             &promoted.conversation_id,
             &promoted_notice.id,
             &promoted_notice.content,
+            None,
         )
         .await;
         if let (Some(old_agent), Some(notice)) = (&old_before, &demoted_notice) {
@@ -623,6 +634,7 @@ impl TeamSession {
                 &old_agent.conversation_id,
                 &notice.id,
                 &notice.content,
+                None,
             )
             .await;
         }
@@ -1544,6 +1556,7 @@ impl TeamSession {
                 &mailbox_message.id,
                 &to_agent.conversation_id,
             )),
+            notice: None,
         };
         if let Err(error) = projection.project(request).await {
             warn!(
@@ -1833,6 +1846,7 @@ impl TeamSession {
                 files: msg.files.clone().unwrap_or_default(),
                 visibility: crate::visibility::TeamVisibilityPolicy::teammate_message(),
                 dedupe_key: Some(teammate_dedupe_key(&self.team.id, &msg.id, &input.conversation_id)),
+                notice: None,
             };
             if let Err(err) = projection.project(request).await {
                 warn!(
@@ -2110,14 +2124,21 @@ impl TeamSession {
                 None,
             )
             .await?;
-        self.project_team_system_message(&agent.slot_id, &agent.conversation_id, &welcome.id, &welcome.content)
-            .await;
+        self.project_team_system_message(
+            &agent.slot_id,
+            &agent.conversation_id,
+            &welcome.id,
+            &welcome.content,
+            None,
+        )
+        .await;
         let lead_agent = self.scheduler.get_agent(&lead_slot_id).await?;
         self.project_team_system_message(
             &lead_slot_id,
             &lead_agent.conversation_id,
             &leader_notice.id,
             &leader_notice.content,
+            None,
         )
         .await;
 
@@ -2157,8 +2178,14 @@ impl TeamSession {
             )
             .await?;
         let lead_agent = self.scheduler.get_agent(&lead_slot_id).await?;
-        self.project_team_system_message(&lead_slot_id, &lead_agent.conversation_id, &notice.id, &notice.content)
-            .await;
+        self.project_team_system_message(
+            &lead_slot_id,
+            &lead_agent.conversation_id,
+            &notice.id,
+            &notice.content,
+            None,
+        )
+        .await;
 
         self.enqueue_system_work(&lead_slot_id, WorkSource::TeamMembershipChanged, Some(notice.id), None)
             .await?;
@@ -2172,15 +2199,17 @@ impl TeamSession {
         conversation_id: &str,
         mailbox_message_id: &str,
         content: &str,
+        notice: Option<&TeamLongRunGuidanceNotice>,
     ) {
         let projection = TeamMessageProjection::new(self.projection_store.clone(), self.broadcaster.clone());
-        let request = TeamProjectionRequest::team_system_visible(
+        let request = TeamProjectionRequest::team_system_visible_with_notice(
             &self.user_id,
             &self.team.id,
             slot_id,
             conversation_id,
             content,
             mailbox_message_id,
+            notice.cloned(),
         );
         if let Err(err) = projection.project(request).await {
             warn!(
@@ -2406,6 +2435,7 @@ impl TeamSession {
                     &mailbox_message.id,
                     &target_agent.conversation_id,
                 )),
+                notice: None,
             }
         } else {
             TeamProjectionRequest::user_visible(
@@ -3631,11 +3661,22 @@ fn long_running_decision_message(decision: LongRunningDecision) -> (String, &'st
             );
             (content, "Long-running mode approved")
         }
-        LongRunningDecision::Declined => (
+        LongRunningDecision::Declined { .. } => (
             "用户拒绝（暂不开启）本次长程请求；长程模式未开启。请按既有任务板/自动续跑规则继续或收尾，不要立即重发长程请求，等待用户下一步指示。"
                 .to_owned(),
             "Long-running request declined",
         ),
+    }
+}
+
+/// P5-1399: structured `team_notice` payload for a long-running decision,
+/// derived from the same `LongRunningDecision` as the readable message text.
+fn long_run_guidance_notice(decision: LongRunningDecision) -> TeamLongRunGuidanceNotice {
+    match decision {
+        LongRunningDecision::Approved { decided_at, budget, .. } => {
+            TeamLongRunGuidanceNotice::approved(decided_at, budget)
+        }
+        LongRunningDecision::Declined { decided_at } => TeamLongRunGuidanceNotice::declined(decided_at),
     }
 }
 
@@ -7215,12 +7256,84 @@ mod tests {
 
     #[test]
     fn long_running_decision_message_decline_stays_concise() {
-        let (content, summary) = long_running_decision_message(LongRunningDecision::Declined);
+        let (content, summary) = long_running_decision_message(LongRunningDecision::Declined {
+            decided_at: 1_700_000_000_000,
+        });
         assert_eq!(summary, "Long-running request declined");
         assert!(content.contains("用户拒绝"), "{content}");
         assert!(content.contains("长程模式未开启"), "{content}");
         assert!(content.contains("不要立即重发长程请求"), "{content}");
         assert!(!content.contains("team_task_create"), "{content}");
+    }
+
+    #[test]
+    fn long_run_guidance_notice_approved_carries_budget_and_deadline() {
+        let budget = TeamAutonomyBudget {
+            max_turns: 50,
+            max_wall_clock_hours: 4,
+            max_no_progress: 3,
+        };
+        let notice = long_run_guidance_notice(LongRunningDecision::Approved {
+            decided_at: 1_798_108_500_000,
+            budget,
+            remaining_turns: 50,
+        });
+        assert_eq!(notice.kind, "long_running_guidance");
+        assert_eq!(notice.decision, "approved");
+        assert_eq!(notice.budget, Some(budget));
+        assert_eq!(notice.decided_at, 1_798_108_500_000);
+        assert_eq!(notice.deadline_at, Some(1_798_108_500_000 + 4 * 3_600_000));
+        let value = serde_json::to_value(&notice).unwrap();
+        assert_eq!(value["kind"], "long_running_guidance");
+        assert_eq!(value["decision"], "approved");
+        assert_eq!(value["budget"]["max_turns"], 50);
+        assert_eq!(value["budget"]["max_wall_clock_hours"], 4);
+        assert_eq!(value["budget"]["max_no_progress"], 3);
+        assert_eq!(value["decided_at"], 1_798_108_500_000_i64);
+        assert_eq!(value["deadline_at"], 1_798_108_500_000_i64 + 4 * 3_600_000);
+    }
+
+    #[test]
+    fn long_run_guidance_notice_declined_has_no_budget_or_deadline() {
+        let notice = long_run_guidance_notice(LongRunningDecision::Declined {
+            decided_at: 1_798_108_500_000,
+        });
+        assert_eq!(notice.kind, "long_running_guidance");
+        assert_eq!(notice.decision, "declined");
+        assert_eq!(notice.budget, None);
+        assert_eq!(notice.decided_at, 1_798_108_500_000);
+        assert_eq!(notice.deadline_at, None);
+        let value = serde_json::to_value(&notice).unwrap();
+        assert_eq!(value["kind"], "long_running_guidance");
+        assert_eq!(value["decision"], "declined");
+        assert!(value.get("budget").is_none());
+        assert!(value.get("deadline_at").is_none());
+    }
+
+    #[test]
+    fn long_run_guidance_notice_saturates_deadline_at_extremes() {
+        let budget = TeamAutonomyBudget {
+            max_turns: 50,
+            max_wall_clock_hours: 72,
+            max_no_progress: 3,
+        };
+        let maxed = long_run_guidance_notice(LongRunningDecision::Approved {
+            decided_at: i64::MAX,
+            budget,
+            remaining_turns: 50,
+        });
+        assert_eq!(maxed.deadline_at, Some(i64::MAX));
+        let zero_hours = TeamAutonomyBudget {
+            max_turns: 50,
+            max_wall_clock_hours: 0,
+            max_no_progress: 3,
+        };
+        let zero = long_run_guidance_notice(LongRunningDecision::Approved {
+            decided_at: 1_000,
+            budget: zero_hours,
+            remaining_turns: 50,
+        });
+        assert_eq!(zero.deadline_at, Some(1_000));
     }
 
     #[tokio::test]
@@ -7280,7 +7393,9 @@ mod tests {
         let session = Arc::new(session);
         register_test_event_loop(&session, "lead-1");
         session
-            .notify_long_running_decision(LongRunningDecision::Declined)
+            .notify_long_running_decision(LongRunningDecision::Declined {
+                decided_at: 1_700_000_000_000,
+            })
             .await
             .unwrap();
 
@@ -7304,7 +7419,9 @@ mod tests {
         let (session, _repo) = start_session_with(empty_task_manager()).await;
         session.scheduler().remove_agent("lead-1").await.unwrap();
         session
-            .notify_long_running_decision(LongRunningDecision::Declined)
+            .notify_long_running_decision(LongRunningDecision::Declined {
+                decided_at: 1_700_000_000_000,
+            })
             .await
             .unwrap();
         let history = session.mailbox.get_history("t1", "lead-1", None).await.unwrap();

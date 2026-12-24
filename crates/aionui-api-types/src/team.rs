@@ -630,6 +630,50 @@ pub struct TeamContextResetNotice {
     pub runtime_status: TeamContextResetRuntimeStatus,
 }
 
+/// Discriminator for the structured long-running guidance notice (P5-1390).
+pub const TEAM_LONG_RUN_GUIDANCE_KIND: &str = "long_running_guidance";
+
+/// Structured `team_notice` payload (P5-1390 / P5-1399) attached to the
+/// team_system long-running guidance message. Additive: the message content
+/// keeps the readable fallback text, and older clients ignore this payload.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TeamLongRunGuidanceNotice {
+    pub kind: String,
+    /// `"approved"` or `"declined"`.
+    pub decision: String,
+    /// Present for approvals: a clone of the approved budget.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget: Option<TeamAutonomyBudget>,
+    /// Decision time (epoch ms).
+    pub decided_at: TimestampMs,
+    /// Present for approvals: `decided_at + max_wall_clock_hours * 3_600_000`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deadline_at: Option<TimestampMs>,
+}
+
+impl TeamLongRunGuidanceNotice {
+    pub fn approved(decided_at: TimestampMs, budget: TeamAutonomyBudget) -> Self {
+        let window_ms = i64::from(budget.max_wall_clock_hours.saturating_mul(3_600_000));
+        Self {
+            kind: TEAM_LONG_RUN_GUIDANCE_KIND.to_owned(),
+            decision: "approved".to_owned(),
+            budget: Some(budget),
+            decided_at,
+            deadline_at: Some(decided_at.saturating_add(window_ms)),
+        }
+    }
+
+    pub fn declined(decided_at: TimestampMs) -> Self {
+        Self {
+            kind: TEAM_LONG_RUN_GUIDANCE_KIND.to_owned(),
+            decision: "declined".to_owned(),
+            budget: None,
+            decided_at,
+            deadline_at: None,
+        }
+    }
+}
+
 /// Single agent within a team response.
 ///
 /// Corresponds to the `TeamAgent` shared type in the API Spec.
@@ -2075,6 +2119,52 @@ mod tests {
                 "runtime_status": "ready",
             })
         );
+    }
+
+    #[test]
+    fn team_long_run_guidance_notice_serde_matches_frontend_shape() {
+        let budget = TeamAutonomyBudget {
+            max_turns: 50,
+            max_wall_clock_hours: 4,
+            max_no_progress: 3,
+        };
+        let approved = TeamLongRunGuidanceNotice::approved(1_798_108_500_000, budget);
+        assert_eq!(
+            serde_json::to_value(&approved).unwrap(),
+            json!({
+                "kind": "long_running_guidance",
+                "decision": "approved",
+                "budget": { "max_turns": 50, "max_wall_clock_hours": 4, "max_no_progress": 3 },
+                "decided_at": 1_798_108_500_000_i64,
+                "deadline_at": 1_798_108_500_000_i64 + 4 * 3_600_000,
+            })
+        );
+        let roundtrip: TeamLongRunGuidanceNotice =
+            serde_json::from_value(serde_json::to_value(&approved).unwrap()).unwrap();
+        assert_eq!(roundtrip, approved);
+
+        let declined = TeamLongRunGuidanceNotice::declined(1_798_108_500_000);
+        assert_eq!(
+            serde_json::to_value(&declined).unwrap(),
+            json!({
+                "kind": "long_running_guidance",
+                "decision": "declined",
+                "decided_at": 1_798_108_500_000_i64,
+            })
+        );
+        assert!(serde_json::to_value(&declined).unwrap().get("budget").is_none());
+        assert!(serde_json::to_value(&declined).unwrap().get("deadline_at").is_none());
+
+        // Saturating deadline arithmetic never panics at the extremes.
+        let zero_hours = TeamAutonomyBudget {
+            max_turns: 1,
+            max_wall_clock_hours: 0,
+            max_no_progress: 1,
+        };
+        let zero = TeamLongRunGuidanceNotice::approved(1_000, zero_hours);
+        assert_eq!(zero.deadline_at, Some(1_000));
+        let extreme = TeamLongRunGuidanceNotice::approved(i64::MAX, budget);
+        assert_eq!(extreme.deadline_at, Some(i64::MAX));
     }
 
     #[test]
