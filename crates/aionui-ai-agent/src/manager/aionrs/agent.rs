@@ -1077,6 +1077,12 @@ impl IAgentTask for AionrsAgentManager {
                     "Aionrs engine.run() cancelled by stop signal"
                 );
                 engine.abort_current_turn("Tool execution canceled by user");
+                // P5-1470 C-3: when the cancel branch wins the select before
+                // `run_with_blocks` is ever polled, the pending origin set by
+                // this turn has not been taken yet. Reset it to the default
+                // `User` (still under the engine lock) so a canceled team turn
+                // cannot leak `System` into an unexpected later run.
+                engine.set_next_turn_origin(TurnOrigin::User);
                 None
             }
         };
@@ -2002,6 +2008,9 @@ async fn run_internal_compact(
         pre_context_usage = pre.context_usage,
         "compact: /compact dispatched after terminal"
     );
+    // P5-1470 C-3: /compact is a host-injected turn, never a team/system wake;
+    // pin the origin explicitly instead of inheriting any pending value.
+    engine.set_next_turn_origin(TurnOrigin::User);
     let run_result = engine.run("/compact", msg_id).await;
     let post = engine.context_status();
     let elapsed_ms = started.elapsed().as_millis() as u64;
