@@ -576,7 +576,7 @@ impl TeamStdioServer {
 
     #[tool(
         name = "team_request_long_running",
-        description = "Ask the user to confirm enabling long-running mode for this team. Call this only when the user explicitly says to keep going / not stop / run until done (e.g. '一直跑', '别停', '直到没有为止'). This does NOT enable the mode immediately: it creates a pending confirmation card the user must approve. Idempotent: a duplicate call returns the existing pending request_id without emitting a new event. Optional reason (max 500 characters)."
+        description = "Ask the user to confirm enabling long-running mode for this team. Call this only when the user explicitly says to keep going / not stop / run until done (e.g. '一直跑', '别停', '直到没有为止'). This does NOT enable the mode immediately: it creates a pending confirmation card the user must approve. Idempotent: a duplicate call returns the existing pending request_id without emitting a new event. Optional reason (max 500 characters). After approval the user starts a fresh budget cycle (defaults: 4 hours wall clock / 50 turns, configurable in settings), and renewal by re-requesting while active also opens a new cycle. Auto-continue is driven by actionable tasks on the task board — the task board is the fuel: keep using `team_task_create` / `team_task_update` to put upcoming work on the board and assign owners, even when the board looks empty; call `team_stop_long_running` when the goal is complete or nothing is left to assign."
     )]
     async fn request_long_running(&self, Parameters(params): Parameters<RequestLongRunningParams>) -> CallToolResult {
         self.forward_to_tcp(
@@ -588,7 +588,7 @@ impl TeamStdioServer {
 
     #[tool(
         name = "team_stop_long_running",
-        description = "Stop the team's long-running mode immediately. Call this when the user says to stop (e.g. '停', '别跑了') or when the goal is genuinely complete. Takes no arguments; clears long-running mode and pauses automatic continuation."
+        description = "Stop the team's long-running mode immediately. Call this when the user says to stop (e.g. '停', '别跑了'), when the goal is complete, or when there is genuinely no work left to assign to the task board. Takes no arguments; clears long-running mode and pauses automatic continuation. Long-running mode is the cadence that keeps prompting the lead to keep work on the task board; do not leave it running once there is nothing left to assign."
     )]
     async fn stop_long_running(&self) -> CallToolResult {
         self.forward_to_tcp("team_stop_long_running", &serde_json::json!({}))
