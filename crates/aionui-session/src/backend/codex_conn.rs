@@ -552,12 +552,39 @@ struct PendingElicitationApproval {
     tool_name: Option<String>,
 }
 
+/// Resolve the elicitation approval metadata object with tolerant fallbacks:
+/// top-level `params._meta` (the live-confirmed 0.139.0 location) first, then
+/// the app-server Form shape `params.request._meta`, then `params.request.meta`.
+/// Returns the winning object and a stable source label for diagnostics.
+fn resolve_elicitation_meta(params: Option<&Value>) -> (Option<&Value>, &'static str) {
+    if let Some(meta) = params.and_then(|p| p.get("_meta")).filter(|meta| meta.is_object()) {
+        return (Some(meta), "params._meta");
+    }
+    if let Some(meta) = params
+        .and_then(|p| p.get("request"))
+        .and_then(|r| r.get("_meta"))
+        .filter(|meta| meta.is_object())
+    {
+        return (Some(meta), "request._meta");
+    }
+    if let Some(meta) = params
+        .and_then(|p| p.get("request"))
+        .and_then(|r| r.get("meta"))
+        .filter(|meta| meta.is_object())
+    {
+        return (Some(meta), "request.meta");
+    }
+    (None, "none")
+}
+
 /// Whether the elicitation request `_meta.persist` allows answering with the
-/// top-level `_meta: {"persist": "session"}` grant. Accepts `"session"` or an
-/// array containing `"session"`; missing/other values (e.g. only `"always"`)
+/// top-level `_meta: {"persist": "session"}` grant. Checks the same meta
+/// fallback locations as [`resolve_elicitation_meta`]. Accepts `"session"` or
+/// an array containing `"session"`; missing/other values (e.g. only `"always"`)
 /// do not allow a session grant.
 fn elicitation_allows_session_persist(params: Option<&Value>) -> bool {
-    let Some(persist) = params.and_then(|p| p.get("_meta")).and_then(|m| m.get("persist")) else {
+    let (meta, _) = resolve_elicitation_meta(params);
+    let Some(persist) = meta.and_then(|m| m.get("persist")) else {
         return false;
     };
     match persist {
@@ -2928,7 +2955,7 @@ async fn handle_reverse_rpc(
             // by `mode` + `_meta.codex_approval_kind`. The current reply path is
             // accept/decline only (no session-wide grant), so record which shape
             // actually arrived — without any user payload (no message/schema).
-            let meta = params.and_then(|p| p.get("_meta"));
+            let (meta, meta_source) = resolve_elicitation_meta(params);
             let approval_kind = meta.and_then(|m| m.get("codex_approval_kind")).and_then(Value::as_str);
             let tool_name = meta.and_then(|m| m.get("tool_name")).and_then(Value::as_str);
             let persist_allowed = meta.and_then(|m| m.get("persist"));
@@ -2943,6 +2970,7 @@ async fn handle_reverse_rpc(
                 codex_tool_name = ?tool_name,
                 persist = ?persist_allowed,
                 persist_allows_session,
+                meta_source = %meta_source,
                 has_server_name = server_name.is_some(),
                 server_name = ?server_name,
                 mode = ?mode,
@@ -7090,19 +7118,10 @@ mod tests {
     }
 
     /// BUG-070 A' test fixture: gated mcpServer/elicitation/request reverse-RPC
-    /// from the `alpha` MCP server (wire id 5), optionally carrying `_meta`.
-    async fn elicit_request_backend(
-        meta: Option<Value>,
+    /// from the `alpha` MCP server (wire id 5) with explicit params.
+    async fn elicit_request_backend_with_params(
+        params: Value,
     ) -> (CodexSessionBackend, Arc<tokio::sync::Mutex<Vec<u8>>>, String) {
-        let mut params = serde_json::json!({
-            "serverName": "alpha",
-            "mode": "form",
-            "message": "Allow the alpha MCP server to run tool \"t\"?",
-            "requestedSchema": {"type": "object", "properties": {}},
-        });
-        if let Some(meta) = meta {
-            params["_meta"] = meta;
-        }
         let request = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 5,
@@ -7128,6 +7147,23 @@ mod tests {
         .expect("timed out waiting for Permission")
         .expect("Permission surfaced");
         (backend, captured, request_id)
+    }
+
+    /// BUG-070 A' test fixture: gated mcpServer/elicitation/request reverse-RPC
+    /// from the `alpha` MCP server (wire id 5), optionally carrying `_meta`.
+    async fn elicit_request_backend(
+        meta: Option<Value>,
+    ) -> (CodexSessionBackend, Arc<tokio::sync::Mutex<Vec<u8>>>, String) {
+        let mut params = serde_json::json!({
+            "serverName": "alpha",
+            "mode": "form",
+            "message": "Allow the alpha MCP server to run tool \"t\"?",
+            "requestedSchema": {"type": "object", "properties": {}},
+        });
+        if let Some(meta) = meta {
+            params["_meta"] = meta;
+        }
+        elicit_request_backend_with_params(params).await
     }
 
     /// Wait for the JSON-RPC response frame with `id` in the captured stdin.
@@ -7253,6 +7289,127 @@ mod tests {
         assert_eq!(result["action"], "decline", "{response}");
         assert_eq!(result["content"], serde_json::json!({}), "{response}");
         assert!(result.get("_meta").is_none(), "denied has no _meta: {response}");
+    }
+
+    #[tokio::test]
+    async fn elicit_allow_always_falls_back_to_request_meta_locations() {
+        let approval_meta = || {
+            serde_json::json!({
+                "codex_approval_kind": "mcp_tool_call",
+                "tool_name": "t",
+                "persist": ["session", "always"],
+            })
+        };
+        // app-server Form shape: params.request.meta (no top-level _meta).
+        let (backend, captured, request_id) = elicit_request_backend_with_params(serde_json::json!({
+            "serverName": "alpha",
+            "request": {
+                "meta": approval_meta(),
+                "message": "Allow?",
+                "requestedSchema": {"type": "object", "properties": {}},
+            },
+        }))
+        .await;
+        answer_elicitation(&backend, request_id, crate::PermissionDecision::AllowAlways).await;
+        let response = captured_response_for_id(&captured, 5).await;
+        assert_eq!(
+            response["result"]["_meta"],
+            serde_json::json!({"persist": "session"}),
+            "request.meta fallback must yield the session grant: {response}"
+        );
+        assert_eq!(response["result"]["action"], "accept", "{response}");
+        assert_eq!(response["result"]["content"], serde_json::json!({}), "{response}");
+
+        // params.request._meta variant.
+        let (backend, captured, request_id) = elicit_request_backend_with_params(serde_json::json!({
+            "serverName": "alpha",
+            "mode": "form",
+            "request": {
+                "_meta": approval_meta(),
+                "message": "Allow?",
+                "requestedSchema": {"type": "object", "properties": {}},
+            },
+        }))
+        .await;
+        answer_elicitation(&backend, request_id, crate::PermissionDecision::AllowAlways).await;
+        let response = captured_response_for_id(&captured, 5).await;
+        assert_eq!(
+            response["result"]["_meta"],
+            serde_json::json!({"persist": "session"}),
+            "request._meta fallback must yield the session grant: {response}"
+        );
+        assert_eq!(response["result"]["action"], "accept", "{response}");
+        assert_eq!(response["result"]["content"], serde_json::json!({}), "{response}");
+
+        // No meta in any location → degrade to a one-time accept.
+        let (backend, captured, request_id) = elicit_request_backend_with_params(serde_json::json!({
+            "serverName": "alpha",
+            "request": {
+                "message": "Allow?",
+                "requestedSchema": {"type": "object", "properties": {}},
+            },
+        }))
+        .await;
+        answer_elicitation(&backend, request_id, crate::PermissionDecision::AllowAlways).await;
+        let response = captured_response_for_id(&captured, 5).await;
+        assert_eq!(response["result"]["action"], "accept", "{response}");
+        assert_eq!(response["result"]["content"], serde_json::json!({}), "{response}");
+        assert!(response["result"].get("_meta").is_none(), "{response}");
+    }
+
+    #[tokio::test]
+    async fn elicit_top_level_meta_takes_precedence_over_request_meta() {
+        // Top-level _meta allows session; nested request.meta does not → top wins.
+        let (backend, captured, request_id) = elicit_request_backend_with_params(serde_json::json!({
+            "serverName": "alpha",
+            "_meta": {"codex_approval_kind": "mcp_tool_call", "persist": ["session"]},
+            "request": {
+                "meta": {"codex_approval_kind": "mcp_tool_call", "persist": "always"},
+                "message": "Allow?",
+            },
+        }))
+        .await;
+        answer_elicitation(&backend, request_id, crate::PermissionDecision::AllowAlways).await;
+        let response = captured_response_for_id(&captured, 5).await;
+        assert_eq!(
+            response["result"]["_meta"],
+            serde_json::json!({"persist": "session"}),
+            "top-level _meta must win: {response}"
+        );
+
+        // Top-level _meta exists but does not allow session; nested allows it → still no grant.
+        let (backend, captured, request_id) = elicit_request_backend_with_params(serde_json::json!({
+            "serverName": "alpha",
+            "_meta": {"codex_approval_kind": "mcp_tool_call", "persist": "always"},
+            "request": {
+                "meta": {"codex_approval_kind": "mcp_tool_call", "persist": ["session"]},
+                "message": "Allow?",
+            },
+        }))
+        .await;
+        answer_elicitation(&backend, request_id, crate::PermissionDecision::AllowAlways).await;
+        let response = captured_response_for_id(&captured, 5).await;
+        assert!(
+            response["result"].get("_meta").is_none(),
+            "top-level _meta must win and deny the grant: {response}"
+        );
+
+        // request._meta precedes request.meta.
+        let (backend, captured, request_id) = elicit_request_backend_with_params(serde_json::json!({
+            "serverName": "alpha",
+            "request": {
+                "_meta": {"codex_approval_kind": "mcp_tool_call", "persist": "always"},
+                "meta": {"codex_approval_kind": "mcp_tool_call", "persist": ["session"]},
+                "message": "Allow?",
+            },
+        }))
+        .await;
+        answer_elicitation(&backend, request_id, crate::PermissionDecision::AllowAlways).await;
+        let response = captured_response_for_id(&captured, 5).await;
+        assert!(
+            response["result"].get("_meta").is_none(),
+            "request._meta must precede request.meta: {response}"
+        );
     }
 
     #[tokio::test]
