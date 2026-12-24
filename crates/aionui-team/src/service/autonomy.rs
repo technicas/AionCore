@@ -756,8 +756,18 @@ impl TeamSessionService {
             if state.wall_clock_started_at.is_none() {
                 state.wall_clock_started_at = Some(now);
                 state.updated_at = now;
-                if let Err(error) = self.save_autonomy_state(&state).await {
-                    warn!(team_id, error = %error, "autonomy busy-deferral wall-clock save failed");
+                match self.save_autonomy_state(&state).await {
+                    Ok(()) => {
+                        // P5-1545: publish the new wall-clock epoch. Without this
+                        // emit a client only holding the earlier wall=None state
+                        // (e.g. right after a user message) never learns the
+                        // deferred long-running cycle has started.
+                        let (budget, global_enabled) = self.load_autonomy_budget(&user_id).await;
+                        self.emit_state_changed(team_id, &user_id, &state, budget, global_enabled);
+                    }
+                    Err(error) => {
+                        warn!(team_id, error = %error, "autonomy busy-deferral wall-clock save failed");
+                    }
                 }
             }
         }

@@ -9470,6 +9470,63 @@ async fn autonomy_defers_while_teammate_has_live_background_tasks() {
 }
 
 #[tokio::test]
+async fn autonomy_busy_deferral_emits_state_changed_with_wall_clock_started() {
+    let controls: Arc<Mutex<HashMap<String, MockTaskControls>>> = Arc::new(Mutex::new(HashMap::new()));
+    let (harness, port) =
+        setup_scripted_autonomy_harness_with_factory(vec![], &[], 20, controlled_factory(controls.clone()));
+    let (team_id, _lead, _lead_conv) = create_autonomy_team(&harness.svc).await;
+    let (worker_slot, worker_conv) = teammate_of(&harness.svc, &team_id).await;
+    let controls_entry = MockTaskControls::new();
+    controls_entry.live_background_tasks.store(1, Ordering::SeqCst);
+    let worker_bg = Arc::clone(&controls_entry.live_background_tasks);
+    controls.lock().unwrap().insert(worker_conv.clone(), controls_entry);
+
+    harness.svc.ensure_session("user1", &team_id).await.unwrap();
+    harness
+        .svc
+        .attach_agent_runtime("user1", &team_id, &worker_slot)
+        .await
+        .unwrap();
+    wait_runtime_ready(&harness.broadcaster, &worker_slot).await;
+    seed_task(&harness.repo, &team_id, "t1");
+
+    let deferral_events = |broadcaster: &RecordingBroadcaster| -> Vec<serde_json::Value> {
+        broadcaster
+            .events_by_name("autonomy.stateChanged")
+            .into_iter()
+            .filter(|event| event.data["state"]["wall_clock_started_at"].is_number())
+            .map(|event| event.data)
+            .collect()
+    };
+    wait_until(
+        || !deferral_events(&harness.broadcaster).is_empty(),
+        "busy deferral must broadcast a stateChanged carrying wall_clock_started_at",
+    )
+    .await;
+    let events = deferral_events(&harness.broadcaster);
+    assert_eq!(events.len(), 1, "deferral emits one stateChanged: {events:?}");
+    let state = &events[0]["state"];
+    assert_eq!(state["team_id"], team_id.as_str());
+    assert_eq!(state["turns_used"], 0);
+    assert_eq!(state["enabled"], true);
+    assert!(
+        state["wall_clock_started_at"].is_number(),
+        "new state must carry the wall-clock start: {state}"
+    );
+
+    // Once the wall-clock epoch exists, further evaluations during the same
+    // deferral must not rewrite/emit again.
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    assert_eq!(
+        deferral_events(&harness.broadcaster).len(),
+        1,
+        "existing wall_clock_started_at must not emit a duplicate stateChanged"
+    );
+    assert!(port.requests().is_empty(), "still deferred: {:?}", port.requests());
+    worker_bg.store(0, Ordering::SeqCst);
+}
+
+#[tokio::test]
 async fn autonomy_defers_while_teammate_batch_active() {
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
