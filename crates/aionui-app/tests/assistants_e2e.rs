@@ -54,9 +54,9 @@ struct Fixture {
     // user-data root containing assistant-rules / assistant-skills / assistant-avatars
     user_data_dir: std::path::PathBuf,
     // dir holding assistants.json manifest + per-file rule/skill/avatar assets
+    // (shared read-only across test processes, P5-1469 A3-b)
     builtin_assets_dir: std::path::PathBuf,
     _user_tmp: TempDir,
-    _builtin_tmp: TempDir,
     _ext_tmp: TempDir,
 }
 
@@ -151,21 +151,14 @@ fn assert_versioned_avatar_value(value: Option<&str>, expected_path: &str) {
 ///
 /// Also logs in `admin` and hands back the session + CSRF tokens so tests
 /// can issue authenticated mutating requests.
-async fn fixture() -> Fixture {
-    let user_tmp = TempDir::new().unwrap();
-    let builtin_tmp = TempDir::new().unwrap();
-    let ext_tmp = TempDir::new().unwrap();
-
-    let user_data_dir = user_tmp.path().to_path_buf();
-    let builtin_assets_dir = builtin_tmp.path().join("assets");
-    std::fs::create_dir_all(&builtin_assets_dir).unwrap();
-
-    // Builtin manifest: office has rule/avatar on disk, bare has nothing.
+/// Write the fixed read-only asset tree (builtin manifest/rules/avatar and the
+/// fixture extension) into `root`. Used once to build the shared root below.
+fn write_assistants_shared_assets(root: &std::path::Path) {
+    let builtin_assets_dir = root.join("assets");
     std::fs::create_dir_all(builtin_assets_dir.join("rules")).unwrap();
     std::fs::write(builtin_assets_dir.join("rules/office.en-US.md"), "office rule body").unwrap();
     // Tiny PNG-ish placeholder — content_type logic only inspects extension.
     std::fs::write(builtin_assets_dir.join("office.png"), b"not-a-real-png").unwrap();
-
     let manifest = json!({
         "version": "1.0.0",
         "assistants": [
@@ -189,10 +182,7 @@ async fn fixture() -> Fixture {
     )
     .unwrap();
 
-    // Extension fixture: a single extension directory containing a manifest
-    // with `contributes.assistants = [{ id: "ext-helper", ... }]`.
-    let ext_root = ext_tmp.path().join("extensions");
-    let ext_dir = ext_root.join("fixture-ext");
+    let ext_dir = root.join("extensions").join("fixture-ext");
     std::fs::create_dir_all(&ext_dir).unwrap();
     let ext_manifest = json!({
         "name": "fixture-ext",
@@ -213,12 +203,58 @@ async fn fixture() -> Fixture {
         serde_json::to_vec_pretty(&ext_manifest).unwrap(),
     )
     .unwrap();
+}
 
-    // Bring up in-memory DB + services + default module states.
+/// Shared read-only fixture root (P5-1469 A3-b). Built once into a staging
+/// dir and published with an atomic rename, so concurrent test processes see
+/// either nothing or the complete tree; later processes reuse it directly.
+fn shared_assistants_fixture_root() -> &'static std::path::Path {
+    static ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let root = std::env::temp_dir().join("aionui-app-assistants-fixture-v1");
+        if !root.join(".ready").exists() {
+            let staging =
+                std::env::temp_dir().join(format!("aionui-app-assistants-fixture-staging-{}", std::process::id()));
+            if staging.exists() {
+                std::fs::remove_dir_all(&staging).expect("clean assistants staging dir");
+            }
+            write_assistants_shared_assets(&staging);
+            std::fs::write(staging.join(".ready"), b"1").expect("mark assistants fixture ready");
+            if let Err(error) = std::fs::rename(&staging, &root)
+                && !root.join(".ready").exists()
+            {
+                panic!("could not publish shared assistants fixture: {error}");
+            }
+            if staging.exists() {
+                std::fs::remove_dir_all(&staging).expect("remove assistants staging dir");
+            }
+        }
+        root
+    })
+}
+
+async fn fixture() -> Fixture {
+    let user_tmp = TempDir::new().unwrap();
+    let ext_tmp = TempDir::new().unwrap();
+
+    let user_data_dir = user_tmp.path().to_path_buf();
+    let shared_root = shared_assistants_fixture_root();
+    let builtin_assets_dir = shared_root.join("assets");
+    // Extension fixture: a single extension directory containing a manifest
+    // with `contributes.assistants = [{ id: "ext-helper", ... }]`.
+    let ext_root = shared_root.join("extensions");
+
+    // Bring up in-memory DB + services + default module states. Use a per-test
+    // app config (P5-1469 A3-c) instead of the shared relative `data` dir.
+    let app_data_dir = ext_tmp.path().join("app-data");
+    std::fs::create_dir_all(&app_data_dir).unwrap();
+    let app_config = AppConfig {
+        data_dir: app_data_dir.clone(),
+        work_dir: app_data_dir,
+        ..Default::default()
+    };
     let db = init_database_memory().await.unwrap();
-    let services = AppServices::from_config_for_tests(db, &AppConfig::default())
-        .await
-        .unwrap();
+    let services = AppServices::from_config_for_tests(db, &app_config).await.unwrap();
     let (mut states, _): (ModuleStates, _) = build_module_states(&services).await.expect("build module states");
     for table in [
         "assistant_preferences",
@@ -358,9 +394,8 @@ async fn fixture() -> Fixture {
         token,
         csrf,
         user_data_dir,
-        builtin_assets_dir,
+        builtin_assets_dir: builtin_assets_dir.to_path_buf(),
         _user_tmp: user_tmp,
-        _builtin_tmp: builtin_tmp,
         _ext_tmp: ext_tmp,
     }
 }
