@@ -322,7 +322,9 @@ pub async fn setup_and_login(
     username: &str,
     password: &str,
 ) -> (String, String) {
-    let hash = aionui_auth::hash_password(password).unwrap();
+    // Test fixture: a low-cost hash exercises the same real /login verify path
+    // (bcrypt reads the cost from the hash) without paying cost-12 per test.
+    let hash = aionui_auth::hash_password_with_cost(password, aionui_auth::TEST_BCRYPT_COST).unwrap();
     if username == "admin" {
         services
             .user_repo

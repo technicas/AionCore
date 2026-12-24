@@ -35,8 +35,8 @@ pub use jwt::{JwtService, TokenPayload, generate_random_secret_string, resolve_e
 
 // Password service
 pub use password::{
-    dummy_password_hash, generate_password, generate_user_credentials, hash_password, verify_password,
-    verify_password_timed,
+    TEST_BCRYPT_COST, dummy_password_hash, generate_password, generate_user_credentials, hash_password,
+    hash_password_with_cost, verify_password, verify_password_timed,
 };
 
 // Validation

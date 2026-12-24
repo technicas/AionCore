@@ -28,6 +28,22 @@ pub fn hash_password(password: &str) -> Result<String, AuthError> {
     bcrypt::hash(password, BCRYPT_COST).map_err(|e| AuthError::HashError(e.to_string()))
 }
 
+/// bcrypt cost factor for test fixtures that only need to exercise the real
+/// `/login` verify path quickly. Production hashing never uses this.
+#[doc(hidden)]
+pub const TEST_BCRYPT_COST: u32 = 4;
+
+/// Hash a password with an explicit bcrypt cost factor.
+///
+/// **Test fixtures only**: production code must call [`hash_password`] so the
+/// cost stays at the hardened default. [`verify_password`] reads the cost
+/// embedded in the hash, so low-cost fixture hashes still go through the real
+/// verification path.
+#[doc(hidden)]
+pub fn hash_password_with_cost(password: &str, cost: u32) -> Result<String, AuthError> {
+    bcrypt::hash(password, cost).map_err(|e| AuthError::HashError(e.to_string()))
+}
+
 /// Verify a password against a bcrypt hash.
 ///
 /// Returns `true` if the password matches, `false` otherwise.
@@ -178,6 +194,20 @@ mod tests {
     fn hash_produces_bcrypt_format() {
         let hash = hash_password("test_password").unwrap();
         assert!(hash.starts_with("$2b$12$"));
+    }
+
+    // P5-1441 A2: test fixtures may hash at a low cost while still passing the
+    // real verify path; production hashing stays at cost 12.
+    #[test]
+    fn test_cost_hash_is_accepted_by_verify_while_production_stays_cost_12() {
+        let low = hash_password_with_cost("fixture_password", TEST_BCRYPT_COST).unwrap();
+        assert!(low.starts_with("$2b$04$"), "test fixture hash cost: {low}");
+        assert!(verify_password("fixture_password", &low).unwrap());
+        assert!(!verify_password("wrong_password", &low).unwrap());
+
+        let prod = hash_password("fixture_password").unwrap();
+        assert!(prod.starts_with("$2b$12$"), "production hash must stay cost 12: {prod}");
+        assert!(verify_password("fixture_password", &prod).unwrap());
     }
 
     #[test]

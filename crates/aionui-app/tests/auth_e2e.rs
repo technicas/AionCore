@@ -113,8 +113,8 @@ async fn setup_and_login(
     username: &str,
     password: &str,
 ) -> (String, String) {
-    // Create user
-    let hash = aionui_auth::hash_password(password).unwrap();
+    // Create user (test fixture: low-cost hash keeps the real /login verify path)
+    let hash = aionui_auth::hash_password_with_cost(password, aionui_auth::TEST_BCRYPT_COST).unwrap();
     if username == "admin" {
         services
             .user_repo
@@ -222,7 +222,7 @@ async fn t12_2_csrf_exempt_paths() {
 #[tokio::test]
 async fn t12_3_session_cookie_attributes() {
     let (app, services) = build_app().await;
-    let hash = aionui_auth::hash_password("StrongP@ss1").unwrap();
+    let hash = aionui_auth::hash_password_with_cost("StrongP@ss1", aionui_auth::TEST_BCRYPT_COST).unwrap();
     // system_default_user is seeded with username='admin'; overwrite its empty
     // password in place instead of creating a duplicate.
     services
@@ -327,7 +327,7 @@ async fn t14_2_setup_then_login() {
     assert_eq!(json["needs_setup"], true);
 
     // Set system user credentials (simulating initial setup)
-    let hash = aionui_auth::hash_password("Admin@Pass1").unwrap();
+    let hash = aionui_auth::hash_password_with_cost("Admin@Pass1", aionui_auth::TEST_BCRYPT_COST).unwrap();
     services
         .user_repo
         .set_system_user_credentials("admin", &hash)
@@ -372,7 +372,7 @@ async fn full_auth_flow_e2e() {
     assert_eq!(json["needs_setup"], true);
 
     // 2. Setup user
-    let hash = aionui_auth::hash_password("Initial@Pass1").unwrap();
+    let hash = aionui_auth::hash_password_with_cost("Initial@Pass1", aionui_auth::TEST_BCRYPT_COST).unwrap();
     services
         .user_repo
         .set_system_user_credentials("admin", &hash)
