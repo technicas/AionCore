@@ -10,6 +10,7 @@ auto_commit_script := if os_family() == "windows" { "powershell.exe -NoLogo -NoP
 update_aionrs_script := if os_family() == "windows" { "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/just/update-aionrs.ps1" } else { "bash scripts/just/update-aionrs.sh" }
 cat_config_script := if os_family() == "windows" { "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/just/cat-config.ps1" } else { "bash scripts/just/cat-config.sh" }
 gate_guard := if os_family() == "windows" { "& ./scripts/gate-guard.ps1; exit $LASTEXITCODE" } else { "true" }
+stage_time := if os_family() == "windows" { "$(Get-Date -Format 'yyyy-MM-ddTHH:mm:sszzz')" } else { "$(date +%Y-%m-%dT%H:%M:%S%z)" }
 
 default:
     @just --list
@@ -56,7 +57,7 @@ lint:
 lint-fix:
     # `cargo clippy --fix` applies rustc machine-applicable suggestions too, so
     # one pass covers the previous `cargo fix` + `clippy --fix` two-pass lint.
-    @echo "[$(Get-Date -Format 'yyyy-MM-ddTHH:mm:sszzz')] lint-fix: cargo clippy --fix"
+    @echo "[{{stage_time}}] lint-fix: cargo clippy --fix"
     @just _cargo clippy --fix --workspace --allow-dirty --allow-staged -- -D warnings
 
 # Format code
@@ -81,17 +82,17 @@ run-release *ARGS:
 # Pre-push gate: migration check, format, lint, auto-commit fixes, test, then push
 push *ARGS:
     @{{gate_guard}}
-    @echo "[$(Get-Date -Format 'yyyy-MM-ddTHH:mm:sszzz')] ==> [1/6] migration-check"
+    @echo "[{{stage_time}}] ==> [1/6] migration-check"
     @just migration-check
-    @echo "[$(Get-Date -Format 'yyyy-MM-ddTHH:mm:sszzz')] ==> [2/6] lint-fix"
+    @echo "[{{stage_time}}] ==> [2/6] lint-fix"
     @just lint-fix
-    @echo "[$(Get-Date -Format 'yyyy-MM-ddTHH:mm:sszzz')] ==> [3/6] fmt"
+    @echo "[{{stage_time}}] ==> [3/6] fmt"
     @just fmt
-    @echo "[$(Get-Date -Format 'yyyy-MM-ddTHH:mm:sszzz')] ==> [4/6] auto-commit fixes"
+    @echo "[{{stage_time}}] ==> [4/6] auto-commit fixes"
     @just _auto-commit-fixes
-    @echo "[$(Get-Date -Format 'yyyy-MM-ddTHH:mm:sszzz')] ==> [5/6] test"
+    @echo "[{{stage_time}}] ==> [5/6] test"
     @just test
-    @echo "[$(Get-Date -Format 'yyyy-MM-ddTHH:mm:sszzz')] ==> [6/6] push"
+    @echo "[{{stage_time}}] ==> [6/6] push"
     git push {{ARGS}}
 
 # Auto-commit any formatting/lint fixes if there are changes
