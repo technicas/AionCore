@@ -57,6 +57,8 @@ lint:
 lint-fix:
     # `cargo clippy --fix` applies rustc machine-applicable suggestions too, so
     # one pass covers the previous `cargo fix` + `clippy --fix` two-pass lint.
+    # Note: no `--all-targets`; only default targets (lib/bins) are fixed --
+    # test-target warnings are not auto-fixed (p1469 B1-1).
     @echo "[{{stage_time}}] lint-fix: cargo clippy --fix"
     @just _cargo clippy --fix --workspace --allow-dirty --allow-staged -- -D warnings
 
