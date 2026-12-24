@@ -27,7 +27,8 @@ pub enum ChannelShellBackend {
 ///
 /// P5-1258: `TaskOutput` / `TaskStop` are the unified background-task entry
 /// points over the same commands as `BashOutput` / `KillShell`, so they belong
-/// to the same deny group.
+/// to the same deny group. P5-1312: `Monitor` reads the same background task
+/// output stream and is denied in channels too.
 pub const CHANNEL_DENIED_SHELL_TOOLS_AIONRS: &[&str] = &[
     "ExecCommand",
     "BashOutput",
@@ -35,6 +36,7 @@ pub const CHANNEL_DENIED_SHELL_TOOLS_AIONRS: &[&str] = &[
     "ListBackgroundTasks",
     "TaskOutput",
     "TaskStop",
+    "Monitor",
 ];
 
 /// Claude Code CLI shell/exec tool names denied in channel sessions.
@@ -337,7 +339,7 @@ mod tests {
 
     #[test]
     fn aionrs_channel_deny_includes_unified_task_output_and_stop() {
-        for tool in ["TaskOutput", "TaskStop"] {
+        for tool in ["TaskOutput", "TaskStop", "Monitor"] {
             assert!(
                 CHANNEL_DENIED_SHELL_TOOLS_AIONRS.contains(&tool),
                 "{tool} must be in the aionrs channel shell deny list"

@@ -58,8 +58,9 @@ pub(crate) fn aionrs_embedded_tool_policy_for_conversation(
         // P5-1071: channel sessions are forced to session_mode=yolo and have
         // no interactive confirmation UI, so arbitrary shell execution must
         // not be available there. The background-task tools only operate on
-        // commands launched by ExecCommand(run_in_background=true), so they
-        // are denied with it.
+        // commands launched by ExecCommand (explicit `run_in_background=true`
+        // or auto-promoted foreground, P5-1312), and Monitor reads the same
+        // output stream, so they are denied with it.
         let mut denied = vec!["Skill", "AskUserQuestion", "EnterPlanMode", "ExitPlanMode"];
         // Single-source channel shell deny list (P5-1071, shared with the
         // other backends' channel policy in `aionui_common::channel_tool_policy`).
@@ -204,16 +205,18 @@ mod tests {
     // ExecCommand(run_in_background=true) tasks, so they are denied together
     // with ExecCommand. Desktop sessions keep all of them.
     // P5-1258: TaskOutput/TaskStop are the unified background-task entry points
-    // over the same commands and follow the same channel deny.
+    // over the same commands and follow the same channel deny. P5-1312: Monitor
+    // reads the same background task output stream and is denied as well.
     #[test]
     fn channel_sessions_deny_exec_and_background_shell_tools() {
-        const SHELL_TOOLS: [&str; 6] = [
+        const SHELL_TOOLS: [&str; 7] = [
             "ExecCommand",
             "BashOutput",
             "KillShell",
             "ListBackgroundTasks",
             "TaskOutput",
             "TaskStop",
+            "Monitor",
         ];
 
         for source in ["lark", "weixin", "telegram", "dingtalk", "Lark"] {

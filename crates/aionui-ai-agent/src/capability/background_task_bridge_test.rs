@@ -38,7 +38,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_background_task_id_requires_first_line_and_ignores_output() {
+    fn parse_background_task_id_requires_line_prefix_and_ignores_inline_text() {
         assert_eq!(parse_background_task_id(LAUNCH_OK).as_deref(), Some("b0000001"));
         assert_eq!(
             parse_background_task_id("Command running in background with ID:  \nStatus: running"),
@@ -48,6 +48,10 @@ mod tests {
             parse_background_task_id("echo Command running in background with ID: b1"),
             None
         );
+        // P5-1312: a foreground command promoted to the background has a note
+        // line before the launch prefix; the parser scans later lines too.
+        let promoted = "Command still running after 30000ms; moved to the background automatically (foreground auto-background).\nCommand running in background with ID: b0000002\nStatus: running";
+        assert_eq!(parse_background_task_id(promoted).as_deref(), Some("b0000002"));
     }
 
     #[test]
@@ -78,6 +82,31 @@ mod tests {
         assert_eq!(task_id, "b0000001");
         assert_eq!(desc, "python -m http.server 8000");
         assert!(frame.card.description.as_deref().unwrap().contains("bg task b0000001"));
+        assert_eq!(bridge.live_count(), 1);
+    }
+
+    #[test]
+    fn promoted_foreground_exec_command_opens_background_card() {
+        let bridge = BackgroundTaskBridge::new();
+        let promoted = "Command still running after 30000ms; moved to the background automatically (foreground auto-background).\nCommand running in background with ID: b0000009\nStatus: running\nOutput file: /tmp/b0000009.log\nUse TaskOutput (task_id=\"b0000009\", wait_ms) to read or wait for output.";
+        bridge.on_tool_call(
+            "aionrs-promoted",
+            "ExecCommand",
+            &json!({"cmd": "Start-Sleep 45; Write-Output done"}),
+        );
+        let outcome = bridge.on_tool_result("aionrs-promoted", "ExecCommand", false, promoted, 2_000);
+        assert!(
+            outcome.keep_result_running,
+            "a promoted foreground command must shield its tool result"
+        );
+        assert_eq!(outcome.frames.len(), 1);
+        let frame = &outcome.frames[0];
+        assert_eq!(frame.card.call_id, "aionrs-promoted");
+        assert_eq!(frame.card.name, "ExecCommand");
+        assert_eq!(frame.card.status, ToolCallStatus::Running);
+        let (task_id, desc) = background_task_progress(frame);
+        assert_eq!(task_id, "b0000009");
+        assert_eq!(desc, "Start-Sleep 45; Write-Output done");
         assert_eq!(bridge.live_count(), 1);
     }
 
@@ -285,12 +314,12 @@ mod tests {
         assert!(outcome.frames.is_empty());
         assert_eq!(bridge.live_count(), 0);
 
-        // Foreground ExecCommand never records a launch.
+        // An ordinary foreground result has no launch prefix → no card.
         bridge.on_tool_call("aionrs-t3", "ExecCommand", &json!({"cmd": "echo hi"}));
-        let outcome = bridge.on_tool_result("aionrs-t3", "ExecCommand", false, LAUNCH_OK, 1_000);
+        let outcome = bridge.on_tool_result("aionrs-t3", "ExecCommand", false, "Exit code: 0\nSTDOUT:\nhi", 1_000);
         assert!(
             !outcome.keep_result_running,
-            "foreground calls are not background starts"
+            "ordinary foreground results are not background starts"
         );
         assert!(outcome.frames.is_empty());
         assert_eq!(bridge.live_count(), 0);

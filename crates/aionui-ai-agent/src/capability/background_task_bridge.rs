@@ -3,13 +3,15 @@
 //!
 //! aionrs has no `task_started` wire frames (the Claude lane's source of
 //! `SessionEvent::SubagentUpdate`). Instead the launching `ExecCommand`
-//! (`run_in_background=true`) returns `Command running in background with ID:
-//! <id>`, and `BashOutput` / `KillShell` / `ListBackgroundTasks` (plus the
-//! unified `TaskOutput` / `TaskStop` entries for command ids `b...`) report
-//! the task status. This bridge turns those tool call/result strings into
-//! [`WorkflowCard`] progress frames (`ToolProgress::BackgroundTask`), so the
-//! relay, persistence and turn-activity projections stay on the one existing
-//! background-task path.
+//! (explicit `run_in_background=true`, or a foreground command promoted to the
+//! background automatically and returning a `moved to the background` note
+//! followed by the launch prefix line) returns `Command running in background
+//! with ID: <id>`, and `BashOutput` / `KillShell` / `ListBackgroundTasks`
+//! (plus the unified `TaskOutput` / `TaskStop` entries for command ids `b...`)
+//! report the task status. This bridge turns those tool call/result strings
+//! into [`WorkflowCard`] progress frames (`ToolProgress::BackgroundTask`), so
+//! the relay, persistence and turn-activity projections stay on the one
+//! existing background-task path.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -62,7 +64,10 @@ impl ParsedTaskStatus {
 
 #[derive(Debug)]
 enum PendingTool {
-    BackgroundLaunch {
+    /// Every `ExecCommand` call is recorded: a foreground command may still be
+    /// promoted to a background task (P5-1312 auto-background) and its result
+    /// then carries the launch prefix on a later line.
+    ExecCommand {
         args: Value,
     },
     BashOutput {
@@ -168,9 +173,7 @@ impl BackgroundTaskBridge {
     /// Observe a tool call start. Only the background-related tools are kept.
     pub(crate) fn on_tool_call(&self, call_id: &str, name: &str, input: &Value) {
         let pending = match name {
-            "ExecCommand" if input.get("run_in_background").and_then(Value::as_bool) == Some(true) => {
-                Some(PendingTool::BackgroundLaunch { args: input.clone() })
-            }
+            "ExecCommand" => Some(PendingTool::ExecCommand { args: input.clone() }),
             "BashOutput" => Some(PendingTool::BashOutput {
                 bash_id: non_empty_str(input.get("bash_id")),
             }),
@@ -208,7 +211,11 @@ impl BackgroundTaskBridge {
             return outcome;
         }
         match (name, pending) {
-            ("ExecCommand", Some(PendingTool::BackgroundLaunch { args })) => {
+            ("ExecCommand", Some(PendingTool::ExecCommand { args })) => {
+                // Both explicit background launches and foreground commands
+                // promoted to the background carry the launch prefix (the
+                // promoted form adds a note line before it); ordinary
+                // foreground results have no prefix and fall through.
                 if let Some(task_id) = parse_background_task_id(content)
                     && let Some(frame) = open_card(&mut state, call_id, &task_id, args, now_ms)
                 {
@@ -445,11 +452,14 @@ fn summarize_command(command: &str) -> Option<String> {
     Some(summary)
 }
 
+/// Extract the `b...` task id from a launch result. Scans every line because
+/// an auto-promoted foreground command prefixes a `moved to the background`
+/// note before the `Command running in background with ID: ` line. Only a
+/// line starting with the exact launch prefix matches (inline text does not).
 pub(crate) fn parse_background_task_id(content: &str) -> Option<String> {
     content
         .lines()
-        .next()
-        .and_then(|line| line.strip_prefix(LAUNCH_PREFIX))
+        .find_map(|line| line.strip_prefix(LAUNCH_PREFIX))
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .map(str::to_owned)
