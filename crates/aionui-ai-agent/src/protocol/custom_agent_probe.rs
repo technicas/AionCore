@@ -39,6 +39,47 @@ const STEP2_TIMEOUT: Duration = Duration::from_secs(35);
 /// manual connection tests should return promptly after the ACP probe finishes.
 const PROBE_KILL_GRACE: Duration = Duration::from_millis(500);
 
+/// Max bytes of stderr tail appended to probe failure messages and surfaced in
+/// diagnostics (BUG-079 B1).
+pub(crate) const STDERR_TAIL_MAX_BYTES: usize = 2_048;
+
+/// Trim a stderr capture and keep its last `max_bytes` bytes, cut on a UTF-8
+/// boundary and prefixed with `…` when truncated. Empty when nothing remains.
+pub(crate) fn stderr_tail(stderr: &str, max_bytes: usize) -> String {
+    let trimmed = stderr.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_owned();
+    }
+    let budget = max_bytes.saturating_sub('…'.len_utf8());
+    let mut start = trimmed.len().saturating_sub(budget);
+    while start < trimmed.len() && !trimmed.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("…{}", &trimmed[start..])
+}
+
+fn append_stderr_tail(mut error: String, stderr: &str) -> String {
+    let tail = stderr_tail(stderr, STDERR_TAIL_MAX_BYTES);
+    if tail.is_empty() {
+        error
+    } else {
+        error.push_str("; stderr: ");
+        error.push_str(&tail);
+        error
+    }
+}
+
+fn format_probe_timeout(duration: Duration) -> String {
+    if duration.subsec_millis() == 0 {
+        format!("{}s", duration.as_secs())
+    } else {
+        format!("{}ms", duration.as_millis())
+    }
+}
+
 /// Probe a custom ACP agent.
 ///
 /// Returns `Success` only if both `which` and the ACP `initialize`
@@ -69,6 +110,27 @@ pub async fn try_connect_custom_agent_with_catalog(
     env: &HashMap<String, String>,
     reporter: Option<&dyn NodeRuntimeProgressReporter>,
 ) -> (TryConnectCustomAgentResponse, Option<Box<AgentHandshake>>) {
+    try_connect_custom_agent_with_limits(
+        command,
+        args,
+        env,
+        reporter,
+        STEP2_TIMEOUT,
+        Duration::from_secs(INIT_TIMEOUT_SECS),
+    )
+    .await
+}
+
+/// Inner probe entry with injectable timeouts (tests shorten them so timeout
+/// and initialize-failure branches run deterministically without sleeping 30s).
+async fn try_connect_custom_agent_with_limits(
+    command: &str,
+    args: &[String],
+    env: &HashMap<String, String>,
+    reporter: Option<&dyn NodeRuntimeProgressReporter>,
+    step2_timeout: Duration,
+    init_timeout: Duration,
+) -> (TryConnectCustomAgentResponse, Option<Box<AgentHandshake>>) {
     // ── Step 1 — which check ────────────────────────────────────────
     let head = first_token(command);
     let resolved = match ensure_runtime_command_with_reporter(head, reporter).await {
@@ -90,7 +152,7 @@ pub async fn try_connect_custom_agent_with_catalog(
         Err(msg) => return (TryConnectCustomAgentResponse::FailAcp { error: msg }, None),
     };
 
-    let outcome = match tokio::time::timeout(STEP2_TIMEOUT, run_handshake(&proc)).await {
+    let outcome = match tokio::time::timeout(step2_timeout, run_handshake(&proc, init_timeout)).await {
         Ok(outcome) => {
             let catalog = match &outcome {
                 ProbeOutcome::Ok(catalog) => catalog.clone(),
@@ -98,12 +160,23 @@ pub async fn try_connect_custom_agent_with_catalog(
             };
             (outcome.into_response(), catalog)
         }
-        Err(_) => (
-            TryConnectCustomAgentResponse::FailAcp {
-                error: format!("ACP handshake did not complete within {}s", STEP2_TIMEOUT.as_secs()),
-            },
-            None,
-        ),
+        Err(_) => {
+            // BUG-079 B1: keep the stderr tail from a hung handshake so the
+            // failure text carries what the CLI wrote before the timeout.
+            let stderr = proc.take_stderr().await;
+            (
+                TryConnectCustomAgentResponse::FailAcp {
+                    error: append_stderr_tail(
+                        format!(
+                            "ACP handshake did not complete within {}",
+                            format_probe_timeout(step2_timeout)
+                        ),
+                        &stderr,
+                    ),
+                },
+                None,
+            )
+        }
     };
 
     // Always tear down the whole process group. `kill_on_drop(true)` only
@@ -194,7 +267,7 @@ impl ProbeOutcome {
     }
 }
 
-async fn run_handshake(proc: &CliAgentProcess) -> ProbeOutcome {
+async fn run_handshake(proc: &CliAgentProcess, init_timeout: Duration) -> ProbeOutcome {
     let Some((stdin, stdout)) = proc.take_stdio().await else {
         return ProbeOutcome::Fail("stdio not available after spawn_for_sdk".to_string());
     };
@@ -227,7 +300,7 @@ async fn run_handshake(proc: &CliAgentProcess) -> ProbeOutcome {
         // Probe sessions run no agent work, so no runtime env is inherited.
         Vec::new(),
         InitBudget {
-            timeout: Duration::from_secs(INIT_TIMEOUT_SECS),
+            timeout: init_timeout,
             cold_start: false,
         },
     );
@@ -235,7 +308,14 @@ async fn run_handshake(proc: &CliAgentProcess) -> ProbeOutcome {
         biased;
         res = connect => match res {
             Ok(protocol) => protocol,
-            Err(e) => return ProbeOutcome::Fail(format!("ACP initialize failed: {e}")),
+            Err(e) => {
+                // BUG-079 B1: include the stderr tail from the failed handshake.
+                let stderr = proc.take_stderr().await;
+                return ProbeOutcome::Fail(append_stderr_tail(
+                    format!("ACP initialize failed: {e}"),
+                    &stderr,
+                ));
+            }
         },
         exit = proc.wait_for_exit() => {
             let stderr = proc.take_stderr().await;
@@ -319,6 +399,85 @@ mod tests {
         with(|h| h.available_modes = Some(serde_json::json!([])));
         with(|h| h.available_models = Some(serde_json::json!([])));
         with(|h| h.available_commands = Some(serde_json::json!([])));
+    }
+
+    #[cfg(unix)]
+    fn stderr_then_sleep_command(line: &str) -> (String, Vec<String>) {
+        (
+            "sh".into(),
+            vec!["-c".into(), format!("printf '%s\\n' '{line}' >&2; sleep 5")],
+        )
+    }
+
+    #[cfg(windows)]
+    fn stderr_then_sleep_command(line: &str) -> (String, Vec<String>) {
+        (
+            "cmd".into(),
+            vec!["/C".into(), format!("echo {line} 1>&2 & ping -n 6 127.0.0.1 > NUL")],
+        )
+    }
+
+    #[test]
+    fn stderr_tail_keeps_last_bytes_and_respects_char_boundaries() {
+        assert_eq!(stderr_tail("  \n", STDERR_TAIL_MAX_BYTES), "");
+        assert_eq!(stderr_tail(" hello \n", STDERR_TAIL_MAX_BYTES), "hello");
+        assert_eq!(stderr_tail("abcdef", 5), "…ef");
+
+        let long = format!("{}TAIL-MARK", "x".repeat(3_000));
+        let tail = stderr_tail(&long, STDERR_TAIL_MAX_BYTES);
+        assert!(tail.len() <= STDERR_TAIL_MAX_BYTES, "len={}", tail.len());
+        assert!(tail.starts_with('…'));
+        assert!(tail.ends_with("TAIL-MARK"));
+
+        let multibyte = "错".repeat(1_000);
+        let tail = stderr_tail(&multibyte, 10);
+        assert!(tail.len() <= 10, "len={}", tail.len());
+        assert!(tail.starts_with('…'));
+        assert!(tail.chars().skip(1).all(|ch| ch == '错'));
+    }
+
+    #[tokio::test]
+    async fn timeout_failure_includes_bounded_stderr_tail() {
+        let (command, args) = stderr_then_sleep_command("outer-timeout-boom");
+        let (resp, _) = try_connect_custom_agent_with_limits(
+            &command,
+            &args,
+            &HashMap::new(),
+            None,
+            Duration::from_millis(700),
+            Duration::from_secs(5),
+        )
+        .await;
+        match resp {
+            TryConnectCustomAgentResponse::FailAcp { error } => {
+                assert!(error.contains("ACP handshake did not complete within 700ms"), "{error}");
+                assert!(error.contains("; stderr: "), "{error}");
+                assert!(error.contains("outer-timeout-boom"), "{error}");
+            }
+            other => panic!("expected FailAcp, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn initialize_failure_includes_bounded_stderr_tail() {
+        let (command, args) = stderr_then_sleep_command("init-fail-boom");
+        let (resp, _) = try_connect_custom_agent_with_limits(
+            &command,
+            &args,
+            &HashMap::new(),
+            None,
+            Duration::from_secs(10),
+            Duration::from_millis(800),
+        )
+        .await;
+        match resp {
+            TryConnectCustomAgentResponse::FailAcp { error } => {
+                assert!(error.contains("ACP initialize failed:"), "{error}");
+                assert!(error.contains("; stderr: "), "{error}");
+                assert!(error.contains("init-fail-boom"), "{error}");
+            }
+            other => panic!("expected FailAcp, got {other:?}"),
+        }
     }
 
     #[tokio::test]

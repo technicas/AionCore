@@ -1310,6 +1310,29 @@ fn derive_management_diagnostics(
     }
 }
 
+/// Extract the stderr tail appended by the custom-agent probe (BUG-079 B1)
+/// from a persisted `acp_init_failed` message: either the probe's
+/// `; stderr: <tail>` suffix or the pre-initialize exit text
+/// `CLI exited before ACP initialize completed (status=…): <stderr>`.
+/// Returns a bounded tail (`STDERR_TAIL_MAX_BYTES`); `None` when no stderr was
+/// recorded.
+fn stderr_tail_from_probe_message(message: &str) -> Option<String> {
+    use crate::protocol::custom_agent_probe::{STDERR_TAIL_MAX_BYTES, stderr_tail};
+    let raw = message
+        .rsplit_once("; stderr: ")
+        .map(|(_, tail)| tail)
+        .or_else(|| {
+            message
+                .strip_prefix("CLI exited before ACP initialize completed (")
+                .and_then(|rest| rest.split_once("): "))
+                .map(|(_, tail)| tail)
+        })
+        .map(str::trim)
+        .filter(|tail| !tail.is_empty())?;
+    let tail = stderr_tail(raw, STDERR_TAIL_MAX_BYTES);
+    (!tail.is_empty()).then_some(tail)
+}
+
 fn diagnostic_details_for_snapshot_code(meta: &AgentMetadata, error_code: &str) -> Option<Value> {
     match error_code {
         "command_not_found" => Some(json!({
@@ -1321,7 +1344,24 @@ fn diagnostic_details_for_snapshot_code(meta: &AgentMetadata, error_code: &str) 
                 .or(meta.command.as_deref())
                 .unwrap_or("command"),
         })),
-        "acp_init_failed" | "health_check_failed" | "session_send_failed" => Some(json!({
+        "acp_init_failed" => {
+            let mut details = json!({
+                "code": error_code,
+                "agent_name": meta.name,
+                "backend": meta.backend,
+            });
+            // BUG-079 B1: surface the bounded stderr tail from the persisted
+            // probe message (additive; omitted when the message carries none).
+            if let Some(stderr_tail) = meta
+                .last_check_error_message
+                .as_deref()
+                .and_then(stderr_tail_from_probe_message)
+            {
+                details["stderr_tail"] = json!(stderr_tail);
+            }
+            Some(details)
+        }
+        "health_check_failed" | "session_send_failed" => Some(json!({
             "code": error_code,
             "agent_name": meta.name,
             "backend": meta.backend,

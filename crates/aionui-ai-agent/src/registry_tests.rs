@@ -952,3 +952,83 @@ async fn custom_acp_agent_without_backend_is_team_capable() {
     let no_shell = registry.get("custom-no-shell").await.expect("custom agent hydrated");
     assert!(!no_shell.team_capable);
 }
+#[test]
+fn derive_management_diagnostics_adds_bounded_stderr_tail_for_acp_init_failed() {
+    let base_meta = || AgentMetadata {
+        id: "agent-pi".into(),
+        icon: None,
+        name: "Pi".into(),
+        name_i18n: None,
+        description: None,
+        description_i18n: None,
+        backend: Some("pi".into()),
+        agent_type: AgentType::Acp,
+        agent_source: AgentSource::Builtin,
+        agent_source_info: AgentSourceInfo::default(),
+        enabled: true,
+        available: false,
+        command: Some("npx".into()),
+        resolved_command: None,
+        args: vec![],
+        env: vec![],
+        native_skills_dirs: None,
+        skill_delivery: None,
+        behavior_policy: BehaviorPolicy::default(),
+        yolo_id: None,
+        sort_order: 0,
+        team_capable: false,
+        last_check_status: None,
+        last_check_kind: None,
+        last_check_error_code: Some("acp_init_failed".into()),
+        last_check_error_message: None,
+        last_check_error_details: None,
+        last_check_guidance: None,
+        last_check_latency_ms: None,
+        last_check_at: None,
+        last_success_at: None,
+        last_failure_at: None,
+        handshake: AgentHandshake::default(),
+        has_command_override: false,
+        env_override_key_count: 0,
+    };
+
+    // New probe message form: "; stderr: <tail>" is extracted and bounded.
+    let mut meta = base_meta();
+    meta.last_check_error_message = Some(format!(
+        "ACP handshake did not complete within 35s; stderr: {}TAIL-MARKER",
+        "e".repeat(3_000)
+    ));
+    let diagnostics = derive_management_diagnostics(&meta, AgentManagementStatus::Offline, None);
+    let details = diagnostics.details.expect("details");
+    assert_eq!(details["code"], "acp_init_failed");
+    assert_eq!(details["agent_name"], "Pi");
+    let tail = details["stderr_tail"].as_str().expect("stderr_tail key");
+    assert!(tail.ends_with("TAIL-MARKER"), "{tail}");
+    assert!(
+        tail.len() <= crate::protocol::custom_agent_probe::STDERR_TAIL_MAX_BYTES,
+        "tail must stay bounded, len={}",
+        tail.len()
+    );
+
+    // Historical pre-initialize exit text form is extracted as well.
+    let mut meta = base_meta();
+    meta.last_check_error_message =
+        Some("CLI exited before ACP initialize completed (status=exit status: 1): raw exit boom".into());
+    let diagnostics = derive_management_diagnostics(&meta, AgentManagementStatus::Offline, None);
+    assert_eq!(diagnostics.details.expect("details")["stderr_tail"], "raw exit boom");
+
+    // No stderr in the message → the additive key is omitted (no panic).
+    let mut meta = base_meta();
+    meta.last_check_error_message = Some("ACP initialize failed: InitTimeout { timeout_secs: 30 }".into());
+    let diagnostics = derive_management_diagnostics(&meta, AgentManagementStatus::Offline, None);
+    let details = diagnostics.details.expect("details");
+    assert!(details.get("stderr_tail").is_none(), "{details}");
+    assert_eq!(details["code"], "acp_init_failed");
+
+    // Unrelated error codes never gain the key.
+    let mut meta = base_meta();
+    meta.last_check_error_code = Some("session_send_failed".into());
+    meta.last_check_error_message = Some("boom; stderr: should-not-appear".into());
+    let diagnostics = derive_management_diagnostics(&meta, AgentManagementStatus::Offline, None);
+    assert!(diagnostics.details.expect("details").get("stderr_tail").is_none());
+}
