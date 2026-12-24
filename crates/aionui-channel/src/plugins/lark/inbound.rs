@@ -224,7 +224,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(err, InboundAttachmentError::MissingFileId);
-            assert!(err.notice().contains("图片信息缺失"));
+            assert!(err.notice().contains("图片或文件信息缺失"));
         }
     }
 
@@ -279,7 +279,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, InboundAttachmentError::DownloadFailed(_)), "{err:?}");
-        assert_eq!(err.notice(), "⚠️ 图片下载失败，请稍后重试");
+        assert_eq!(err.notice(), "⚠️ 图片或文件下载失败，请稍后重试");
     }
 
     #[tokio::test]
