@@ -9822,7 +9822,7 @@ async fn long_running_approval_after_stop_anchors_epoch_at_approval() {
 }
 
 #[tokio::test]
-async fn long_running_reapprove_while_active_keeps_wall_clock_and_budget() {
+async fn long_running_reapprove_while_active_starts_fresh_budget_epoch() {
     let (harness, _port) = setup_scripted_autonomy_harness(vec![], &[], 600_000);
     let (team_id, lead_slot, _lead_conv) = create_autonomy_team(&harness.svc).await;
     let old_wall = aionui_common::now_ms() - 3_600_000;
@@ -9845,19 +9845,38 @@ async fn long_running_reapprove_while_active_keeps_wall_clock_and_budget() {
         .await
         .unwrap();
     let request_id = requested["request_id"].as_str().unwrap().to_owned();
+    let before = aionui_common::now_ms();
     let approved = harness
         .svc
         .decide_long_running("user1", &team_id, &request_id, true)
         .await
         .unwrap();
-    assert_eq!(approved.wall_clock_started_at, Some(old_wall));
-    assert_eq!(approved.turns_used, 4);
-    assert_eq!(approved.no_progress_count, 2);
+    let after = aionui_common::now_ms();
+
+    let wall = approved
+        .wall_clock_started_at
+        .expect("renewal approval must anchor a fresh wall clock");
+    assert!(
+        wall >= before && wall <= after,
+        "renewal approval must anchor wall_clock at approval now: wall={wall} before={before} after={after}"
+    );
+    assert_ne!(wall, old_wall, "renewal must not keep the previous epoch's wall anchor");
+    assert_eq!(approved.turns_used, 0, "renewal must reset turns_used");
+    assert_eq!(approved.no_progress_count, 0, "renewal must reset no_progress_count");
+    assert_eq!(approved.last_stop_reason, None);
+    assert!(!approved.paused);
     assert!(approved.long_running_mode);
+    let persisted = harness.autonomy.get_state(&team_id).await.unwrap().unwrap();
+    assert_eq!(
+        persisted.last_progress_fingerprint, None,
+        "renewal must clear the progress baseline"
+    );
+    assert_eq!(persisted.wall_clock_started_at, Some(wall));
+    assert_eq!(persisted.turns_used, 0);
 }
 
 #[tokio::test]
-async fn long_running_approval_with_active_ordinary_epoch_keeps_origin_wall_clock() {
+async fn long_running_approval_with_active_ordinary_epoch_starts_fresh_epoch() {
     let (harness, _port) = setup_scripted_autonomy_harness(vec![], &[], 600_000);
     let (team_id, lead_slot, _lead_conv) = create_autonomy_team(&harness.svc).await;
     let old_wall = aionui_common::now_ms() - 3_600_000;
@@ -9880,18 +9899,98 @@ async fn long_running_approval_with_active_ordinary_epoch_keeps_origin_wall_cloc
         .await
         .unwrap();
     let request_id = requested["request_id"].as_str().unwrap().to_owned();
+    let before = aionui_common::now_ms();
     let approved = harness
         .svc
         .decide_long_running("user1", &team_id, &request_id, true)
         .await
         .unwrap();
-    assert_eq!(
-        approved.wall_clock_started_at,
-        Some(old_wall),
-        "active ordinary epoch must keep its original wall anchor when approving long-running"
+    let after = aionui_common::now_ms();
+
+    let wall = approved
+        .wall_clock_started_at
+        .expect("long-running approval must anchor a fresh wall clock");
+    assert!(
+        wall >= before && wall <= after,
+        "approval must anchor wall_clock at approval now: wall={wall} before={before} after={after}"
     );
-    assert_eq!(approved.turns_used, 2);
+    assert_ne!(
+        wall, old_wall,
+        "approval must not keep the ordinary epoch's wall anchor"
+    );
+    assert_eq!(approved.turns_used, 0, "approval must reset turns_used");
+    assert_eq!(approved.no_progress_count, 0, "approval must reset no_progress_count");
+    let persisted = harness.autonomy.get_state(&team_id).await.unwrap().unwrap();
+    assert!(
+        persisted.last_progress_fingerprint.is_none(),
+        "approval must clear the ordinary epoch's progress baseline"
+    );
     assert!(approved.long_running_mode);
+}
+
+#[tokio::test]
+async fn long_running_renewal_refreshes_expired_wall_clock_before_tick() {
+    let (harness, _port) = setup_scripted_autonomy_harness(vec![], &[], 600_000);
+    let (team_id, lead_slot, _lead_conv) = create_autonomy_team(&harness.svc).await;
+    harness.svc.ensure_session("user1", &team_id).await.unwrap();
+    let expired_wall = aionui_common::now_ms() - 4 * 60 * 60 * 1000 - 1_000;
+    seed_autonomy_row(
+        &harness.autonomy,
+        &team_id,
+        true,
+        false,
+        None,
+        1,
+        Some(expired_wall),
+        0,
+        None,
+    )
+    .await;
+
+    let requested = harness
+        .svc
+        .request_long_running_from_agent(&team_id, &lead_slot, None)
+        .await
+        .unwrap();
+    let request_id = requested["request_id"].as_str().unwrap().to_owned();
+    let before = aionui_common::now_ms();
+    let approved = harness
+        .svc
+        .decide_long_running("user1", &team_id, &request_id, true)
+        .await
+        .unwrap();
+    let after = aionui_common::now_ms();
+    let wall = approved
+        .wall_clock_started_at
+        .expect("renewal must anchor a fresh wall clock");
+    assert!(wall >= before && wall <= after);
+    assert_ne!(wall, expired_wall);
+
+    // The user message wakes the autonomy watchdog, which evaluates the
+    // renewed epoch instead of stopping on the expired wall clock.
+    harness
+        .svc
+        .send_message("user1", &team_id, "还在吗", None)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let stopped_reasons: Vec<serde_json::Value> = harness
+        .broadcaster
+        .events_by_name("autonomy.stopped")
+        .into_iter()
+        .map(|event| event.data["reason"].clone())
+        .collect();
+    assert!(
+        !stopped_reasons.iter().any(|reason| reason == "max_wall_clock"),
+        "renewed epoch must not stop on the previous expired wall clock: {stopped_reasons:?}"
+    );
+    let state = harness.svc.get_autonomy_state("user1", &team_id).await.unwrap();
+    assert_ne!(
+        state.last_stop_reason,
+        Some(aionui_api_types::AutonomyStopReason::MaxWallClock)
+    );
+    assert_eq!(state.wall_clock_started_at, Some(wall));
 }
 
 #[tokio::test]

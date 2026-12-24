@@ -244,18 +244,15 @@ impl TeamSessionService {
         state.clear_pending_long_running();
         let mut declined = false;
         if approve {
-            let starting_new_epoch =
-                state.last_stop_reason.is_some() || state.paused || state.wall_clock_started_at.is_none();
             state.long_running_mode = true;
             state.paused = false;
             state.pause_reason = None;
             state.last_stop_reason = None;
-            if starting_new_epoch {
-                state.reset_epoch();
-                // BUG-196: a fresh long-running epoch anchors the wall clock at
-                // the approval moment so the countdown starts immediately.
-                state.wall_clock_started_at = Some(now);
-            }
+            // BUG-205: every user-approved long-running decision starts a fresh
+            // budget epoch anchored at approval now, including a renewal while a
+            // long-running or ordinary epoch is still active.
+            state.reset_epoch();
+            state.wall_clock_started_at = Some(now);
         } else {
             declined = true;
         }

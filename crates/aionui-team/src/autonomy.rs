@@ -150,8 +150,8 @@ impl AutonomyState {
     }
 
     /// Start a fresh budget epoch: zero counters and forget the progress
-    /// baseline. Used on resume after a stop/pause and after long-running
-    /// approval when no epoch is active.
+    /// baseline. Used on resume after a stop/pause and on every user-approved
+    /// long-running decision (BUG-205).
     pub fn reset_epoch(&mut self) {
         self.turns_used = 0;
         self.wall_clock_started_at = None;
