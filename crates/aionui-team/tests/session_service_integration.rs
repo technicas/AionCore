@@ -9994,6 +9994,218 @@ async fn long_running_renewal_refreshes_expired_wall_clock_before_tick() {
 }
 
 #[tokio::test]
+async fn long_running_approve_notifies_lead_with_guidance_and_projection() {
+    let (harness, port) = setup_scripted_autonomy_harness(vec![], &[], 600_000);
+    let (team_id, lead_slot, lead_conv) = create_autonomy_team(&harness.svc).await;
+    harness.svc.ensure_session("user1", &team_id).await.unwrap();
+
+    let requested = harness
+        .svc
+        .request_long_running_from_agent(&team_id, &lead_slot, None)
+        .await
+        .unwrap();
+    let request_id = requested["request_id"].as_str().unwrap().to_owned();
+    let approved = harness
+        .svc
+        .decide_long_running("user1", &team_id, &request_id, true)
+        .await
+        .unwrap();
+    assert!(approved.long_running_mode);
+
+    let rows = harness.repo.list_messages_by_team(&team_id, 200).await.unwrap();
+    let notices: Vec<_> = rows
+        .iter()
+        .filter(|row| row.from_agent_id == "team_system" && row.to_agent_id == lead_slot)
+        .collect();
+    assert_eq!(
+        notices.len(),
+        1,
+        "approve must write exactly one team_system notice: {rows:?}"
+    );
+    let notice = notices[0];
+    assert_eq!(notice.msg_type, "message");
+    assert_eq!(notice.summary.as_deref(), Some("Long-running mode approved"));
+    assert!(notice.content.contains("用户已批准长程模式"), "{}", notice.content);
+    assert!(notice.content.contains("新预算周期起始"), "{}", notice.content);
+    assert!(notice.content.contains("剩余约 4 小时 0 分钟"), "{}", notice.content);
+    assert!(notice.content.contains("剩余 50 轮"), "{}", notice.content);
+    assert!(
+        notice.content.contains("4 小时 / 50 轮 / 无进展 3 次"),
+        "{}",
+        notice.content
+    );
+    assert!(notice.content.contains("任务板是续跑燃料"), "{}", notice.content);
+    assert!(notice.content.contains("team_task_create"), "{}", notice.content);
+    assert!(notice.content.contains("team_task_update"), "{}", notice.content);
+    assert!(
+        notice.content.contains("即使任务板空了也要继续找活"),
+        "{}",
+        notice.content
+    );
+    assert!(notice.content.contains("goal_complete"), "{}", notice.content);
+    assert!(notice.content.contains("退避唤醒"), "{}", notice.content);
+    assert!(notice.content.contains("team_stop_long_running"), "{}", notice.content);
+
+    let events = harness.broadcaster.events_by_name("team.teammateMessage");
+    assert!(
+        events.iter().any(|event| {
+            event.data["conversation_id"] == lead_conv
+                && event.data["from_slot_id"] == "team_system"
+                && event.data["content"]
+                    .as_str()
+                    .is_some_and(|content| content.contains("用户已批准长程模式"))
+        }),
+        "approve notice must be projected into the lead conversation: {events:?}"
+    );
+
+    wait_until(
+        || {
+            port.requests()
+                .iter()
+                .any(|request| request.content.contains("用户已批准长程模式"))
+        },
+        "lead wake carrying the approve guidance",
+    )
+    .await;
+    let wake = port
+        .requests()
+        .into_iter()
+        .find(|request| request.content.contains("用户已批准长程模式"))
+        .expect("approved notice wake request");
+    assert_eq!(wake.slot_id, lead_slot);
+    assert_eq!(wake.conversation_id, lead_conv);
+    match wake.source {
+        AgentTurnSource::Mailbox { unread_message_ids, .. } => {
+            assert_eq!(
+                unread_message_ids,
+                vec![notice.id.clone()],
+                "the decision wake must bind the team_system mailbox row"
+            );
+        }
+        other => panic!("expected a mailbox-bound wake, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn long_running_decline_notifies_lead_with_guidance_and_rejects_duplicate_decision() {
+    let (harness, port) = setup_scripted_autonomy_harness(vec![], &[], 600_000);
+    let (team_id, lead_slot, lead_conv) = create_autonomy_team(&harness.svc).await;
+    harness.svc.ensure_session("user1", &team_id).await.unwrap();
+
+    let requested = harness
+        .svc
+        .request_long_running_from_agent(&team_id, &lead_slot, None)
+        .await
+        .unwrap();
+    let request_id = requested["request_id"].as_str().unwrap().to_owned();
+    let declined = harness
+        .svc
+        .decide_long_running("user1", &team_id, &request_id, false)
+        .await
+        .unwrap();
+    assert!(!declined.long_running_mode);
+
+    let rows = harness.repo.list_messages_by_team(&team_id, 200).await.unwrap();
+    let notices: Vec<_> = rows
+        .iter()
+        .filter(|row| row.from_agent_id == "team_system" && row.to_agent_id == lead_slot)
+        .collect();
+    assert_eq!(
+        notices.len(),
+        1,
+        "decline must write exactly one team_system notice: {rows:?}"
+    );
+    let notice = notices[0];
+    assert_eq!(notice.msg_type, "message");
+    assert_eq!(notice.summary.as_deref(), Some("Long-running request declined"));
+    assert!(notice.content.contains("用户拒绝"), "{}", notice.content);
+    assert!(notice.content.contains("长程模式未开启"), "{}", notice.content);
+    assert!(notice.content.contains("不要立即重发长程请求"), "{}", notice.content);
+
+    let events = harness.broadcaster.events_by_name("team.teammateMessage");
+    assert!(
+        events.iter().any(|event| {
+            event.data["conversation_id"] == lead_conv
+                && event.data["from_slot_id"] == "team_system"
+                && event.data["content"]
+                    .as_str()
+                    .is_some_and(|content| content.contains("用户拒绝"))
+        }),
+        "decline notice must be projected into the lead conversation: {events:?}"
+    );
+
+    wait_until(
+        || {
+            port.requests()
+                .iter()
+                .any(|request| request.content.contains("用户拒绝"))
+        },
+        "lead wake carrying the decline guidance",
+    )
+    .await;
+    let requests = port.requests();
+    let wake = requests
+        .iter()
+        .find(|request| request.content.contains("用户拒绝"))
+        .expect("declined notice wake request");
+    assert_eq!(wake.slot_id, lead_slot);
+    match &wake.source {
+        AgentTurnSource::Mailbox { unread_message_ids, .. } => {
+            assert_eq!(unread_message_ids, &vec![notice.id.clone()]);
+        }
+        other => panic!("expected a mailbox-bound wake, got {other:?}"),
+    }
+    assert!(
+        requests
+            .iter()
+            .all(|request| !matches!(request.source, AgentTurnSource::AutoContinue)),
+        "decline must not schedule auto-continue"
+    );
+
+    let duplicate = harness
+        .svc
+        .decide_long_running("user1", &team_id, &request_id, false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(duplicate, TeamError::InvalidRequest(_)),
+        "a settled request must reject a duplicate decision: {duplicate:?}"
+    );
+    let rows_after = harness.repo.list_messages_by_team(&team_id, 200).await.unwrap();
+    let notices_after = rows_after
+        .iter()
+        .filter(|row| row.from_agent_id == "team_system" && row.to_agent_id == lead_slot)
+        .count();
+    assert_eq!(notices_after, 1, "duplicate decision must not write another notice");
+}
+
+#[tokio::test]
+async fn long_running_decision_without_attached_session_skips_notice() {
+    let (harness, _port) = setup_scripted_autonomy_harness(vec![], &[], 600_000);
+    let (team_id, lead_slot, _lead_conv) = create_autonomy_team(&harness.svc).await;
+    // create_autonomy_team stops the initial session; no session is attached.
+
+    let requested = harness
+        .svc
+        .request_long_running_from_agent(&team_id, &lead_slot, None)
+        .await
+        .unwrap();
+    let request_id = requested["request_id"].as_str().unwrap().to_owned();
+    let approved = harness
+        .svc
+        .decide_long_running("user1", &team_id, &request_id, true)
+        .await
+        .unwrap();
+    assert!(approved.long_running_mode);
+
+    let rows = harness.repo.list_messages_by_team(&team_id, 200).await.unwrap();
+    assert!(
+        rows.iter().all(|row| row.from_agent_id != "team_system"),
+        "detached session must skip the notice without panicking: {rows:?}"
+    );
+}
+
+#[tokio::test]
 async fn long_running_user_message_does_not_shift_wall_clock_expiry() {
     let (harness, _port) = setup_scripted_autonomy_harness(vec![], &[], 600_000);
     let (team_id, _lead, _lead_conv) = create_autonomy_team(&harness.svc).await;
@@ -10348,13 +10560,36 @@ async fn long_running_request_is_idempotent_and_approval_persists_and_continues(
     let persisted = harness.autonomy.get_state(&team_id).await.unwrap().unwrap();
     assert!(persisted.long_running_mode, "long-running flag is persisted");
 
-    wait_until(|| !port.requests().is_empty(), "long-running auto-continue turn").await;
+    // REQ-057: the approval first wakes the lead with the guidance notice,
+    // then the watchdog schedules the auto-continue turn.
+    wait_until(
+        || {
+            port.requests()
+                .iter()
+                .any(|request| matches!(request.source, AgentTurnSource::AutoContinue))
+        },
+        "long-running auto-continue turn",
+    )
+    .await;
     let requests = port.requests();
-    let first_auto = &requests[0];
-    assert!(matches!(first_auto.source, AgentTurnSource::AutoContinue));
     assert!(
-        first_auto.content.contains("长程模式"),
+        requests
+            .iter()
+            .any(|request| request.content.contains("用户已批准长程模式")),
+        "approval must deliver the team_system guidance notice to the lead"
+    );
+    let first_auto = requests
+        .iter()
+        .find(|request| matches!(request.source, AgentTurnSource::AutoContinue))
+        .expect("auto-continue request");
+    assert!(
+        first_auto.content.contains("长程模式：这是系统自动续跑的回合"),
         "long-running wake payload must state the mode: {}",
+        first_auto.content
+    );
+    assert!(
+        first_auto.content.contains("任务板是续跑燃料"),
+        "long-running auto-continue must explain the task board fuel: {}",
         first_auto.content
     );
 
@@ -10387,9 +10622,21 @@ async fn long_running_decline_emits_reason_and_does_not_enable_mode() {
     assert!(!declined.long_running_mode);
     assert!(declined.pending_long_running_request.is_none());
     assert!(has_stopped_reason(&harness.broadcaster, "long_running_declined"));
+    // REQ-057: decline wakes the lead with the guidance notice only.
+    wait_until(
+        || {
+            port.requests()
+                .iter()
+                .any(|request| request.content.contains("用户拒绝"))
+        },
+        "decline guidance wake",
+    )
+    .await;
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert!(
-        port.requests().is_empty(),
+        port.requests()
+            .iter()
+            .all(|request| !matches!(request.source, AgentTurnSource::AutoContinue)),
         "declined mode must not start auto-continue on an empty board"
     );
 }

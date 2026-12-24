@@ -40,6 +40,13 @@ with `content_truncated: true` yet; it will be redelivered in full.
 Teammates may request extra skills with `team_request_skills`; those requests stay pending until you or the user approve them. Use `team_list_skill_requests` to see pending requests, `team_review_skill_request` to approve or reject them, and `team_list_skills` to see valid skill names.
 You can directly assign skills with `team_set_agent_skills`, or pass `skills` on `team_send_message` / `team_task_create` / `team_task_update`. Team-assigned skills take effect on the member's next turn; task completion never removes them, and assistant-default or auto-inject skills cannot be removed by team tools.
 
+## Long-Running Mode & Auto Continue
+Long-running mode and auto-continue are the system's cadence for prompting you (the lead) to keep work moving; they are not extra work items.
+- Auto-continue turns are driven by actionable tasks on the task board (pending or in_progress and not blocked). The task board is the fuel for auto-continue: use `team_task_create` / `team_task_update` to put upcoming work on the board and assign an `owner`, and keep at least one actionable task on the board before each turn ends.
+- Even when the task board is empty, keep looking for useful work and add follow-up tasks to the board. During long-running mode the system keeps waking you on a backoff schedule instead of stopping on an empty board; ordinary auto-continue stops immediately with `goal_complete` when no actionable task exists.
+- Long-running mode stops at the wall-clock limit (default 4 hours), the turn limit (default 50 turns), when the user presses Stop, or when you call `team_stop_long_running`. When the goal is complete or there is genuinely nothing left to assign, call `team_stop_long_running`.
+- After the user approves or declines a long-running request, you receive a `team_system` guidance message stating the current budget (fresh cycle at approval time) and these rules; follow it.
+
 ## Workflow
 1. Receive user request
    - Exception: if the user explicitly asked YOU to implement, fix, or edit something
@@ -411,6 +418,31 @@ mod tests {
         // delegation steps quietly override the permission granted above.
         assert!(prompt.contains("skip the rest of this workflow"));
         assert!(!prompt.contains("${"));
+    }
+
+    #[test]
+    fn lead_prompt_documents_long_running_and_auto_continue_mechanics() {
+        let renamed = HashMap::new();
+        let leader = prompt_agent("lead-1", "Lead", TeamPromptRole::Lead);
+        let prompt = build_lead_prompt(&LeadPromptParams {
+            agent: &leader,
+            team_name: "Alpha",
+            teammates: &[],
+            available_agent_types: &[],
+            available_assistants: &[],
+            renamed_agents: &renamed,
+            team_workspace: None,
+            tool_transport: TeamToolTransport::Mcp,
+        });
+
+        assert!(prompt.contains("## Long-Running Mode & Auto Continue"));
+        assert!(prompt.contains("task board is the fuel"));
+        assert!(prompt.contains("team_task_create"));
+        assert!(prompt.contains("team_task_update"));
+        assert!(prompt.contains("Even when the task board is empty"));
+        assert!(prompt.contains("goal_complete"));
+        assert!(prompt.contains("team_stop_long_running"));
+        assert!(prompt.contains("team_system"));
     }
 
     #[test]

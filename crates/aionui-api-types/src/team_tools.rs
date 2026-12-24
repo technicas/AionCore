@@ -729,7 +729,7 @@ fn tool_specs() -> Vec<TeamToolSpec> {
         TeamToolSpec {
             name: TeamToolName::TeamRequestLongRunning,
             permission: TeamToolPermission::AnyTeamAgent,
-            description: "Ask the user to confirm enabling long-running mode for this team. Call this only when the user explicitly says to keep going / not stop / run until done (e.g. '一直跑', '别停', '直到没有为止'). This does NOT enable the mode immediately: it creates a pending confirmation card the user must approve. Idempotent: a duplicate call returns the existing pending request_id without emitting a new event. Optional reason (max 500 characters).",
+            description: "Ask the user to confirm enabling long-running mode for this team. Call this only when the user explicitly says to keep going / not stop / run until done (e.g. '一直跑', '别停', '直到没有为止'). This does NOT enable the mode immediately: it creates a pending confirmation card the user must approve. Idempotent: a duplicate call returns the existing pending request_id without emitting a new event. Optional reason (max 500 characters). After approval the user starts a fresh budget cycle (defaults: 4 hours wall clock / 50 turns, configurable in settings), and renewal by re-requesting while active also opens a new cycle. Auto-continue is driven by actionable tasks on the task board — the task board is the fuel: keep using `team_task_create` / `team_task_update` to put upcoming work on the board and assign owners, even when the board looks empty; call `team_stop_long_running` when the goal is complete or nothing is left to assign.",
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -744,7 +744,7 @@ fn tool_specs() -> Vec<TeamToolSpec> {
         TeamToolSpec {
             name: TeamToolName::TeamStopLongRunning,
             permission: TeamToolPermission::AnyTeamAgent,
-            description: "Stop the team's long-running mode immediately. Call this when the user says to stop (e.g. '停', '别跑了') or when the goal is genuinely complete. Takes no arguments; clears long-running mode and pauses automatic continuation.",
+            description: "Stop the team's long-running mode immediately. Call this when the user says to stop (e.g. '停', '别跑了'), when the goal is complete, or when there is genuinely no work left to assign to the task board. Takes no arguments; clears long-running mode and pauses automatic continuation. Long-running mode is the cadence that keeps prompting the lead to keep work on the task board; do not leave it running once there is nothing left to assign.",
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -770,6 +770,27 @@ mod tests {
             .map(|descriptor| descriptor.name.as_str())
             .collect::<HashSet<_>>();
         assert_eq!(names.len(), descriptors.len());
+    }
+
+    #[test]
+    fn long_running_tool_descriptions_explain_task_board_fuel_and_budget() {
+        let descriptors = team_tool_descriptors();
+        let request = descriptors
+            .iter()
+            .find(|descriptor| descriptor.name == "team_request_long_running")
+            .expect("request tool descriptor");
+        assert!(request.description.contains("task board is the fuel"));
+        assert!(request.description.contains("team_task_create"));
+        assert!(request.description.contains("team_task_update"));
+        assert!(request.description.contains("team_stop_long_running"));
+        assert!(request.description.contains("fresh budget cycle"));
+
+        let stop = descriptors
+            .iter()
+            .find(|descriptor| descriptor.name == "team_stop_long_running")
+            .expect("stop tool descriptor");
+        assert!(stop.description.contains("task board"));
+        assert!(stop.description.contains("nothing left to assign"));
     }
 
     #[test]

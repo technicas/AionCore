@@ -42,6 +42,10 @@ pub(crate) enum WorkSource {
     /// REQ-055: watchdog-scheduled auto-continue turn for the lead. Background
     /// lane, no mailbox row; the wake payload carries the task board.
     AutoContinue,
+    /// REQ-057: the user approved or declined a long-running request. Wakes
+    /// the lead with the `team_system` guidance message bound to its mailbox
+    /// row. Lead-addressed, background lane, never resumes a paused slot.
+    LongRunningDecision,
 }
 
 impl WorkSource {
@@ -62,7 +66,8 @@ impl WorkSource {
             | Self::IdleNotification
             | Self::InterruptedNotification
             | Self::RecoveryDrain
-            | Self::AutoContinue => WorkPriority::Background,
+            | Self::AutoContinue
+            | Self::LongRunningDecision => WorkPriority::Background,
         }
     }
 
@@ -91,6 +96,7 @@ impl WorkSource {
                 | Self::InterruptedNotification
                 | Self::ShutdownRejected
                 | Self::RecoveryDrain
+                | Self::LongRunningDecision
         )
     }
 }
@@ -116,6 +122,7 @@ impl fmt::Display for WorkSource {
             Self::ShutdownRejected => "shutdown_rejected",
             Self::RecoveryDrain => "recovery_drain",
             Self::AutoContinue => "auto_continue",
+            Self::LongRunningDecision => "long_running_decision",
         };
         formatter.write_str(value)
     }
@@ -186,5 +193,13 @@ mod tests {
         assert_eq!(WorkSource::LeadIntervention.priority(), WorkPriority::Foreground);
         assert!(WorkSource::LeadIntervention.resumes_paused_slot());
         assert!(WorkSource::LeadIntervention.requires_mailbox_message());
+    }
+
+    #[test]
+    fn long_running_decision_wakes_the_lead_from_its_mailbox_row() {
+        assert_eq!(WorkSource::LongRunningDecision.priority(), WorkPriority::Background);
+        assert!(WorkSource::LongRunningDecision.requires_mailbox_message());
+        assert!(!WorkSource::LongRunningDecision.resumes_paused_slot());
+        assert_eq!(WorkSource::LongRunningDecision.to_string(), "long_running_decision");
     }
 }

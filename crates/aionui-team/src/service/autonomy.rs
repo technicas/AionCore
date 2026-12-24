@@ -25,7 +25,7 @@ use crate::autonomy::{
 use crate::error::TeamError;
 use crate::events::TeamEventEmitter;
 use crate::service::TeamSessionService;
-use crate::session::TeamSession;
+use crate::session::{AutoContinueNotice, LongRunningDecision, TeamSession};
 use crate::types::{Team, TeammateRole};
 use crate::work_coordinator::{RuntimeConstraint, SlotPhase};
 
@@ -259,6 +259,28 @@ impl TeamSessionService {
         state.updated_at = now;
         self.save_autonomy_state(&state).await?;
         let (budget, global_enabled) = self.load_autonomy_budget(user_id).await;
+        // REQ-057: deliver the lead guidance notice before emitting state so
+        // the follow-up wake carries it. Failure is non-fatal: the decision
+        // stays saved and the HTTP call still succeeds.
+        if let Some(session) = self.sessions.get(team_id).map(|entry| Arc::clone(&entry.session)) {
+            let decision = if approve {
+                LongRunningDecision::Approved {
+                    decided_at: now,
+                    budget,
+                    remaining_turns: budget.max_turns.saturating_sub(state.turns_used),
+                }
+            } else {
+                LongRunningDecision::Declined
+            };
+            if let Err(error) = session.notify_long_running_decision(decision).await {
+                warn!(team_id, error = %error, "long-running decision notice failed (non-fatal)");
+            }
+        } else {
+            info!(
+                team_id,
+                "long-running decision notice skipped: team session not attached"
+            );
+        }
         self.emit_state_changed(team_id, user_id, &state, budget, global_enabled);
         if declined {
             self.autonomy_emitter(team_id, user_id)
@@ -767,7 +789,20 @@ impl TeamSessionService {
                     warn!(team_id, error = %error, "autonomy continue state save failed");
                     return;
                 }
-                session.set_auto_continue_long_running(long_running_mode);
+                let wall_clock_deadline = state
+                    .wall_clock_started_at
+                    .map(|started| started.saturating_add(budget.max_wall_clock_ms()));
+                let remaining_ms = wall_clock_deadline
+                    .map(|deadline| deadline.saturating_sub(now).max(0))
+                    .unwrap_or_else(|| budget.max_wall_clock_ms());
+                session.set_auto_continue_notice(AutoContinueNotice {
+                    long_running: long_running_mode,
+                    remaining_ms,
+                    remaining_turns: budget.max_turns.saturating_sub(state.turns_used),
+                    max_turns: budget.max_turns,
+                    max_wall_clock_hours: budget.max_wall_clock_hours,
+                    wall_clock_deadline,
+                });
                 match session.enqueue_auto_continue().await {
                     Ok(team_run_id) => {
                         let now = now_ms();
@@ -798,7 +833,7 @@ impl TeamSessionService {
                     }
                     Err(error) => {
                         warn!(team_id, error = %error, "auto-continue enqueue failed; rolling back budget");
-                        session.set_auto_continue_long_running(false);
+                        session.clear_auto_continue_notice();
                         if let Err(save_error) = self.save_autonomy_state(&before).await {
                             warn!(team_id, error = %save_error, "autonomy rollback save failed");
                         }

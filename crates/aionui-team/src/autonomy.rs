@@ -346,6 +346,48 @@ pub(crate) fn evaluate_autonomy(
     }
 }
 
+/// Format a Unix-millisecond timestamp as `YYYY-MM-DD HH:MM UTC` (minute
+/// resolution) for user-visible autonomy guidance messages.
+pub(crate) fn format_utc_minute(ts_ms: TimestampMs) -> String {
+    let total_minutes = ts_ms.div_euclid(60_000);
+    let days = total_minutes.div_euclid(1_440);
+    let minute_of_day = total_minutes.rem_euclid(1_440);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
+        minute_of_day / 60,
+        minute_of_day % 60
+    )
+}
+
+/// Days since 1970-01-01 → `(year, month, day)` using Howard Hinnant's
+/// `civil_from_days` algorithm.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+/// Render a budget duration in Chinese, rounded up to the next whole minute
+/// (e.g. `3 小时 59 分钟` or `45 分钟`). Non-positive values render as `0 分钟`.
+pub(crate) fn format_budget_minutes(ms: TimestampMs) -> String {
+    let total_minutes = (ms.max(0) + 59_999) / 60_000;
+    let hours = total_minutes / 60;
+    let minutes = total_minutes % 60;
+    if hours > 0 {
+        format!("{hours} 小时 {minutes} 分钟")
+    } else {
+        format!("{minutes} 分钟")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -624,5 +666,24 @@ mod tests {
         state.last_stop_reason = None;
         state.long_running_mode = false;
         assert!(!state.is_active_long_running());
+    }
+
+    #[test]
+    fn utc_minute_formatting_matches_known_timestamps() {
+        assert_eq!(format_utc_minute(0), "1970-01-01 00:00 UTC");
+        assert_eq!(format_utc_minute(1_700_000_000_000), "2023-11-14 22:13 UTC");
+        assert_eq!(format_utc_minute(1_700_000_039_999), "2023-11-14 22:13 UTC");
+        assert_eq!(format_utc_minute(1_700_000_040_000), "2023-11-14 22:14 UTC");
+        assert_eq!(format_utc_minute(1_709_164_800_000), "2024-02-29 00:00 UTC");
+    }
+
+    #[test]
+    fn budget_minute_formatting_rounds_up_and_handles_zero() {
+        assert_eq!(format_budget_minutes(0), "0 分钟");
+        assert_eq!(format_budget_minutes(-5_000), "0 分钟");
+        assert_eq!(format_budget_minutes(1), "1 分钟");
+        assert_eq!(format_budget_minutes(45 * 60_000), "45 分钟");
+        assert_eq!(format_budget_minutes(4 * 3_600_000), "4 小时 0 分钟");
+        assert_eq!(format_budget_minutes(3 * 3_600_000 + 25 * 60_000), "3 小时 25 分钟");
     }
 }

@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 
 use aionui_ai_agent::IWorkerTaskManager;
 use aionui_api_types::{
-    TeamAgentRuntimeStatus, TeamChildTurnPayload, TeamContextResetNotice, TeamContextResetRuntimeStatus,
-    TeamInterruptAgentResponse, TeamInterruptOutcome, TeamMessageEnqueueStatus, TeamQueuedPolicy, TeamRunAckResponse,
-    TeamRunStatus, TeamRunTargetRole, TeamSlotWorkPayload, TeamToolTransport,
+    TeamAgentRuntimeStatus, TeamAutonomyBudget, TeamChildTurnPayload, TeamContextResetNotice,
+    TeamContextResetRuntimeStatus, TeamInterruptAgentResponse, TeamInterruptOutcome, TeamMessageEnqueueStatus,
+    TeamQueuedPolicy, TeamRunAckResponse, TeamRunStatus, TeamRunTargetRole, TeamSlotWorkPayload, TeamToolTransport,
 };
 use aionui_common::{AgentKillReason, ConversationStatus, TimestampMs, generate_id};
 use aionui_db::ITeamRepository;
@@ -16,6 +16,7 @@ use aionui_realtime::EventBroadcaster;
 use tokio::sync::Notify;
 use tracing::{info, warn};
 
+use crate::autonomy::{format_budget_minutes, format_utc_minute};
 use crate::error::TeamError;
 use crate::event_loop::EventLoopRegistry;
 use crate::events::{TEAM_CHILD_TURN_CANCELLED_EVENT, TEAM_CHILD_TURN_STEERED_EVENT, TeamEventEmitter};
@@ -157,6 +158,30 @@ pub struct SpawnAgentRequest {
     pub assistant_id: Option<String>,
 }
 
+/// REQ-057 Q9: budget snapshot carried into the next `## Auto Continue`
+/// prompt so each scheduled turn can state the remaining wall clock, turns,
+/// and stop conditions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AutoContinueNotice {
+    pub long_running: bool,
+    pub remaining_ms: TimestampMs,
+    pub remaining_turns: u32,
+    pub max_turns: u32,
+    pub max_wall_clock_hours: u32,
+    pub wall_clock_deadline: Option<TimestampMs>,
+}
+
+/// REQ-057: outcome of a pending long-running request as decided by the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LongRunningDecision {
+    Approved {
+        decided_at: TimestampMs,
+        budget: TeamAutonomyBudget,
+        remaining_turns: u32,
+    },
+    Declined,
+}
+
 pub struct TeamSession {
     team: Team,
     scheduler: Arc<TeammateManager>,
@@ -226,9 +251,9 @@ pub struct TeamSession {
     /// REQ-055: last lead-turn terminal observed by the event loop, consumed
     /// by the autonomy watchdog.
     last_autonomy_terminal: Mutex<Option<crate::autonomy::AutonomyTurnTerminal>>,
-    /// REQ-055: whether the next AutoContinue batch was scheduled in
-    /// long-running mode (set by the watchdog, consumed by the wake payload).
-    auto_continue_long_running: AtomicBool,
+    /// REQ-055/REQ-057: budget snapshot for the next AutoContinue batch
+    /// (set by the autonomy watchdog, consumed by the wake payload).
+    auto_continue_notice: Mutex<Option<AutoContinueNotice>>,
     /// P5-1152: last logged team-busy deferral signature (slot:reasons), used
     /// by the watchdog to log deferred/resumed transitions once.
     autonomy_busy_signature: Mutex<Option<String>>,
@@ -355,7 +380,7 @@ impl TeamSession {
             task_execution_enforced: AtomicBool::new(true),
             autonomy_notify: Arc::new(Notify::new()),
             last_autonomy_terminal: Mutex::new(None),
-            auto_continue_long_running: AtomicBool::new(false),
+            auto_continue_notice: Mutex::new(None),
             autonomy_busy_signature: Mutex::new(None),
         })
     }
@@ -374,16 +399,65 @@ impl TeamSession {
         &self.team.id
     }
 
-    /// REQ-055: record the pending long-running flag for the next AutoContinue
+    /// REQ-055/REQ-057: record the budget snapshot for the next AutoContinue
     /// batch (set by the autonomy watchdog just before enqueueing).
-    pub(crate) fn set_auto_continue_long_running(&self, long_running: bool) {
-        self.auto_continue_long_running
-            .store(long_running, std::sync::atomic::Ordering::SeqCst);
+    pub(crate) fn set_auto_continue_notice(&self, notice: AutoContinueNotice) {
+        if let Ok(mut slot) = self.auto_continue_notice.lock() {
+            *slot = Some(notice);
+        }
     }
 
-    fn take_auto_continue_long_running(&self) -> bool {
-        self.auto_continue_long_running
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
+    pub(crate) fn clear_auto_continue_notice(&self) {
+        if let Ok(mut slot) = self.auto_continue_notice.lock() {
+            *slot = None;
+        }
+    }
+
+    fn take_auto_continue_notice(&self) -> Option<AutoContinueNotice> {
+        self.auto_continue_notice.lock().ok().and_then(|mut slot| slot.take())
+    }
+
+    /// REQ-057: guide the lead after the user approves or declines a
+    /// long-running request. Writes a `team_system` mailbox row, projects it
+    /// into the lead conversation, then wakes the lead with that mailbox row
+    /// bound to the work item. Skips (with a warn) when the team has no lead.
+    pub(crate) async fn notify_long_running_decision(&self, decision: LongRunningDecision) -> Result<(), TeamError> {
+        let Some((lead_slot_id, lead_conversation_id)) = self.lead_slot_conversation().await else {
+            warn!(
+                team_id = %self.team.id,
+                "long-running decision notice skipped: no lead agent in session"
+            );
+            return Ok(());
+        };
+        let (content, summary) = long_running_decision_message(decision);
+        let message = self
+            .mailbox
+            .write(
+                &self.team.id,
+                &lead_slot_id,
+                "team_system",
+                MailboxMessageType::Message,
+                &content,
+                Some(summary),
+            )
+            .await?;
+        let message_id = message.id;
+        self.project_team_system_message(&lead_slot_id, &lead_conversation_id, &message_id, &content)
+            .await;
+        self.enqueue_system_work(
+            &lead_slot_id,
+            WorkSource::LongRunningDecision,
+            Some(message_id.clone()),
+            None,
+        )
+        .await?;
+        info!(
+            team_id = %self.team.id,
+            lead_slot_id = %lead_slot_id,
+            mailbox_message_id = %message_id,
+            "long-running decision guidance delivered to lead"
+        );
+        Ok(())
     }
 
     /// REQ-055: wake the autonomy watchdog for an immediate evaluation.
@@ -798,17 +872,8 @@ impl TeamSession {
                         };
                         let mut body = build_wake_payload_with_board(&agent, &claimed_unread, mode);
                         if batch.is_auto_continue {
-                            let long_running = self.take_auto_continue_long_running();
                             body.push_str("\n\n## Auto Continue\n");
-                            if long_running {
-                                body.push_str(
-                                    "长程模式：这是系统自动续跑的回合。请自行检查并推进目标；先查任务板/成员状态，不要等待用户消息。无待办时如实收尾并调用 team_stop_long_running；有目标未完成则继续执行。",
-                                );
-                            } else {
-                                body.push_str(
-                                    "自动续跑：任务板仍有未完成且可执行的任务，请继续推进（直接使用团队工具/任务板行动，不要只回复确认）。任务全部完成时会自动停止。",
-                                );
-                            }
+                            body.push_str(&auto_continue_guidance(self.take_auto_continue_notice()));
                         }
                         self.scheduler
                             .set_pending_task_board_summary(slot_id, include_full.then(|| rendered.clone()))
@@ -3540,6 +3605,69 @@ async fn attach_member_runtime_inner(
         "team member runtime attach completed"
     );
     AttachOutcome::Ready
+}
+
+/// REQ-057: `team_system` guidance message text for a long-running decision.
+/// Returns `(content, summary)`.
+fn long_running_decision_message(decision: LongRunningDecision) -> (String, &'static str) {
+    match decision {
+        LongRunningDecision::Approved {
+            decided_at,
+            budget,
+            remaining_turns,
+        } => {
+            let deadline = decided_at.saturating_add(budget.max_wall_clock_ms());
+            let content = format!(
+                "用户已批准长程模式（long-running）。新预算周期起始 {start}（时间戳 {decided_at}）；预算：{hours} 小时 / {max_turns} 轮 / 无进展 {max_no_progress} 次，墙钟截至 {deadline}（剩余约 {remaining}），剩余 {remaining_turns} 轮。\n\n\
+                 接下来系统会自动续跑（催你推进工作）：续跑由任务板上的可执行任务（pending / in_progress 且未 blocked）驱动——任务板是续跑燃料。请尽快用 `team_task_create` / `team_task_update` 把接下来的工作挂到任务板并指派 owner，每轮结束前保证板上有可执行任务；即使任务板空了也要继续找活，并把后续工作安排到任务板。\n\n\
+                 任务板为空时：普通自动续跑会立即以 `goal_complete` 停止；长程模式期间空板不会因 `no_progress` 停止，系统会逐步退避唤醒（1→2→4→8 分钟，封顶 15 分钟）。轮次（{max_turns}）或墙钟（{hours} 小时）到同样停止。\n\n\
+                 如目标完成、实在没有可派的工作或用户要求停止，请调用 `team_stop_long_running`；用户也可在界面点停止。",
+                start = format_utc_minute(decided_at),
+                deadline = format_utc_minute(deadline),
+                remaining = format_budget_minutes(budget.max_wall_clock_ms()),
+                hours = budget.max_wall_clock_hours,
+                max_turns = budget.max_turns,
+                max_no_progress = budget.max_no_progress,
+            );
+            (content, "Long-running mode approved")
+        }
+        LongRunningDecision::Declined => (
+            "用户拒绝（暂不开启）本次长程请求；长程模式未开启。请按既有任务板/自动续跑规则继续或收尾，不要立即重发长程请求，等待用户下一步指示。"
+                .to_owned(),
+            "Long-running request declined",
+        ),
+    }
+}
+
+/// REQ-057 Q9: the `## Auto Continue` section body for a scheduled
+/// auto-continue turn. Falls back to the ordinary guidance when no budget
+/// snapshot was recorded.
+fn auto_continue_guidance(notice: Option<AutoContinueNotice>) -> String {
+    let Some(notice) = notice else {
+        return "自动续跑：任务板仍有未完成且可执行的任务，请继续推进（直接使用团队工具/任务板行动，不要只回复确认）。任务板是续跑燃料——本轮结束前请用 `team_task_create` / `team_task_update` 把后续工作挂到任务板并指派 owner；任务板为空时会自动停止（goal_complete），轮次或墙钟到也会停止。"
+            .to_owned();
+    };
+    let deadline = notice
+        .wall_clock_deadline
+        .map(|deadline| format!("；墙钟截至 {}", format_utc_minute(deadline)))
+        .unwrap_or_default();
+    if notice.long_running {
+        format!(
+            "长程模式：这是系统自动续跑的回合（用户已批准，长程已开启）。剩余约 {remaining} / 剩余 {remaining_turns} 轮（预算 {hours} 小时 / {max_turns} 轮{deadline}）。续跑由任务板上的可执行任务（pending / in_progress 且未 blocked）驱动——任务板是续跑燃料：先查任务板/成员状态；有目标未完成则继续推进；即使任务板空了也要继续找活，并用 `team_task_create` / `team_task_update` 把接下来的工作安排到任务板并指派 owner，每轮结束前保证板上有可执行任务。长程期间不会因空板/无进展（no_progress）停止，只在墙钟 {hours} 小时、轮次 {max_turns}、用户 Stop 或你调用 `team_stop_long_running` 时停止（空板时系统会逐步退避唤醒）；实在没活可派时如实收尾并调用 `team_stop_long_running`。",
+            remaining = format_budget_minutes(notice.remaining_ms),
+            remaining_turns = notice.remaining_turns,
+            hours = notice.max_wall_clock_hours,
+            max_turns = notice.max_turns,
+        )
+    } else {
+        format!(
+            "自动续跑：任务板仍有未完成且可执行的任务，请继续推进（直接使用团队工具/任务板行动，不要只回复确认）。任务板是续跑燃料——本轮结束前请用 `team_task_create` / `team_task_update` 把后续工作挂到任务板并指派 owner，每轮结束前保证板上有可执行任务；任务板为空时会立即停止（goal_complete），轮次或墙钟到也会停止；如需长时间持续运行，请用户确认开启长程模式。当前预算剩余约 {remaining} / 剩余 {remaining_turns} 轮（上限 {hours} 小时 / {max_turns} 轮{deadline}）。",
+            remaining = format_budget_minutes(notice.remaining_ms),
+            remaining_turns = notice.remaining_turns,
+            hours = notice.max_wall_clock_hours,
+            max_turns = notice.max_turns,
+        )
+    }
 }
 
 /// REQ-026 notice text for a message that never started. Pure so the
@@ -6994,6 +7122,240 @@ mod tests {
             accept_watch_advance(&mut state, &probe, &timings),
             AcceptWatchAction::ReWake { is_lead: true }
         );
+        session.stop();
+    }
+
+    #[test]
+    fn auto_continue_guidance_long_running_lists_budget_fuel_and_stop_conditions() {
+        let notice = AutoContinueNotice {
+            long_running: true,
+            remaining_ms: 3 * 3_600_000 + 25 * 60_000,
+            remaining_turns: 47,
+            max_turns: 50,
+            max_wall_clock_hours: 4,
+            wall_clock_deadline: Some(1_700_000_000_000),
+        };
+        let text = auto_continue_guidance(Some(notice));
+        assert!(text.contains("长程模式"));
+        assert!(text.contains("剩余约 3 小时 25 分钟"), "{text}");
+        assert!(text.contains("剩余 47 轮"), "{text}");
+        assert!(text.contains("预算 4 小时 / 50 轮"), "{text}");
+        assert!(text.contains("墙钟截至 2023-11-14 22:13 UTC"), "{text}");
+        assert!(text.contains("任务板是续跑燃料"), "{text}");
+        assert!(text.contains("team_task_create"), "{text}");
+        assert!(text.contains("team_task_update"), "{text}");
+        assert!(text.contains("即使任务板空了也要继续找活"), "{text}");
+        assert!(text.contains("不会因空板/无进展（no_progress）停止"), "{text}");
+        assert!(text.contains("退避"), "{text}");
+        assert!(text.contains("team_stop_long_running"), "{text}");
+    }
+
+    #[test]
+    fn auto_continue_guidance_ordinary_states_goal_complete_and_budget() {
+        let notice = AutoContinueNotice {
+            long_running: false,
+            remaining_ms: 45 * 60_000,
+            remaining_turns: 3,
+            max_turns: 50,
+            max_wall_clock_hours: 4,
+            wall_clock_deadline: None,
+        };
+        let text = auto_continue_guidance(Some(notice));
+        assert!(text.starts_with("自动续跑："), "{text}");
+        assert!(!text.contains("长程模式："), "{text}");
+        assert!(text.contains("goal_complete"), "{text}");
+        assert!(text.contains("剩余约 45 分钟"), "{text}");
+        assert!(text.contains("剩余 3 轮"), "{text}");
+        assert!(text.contains("team_task_create"), "{text}");
+        assert!(text.contains("team_task_update"), "{text}");
+        assert!(text.contains("任务板是续跑燃料"), "{text}");
+        assert!(text.contains("轮次或墙钟到也会停止"), "{text}");
+        assert!(text.contains("长程模式"), "{text}");
+    }
+
+    #[test]
+    fn auto_continue_guidance_falls_back_without_notice() {
+        let text = auto_continue_guidance(None);
+        assert!(text.starts_with("自动续跑："), "{text}");
+        assert!(text.contains("goal_complete"), "{text}");
+        assert!(text.contains("team_task_create"), "{text}");
+    }
+
+    #[test]
+    fn long_running_decision_message_approve_has_required_elements() {
+        let (content, summary) = long_running_decision_message(LongRunningDecision::Approved {
+            decided_at: 1_700_000_000_000,
+            budget: TeamAutonomyBudget {
+                max_turns: 50,
+                max_wall_clock_hours: 4,
+                max_no_progress: 3,
+            },
+            remaining_turns: 50,
+        });
+        assert_eq!(summary, "Long-running mode approved");
+        assert!(content.contains("用户已批准长程模式"), "{content}");
+        assert!(content.contains("新预算周期起始 2023-11-14 22:13 UTC"), "{content}");
+        assert!(content.contains("4 小时 / 50 轮 / 无进展 3 次"), "{content}");
+        assert!(content.contains("剩余约 4 小时 0 分钟"), "{content}");
+        assert!(content.contains("剩余 50 轮"), "{content}");
+        assert!(
+            content.contains("可执行任务（pending / in_progress 且未 blocked）"),
+            "{content}"
+        );
+        assert!(content.contains("任务板是续跑燃料"), "{content}");
+        assert!(content.contains("team_task_create"), "{content}");
+        assert!(content.contains("team_task_update"), "{content}");
+        assert!(content.contains("即使任务板空了也要继续找活"), "{content}");
+        assert!(content.contains("goal_complete"), "{content}");
+        assert!(content.contains("不会因 `no_progress` 停止"), "{content}");
+        assert!(content.contains("退避唤醒"), "{content}");
+        assert!(content.contains("team_stop_long_running"), "{content}");
+        assert!(content.contains("用户也可在界面点停止"), "{content}");
+    }
+
+    #[test]
+    fn long_running_decision_message_decline_stays_concise() {
+        let (content, summary) = long_running_decision_message(LongRunningDecision::Declined);
+        assert_eq!(summary, "Long-running request declined");
+        assert!(content.contains("用户拒绝"), "{content}");
+        assert!(content.contains("长程模式未开启"), "{content}");
+        assert!(content.contains("不要立即重发长程请求"), "{content}");
+        assert!(!content.contains("team_task_create"), "{content}");
+    }
+
+    #[tokio::test]
+    async fn notify_long_running_decision_approve_writes_team_system_and_wakes_lead() {
+        let (session, _repo) = start_session_with(empty_task_manager()).await;
+        let session = Arc::new(session);
+        register_test_event_loop(&session, "lead-1");
+        let budget = TeamAutonomyBudget {
+            max_turns: 50,
+            max_wall_clock_hours: 4,
+            max_no_progress: 3,
+        };
+        session
+            .notify_long_running_decision(LongRunningDecision::Approved {
+                decided_at: 1_700_000_000_000,
+                budget,
+                remaining_turns: 50,
+            })
+            .await
+            .unwrap();
+
+        let unread = session.mailbox.peek_unread("t1", "lead-1").await.unwrap();
+        assert_eq!(unread.len(), 1);
+        assert_eq!(unread[0].from_agent_id, "team_system");
+        assert_eq!(unread[0].to_agent_id, "lead-1");
+        assert_eq!(unread[0].msg_type, MailboxMessageType::Message);
+        assert_eq!(unread[0].summary.as_deref(), Some("Long-running mode approved"));
+        assert!(unread[0].content.contains("用户已批准长程模式"));
+        assert!(unread[0].content.contains("team_stop_long_running"));
+        let slot = session.work_coordinator().slot_snapshot("lead-1").expect("lead slot");
+        assert_eq!(
+            slot.queued_background_count, 1,
+            "the decision wake must queue on the background lane"
+        );
+
+        let PrepareBatchResult::Execute { batch, input } = session.prepare_next_batch("lead-1").await.unwrap() else {
+            panic!("decision notice must wake the lead");
+        };
+        assert_eq!(batch.mailbox_message_ids, vec![unread[0].id.clone()]);
+        assert!(!batch.is_auto_continue);
+        assert!(
+            input.first_message.contains("用户已批准长程模式"),
+            "{}",
+            input.first_message
+        );
+        assert!(
+            input.first_message.contains("team_task_create"),
+            "{}",
+            input.first_message
+        );
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn notify_long_running_decision_decline_writes_team_system_and_wakes_lead() {
+        let (session, _repo) = start_session_with(empty_task_manager()).await;
+        let session = Arc::new(session);
+        register_test_event_loop(&session, "lead-1");
+        session
+            .notify_long_running_decision(LongRunningDecision::Declined)
+            .await
+            .unwrap();
+
+        let unread = session.mailbox.peek_unread("t1", "lead-1").await.unwrap();
+        assert_eq!(unread.len(), 1);
+        assert_eq!(unread[0].from_agent_id, "team_system");
+        assert_eq!(unread[0].summary.as_deref(), Some("Long-running request declined"));
+        assert!(unread[0].content.contains("用户拒绝"));
+        assert!(unread[0].content.contains("不要立即重发长程请求"));
+
+        let PrepareBatchResult::Execute { batch, input } = session.prepare_next_batch("lead-1").await.unwrap() else {
+            panic!("decline notice must wake the lead");
+        };
+        assert_eq!(batch.mailbox_message_ids, vec![unread[0].id.clone()]);
+        assert!(input.first_message.contains("用户拒绝"), "{}", input.first_message);
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn notify_long_running_decision_without_lead_skips_without_mailbox_row() {
+        let (session, _repo) = start_session_with(empty_task_manager()).await;
+        session.scheduler().remove_agent("lead-1").await.unwrap();
+        session
+            .notify_long_running_decision(LongRunningDecision::Declined)
+            .await
+            .unwrap();
+        let history = session.mailbox.get_history("t1", "lead-1", None).await.unwrap();
+        assert!(history.is_empty(), "no lead means no team_system row: {history:?}");
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn auto_continue_prompt_includes_recorded_notice() {
+        let (session, _repo) = start_session_with(empty_task_manager()).await;
+        let session = Arc::new(session);
+        register_test_event_loop(&session, "lead-1");
+        session.set_auto_continue_notice(AutoContinueNotice {
+            long_running: true,
+            remaining_ms: 3 * 3_600_000 + 25 * 60_000,
+            remaining_turns: 47,
+            max_turns: 50,
+            max_wall_clock_hours: 4,
+            wall_clock_deadline: Some(1_700_000_000_000),
+        });
+        session
+            .enqueue_system_work("lead-1", WorkSource::AutoContinue, None, None)
+            .await
+            .unwrap();
+        let PrepareBatchResult::Execute { batch, input } = session.prepare_next_batch("lead-1").await.unwrap() else {
+            panic!("auto-continue must prepare a batch");
+        };
+        assert!(batch.is_auto_continue);
+        assert!(
+            input.first_message.contains("## Auto Continue"),
+            "{}",
+            input.first_message
+        );
+        assert!(
+            input.first_message.contains("剩余约 3 小时 25 分钟"),
+            "{}",
+            input.first_message
+        );
+        assert!(input.first_message.contains("剩余 47 轮"), "{}", input.first_message);
+        assert!(
+            input.first_message.contains("任务板是续跑燃料"),
+            "{}",
+            input.first_message
+        );
+        assert!(
+            input.first_message.contains("team_stop_long_running"),
+            "{}",
+            input.first_message
+        );
+        // The notice is consumed by the batch that carries it.
+        assert!(session.take_auto_continue_notice().is_none());
         session.stop();
     }
 
