@@ -541,6 +541,44 @@ impl PendingPermissionDecisions {
     }
 }
 
+/// Per-elicitation approval context captured from the request `_meta`
+/// (BUG-070 A'): which approval kind it is and whether the request allows a
+/// session-scoped grant (`_meta.persist` accepts `"session"`). Kept in the
+/// same lifecycle as `pending_tool_approvals`.
+#[derive(Clone, Debug, Default)]
+struct PendingElicitationApproval {
+    codex_approval_kind: Option<String>,
+    persist_allows_session: bool,
+    tool_name: Option<String>,
+}
+
+/// Whether the elicitation request `_meta.persist` allows answering with the
+/// top-level `_meta: {"persist": "session"}` grant. Accepts `"session"` or an
+/// array containing `"session"`; missing/other values (e.g. only `"always"`)
+/// do not allow a session grant.
+fn elicitation_allows_session_persist(params: Option<&Value>) -> bool {
+    let Some(persist) = params.and_then(|p| p.get("_meta")).and_then(|m| m.get("persist")) else {
+        return false;
+    };
+    match persist {
+        Value::String(value) => value == "session",
+        Value::Array(values) => values.iter().any(|value| value.as_str() == Some("session")),
+        _ => false,
+    }
+}
+
+/// Drop a pending elicitation-approval record keyed by either the surfaced
+/// `elicit:{id}` id or the raw wire id.
+fn remove_pending_elicitation_approval(
+    pending: &Arc<std::sync::Mutex<HashMap<String, PendingElicitationApproval>>>,
+    request_id: &str,
+) {
+    let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
+    if map.remove(request_id).is_none() {
+        map.remove(&format!("{ELICIT_PREFIX}{request_id}"));
+    }
+}
+
 /// `initialize` params (REAL codex 0.137.0). ⚠️ `capabilities.experimentalApi:true`
 /// is REQUIRED, not optional: the experimental methods we advertise + use
 /// (thread/settings/update for SetMode/SetModel, thread/turns/list for
@@ -972,6 +1010,9 @@ pub struct CodexSessionBackend {
     /// mirrors claude's `pending_perms`. Behind an Arc so the reader (cloned into
     /// every post-wake reader via `reader_state`) shares the one registry.
     pending_tool_approvals: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    /// BUG-070 A': pending elicitation approval context (approval kind /
+    /// persist allowance) keyed by the surfaced `elicit:{id}` request id.
+    pending_elicitation_approvals: Arc<std::sync::Mutex<HashMap<String, PendingElicitationApproval>>>,
     /// REQ-037 stage 2: request_id → explicit Allow/Deny recorded by
     /// `dispatch(AnswerPermission)`, consumed when codex's asynchronous
     /// `serverRequest/resolved` emits `PermissionResolved` (absent → Unknown).
@@ -1107,6 +1148,7 @@ struct CodexReaderState {
     active_turn_id: Arc<Mutex<Option<String>>>,
     pending_auth_id: Arc<Mutex<Option<Value>>>,
     pending_tool_approvals: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    pending_elicitation_approvals: Arc<std::sync::Mutex<HashMap<String, PendingElicitationApproval>>>,
     pending_permission_decisions: Arc<std::sync::Mutex<PendingPermissionDecisions>>,
     pending_sends: Arc<Mutex<HashMap<u64, PendingSend>>>,
     pending_discovery: Arc<Mutex<HashMap<u64, DiscoveryKind>>>,
@@ -1146,6 +1188,7 @@ fn start_codex_reader(
             state.active_turn_id,
             state.pending_auth_id,
             state.pending_tool_approvals,
+            state.pending_elicitation_approvals,
             state.pending_permission_decisions,
             state.pending_sends,
             state.pending_discovery,
@@ -1357,6 +1400,7 @@ impl CodexSessionBackend {
         let active_turn_id = Arc::new(Mutex::new(None));
         let pending_auth_id = Arc::new(Mutex::new(None));
         let pending_tool_approvals = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let pending_elicitation_approvals = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let pending_permission_decisions = Arc::new(std::sync::Mutex::new(PendingPermissionDecisions::default()));
         let current_model = Arc::new(Mutex::new(None));
         let pending_sends = Arc::new(Mutex::new(HashMap::new()));
@@ -1384,6 +1428,7 @@ impl CodexSessionBackend {
             active_turn_id: active_turn_id.clone(),
             pending_auth_id: pending_auth_id.clone(),
             pending_tool_approvals: pending_tool_approvals.clone(),
+            pending_elicitation_approvals: pending_elicitation_approvals.clone(),
             pending_permission_decisions: pending_permission_decisions.clone(),
             pending_sends: pending_sends.clone(),
             pending_discovery: pending_discovery.clone(),
@@ -1443,6 +1488,7 @@ impl CodexSessionBackend {
             active_turn_id,
             pending_auth_id,
             pending_tool_approvals,
+            pending_elicitation_approvals,
             pending_permission_decisions,
             current_model,
             pending_sends,
@@ -1700,6 +1746,7 @@ async fn reader_task(
     active_turn_id: Arc<Mutex<Option<String>>>,
     pending_auth_id: Arc<Mutex<Option<Value>>>,
     pending_tool_approvals: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    pending_elicitation_approvals: Arc<std::sync::Mutex<HashMap<String, PendingElicitationApproval>>>,
     pending_permission_decisions: Arc<std::sync::Mutex<PendingPermissionDecisions>>,
     pending_sends: Arc<Mutex<HashMap<u64, PendingSend>>>,
     pending_discovery: Arc<Mutex<HashMap<u64, DiscoveryKind>>>,
@@ -1831,6 +1878,7 @@ async fn reader_task(
                             &event_tx,
                             &pending_auth_id,
                             &pending_tool_approvals,
+                            &pending_elicitation_approvals,
                             &stdin,
                         )
                         .await;
@@ -1988,6 +2036,7 @@ async fn reader_task(
                             // (answered elsewhere or retracted), so it is no longer a
                             // pending confirmation for REST recovery.
                             remove_pending_tool_approval(&pending_tool_approvals, &resolved_id);
+                            remove_pending_elicitation_approval(&pending_elicitation_approvals, &resolved_id);
                             emit(
                                 &event_tx,
                                 &session_id,
@@ -2764,6 +2813,7 @@ async fn handle_reverse_rpc(
     event_tx: &broadcast::Sender<SessionEnvelope>,
     pending_auth_id: &Arc<Mutex<Option<Value>>>,
     pending_tool_approvals: &Arc<std::sync::Mutex<HashMap<String, String>>>,
+    pending_elicitation_approvals: &Arc<std::sync::Mutex<HashMap<String, PendingElicitationApproval>>>,
     stdin: &Arc<Mutex<Option<aionui_process::BoxedStdin>>>,
 ) {
     let cur = turn_gen.load(Ordering::SeqCst);
@@ -2878,10 +2928,11 @@ async fn handle_reverse_rpc(
             // by `mode` + `_meta.codex_approval_kind`. The current reply path is
             // accept/decline only (no session-wide grant), so record which shape
             // actually arrived — without any user payload (no message/schema).
-            let approval_kind = params
-                .and_then(|p| p.get("_meta"))
-                .and_then(|m| m.get("codex_approval_kind"))
-                .and_then(Value::as_str);
+            let meta = params.and_then(|p| p.get("_meta"));
+            let approval_kind = meta.and_then(|m| m.get("codex_approval_kind")).and_then(Value::as_str);
+            let tool_name = meta.and_then(|m| m.get("tool_name")).and_then(Value::as_str);
+            let persist_allowed = meta.and_then(|m| m.get("persist"));
+            let persist_allows_session = elicitation_allows_session_persist(params);
             let server_name = params.and_then(|p| p.get("serverName")).and_then(Value::as_str);
             let mode = params.and_then(|p| p.get("mode")).and_then(Value::as_str);
             tracing::info!(
@@ -2889,6 +2940,9 @@ async fn handle_reverse_rpc(
                 turn_gen = cur,
                 method = %method,
                 codex_approval_kind = ?approval_kind,
+                codex_tool_name = ?tool_name,
+                persist = ?persist_allowed,
+                persist_allows_session,
                 has_server_name = server_name.is_some(),
                 server_name = ?server_name,
                 mode = ?mode,
@@ -2909,6 +2963,20 @@ async fn handle_reverse_rpc(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(request_id.clone(), "Elicitation".to_string());
+            // BUG-070 A': remember the approval kind + persist allowance so the
+            // answer can attach the top-level `_meta.persist:"session"` grant
+            // only for an mcp_tool_call approval whose request allows it.
+            pending_elicitation_approvals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    request_id.clone(),
+                    PendingElicitationApproval {
+                        codex_approval_kind: approval_kind.map(str::to_owned),
+                        persist_allows_session,
+                        tool_name: tool_name.map(str::to_owned),
+                    },
+                );
             emit(
                 event_tx,
                 session_id,
@@ -4690,25 +4758,49 @@ impl SessionBackend for CodexSessionBackend {
                 // elicitation). The reducer never read the request_id, so the prefix
                 // is purely a dispatch-side wire-shape selector.
                 let frame = if let Some(raw_id) = request_id.strip_prefix(ELICIT_PREFIX) {
-                    // #4316 observability: elicitation has accept/decline only —
-                    // there is no per-session grant, so AllowAlways collapses to
-                    // accept. Log the answer shape the user's choice produced.
+                    // BUG-070 A': AllowAlways on an mcp_tool_call approval whose
+                    // request `_meta.persist` allows "session" answers with the
+                    // top-level `_meta: {"persist":"session"}` grant (codex's
+                    // ApprovedForSession). Allow-once keeps `{action:"accept",
+                    // content:{}}`; Denied stays `decline`; form elicitations and
+                    // requests without the allowance degrade to the old shape.
+                    let pending_elicitation = self
+                        .pending_elicitation_approvals
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&request_id)
+                        .cloned();
+                    let persist_session = matches!(decision, super::types::PermissionDecision::AllowAlways)
+                        && pending_elicitation.as_ref().is_some_and(|pending| {
+                            pending.codex_approval_kind.as_deref() == Some("mcp_tool_call")
+                                && pending.persist_allows_session
+                        });
+                    let action = if approved { "accept" } else { "decline" };
                     tracing::info!(
                         session_id = %self.session_id,
                         request_id = %request_id,
-                        action = if approved { "accept" } else { "decline" },
+                        action,
                         wire_shape = "elicitation_action",
+                        codex_approval_kind = ?pending_elicitation
+                            .as_ref()
+                            .and_then(|p| p.codex_approval_kind.as_deref()),
+                        codex_tool_name = ?pending_elicitation
+                            .as_ref()
+                            .and_then(|p| p.tool_name.as_deref()),
+                        persist_allows_session = ?pending_elicitation.as_ref().map(|p| p.persist_allows_session),
+                        persist_session_response = persist_session,
                         "codex elicitation answered"
                     );
                     let id: Value = serde_json::from_str(raw_id).unwrap_or(Value::String(raw_id.to_string()));
-                    // Elicitation has only accept/decline (no per-session variant);
-                    // accept executes the tool / submits the form; decline cancels.
-                    // We have no form values to fill (the conversation layer would
-                    // supply them when a real form UI exists), so content is empty.
-                    json!({
-                        "jsonrpc": "2.0", "id": id,
-                        "result": { "action": if approved { "accept" } else { "decline" }, "content": {} }
-                    })
+                    // Elicitation accept executes the tool / submits the form;
+                    // decline cancels. We have no form values to fill, so content
+                    // is empty. The session grant rides the response top level.
+                    let result = if persist_session {
+                        json!({ "action": action, "content": {}, "_meta": { "persist": "session" } })
+                    } else {
+                        json!({ "action": action, "content": {} })
+                    };
+                    json!({ "jsonrpc": "2.0", "id": id, "result": result })
                 } else {
                     // #4316 observability: the answer codex sees for a
                     // command/file approval (accept / acceptForSession /
@@ -4752,6 +4844,7 @@ impl SessionBackend for CodexSessionBackend {
                 // already resolved. `request_id` is the exact stored key (raw for
                 // tool/file, ELICIT_PREFIX-tagged for elicitation).
                 remove_pending_tool_approval(&self.pending_tool_approvals, &request_id);
+                remove_pending_elicitation_approval(&self.pending_elicitation_approvals, &request_id);
                 Ok(CommandReceipt {
                     accepted: true,
                     admission: Admission::NoTurn,
@@ -6993,6 +7086,269 @@ mod tests {
         assert!(
             written.contains(r#""id":5"#),
             "keyed by the stripped wire id (numeric), got: {written}"
+        );
+    }
+
+    /// BUG-070 A' test fixture: gated mcpServer/elicitation/request reverse-RPC
+    /// from the `alpha` MCP server (wire id 5), optionally carrying `_meta`.
+    async fn elicit_request_backend(
+        meta: Option<Value>,
+    ) -> (CodexSessionBackend, Arc<tokio::sync::Mutex<Vec<u8>>>, String) {
+        let mut params = serde_json::json!({
+            "serverName": "alpha",
+            "mode": "form",
+            "message": "Allow the alpha MCP server to run tool \"t\"?",
+            "requestedSchema": {"type": "object", "properties": {}},
+        });
+        if let Some(meta) = meta {
+            params["_meta"] = meta;
+        }
+        let request = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "mcpServer/elicitation/request",
+            "params": params,
+        });
+        let line = format!("{request}\n");
+        let fake = FakeAgentIo::never_exits(Vec::new()).with_gated_tail(line.into_bytes());
+        let releaser = fake.stdout_releaser();
+        let captured = fake.captured_stdin();
+        let backend = CodexSessionBackend::build_with_io("codex-elicit", Box::new(fake)).await;
+        let mut events = backend.events();
+        releaser();
+        let request_id = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while let Some(env) = events.next().await {
+                if let SessionEvent::Permission { request_id, .. } = env.event {
+                    return Some(request_id);
+                }
+            }
+            None
+        })
+        .await
+        .expect("timed out waiting for Permission")
+        .expect("Permission surfaced");
+        (backend, captured, request_id)
+    }
+
+    /// Wait for the JSON-RPC response frame with `id` in the captured stdin.
+    async fn captured_response_for_id(captured: &Arc<tokio::sync::Mutex<Vec<u8>>>, id: i64) -> Value {
+        for _ in 0..80 {
+            let text = String::from_utf8_lossy(&captured.lock().await.clone()).to_string();
+            if let Some(response) = text
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find(|v| v.get("id").and_then(Value::as_i64) == Some(id) && v.get("result").is_some())
+            {
+                return response;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("no response frame for id {id}");
+    }
+
+    async fn answer_elicitation(
+        backend: &CodexSessionBackend,
+        request_id: String,
+        decision: crate::PermissionDecision,
+    ) {
+        backend
+            .dispatch(Command::AnswerPermission {
+                request_id,
+                decision,
+                selected: None,
+                answers: vec![],
+            })
+            .await
+            .expect("AnswerPermission accepted");
+    }
+
+    #[tokio::test]
+    async fn elicit_allow_always_sends_top_level_persist_session_when_allowed() {
+        for persist in [serde_json::json!("session"), serde_json::json!(["session", "always"])] {
+            let (backend, captured, request_id) = elicit_request_backend(Some(serde_json::json!({
+                "codex_approval_kind": "mcp_tool_call",
+                "tool_name": "t",
+                "persist": persist,
+            })))
+            .await;
+            assert_eq!(request_id, "elicit:5");
+            answer_elicitation(&backend, request_id, crate::PermissionDecision::AllowAlways).await;
+            let response = captured_response_for_id(&captured, 5).await;
+            let result = &response["result"];
+            assert_eq!(result["action"], "accept", "persist={persist}: {response}");
+            assert_eq!(result["content"], serde_json::json!({}), "{response}");
+            assert_eq!(
+                result["_meta"],
+                serde_json::json!({"persist": "session"}),
+                "grant must be top-level result._meta (persist={persist}): {response}"
+            );
+            assert!(
+                result["content"].get("_meta").is_none(),
+                "never nested inside content: {response}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn elicit_allow_always_degrades_without_session_allowance_or_other_kinds() {
+        // (meta, why it must not carry the session grant)
+        let cases: Vec<(Option<Value>, &str)> = vec![
+            (
+                Some(serde_json::json!({"codex_approval_kind": "mcp_tool_call", "persist": "always"})),
+                "always only",
+            ),
+            (
+                Some(serde_json::json!({"codex_approval_kind": "mcp_tool_call", "persist": ["always"]})),
+                "array without session",
+            ),
+            (
+                Some(serde_json::json!({"codex_approval_kind": "mcp_tool_call"})),
+                "no persist",
+            ),
+            (
+                Some(serde_json::json!({"codex_approval_kind": "other", "persist": ["session"]})),
+                "non mcp_tool_call kind",
+            ),
+            (
+                Some(serde_json::json!({"persist": ["session"]})),
+                "form elicitation without approval kind",
+            ),
+            (None, "no _meta at all"),
+        ];
+        for (meta, why) in cases {
+            let (backend, captured, request_id) = elicit_request_backend(meta.clone()).await;
+            answer_elicitation(&backend, request_id, crate::PermissionDecision::AllowAlways).await;
+            let response = captured_response_for_id(&captured, 5).await;
+            let result = &response["result"];
+            assert_eq!(result["action"], "accept", "{why} ({meta:?}): {response}");
+            assert_eq!(result["content"], serde_json::json!({}), "{why}: {response}");
+            assert!(
+                result.get("_meta").is_none(),
+                "{why} must degrade to a one-time accept without _meta: {response}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn elicit_approved_and_denied_keep_existing_shapes_when_session_allowed() {
+        let meta = || {
+            Some(serde_json::json!({
+                "codex_approval_kind": "mcp_tool_call",
+                "tool_name": "t",
+                "persist": ["session", "always"],
+            }))
+        };
+        let (backend, captured, request_id) = elicit_request_backend(meta()).await;
+        answer_elicitation(&backend, request_id, crate::PermissionDecision::Approved).await;
+        let response = captured_response_for_id(&captured, 5).await;
+        let result = &response["result"];
+        assert_eq!(result["action"], "accept", "{response}");
+        assert_eq!(result["content"], serde_json::json!({}), "{response}");
+        assert!(result.get("_meta").is_none(), "allow-once has no _meta: {response}");
+
+        let (backend, captured, request_id) = elicit_request_backend(meta()).await;
+        answer_elicitation(&backend, request_id, crate::PermissionDecision::Denied).await;
+        let response = captured_response_for_id(&captured, 5).await;
+        let result = &response["result"];
+        assert_eq!(result["action"], "decline", "{response}");
+        assert_eq!(result["content"], serde_json::json!({}), "{response}");
+        assert!(result.get("_meta").is_none(), "denied has no _meta: {response}");
+    }
+
+    #[tokio::test]
+    async fn elicit_pending_approval_context_clears_on_answer() {
+        let (backend, _captured, request_id) = elicit_request_backend(Some(serde_json::json!({
+            "codex_approval_kind": "mcp_tool_call",
+            "tool_name": "t",
+            "persist": ["session"],
+        })))
+        .await;
+        assert!(
+            backend
+                .pending_elicitation_approvals
+                .lock()
+                .unwrap()
+                .contains_key(&request_id),
+            "pending approval context recorded on request"
+        );
+        answer_elicitation(&backend, request_id.clone(), crate::PermissionDecision::AllowAlways).await;
+        assert!(
+            backend
+                .pending_elicitation_approvals
+                .lock()
+                .unwrap()
+                .get(&request_id)
+                .is_none(),
+            "pending approval context cleared after answer"
+        );
+        assert!(
+            backend.pending_permission_requests().is_empty(),
+            "REST recovery entry cleared after answer"
+        );
+    }
+
+    #[tokio::test]
+    async fn elicit_pending_approval_context_clears_on_server_request_resolved() {
+        let request = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "mcpServer/elicitation/request",
+            "params": {
+                "serverName": "alpha",
+                "mode": "form",
+                "message": "Allow?",
+                "requestedSchema": {"type": "object", "properties": {}},
+                "_meta": {
+                    "codex_approval_kind": "mcp_tool_call",
+                    "tool_name": "t",
+                    "persist": ["session"],
+                },
+            },
+        });
+        let resolved =
+            r#"{"jsonrpc":"2.0","method":"serverRequest/resolved","params":{"threadId":"th1","request_id":9}}"#;
+        let fake = FakeAgentIo::never_exits(Vec::new()).with_gated_segments(vec![
+            format!("{request}\n").into_bytes(),
+            format!("{resolved}\n").into_bytes(),
+        ]);
+        let release = fake.segment_releaser();
+        let backend = CodexSessionBackend::build_with_io("codex-elicit", Box::new(fake)).await;
+        let mut events = backend.events();
+        release();
+        let request_id = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while let Some(env) = events.next().await {
+                if let SessionEvent::Permission { request_id, .. } = env.event {
+                    return Some(request_id);
+                }
+            }
+            None
+        })
+        .await
+        .expect("timed out waiting for Permission")
+        .expect("Permission surfaced");
+        assert_eq!(request_id, "elicit:9");
+        assert!(
+            backend
+                .pending_elicitation_approvals
+                .lock()
+                .unwrap()
+                .contains_key(&request_id)
+        );
+
+        release();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while let Some(env) = events.next().await {
+                if matches!(env.event, SessionEvent::PermissionResolved { .. }) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("timed out waiting for PermissionResolved");
+        assert!(
+            backend.pending_elicitation_approvals.lock().unwrap().is_empty(),
+            "resolved cleans the pending elicitation approval context"
         );
     }
 
