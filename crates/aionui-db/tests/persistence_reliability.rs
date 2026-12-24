@@ -102,5 +102,17 @@ async fn compiled_sqlite_includes_wal_reset_fix() {
         components.as_slice() >= [3, 51, 3].as_slice(),
         "unfixed SQLite {version}"
     );
+    // BUG-137 vendor pin: exact compile-time version and source id of the
+    // vendored libsqlite3-sys amalgamation (SQLite 3.51.3).
+    assert_eq!(rusqlite::version_number(), 3_051_003, "vendored SQLite must be 3.51.3");
+    assert_eq!(rusqlite::version(), "3.51.3");
+    let source_id: String = sqlx::query_scalar("SELECT sqlite_source_id()")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        source_id, "2026-03-13 10:38:09 737ae4a34738ffa0c3ff7f9bb18df914dd1cad163f28fd6b6e114a344fe6d618",
+        "vendored libsqlite3-sys source id must match the 3.51.3 amalgamation"
+    );
     db.close().await;
 }
