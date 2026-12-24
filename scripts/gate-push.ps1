@@ -144,22 +144,54 @@ if (-not $NoWindow -and $isWindowsHost -and -not $windowVisible) {
 
 $env:AIONUI_GATE_WRAPPER = '1'
 $exitCode = 1
+$exitCodeAssigned = $false
 try {
+    # P5-1470 C-4-2: run with Continue so a host/console non-terminating error
+    # (e.g. the progress window closing with Win32 0xE9) cannot abort the run
+    # and overwrite a successful `just push` exit code. The child's own exit
+    # code stays authoritative; an unset code still means failure.
+    $ErrorActionPreference = 'Continue'
+    $global:LASTEXITCODE = $null
     # Redirect straight to the log instead of piping through Tee-Object. On
     # Windows, a native command that leaves a grandchild holding stdout keeps a
     # PowerShell pipeline open after `just` exits (observed: the gate finished
     # and pushed, then hung before GATE_DONE). A file redirect has no pipe EOF
     # to wait on.
     & just push @forward 2>&1 >> $log
-    $exitCode = $LASTEXITCODE
+    $exitCode = if ($null -eq $LASTEXITCODE) { 1 } else { [int]$LASTEXITCODE }
+    $exitCodeAssigned = $true
 } catch {
-    Add-Content -LiteralPath $log -Value "ERROR: $($_.Exception.Message)" -Encoding utf8
-    $exitCode = 1
+    if (-not $exitCodeAssigned) {
+        try { Add-Content -LiteralPath $log -Value "ERROR: $($_.Exception.Message)" -Encoding utf8 } catch { Write-Host "WARN: could not append error to log" }
+        $exitCode = 1
+    } else {
+        try { Add-Content -LiteralPath $log -Value "WARN: post-run error ignored: $($_.Exception.Message)" -Encoding utf8 } catch { Write-Host "WARN: post-run error (log append failed)" }
+    }
 }
-Write-GateLog "finished=$(Get-Date -Format o)"
-Set-Content -LiteralPath "$log.exit" -Value $exitCode -Encoding ascii
-Add-Content -LiteralPath $log -Value "GATE_DONE exit=$exitCode" -Encoding utf8
-Get-Content -LiteralPath $log -Tail 20 | Write-Host
-Write-Host "gate log: $log"
-Write-Host "GATE_DONE exit=$exitCode"
+
+# P5-1470 C-4-2: finalize steps are independent; a failing finalize step only
+# warns and never changes the child's exit code.
+function Invoke-GateFinalStep {
+    param([string]$Name, [scriptblock]$Body)
+    $ErrorActionPreference = 'Stop'
+    try {
+        & $Body
+    } catch {
+        $reason = "$($_.Exception.Message)"
+        try { Write-Host "WARN: finalize step '$Name' failed: $reason" } catch { }
+        try {
+            Add-Content -LiteralPath $log -Value "WARN: finalize step '$Name' failed: $reason" -Encoding utf8
+        } catch {
+            Write-Host "WARN: could not append finalize warning for '$Name' to log"
+        }
+    }
+}
+Invoke-GateFinalStep 'finished' { Write-GateLog "finished=$(Get-Date -Format o)" }
+Invoke-GateFinalStep 'exit-file' { Set-Content -LiteralPath "$log.exit" -Value $exitCode -Encoding ascii }
+Invoke-GateFinalStep 'gate-done' { Add-Content -LiteralPath $log -Value "GATE_DONE exit=$exitCode" -Encoding utf8 }
+Invoke-GateFinalStep 'tail' { Get-Content -LiteralPath $log -Tail 20 | Write-Host }
+Invoke-GateFinalStep 'summary' {
+    Write-Host "gate log: $log"
+    Write-Host "GATE_DONE exit=$exitCode"
+}
 exit $exitCode
