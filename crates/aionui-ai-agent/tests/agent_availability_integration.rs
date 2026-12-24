@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use aionui_ai_agent::{AgentRegistry, AgentService};
+use aionui_ai_agent::{AgentRegistry, AgentService, ProbePolicy};
 use aionui_api_types::{AgentManagementStatus, AgentSnapshotCheckKind, AgentSnapshotCheckStatus};
 use aionui_db::{
     IAgentMetadataRepository, IProviderRepository, SqliteAgentMetadataRepository, SqliteProviderRepository,
@@ -123,7 +123,7 @@ async fn management_rows_derive_missing_available_and_unavailable_statuses() {
     .await
     .unwrap();
 
-    let registry = AgentRegistry::new(repo);
+    let registry = AgentRegistry::new_with_probe_policy(repo, ProbePolicy::skip_version_probes());
     registry.hydrate().await.unwrap();
     registry.refresh_availability().await;
 
@@ -188,7 +188,7 @@ async fn hydrate_refreshes_installation_without_rerunning_health_check() {
 
     std::fs::remove_file(&command_path).unwrap();
 
-    let registry = AgentRegistry::new(repo);
+    let registry = AgentRegistry::new_with_probe_policy(repo, ProbePolicy::skip_version_probes());
     registry.hydrate().await.unwrap();
 
     let rows = registry.list_management_rows().await;
@@ -250,7 +250,7 @@ async fn hydrate_refreshes_commandless_managed_builtin_installation() {
     .await
     .unwrap();
 
-    let registry = AgentRegistry::new(repo);
+    let registry = AgentRegistry::new_with_probe_policy(repo, ProbePolicy::skip_version_probes());
     registry.hydrate().await.unwrap();
 
     let rows = registry.list_management_rows().await;
@@ -279,7 +279,7 @@ async fn management_list_keeps_hydrated_installation_without_reprobing_path() {
         .await
         .unwrap();
 
-    let registry = AgentRegistry::new(repo);
+    let registry = AgentRegistry::new_with_probe_policy(repo, ProbePolicy::skip_version_probes());
     registry.hydrate().await.unwrap();
 
     std::fs::remove_file(&command_path).unwrap();
@@ -320,7 +320,7 @@ async fn manual_health_check_does_not_refresh_unrelated_agents() {
     .await
     .unwrap();
 
-    let registry = AgentRegistry::new(repo);
+    let registry = AgentRegistry::new_with_probe_policy(repo, ProbePolicy::skip_version_probes());
     registry.hydrate().await.unwrap();
     std::fs::remove_file(&unrelated_path).unwrap();
 
@@ -368,7 +368,7 @@ async fn custom_enabled_toggle_does_not_refresh_unrelated_agents() {
     .await
     .unwrap();
 
-    let registry = AgentRegistry::new(repo);
+    let registry = AgentRegistry::new_with_probe_policy(repo, ProbePolicy::skip_version_probes());
     registry.hydrate().await.unwrap();
     std::fs::remove_file(&unrelated_path).unwrap();
 
@@ -416,7 +416,7 @@ async fn custom_delete_does_not_refresh_unrelated_agents() {
     .await
     .unwrap();
 
-    let registry = AgentRegistry::new(repo);
+    let registry = AgentRegistry::new_with_probe_policy(repo, ProbePolicy::skip_version_probes());
     registry.hydrate().await.unwrap();
     std::fs::remove_file(&unrelated_path).unwrap();
 

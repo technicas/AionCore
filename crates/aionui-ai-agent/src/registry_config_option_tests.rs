@@ -5,12 +5,12 @@ use aionui_db::{SqliteAgentMetadataRepository, init_database_memory};
 
 use crate::manager::acp::config_option_catalog::extract_config_options_from_value;
 
-use super::{AgentRegistry, SYSTEM_DEFAULT_USER_ID};
+use super::{AgentRegistry, ProbePolicy, SYSTEM_DEFAULT_USER_ID};
 
 async fn registry() -> Arc<AgentRegistry> {
     let db = init_database_memory().await.unwrap();
     let repo = Arc::new(SqliteAgentMetadataRepository::new(db.pool().clone()));
-    let reg = AgentRegistry::new(repo);
+    let reg = AgentRegistry::new_with_probe_policy(repo, ProbePolicy::skip_version_probes());
     reg.hydrate().await.unwrap();
     reg
 }

@@ -206,7 +206,7 @@ async fn management_rows_derive_missing_diagnostics_from_probe_reason() {
     .await
     .unwrap();
 
-    let registry = AgentRegistry::new(repo);
+    let registry = AgentRegistry::new_with_probe_policy(repo, ProbePolicy::skip_version_probes());
     registry.hydrate().await.unwrap();
     registry.refresh_availability().await;
 
@@ -347,7 +347,7 @@ async fn management_rows_mark_installed_agents_without_health_check_unchecked() 
     .await
     .unwrap();
 
-    let registry = AgentRegistry::new(repo);
+    let registry = AgentRegistry::new_with_probe_policy(repo, ProbePolicy::skip_version_probes());
     registry.hydrate().await.unwrap();
 
     let row = registry
@@ -374,7 +374,7 @@ async fn hydrate_continues_when_agent_metadata_config_options_has_invalid_utf8()
         .unwrap();
 
     let repo: Arc<dyn IAgentMetadataRepository> = Arc::new(SqliteAgentMetadataRepository::new(db.pool().clone()));
-    let registry = AgentRegistry::new(repo.clone());
+    let registry = AgentRegistry::new_with_probe_policy(repo.clone(), ProbePolicy::skip_version_probes());
 
     registry.hydrate().await.unwrap();
 
@@ -396,7 +396,7 @@ async fn hydrate_keeps_valid_utf8_invalid_json_config_options_non_fatal() {
         .unwrap();
 
     let repo: Arc<dyn IAgentMetadataRepository> = Arc::new(SqliteAgentMetadataRepository::new(db.pool().clone()));
-    let registry = AgentRegistry::new(repo.clone());
+    let registry = AgentRegistry::new_with_probe_policy(repo.clone(), ProbePolicy::skip_version_probes());
 
     registry.hydrate().await.unwrap();
 
@@ -449,7 +449,7 @@ async fn management_rows_project_runtime_catalogs_from_agent_metadata() {
     .await
     .unwrap();
 
-    let registry = AgentRegistry::new(repo);
+    let registry = AgentRegistry::new_with_probe_policy(repo, ProbePolicy::skip_version_probes());
     registry.hydrate().await.unwrap();
 
     let row = registry
@@ -479,7 +479,7 @@ async fn management_rows_project_runtime_catalogs_from_agent_metadata() {
 async fn management_rows_include_aionrs_builtin_mode_catalog() {
     let db = init_database_memory().await.unwrap();
     let repo: Arc<dyn IAgentMetadataRepository> = Arc::new(SqliteAgentMetadataRepository::new(db.pool().clone()));
-    let registry = AgentRegistry::new(repo);
+    let registry = AgentRegistry::new_with_probe_policy(repo, ProbePolicy::skip_version_probes());
     registry.hydrate().await.unwrap();
 
     let row = registry
@@ -935,7 +935,7 @@ async fn custom_acp_agent_without_backend_is_team_capable() {
         repo.upsert(&upsert_custom_acp_agent_params(id, caps)).await.unwrap();
     }
 
-    let registry = AgentRegistry::new(repo);
+    let registry = AgentRegistry::new_with_probe_policy(repo, ProbePolicy::skip_version_probes());
     registry.hydrate().await.unwrap();
 
     // A NULL backend resolves to the `acp` runtime backend, so Team membership

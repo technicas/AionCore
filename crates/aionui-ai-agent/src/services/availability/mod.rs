@@ -407,7 +407,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::{AgentAvailabilityService, explicit_probe_args, probe_aionrs_provider_readiness, run_probe};
-    use crate::registry::AgentRegistry;
+    use crate::registry::{AgentRegistry, ProbePolicy};
     use aionui_api_types::{
         AgentHandshake, AgentManagementStatus, AgentMetadata, AgentSnapshotCheckKind, AgentSnapshotCheckStatus,
         AgentSource, AgentSourceInfo, BehaviorPolicy,
@@ -500,7 +500,7 @@ mod tests {
         .await
         .unwrap();
 
-        let registry = AgentRegistry::new(repo);
+        let registry = AgentRegistry::new_with_probe_policy(repo, ProbePolicy::skip_version_probes());
         registry.hydrate().await.unwrap();
 
         let provider_repo: Arc<dyn IProviderRepository> = Arc::new(SqliteProviderRepository::new(db.pool().clone()));
@@ -575,7 +575,7 @@ mod tests {
         .await
         .unwrap();
 
-        let registry = AgentRegistry::new(repo);
+        let registry = AgentRegistry::new_with_probe_policy(repo, ProbePolicy::skip_version_probes());
         registry.hydrate().await.unwrap();
 
         let provider_repo: Arc<dyn IProviderRepository> = Arc::new(SqliteProviderRepository::new(db.pool().clone()));

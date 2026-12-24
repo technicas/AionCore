@@ -12,7 +12,7 @@ use std::sync::Arc;
 use aionui_ai_agent::capability::prompt_pipeline::{PromptCtx, PromptPipeline};
 use aionui_ai_agent::factory::acp_assembler::{AcpSessionParams, WorkspaceInfo, assemble_acp_params};
 use aionui_ai_agent::manager::acp::{AcpSession, SessionNewPreludeHook};
-use aionui_ai_agent::registry::AgentRegistry;
+use aionui_ai_agent::registry::{AgentRegistry, ProbePolicy};
 use aionui_ai_agent::shared_kernel::ModelId;
 use aionui_ai_agent::{AcpBuildExtra, AcpSkillManager, AgentRuntime};
 use aionui_db::{SqliteAgentMetadataRepository, init_database_memory};
@@ -26,7 +26,7 @@ async fn fixture_params(
 ) -> Arc<AcpSessionParams> {
     let db = init_database_memory().await.unwrap();
     let repo = Arc::new(SqliteAgentMetadataRepository::new(db.pool().clone()));
-    let registry = AgentRegistry::new(repo);
+    let registry = AgentRegistry::new_with_probe_policy(repo, ProbePolicy::skip_version_probes());
     registry.hydrate().await.unwrap();
 
     let metadata = registry

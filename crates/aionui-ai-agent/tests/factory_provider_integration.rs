@@ -4,7 +4,7 @@ use std::sync::Arc;
 use aionui_ai_agent::AcpSessionSyncService;
 use aionui_ai_agent::AcpSkillManager;
 use aionui_ai_agent::factory::{AgentFactoryDeps, build_agent_factory};
-use aionui_ai_agent::registry::AgentRegistry;
+use aionui_ai_agent::registry::{AgentRegistry, ProbePolicy};
 use aionui_ai_agent::session_context::{
     AcpSessionBuildContext, AgentSessionContext, AgentSessionKind, AionrsSessionBuildContext,
     AntigravitySessionBuildContext, ConversationContext, WorkspaceContext,
@@ -33,7 +33,7 @@ async fn setup() -> (
     let pool = db.pool().clone();
     let provider_repo: Arc<dyn IProviderRepository> = Arc::new(SqliteProviderRepository::new(pool.clone()));
     let metadata_repo = Arc::new(SqliteAgentMetadataRepository::new(pool.clone()));
-    let registry = AgentRegistry::new(metadata_repo);
+    let registry = AgentRegistry::new_with_probe_policy(metadata_repo, ProbePolicy::skip_version_probes());
     registry.hydrate().await.unwrap();
     let session_repo: Arc<dyn IAcpSessionRepository> = Arc::new(SqliteAcpSessionRepository::new(pool));
     let acp_agent_service = AcpSessionSyncService::new(session_repo);
