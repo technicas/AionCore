@@ -10307,6 +10307,116 @@ async fn member_report_resets_long_running_empty_board_backoff_without_touching_
 }
 
 #[tokio::test]
+async fn team_task_tools_eagerly_reset_long_running_empty_board_backoff() {
+    let (harness, _port) = setup_scripted_autonomy_harness(vec![], &[], 600_000);
+    let (team_id, _lead, _lead_conv) = create_autonomy_team(&harness.svc).await;
+    let now = aionui_common::now_ms();
+    let old_wall = now - 1_800_000;
+    let seed_row = |level: i64| aionui_db::models::TeamAutonomyStateRow {
+        team_id: team_id.clone(),
+        enabled: true,
+        paused: false,
+        pause_reason: None,
+        long_running_mode: true,
+        pending_long_running_request_id: None,
+        pending_long_running_reason: None,
+        pending_long_running_requested_at: None,
+        turns_used: 2,
+        wall_clock_started_at: Some(old_wall),
+        no_progress_count: 0,
+        last_progress_fingerprint: Some("fp-empty".into()),
+        last_continue_at: Some(now),
+        last_stop_reason: None,
+        updated_at: now,
+        empty_board_backoff_level: level,
+    };
+    let broadcaster: Arc<dyn EventBroadcaster> = harness.broadcaster.clone();
+    let lead_agent = aionui_team::TeamAgent {
+        slot_id: "lead-1".into(),
+        name: "Lead".into(),
+        role: aionui_team::TeammateRole::Lead,
+        conversation_id: "conv-lead".into(),
+        backend: "acp".into(),
+        model: "claude".into(),
+        assistant_id: None,
+        status: None,
+        conversation_type: None,
+        cli_path: None,
+    };
+    let mailbox = Arc::new(aionui_team::Mailbox::new(harness.repo.clone()));
+    let task_board = Arc::new(aionui_team::TaskBoard::new(harness.repo.clone()));
+    let scheduler = aionui_team::TeammateManager::new(
+        team_id.clone(),
+        "user1".into(),
+        &[lead_agent],
+        mailbox,
+        task_board,
+        broadcaster,
+    );
+    let service = Arc::downgrade(&harness.svc);
+    let executor = aionui_team::TeamToolExecutor::new(&scheduler, &service);
+    let ctx = aionui_team::TeamToolContext {
+        team_id: team_id.clone(),
+        caller_slot_id: "lead-1".into(),
+        caller_role: aionui_team::TeammateRole::Lead,
+        user_id: Some("user1".into()),
+        conversation_id: Some("conv-lead".into()),
+        transport: aionui_api_types::TeamToolTransport::Mcp,
+    };
+
+    // team_task_create path: backoff waiting at level 3 → cleared eagerly.
+    harness.autonomy.upsert_state(&seed_row(3)).await.unwrap();
+    let create_call = aionui_team::team_tool_call_from_name(
+        "team_task_create",
+        serde_json::json!({"subject": "Task A", "description": "do it"}),
+    )
+    .unwrap();
+    let created = executor.execute(&ctx, create_call).await.unwrap();
+    assert_eq!(created["status"], "ok");
+    let task_id = created["task"]["task_id"].as_str().expect("task id").to_owned();
+    let state = harness.autonomy.get_state(&team_id).await.unwrap().unwrap();
+    assert_eq!(state.empty_board_backoff_level, 0, "task create must clear the backoff");
+    assert_eq!(state.turns_used, 2, "task create must not touch the turn budget");
+    assert_eq!(
+        state.wall_clock_started_at,
+        Some(old_wall),
+        "task create must not touch the wall clock"
+    );
+
+    // team_task_update path: backoff waiting at level 3 → cleared eagerly.
+    harness.autonomy.upsert_state(&seed_row(3)).await.unwrap();
+    let update_call = aionui_team::team_tool_call_from_name(
+        "team_task_update",
+        serde_json::json!({"task_id": task_id, "description": "updated"}),
+    )
+    .unwrap();
+    let updated = executor.execute(&ctx, update_call).await.unwrap();
+    assert_eq!(updated["status"], "ok");
+    let state = harness.autonomy.get_state(&team_id).await.unwrap().unwrap();
+    assert_eq!(state.empty_board_backoff_level, 0, "task update must clear the backoff");
+    assert_eq!(state.turns_used, 2);
+    assert_eq!(state.wall_clock_started_at, Some(old_wall));
+
+    // level=0 → no-op: no state rewrite and no extra stateChanged broadcast.
+    harness.autonomy.upsert_state(&seed_row(0)).await.unwrap();
+    let events_before = event_count(&harness.broadcaster, "autonomy.stateChanged");
+    let noop_call = aionui_team::team_tool_call_from_name(
+        "team_task_update",
+        serde_json::json!({"task_id": task_id, "description": "again"}),
+    )
+    .unwrap();
+    executor.execute(&ctx, noop_call).await.unwrap();
+    let state = harness.autonomy.get_state(&team_id).await.unwrap().unwrap();
+    assert_eq!(state.empty_board_backoff_level, 0);
+    assert_eq!(state.updated_at, now, "level=0 reset must not rewrite the row");
+    assert_eq!(
+        event_count(&harness.broadcaster, "autonomy.stateChanged"),
+        events_before,
+        "level=0 reset must not broadcast"
+    );
+}
+
+#[tokio::test]
 async fn backoff_wait_stops_immediately_when_turns_budget_exhausted() {
     let (harness, _port) = setup_scripted_autonomy_harness(vec![], &[], 40);
     let (team_id, _lead, _lead_conv) = create_autonomy_team(&harness.svc).await;

@@ -1494,6 +1494,13 @@ async fn exec_task_create(
         .await
         .map_err(|e| ToolCallError::from_message(e.to_string()))?;
 
+    // REQ-058 b (Q4): a new task changes the board; clear the long-running
+    // empty-board backoff eagerly so the next evaluation is not held back by
+    // the current wait interval.
+    if let Some(service) = service.upgrade() {
+        service.reset_autonomy_empty_board_backoff(team_id).await;
+    }
+
     // Activate the task skills on the owner (best-effort after validation: a
     // persistent activation failure is logged, the task stays saved).
     if !normalized_skills.is_empty() && caller_role == TeammateRole::Lead {
@@ -1574,6 +1581,13 @@ async fn exec_task_update(
         )
         .await
         .map_err(|e| ToolCallError::from_message(e.to_string()))?;
+
+    // REQ-058 b (Q4): a task edit changes the board; clear the long-running
+    // empty-board backoff eagerly so the next evaluation is not held back by
+    // the current wait interval.
+    if let Some(service) = service.upgrade() {
+        service.reset_autonomy_empty_board_backoff(team_id).await;
+    }
 
     // A task skill list change or (re)assignment activates the task's skills on
     // the (new) owner. Clearing the task list never removes member skills.
