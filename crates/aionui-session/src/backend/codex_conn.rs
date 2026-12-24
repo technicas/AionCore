@@ -3324,6 +3324,7 @@ fn empty_step_label(kind: ToolStepKind) -> ToolStepLabel {
         task_id: None,
         status: None,
         action_count: None,
+        subagent_count: None,
     }
 }
 
@@ -6330,6 +6331,7 @@ mod tests {
             task_id: None,
             status: None,
             action_count: None,
+            subagent_count: None,
         }
     }
 
@@ -6355,6 +6357,7 @@ mod tests {
                 task_id: None,
                 status: None,
                 action_count: None,
+                subagent_count: None,
             }
         );
         assert_eq!(legacy, "Read lib.rs");
@@ -6392,6 +6395,7 @@ mod tests {
                 task_id: None,
                 status: None,
                 action_count: Some(2),
+                subagent_count: None,
             }
         );
         assert_eq!(legacy, "Search SessionTitle · 2 actions");

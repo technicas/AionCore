@@ -7,7 +7,8 @@
 use super::CODE_STEPS_FAILED;
 use super::wire::{AgyEvent, AgyState, AgyStepType, AgyStepUpdate, AgySubagent, AgyUsage};
 use crate::event::{
-    CancelReason, LocalizedText, NoticeLevel, SessionEvent, ToolResultContent, TurnOutcome, UsageBreakdown,
+    CancelReason, LocalizedText, NoticeLevel, SessionEvent, ToolResultContent, ToolStepKind, ToolStepLabel,
+    TurnOutcome, UsageBreakdown,
 };
 
 /// Rewrite agy's terminal error into something the user can act on.
@@ -320,14 +321,17 @@ impl Translator {
             AgyStepType::Subagent => {
                 let agents = su.subagent_info.map(|i| i.subagents).unwrap_or_default();
                 match su.state {
-                    AgyState::Active => out.push(SessionEvent::ToolCall {
-                        tool_use_id: id,
-                        name: subagent_display_name(&agents),
-                        subagent: Default::default(),
-                        input: subagent_input(&agents),
-                        parent_tool_use_id: None,
-                        label: None,
-                    }),
+                    AgyState::Active => {
+                        let label = subagent_label(&agents);
+                        out.push(SessionEvent::ToolCall {
+                            tool_use_id: id,
+                            name: label.legacy_name(""),
+                            subagent: Default::default(),
+                            input: subagent_input(&agents),
+                            parent_tool_use_id: None,
+                            label: Some(label),
+                        });
+                    }
                     AgyState::Done | AgyState::Error => out.push(SessionEvent::ToolResult {
                         tool_use_id: id,
                         is_error: su.state == AgyState::Error,
@@ -362,23 +366,40 @@ impl Translator {
     }
 }
 
-/// Card title for a subagent dispatch.
+/// Structured label for a subagent dispatch (REQ-035 G1).
 ///
 /// `role` is agy's own description of the job ("File Counter") and is what a
 /// reader wants; `type_name` ("research") is the template behind it and only
-/// stands in when there is no role. A batch is summarised by count instead of
-/// concatenated, which would overflow the card.
-fn subagent_display_name(agents: &[AgySubagent]) -> String {
+/// stands in when there is no role. A single dispatch keeps that label in
+/// `detail` (falling back to the literal `"subagent"` so the legacy name stays
+/// `"subagent: subagent"`); a batch carries `subagent_count` instead of
+/// concatenating labels, and the legacy name renders `"{n} subagents"`.
+fn subagent_label(agents: &[AgySubagent]) -> ToolStepLabel {
+    let empty = ToolStepLabel {
+        kind: ToolStepKind::Subagent,
+        detail: None,
+        detail_source: None,
+        task_id: None,
+        status: None,
+        action_count: None,
+        subagent_count: None,
+    };
     match agents {
-        [] => "subagent".to_owned(),
+        [] => empty,
         [one] => {
             let label = [one.role.trim(), one.type_name.trim()]
                 .into_iter()
                 .find(|v| !v.is_empty())
                 .unwrap_or("subagent");
-            format!("subagent: {label}")
+            ToolStepLabel {
+                detail: Some(label.to_owned()),
+                ..empty
+            }
         }
-        many => format!("{} subagents", many.len()),
+        many => ToolStepLabel {
+            subagent_count: Some(many.len() as u32),
+            ..empty
+        },
     }
 }
 
@@ -681,16 +702,21 @@ mod tests {
         // dropped: the user saw only whatever prose agy wrote afterwards, with
         // no sign that work had been handed to a subagent at all.
         let (_, evs) = tr(&[SUBAGENT_ACTIVE, SUBAGENT_DONE]);
-        let (name, input) = evs
+        let (name, input, label) = evs
             .iter()
             .find_map(|e| match e {
-                SessionEvent::ToolCall { name, input, .. } => Some((name.clone(), input.clone())),
+                SessionEvent::ToolCall { name, input, label, .. } => Some((name.clone(), input.clone(), label.clone())),
                 _ => None,
             })
             .expect("a dispatch must open a card");
         // The role is the human-written job description; the template name is
         // not what a reader is looking for.
-        assert!(name.contains("File Counter"), "{name}");
+        assert_eq!(name, "subagent: File Counter");
+        let label = label.expect("structured subagent label");
+        assert_eq!(label.kind, ToolStepKind::Subagent);
+        assert_eq!(label.detail.as_deref(), Some("File Counter"));
+        assert_eq!(label.subagent_count, None);
+        assert_eq!(label.legacy_name(""), name, "legacy name must stay byte-identical");
         assert!(
             input.to_string().contains("Count the files."),
             "the prompt the subagent was given must be inspectable: {input}"
@@ -713,14 +739,56 @@ mod tests {
     fn a_batch_dispatch_is_summarised_not_concatenated() {
         let two = r#"{"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE","step_type":"subagent","subagent_info":{"subagents":[{"role":"A"},{"role":"B"}]}}}"#;
         let (_, evs) = tr(&[two]);
-        let name = evs
+        let (name, label) = evs
             .iter()
             .find_map(|e| match e {
-                SessionEvent::ToolCall { name, .. } => Some(name.clone()),
+                SessionEvent::ToolCall { name, label, .. } => Some((name.clone(), label.clone())),
                 _ => None,
             })
             .expect("card");
         assert_eq!(name, "2 subagents");
+        let label = label.expect("structured subagent label");
+        assert_eq!(label.kind, ToolStepKind::Subagent);
+        assert_eq!(label.subagent_count, Some(2));
+        assert_eq!(label.detail, None);
+        assert_eq!(label.legacy_name(""), name);
+    }
+
+    #[test]
+    fn a_single_bare_subagent_keeps_the_subagent_subagent_boundary() {
+        // P3-3 boundary: one agent with both role and type empty used to render
+        // "subagent: subagent". detail must be Some("subagent") (not None) so the
+        // new client (detail branch) and legacy_name both keep that exact name.
+        let bare_single = r#"{"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE","step_type":"subagent","subagent_info":{"subagents":[{"role":"","type_name":""}]}}}"#;
+        let (_, evs) = tr(&[bare_single]);
+        let (name, label) = evs
+            .iter()
+            .find_map(|e| match e {
+                SessionEvent::ToolCall { name, label, .. } => Some((name.clone(), label.clone())),
+                _ => None,
+            })
+            .expect("card");
+        assert_eq!(name, "subagent: subagent");
+        let label = label.expect("structured subagent label");
+        assert_eq!(label.kind, ToolStepKind::Subagent);
+        assert_eq!(label.detail.as_deref(), Some("subagent"));
+        assert_eq!(label.subagent_count, None);
+        assert_eq!(label.legacy_name(""), "subagent: subagent");
+
+        // type_name is the fallback when role is empty.
+        let type_only = r#"{"event":"step_update","step_update":{"step_index":4,"state":"ACTIVE","step_type":"subagent","subagent_info":{"subagents":[{"role":" ","type_name":"research"}]}}}"#;
+        let (_, evs) = tr(&[type_only]);
+        let (name, label) = evs
+            .iter()
+            .find_map(|e| match e {
+                SessionEvent::ToolCall { name, label, .. } => Some((name.clone(), label.clone())),
+                _ => None,
+            })
+            .expect("card");
+        assert_eq!(name, "subagent: research");
+        let label = label.expect("structured subagent label");
+        assert_eq!(label.detail.as_deref(), Some("research"));
+        assert_eq!(label.legacy_name(""), name);
     }
 
     #[test]
@@ -729,11 +797,18 @@ mod tests {
         // whole step type went unnoticed in the first place.
         let bare = r#"{"event":"step_update","step_update":{"step_index":7,"state":"ACTIVE","step_type":"subagent"}}"#;
         let (_, evs) = tr(&[bare]);
-        assert!(
-            evs.iter()
-                .any(|e| matches!(e, SessionEvent::ToolCall { name, .. } if name == "subagent")),
-            "{evs:?}"
-        );
+        let label = evs
+            .iter()
+            .find_map(|e| match e {
+                SessionEvent::ToolCall { name, label, .. } if name == "subagent" => Some(label.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{evs:?}"));
+        let label = label.expect("structured subagent label");
+        assert_eq!(label.kind, ToolStepKind::Subagent);
+        assert_eq!(label.detail, None);
+        assert_eq!(label.subagent_count, None);
+        assert_eq!(label.legacy_name(""), "subagent");
     }
 
     #[test]

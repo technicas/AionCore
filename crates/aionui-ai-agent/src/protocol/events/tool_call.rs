@@ -374,6 +374,7 @@ mod tests {
             task_id: None,
             status: None,
             action_count: None,
+            subagent_count: None,
         };
         assert_eq!(serde_json::to_value(&raw).unwrap(), serde_json::json!({"kind": "raw"}));
 
@@ -384,6 +385,7 @@ mod tests {
             task_id: None,
             status: None,
             action_count: None,
+            subagent_count: None,
         };
         assert_eq!(
             serde_json::to_value(&read).unwrap(),
@@ -397,6 +399,7 @@ mod tests {
             task_id: None,
             status: None,
             action_count: None,
+            subagent_count: None,
         };
         assert_eq!(
             serde_json::to_value(&run_desc).unwrap(),
@@ -410,6 +413,7 @@ mod tests {
             task_id: None,
             status: None,
             action_count: None,
+            subagent_count: None,
         };
         assert_eq!(
             serde_json::to_value(&run_empty).unwrap(),
@@ -423,6 +427,7 @@ mod tests {
             task_id: Some("3".into()),
             status: Some("completed".into()),
             action_count: None,
+            subagent_count: None,
         };
         assert_eq!(
             serde_json::to_value(&task_update).unwrap(),
@@ -436,6 +441,7 @@ mod tests {
             task_id: None,
             status: None,
             action_count: Some(2),
+            subagent_count: None,
         };
         assert_eq!(
             serde_json::to_value(&multi).unwrap(),
@@ -459,6 +465,7 @@ mod tests {
             (ToolStepKind::StopTask, "stop_task"),
             (ToolStepKind::Message, "message"),
             (ToolStepKind::Monitor, "monitor"),
+            (ToolStepKind::Subagent, "subagent"),
             (ToolStepKind::Raw, "raw"),
         ] {
             assert_eq!(serde_json::to_value(kind).unwrap(), serde_json::json!(wire));
@@ -474,6 +481,7 @@ mod tests {
             task_id: None,
             status: None,
             action_count: None,
+            subagent_count: None,
         }));
         let v = serde_json::to_value(&with_label).unwrap();
         assert_eq!(v["label"], serde_json::json!({"kind": "read", "detail": "service.rs"}));
@@ -521,6 +529,48 @@ mod tests {
         assert_eq!(back.label, None);
         let round_trip: ToolCallEventData = serde_json::from_value(serde_json::to_value(&with_label).unwrap()).unwrap();
         assert_eq!(round_trip.label, with_label.label);
+    }
+
+    // REQ-035 G1: Subagent kind + subagent_count wire/label/legacy forms, incl.
+    // the "subagent: subagent" boundary and old frames without subagent_count.
+    #[test]
+    fn subagent_label_serializes_wire_and_renders_legacy_forms() {
+        let label = |detail: Option<&str>, subagent_count: Option<u32>| ToolStepLabel {
+            kind: ToolStepKind::Subagent,
+            detail: detail.map(str::to_owned),
+            detail_source: None,
+            task_id: None,
+            status: None,
+            action_count: None,
+            subagent_count,
+        };
+        assert_eq!(label(None, None).legacy_name("raw"), "subagent");
+        assert_eq!(
+            label(Some("File Counter"), None).legacy_name("raw"),
+            "subagent: File Counter"
+        );
+        assert_eq!(label(Some("subagent"), None).legacy_name("raw"), "subagent: subagent");
+        assert_eq!(label(None, Some(2)).legacy_name("raw"), "2 subagents");
+        assert_eq!(label(None, Some(3)).legacy_name("raw"), "3 subagents");
+
+        let single = label(Some("File Counter"), None);
+        let value = serde_json::to_value(&single).unwrap();
+        assert_eq!(value, serde_json::json!({"kind": "subagent", "detail": "File Counter"}));
+        assert!(value.get("subagent_count").is_none(), "absent count omitted: {value}");
+        assert_eq!(serde_json::from_value::<ToolStepLabel>(value).unwrap(), single);
+
+        let batch = label(None, Some(2));
+        let value = serde_json::to_value(&batch).unwrap();
+        assert_eq!(value, serde_json::json!({"kind": "subagent", "subagent_count": 2}));
+        assert_eq!(serde_json::from_value::<ToolStepLabel>(value).unwrap(), batch);
+
+        // Old frames without subagent_count deserialize to None.
+        let old: ToolStepLabel = serde_json::from_str(r#"{"kind":"subagent","detail":"research"}"#).unwrap();
+        assert_eq!(old.subagent_count, None);
+        assert_eq!(old.legacy_name("raw"), "subagent: research");
+        let old_read: ToolStepLabel = serde_json::from_str(r#"{"kind":"read","detail":"a.rs"}"#).unwrap();
+        assert_eq!(old_read.subagent_count, None);
+        assert_eq!(old_read.legacy_name("raw"), "Read a.rs");
     }
 
     /// REQ-035 low items 3/4: the frontend DTO treats phase `index`/`title` as

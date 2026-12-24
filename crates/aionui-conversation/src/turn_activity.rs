@@ -2431,6 +2431,7 @@ fn convert_label(label: &SourceLabel) -> TurnActivityToolLabel {
         SourceStepKind::StopTask => ToolStepKind::StopTask,
         SourceStepKind::Message => ToolStepKind::Message,
         SourceStepKind::Monitor => ToolStepKind::Monitor,
+        SourceStepKind::Subagent => ToolStepKind::Subagent,
         SourceStepKind::Raw => ToolStepKind::Raw,
     };
     TurnActivityToolLabel {
@@ -2443,6 +2444,7 @@ fn convert_label(label: &SourceLabel) -> TurnActivityToolLabel {
         task_id: label.task_id.clone(),
         status: label.status.clone(),
         action_count: label.action_count,
+        subagent_count: label.subagent_count,
     }
 }
 
@@ -2692,6 +2694,7 @@ mod tests {
             task_id: None,
             status: None,
             action_count: None,
+            subagent_count: None,
         }
     }
 
@@ -3083,6 +3086,40 @@ mod tests {
 
     // P5-1458 A1/A2 guard for the ToolGroup-entry path: no timestamps per entry,
     // so a stale open group is not reused, and background shells are not attached.
+    // REQ-035 G1: Subagent kind + subagent_count survive the wire → TurnActivity
+    // block mapping (the mapping of SourceStepKind is exhaustive).
+    #[test]
+    fn subagent_label_maps_into_turn_activity_block() {
+        let mut tracker = new_tracker();
+        let mut event = tool_running("sub-1", "subagent: File Counter", None);
+        if let AgentStreamEvent::ToolCall(data) = &mut event {
+            data.label = Some(SourceLabel {
+                kind: SourceStepKind::Subagent,
+                detail: Some("File Counter".into()),
+                detail_source: None,
+                task_id: None,
+                status: None,
+                action_count: None,
+                subagent_count: Some(2),
+            });
+        }
+        let snap = observe_and_poll(&mut tracker, event).unwrap();
+        let block = snap.blocks.iter().find(|b| b.id == "sub-1").unwrap();
+        let label = block.label.as_ref().expect("label");
+        assert_eq!(label.kind, ToolStepKind::Subagent);
+        assert_eq!(label.detail.as_deref(), Some("File Counter"));
+        assert_eq!(label.subagent_count, Some(2));
+        let json = serde_json::to_value(&snap).unwrap();
+        let sub = json["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["id"] == "sub-1")
+            .unwrap();
+        assert_eq!(sub["label"]["kind"], "subagent");
+        assert_eq!(sub["label"]["subagent_count"], 2);
+    }
+
     #[test]
     fn tool_group_entries_do_not_reuse_stale_group_or_attach_background_shell() {
         let clock = FakeClock::new(1_000);

@@ -67,6 +67,7 @@ pub enum ToolStepKind {
     StopTask,
     Message,
     Monitor,
+    Subagent,
     Raw,
 }
 
@@ -90,6 +91,10 @@ pub struct ToolStepLabel {
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_count: Option<u32>,
+    /// Number of subagents in a batch dispatch (REQ-035 G1, antigravity).
+    /// `>= 2` renders `"{n} subagents"`; absent for single/empty dispatches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_count: Option<u32>,
 }
 
 impl ToolStepLabel {
@@ -134,6 +139,16 @@ impl ToolStepLabel {
                 None => "Stop task command".to_string(),
             },
             ToolStepKind::Message => verb_detail("Message", &self.detail),
+            ToolStepKind::Subagent => {
+                if let Some(count) = self.subagent_count.filter(|count| *count > 1) {
+                    format!("{count} subagents")
+                } else {
+                    match &self.detail {
+                        Some(detail) => format!("subagent: {detail}"),
+                        None => "subagent".to_string(),
+                    }
+                }
+            }
             ToolStepKind::Raw => raw_name.to_string(),
         };
         if let Some(count) = self.action_count
@@ -2093,6 +2108,7 @@ mod additive_tests {
                 task_id: None,
                 status: None,
                 action_count: None,
+                subagent_count: None,
             }),
         };
         let json = serde_json::to_value(&with).unwrap();

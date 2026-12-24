@@ -407,6 +407,9 @@ pub struct TurnActivityToolLabel {
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_count: Option<u32>,
+    /// Number of subagents in a batch dispatch (REQ-035 G1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_count: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -427,6 +430,7 @@ pub enum ToolStepKind {
     StopTask,
     Message,
     Monitor,
+    Subagent,
     Raw,
 }
 
@@ -646,6 +650,43 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(legacy, running);
+    }
+
+    #[test]
+    fn turn_activity_subagent_kind_and_label_count_serde() {
+        assert_eq!(serde_json::to_value(ToolStepKind::Subagent).unwrap(), json!("subagent"));
+        let label = TurnActivityToolLabel {
+            kind: ToolStepKind::Subagent,
+            detail: Some("File Counter".into()),
+            detail_source: None,
+            task_id: None,
+            status: None,
+            action_count: None,
+            subagent_count: Some(2),
+        };
+        let value = serde_json::to_value(&label).unwrap();
+        assert_eq!(value["kind"], "subagent");
+        assert_eq!(value["subagent_count"], 2);
+        assert_eq!(serde_json::from_value::<TurnActivityToolLabel>(value).unwrap(), label);
+
+        let single = TurnActivityToolLabel {
+            kind: ToolStepKind::Subagent,
+            detail: Some("subagent".into()),
+            detail_source: None,
+            task_id: None,
+            status: None,
+            action_count: None,
+            subagent_count: None,
+        };
+        let value = serde_json::to_value(&single).unwrap();
+        assert!(value.get("subagent_count").is_none(), "absent count omitted: {value}");
+        assert_eq!(value["detail"], "subagent");
+
+        // Old frames without subagent_count still deserialize.
+        let old: TurnActivityToolLabel =
+            serde_json::from_value(json!({"kind": "subagent", "detail": "subagent"})).unwrap();
+        assert_eq!(old.subagent_count, None);
+        assert_eq!(old.detail.as_deref(), Some("subagent"));
     }
 
     #[test]

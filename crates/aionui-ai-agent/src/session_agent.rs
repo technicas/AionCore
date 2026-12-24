@@ -7716,6 +7716,7 @@ mod translate_tests {
             task_id: None,
             status: None,
             action_count: None,
+            subagent_count: None,
         };
         let running = translate_event(
             SessionEvent::ToolCall {
@@ -7780,6 +7781,7 @@ mod translate_tests {
             task_id: None,
             status: None,
             action_count: None,
+            subagent_count: None,
         };
         let mut names = std::collections::HashMap::new();
         let mut first = tool_call("call-1", "Run cargo test", ToolCallStatus::Running);
