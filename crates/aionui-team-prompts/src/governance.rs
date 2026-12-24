@@ -17,7 +17,8 @@ Required Team behavior:
 - Use `team_send_message` for Team reporting instead of ordinary assistant replies.
 - Use `team_task_update` and `team_task_list` for task-board state.
 - Follow role permissions. Lead-only tools cannot be used by teammates.
-- Domain-specific assistant rules, MCP servers, and skills remain active only inside these Team boundaries."#;
+- Domain-specific assistant rules, MCP servers, and skills remain active only inside these Team boundaries.
+- Use Simplified Chinese for your visible replies and for your internal reasoning/thinking text; keep code, identifiers, commands, log excerpts, and error messages verbatim."#;
 
 pub fn with_team_governance(role_prompt: &str) -> String {
     format!("{TEAM_GOVERNANCE_PROMPT}\n\n{role_prompt}")
@@ -40,5 +41,20 @@ mod tests {
         let out = with_team_governance("## Role\nDo work.");
         assert!(out.starts_with("## Team Governance"));
         assert!(out.contains("## Role\nDo work."));
+    }
+
+    #[test]
+    fn governance_requires_simplified_chinese_thinking_and_replies() {
+        const SENTENCE: &str = "Use Simplified Chinese for your visible replies and for your internal reasoning/thinking text; keep code, identifiers, commands, log excerpts, and error messages verbatim.";
+        assert!(
+            TEAM_GOVERNANCE_PROMPT.contains(SENTENCE),
+            "governance prompt must carry the Simplified Chinese clause"
+        );
+        assert!(
+            TEAM_GOVERNANCE_PROMPT.contains(&format!("- {SENTENCE}")),
+            "the clause must be a Required Team behavior bullet"
+        );
+        let out = with_team_governance("## Role\nDo work.");
+        assert!(out.contains(SENTENCE), "wrapped prompt must keep the clause");
     }
 }

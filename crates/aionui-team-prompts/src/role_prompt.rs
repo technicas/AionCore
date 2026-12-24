@@ -575,4 +575,41 @@ mod tests {
         assert!(prompt.contains("re-run"));
         assert!(prompt.contains("Trivial single-file edits"));
     }
+
+    #[test]
+    fn lead_and_teammate_prompts_require_simplified_chinese_thinking() {
+        const SENTENCE: &str = "Use Simplified Chinese for your visible replies and for your internal reasoning/thinking text; keep code, identifiers, commands, log excerpts, and error messages verbatim.";
+        let renamed = HashMap::new();
+        let leader = prompt_agent("lead-1", "Lead", TeamPromptRole::Lead);
+        let worker = prompt_agent("worker-1", "Worker", TeamPromptRole::Teammate);
+
+        let lead_prompt = build_lead_prompt(&LeadPromptParams {
+            agent: &leader,
+            team_name: "Alpha",
+            teammates: std::slice::from_ref(&worker),
+            available_agent_types: &[],
+            available_assistants: &[],
+            renamed_agents: &renamed,
+            team_workspace: None,
+            tool_transport: TeamToolTransport::Mcp,
+        });
+        assert!(
+            lead_prompt.contains(SENTENCE),
+            "lead prompt must carry the Simplified Chinese clause"
+        );
+
+        let teammate_prompt = build_teammate_prompt(&TeammatePromptParams {
+            agent: &worker,
+            team_name: "Alpha",
+            leader: &leader,
+            teammates: &[],
+            renamed_agents: &HashMap::new(),
+            team_workspace: None,
+            tool_transport: TeamToolTransport::Mcp,
+        });
+        assert!(
+            teammate_prompt.contains(SENTENCE),
+            "teammate prompt must carry the Simplified Chinese clause"
+        );
+    }
 }
