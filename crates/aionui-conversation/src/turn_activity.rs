@@ -3128,10 +3128,19 @@ mod tests {
         assert_eq!(block_by_id(&snap, "c-bg").parent_id, None);
     }
 
-    // P5-1458 replay fixture (desensitized shape of turn 811124ce/turn_cba899a9):
-    // a 5m20s background task, a same-batch pair (+482/+666ms), a failed serial
-    // step (+13s), and many later serial steps must no longer collapse into one
-    // 27-child parallel group; the failed serial step stays on its own row.
+    // P5-1458 replay fixture: SCALED, desensitized shape of turn
+    // 811124ce/turn_cba899a9 (not the full snapshot).
+    // Real snapshot: 27 tools collapsed into one parallel group (26 done +
+    // 1 failed), background child 319899ms (5m19.9s), same-batch +482/+666ms,
+    // first later serial tool +12468ms, failed step 4.7s, ~23 later serial
+    // steps.
+    // This fixture (scaled): 18 blocks = 17 tool calls + 1 parallel group
+    // container; 1 background shell (ends at +289656ms = ~4m49.7s) + 2
+    // same-batch tools (+482/+666ms) + 14 later serial tools (c-4, c-5 and the
+    // trailing run c-s0..c-s11 = 12 steps); first later serial tool at
+    // +12366ms (~11884ms after the group starts); one failed step after 4.7s.
+    // Expected after the fix: only the same-batch pair forms a parallel group;
+    // the failed serial step stays on its own row and never fails a group.
     #[test]
     fn replayed_turn_with_long_background_task_does_not_form_one_parallel_group() {
         let clock = FakeClock::new(10_000);
@@ -3148,7 +3157,7 @@ mod tests {
         let _ = step(&clock, &mut tracker, 184, tool_running("c-3", "Read", None));
         let _ = step(&clock, &mut tracker, 1_400, tool_done("c-2", ToolCallStatus::Completed));
         let _ = step(&clock, &mut tracker, 2_300, tool_done("c-3", ToolCallStatus::Completed));
-        // Serial tools from +12.5s; one fails (~4.7s).
+        // First later serial tool at +12366ms (c-4); c-5 fails after 4.7s.
         let _ = step(&clock, &mut tracker, 8_000, tool_running("c-4", "Bash", None));
         let _ = step(&clock, &mut tracker, 500, tool_done("c-4", ToolCallStatus::Completed));
         let _ = step(&clock, &mut tracker, 90, tool_running("c-5", "Bash", None));
@@ -3158,7 +3167,7 @@ mod tests {
             let _ = step(&clock, &mut tracker, 5_000, tool_running(&id, "Bash", None));
             let _ = step(&clock, &mut tracker, 1_000, tool_done(&id, ToolCallStatus::Completed));
         }
-        // Background task settles after ~5m20s.
+        // Background task settles at +289656ms (scaled from 319899ms).
         let _ = step(
             &clock,
             &mut tracker,
