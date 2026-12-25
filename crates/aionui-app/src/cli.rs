@@ -212,6 +212,7 @@ pub(crate) enum TeamCommand {
     DescribeAssistant,
     SpawnAgent,
     RenameAgent,
+    SetMemberRules,
     ClearAgentContext,
     ShutdownAgent,
     SetAgentSkills,

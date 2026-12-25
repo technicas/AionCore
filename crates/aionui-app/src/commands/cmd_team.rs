@@ -58,6 +58,7 @@ async fn run_team_inner(args: TeamArgs) -> Result<(), ExitCode> {
         TeamCommand::DescribeAssistant => call_tool(vec!["describe-assistant"]).await,
         TeamCommand::SpawnAgent => call_tool(vec!["spawn-agent"]).await,
         TeamCommand::RenameAgent => call_tool(vec!["rename-agent"]).await,
+        TeamCommand::SetMemberRules => call_tool(vec!["set-member-rules"]).await,
         TeamCommand::ClearAgentContext => call_tool(vec!["clear-agent-context"]).await,
         TeamCommand::ShutdownAgent => call_tool(vec!["shutdown-agent"]).await,
         TeamCommand::SetAgentSkills => call_tool(vec!["set-agent-skills"]).await,
