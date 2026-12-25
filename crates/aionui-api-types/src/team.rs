@@ -40,6 +40,24 @@ pub fn assistant_mcp_binding_fingerprint(ids: &[String]) -> String {
     serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_owned())
 }
 
+/// P5-1572: compose the effective rules text for a team member session.
+///
+/// `assistant` is right-trimmed and `member` is trimmed; an empty member
+/// returns the assistant text unchanged, an empty assistant returns the member
+/// text, and both present are joined with a blank line (`"{a}\n\n{m}"`).
+/// Shared by the team composer and conversation/listener write paths.
+pub fn compose_effective_rules(assistant_rules: &str, member_rules: Option<&str>) -> String {
+    let assistant = assistant_rules.trim_end();
+    let member = member_rules.unwrap_or("").trim();
+    if member.is_empty() {
+        return assistant.to_owned();
+    }
+    if assistant.is_empty() {
+        return member.to_owned();
+    }
+    format!("{assistant}\n\n{member}")
+}
+
 /// Input for a single agent when creating a team or adding an agent.
 ///
 /// Each agent gets its own conversation. Create requests must include exactly

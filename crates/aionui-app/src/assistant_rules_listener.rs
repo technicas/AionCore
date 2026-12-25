@@ -18,7 +18,7 @@ use aionui_api_types::{
     AssistantRulesMemberStatus, CONVERSATION_ASSISTANT_RULES_APPLIED_EVENT,
     CONVERSATION_ASSISTANT_RULES_REBUILD_FAILED_EVENT, ConversationAssistantRulesAppliedPayload,
     ConversationAssistantRulesRebuildFailedPayload, TEAM_ASSISTANT_RULES_UPDATED_EVENT,
-    TeamAssistantRulesUpdatedPayload, WebSocketMessage,
+    TeamAssistantRulesUpdatedPayload, WebSocketMessage, compose_effective_rules,
 };
 use aionui_common::now_ms;
 use aionui_db::{
@@ -114,9 +114,15 @@ impl AssistantRulesUpdateListener for AssistantRulesListener {
                 .and_then(Value::as_u64)
                 .unwrap_or(0)
                 .saturating_add(1);
-            object.insert("preset_rules".into(), Value::String(content.clone()));
+            // P5-1572: the assistant's own preview of its rules stays the
+            // baseline; a member's rules are appended after it and preserved
+            // across assistant-rule edits.
+            let member_rules = object.get("member_rules").and_then(Value::as_str).map(str::to_owned);
+            let effective = compose_effective_rules(&content, member_rules.as_deref());
+            object.insert("assistant_rules_base".into(), Value::String(content.clone()));
+            object.insert("preset_rules".into(), Value::String(effective.clone()));
             // Legacy key read by some session paths; keep both in sync.
-            object.insert("preset_context".into(), Value::String(content.clone()));
+            object.insert("preset_context".into(), Value::String(effective.clone()));
             object.insert("assistant_rules_revision".into(), Value::from(revision));
             object.insert("assistant_rules_pending".into(), Value::Bool(true));
 
@@ -148,7 +154,7 @@ impl AssistantRulesUpdateListener for AssistantRulesListener {
                 }
             };
             if let Some(snapshot) = snapshot
-                && let Err(error) = self.upsert_snapshot_rules(user_id, &snapshot, &content).await
+                && let Err(error) = self.upsert_snapshot_rules(user_id, &snapshot, &effective).await
             {
                 warn!(
                     conversation_id = %row.id,
@@ -208,6 +214,170 @@ impl AssistantRulesUpdateListener for AssistantRulesListener {
                 },
             );
         }
+    }
+}
+
+impl AssistantRulesListener {
+    /// P5-1572: apply a member's own rules to its conversation.
+    ///
+    /// Write order is crash/retry safe: (1) extra `assistant_rules_base` +
+    /// `member_rules` (no revision/pending yet); (2) snapshot `rules_content` =
+    /// effective; (3) extra `preset_rules`/`preset_context` = effective,
+    /// `assistant_rules_revision += 1`, `assistant_rules_pending = true`; then
+    /// broadcast `team.assistantRulesUpdated`. Sharing the per-(user, assistant)
+    /// lock with `on_rules_changed` keeps the two writers serialized.
+    pub(crate) async fn apply_member_rules(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        member_rules: Option<&str>,
+    ) -> Result<(), String> {
+        let normalized = member_rules
+            .map(str::trim)
+            .filter(|rules| !rules.is_empty())
+            .map(str::to_owned);
+
+        let row = self
+            .repository
+            .get(user_id, conversation_id)
+            .await
+            .map_err(|error| format!("load conversation: {error}"))?
+            .ok_or_else(|| format!("conversation not found: {conversation_id}"))?;
+        let initial_extra: Value =
+            serde_json::from_str(&row.extra).map_err(|error| format!("conversation extra is not JSON: {error}"))?;
+        if !initial_extra.is_object() {
+            return Err("conversation extra is not an object".to_owned());
+        }
+        let initial_snapshot = self
+            .repository
+            .get_assistant_snapshot(user_id, conversation_id)
+            .await
+            .map_err(|error| format!("load assistant snapshot: {error}"))?;
+        let assistant_id = initial_snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.assistant_id.clone())
+            .or_else(|| {
+                initial_extra
+                    .get("assistant_id")
+                    .or_else(|| initial_extra.get("assistantId"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| "conversation has no assistant bound".to_owned())?;
+
+        let serial = self.save_lock(user_id, &assistant_id);
+        let _serial = serial.lock().await;
+
+        // Re-read under the lock so base/member/revision reflect the latest save.
+        let row = self
+            .repository
+            .get(user_id, conversation_id)
+            .await
+            .map_err(|error| format!("load conversation: {error}"))?
+            .ok_or_else(|| format!("conversation not found: {conversation_id}"))?;
+        let snapshot = self
+            .repository
+            .get_assistant_snapshot(user_id, conversation_id)
+            .await
+            .map_err(|error| format!("load assistant snapshot: {error}"))?
+            .ok_or_else(|| "conversation has no assistant snapshot".to_owned())?;
+        let mut extra: Value =
+            serde_json::from_str(&row.extra).map_err(|error| format!("conversation extra is not JSON: {error}"))?;
+        let Some(object) = extra.as_object_mut() else {
+            return Err("conversation extra is not an object".to_owned());
+        };
+        let base = object
+            .get("assistant_rules_base")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| snapshot.rules_content.clone());
+        let effective = compose_effective_rules(&base, normalized.as_deref());
+        let updated_at = now_ms();
+
+        // Step 1: persist the baseline + requested member rules only.
+        object.insert("assistant_rules_base".into(), Value::String(base));
+        match &normalized {
+            Some(rules) => {
+                object.insert("member_rules".into(), Value::String(rules.clone()));
+            }
+            None => {
+                object.remove("member_rules");
+            }
+        }
+        let step1_extra = extra.to_string();
+        self.repository
+            .update(
+                user_id,
+                conversation_id,
+                &ConversationRowUpdate {
+                    extra: Some(step1_extra),
+                    updated_at: Some(updated_at),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|error| format!("persist member rules base: {error}"))?;
+
+        // Step 2: snapshot content before the revision bump (REQ-030 invariant).
+        self.upsert_snapshot_rules(user_id, &snapshot, &effective)
+            .await
+            .map_err(|error| format!("sync assistant snapshot: {error}"))?;
+
+        // Step 3: effective rules + revision + pending flag.
+        let revision = extra
+            .as_object()
+            .and_then(|object| object.get("assistant_rules_revision"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .saturating_add(1);
+        if let Some(object) = extra.as_object_mut() {
+            object.insert("preset_rules".into(), Value::String(effective.clone()));
+            object.insert("preset_context".into(), Value::String(effective.clone()));
+            object.insert("assistant_rules_revision".into(), Value::from(revision));
+            object.insert("assistant_rules_pending".into(), Value::Bool(true));
+        }
+        let step3_extra = extra.to_string();
+        self.repository
+            .update(
+                user_id,
+                conversation_id,
+                &ConversationRowUpdate {
+                    extra: Some(step3_extra),
+                    updated_at: Some(updated_at),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|error| format!("persist member rules revision: {error}"))?;
+        info!(
+            conversation_id,
+            assistant_id = %snapshot.assistant_id,
+            revision,
+            "member rules: marked pending for the next turn"
+        );
+
+        if let Some(team_id) = extra.get("teamId").and_then(Value::as_str) {
+            let slot_id = extra
+                .get("slot_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            self.broadcast(
+                TEAM_ASSISTANT_RULES_UPDATED_EVENT,
+                TeamAssistantRulesUpdatedPayload {
+                    team_id: team_id.to_owned(),
+                    assistant_id: snapshot.assistant_id.clone(),
+                    updated_at,
+                    members: vec![AssistantRulesMemberStatus {
+                        slot_id,
+                        conversation_id: conversation_id.to_owned(),
+                        status: "pending_next_turn".to_owned(),
+                    }],
+                },
+            );
+        }
+        Ok(())
     }
 }
 
@@ -596,5 +766,168 @@ mod tests {
         assert_eq!(extra["preset_rules"], "");
         assert_eq!(extra["assistant_rules_revision"], 1);
         assert_eq!(snapshot_rules(&repo, "conv-1").await, "");
+    }
+
+    async fn listener_with_repo_and_bus() -> (
+        AssistantRulesListener,
+        Arc<dyn IConversationRepository>,
+        aionui_db::Database,
+        Arc<BroadcastEventBus>,
+    ) {
+        let db = aionui_db::init_database_memory().await.unwrap();
+        let repo: Arc<dyn IConversationRepository> = Arc::new(SqliteConversationRepository::new(db.pool().clone()));
+        let bus = Arc::new(BroadcastEventBus::new(32));
+        let listener = AssistantRulesListener::new(repo.clone(), bus.clone());
+        (listener, repo, db, bus)
+    }
+
+    async fn seed_conversation_with_extra(
+        repo: &Arc<dyn IConversationRepository>,
+        db: &aionui_db::Database,
+        id: &str,
+        assistant_id: &str,
+        extra: Value,
+    ) {
+        seed_conversation(repo, db, id, assistant_id).await;
+        repo.update(
+            USER,
+            id,
+            &ConversationRowUpdate {
+                extra: Some(extra.to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    /// P5-1572: applying member rules writes base + member first, the snapshot
+    /// effective text, then effective presets + revision/pending and broadcasts.
+    #[tokio::test]
+    async fn apply_member_rules_writes_base_member_snapshot_and_bumps_revision() {
+        let (listener, repo, db, bus) = listener_with_repo_and_bus().await;
+        seed_conversation_with_extra(
+            &repo,
+            &db,
+            "conv-m1",
+            "assistant-a",
+            serde_json::json!({"teamId": "team-1", "slot_id": "slot-1"}),
+        )
+        .await;
+        let mut rx = bus.subscribe();
+
+        listener.apply_member_rules(USER, "conv-m1", Some("M")).await.unwrap();
+
+        let extra = extra_of(&repo, "conv-m1").await;
+        assert_eq!(extra["assistant_rules_base"], "old rules");
+        assert_eq!(extra["member_rules"], "M");
+        assert_eq!(extra["preset_rules"], "old rules\n\nM");
+        assert_eq!(extra["preset_context"], "old rules\n\nM");
+        assert_eq!(extra["assistant_rules_revision"], 1);
+        assert_eq!(extra["assistant_rules_pending"], true);
+        assert_eq!(snapshot_rules(&repo, "conv-m1").await, "old rules\n\nM");
+
+        let event = rx.try_recv().expect("team.assistantRulesUpdated broadcast");
+        assert_eq!(event.name, TEAM_ASSISTANT_RULES_UPDATED_EVENT);
+        assert_eq!(event.data["team_id"], "team-1");
+        assert_eq!(event.data["assistant_id"], "assistant-a");
+        assert_eq!(event.data["members"][0]["slot_id"], "slot-1");
+        assert_eq!(event.data["members"][0]["conversation_id"], "conv-m1");
+        assert_eq!(event.data["members"][0]["status"], "pending_next_turn");
+    }
+
+    #[tokio::test]
+    async fn apply_member_rules_clears_member_rules() {
+        let (listener, repo, db, _bus) = listener_with_repo_and_bus().await;
+        seed_conversation(&repo, &db, "conv-clear", "assistant-a").await;
+        listener
+            .apply_member_rules(USER, "conv-clear", Some("M"))
+            .await
+            .unwrap();
+        listener.apply_member_rules(USER, "conv-clear", None).await.unwrap();
+
+        let extra = extra_of(&repo, "conv-clear").await;
+        assert!(
+            extra.get("member_rules").is_none(),
+            "clearing removes member_rules: {extra}"
+        );
+        assert_eq!(extra["assistant_rules_base"], "old rules");
+        assert_eq!(extra["preset_rules"], "old rules");
+        assert_eq!(extra["preset_context"], "old rules");
+        assert_eq!(extra["assistant_rules_revision"], 2);
+        assert_eq!(extra["assistant_rules_pending"], true);
+        assert_eq!(snapshot_rules(&repo, "conv-clear").await, "old rules");
+    }
+
+    /// Crash/retry: retrying after step 1 and after step 2 never duplicates M.
+    #[tokio::test]
+    async fn apply_member_rules_retry_after_crash_is_idempotent() {
+        let (listener, repo, db, _bus) = listener_with_repo_and_bus().await;
+        // State left behind after step 1 only: base + member already stored,
+        // snapshot and revision still the pre-edit values.
+        seed_conversation_with_extra(
+            &repo,
+            &db,
+            "conv-retry",
+            "assistant-a",
+            serde_json::json!({"assistant_rules_base": "old rules", "member_rules": "M"}),
+        )
+        .await;
+        listener
+            .apply_member_rules(USER, "conv-retry", Some("M"))
+            .await
+            .unwrap();
+        assert_eq!(snapshot_rules(&repo, "conv-retry").await, "old rules\n\nM");
+        // Retry after the full sequence (snapshot already contains effective).
+        listener
+            .apply_member_rules(USER, "conv-retry", Some("M"))
+            .await
+            .unwrap();
+        assert_eq!(snapshot_rules(&repo, "conv-retry").await, "old rules\n\nM");
+        let extra = extra_of(&repo, "conv-retry").await;
+        assert_eq!(extra["assistant_rules_base"], "old rules");
+        assert_eq!(extra["member_rules"], "M");
+        assert_eq!(extra["preset_rules"], "old rules\n\nM");
+        assert_eq!(extra["assistant_rules_revision"], 2);
+        assert_eq!(extra["assistant_rules_pending"], true);
+    }
+
+    #[tokio::test]
+    async fn assistant_rule_change_preserves_member_rules() {
+        let (listener, repo, db, _bus) = listener_with_repo_and_bus().await;
+        seed_conversation(&repo, &db, "conv-keep", "assistant-a").await;
+        listener.apply_member_rules(USER, "conv-keep", Some("M")).await.unwrap();
+
+        listener.on_rules_changed(USER, "assistant-a", None, "A2".into()).await;
+
+        let extra = extra_of(&repo, "conv-keep").await;
+        assert_eq!(extra["assistant_rules_base"], "A2");
+        assert_eq!(extra["member_rules"], "M");
+        assert_eq!(extra["preset_rules"], "A2\n\nM");
+        assert_eq!(extra["preset_context"], "A2\n\nM");
+        assert_eq!(extra["assistant_rules_revision"], 2);
+        assert_eq!(snapshot_rules(&repo, "conv-keep").await, "A2\n\nM");
+    }
+
+    #[tokio::test]
+    async fn assistant_rule_change_with_empty_rules_keeps_member_rules() {
+        let (listener, repo, db, _bus) = listener_with_repo_and_bus().await;
+        seed_conversation(&repo, &db, "conv-empty", "assistant-a").await;
+        listener
+            .apply_member_rules(USER, "conv-empty", Some("M"))
+            .await
+            .unwrap();
+
+        listener
+            .on_rules_changed(USER, "assistant-a", None, String::new())
+            .await;
+
+        let extra = extra_of(&repo, "conv-empty").await;
+        assert_eq!(extra["assistant_rules_base"], "");
+        assert_eq!(extra["member_rules"], "M");
+        assert_eq!(extra["preset_rules"], "M");
+        assert_eq!(extra["preset_context"], "M");
+        assert_eq!(extra["assistant_rules_revision"], 2);
+        assert_eq!(snapshot_rules(&repo, "conv-empty").await, "M");
     }
 }

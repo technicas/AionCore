@@ -243,11 +243,11 @@ pub async fn build_module_states(
     skill_state.assistant_dispatcher = Some(dispatcher);
     // REQ-025: a rule save refreshes every bound conversation's pending
     // revision in the background; the save response never waits on it.
-    skill_state.assistant_rules_listener =
-        Some(Arc::new(crate::assistant_rules_listener::AssistantRulesListener::new(
-            services.conversation_repo.clone(),
-            services.event_bus.clone(),
-        )));
+    let assistant_rules_listener = Arc::new(crate::assistant_rules_listener::AssistantRulesListener::new(
+        services.conversation_repo.clone(),
+        services.event_bus.clone(),
+    ));
+    skill_state.assistant_rules_listener = Some(assistant_rules_listener.clone());
 
     let generated_assistant_materializer: Arc<
         dyn aionui_channel::channel_settings::ChannelGeneratedAssistantMaterializer,
@@ -316,6 +316,7 @@ pub async fn build_module_states(
                 Some(cron.cron_service.clone()),
                 backend_binary_path.clone(),
                 assistant.service.clone(),
+                assistant_rules_listener.clone(),
             )
         }),
         session_message: build_module_state_phase(&boot, "session_message", || build_session_message_state(services)),
@@ -931,11 +932,12 @@ fn spawn_assistant_mcp_binding_watcher(
 /// `backend_binary_path` is resolved once while constructing `AppServices` and
 /// cloned into each builder that needs it, per
 /// `docs/teams/phase1/interface-contracts.md` §10.
-pub fn build_team_state(
+pub(crate) fn build_team_state(
     services: &AppServices,
     _cron_service: Option<Arc<aionui_cron::service::CronService>>,
     backend_binary_path: Arc<std::path::PathBuf>,
     assistant_service: Arc<AssistantService>,
+    assistant_rules_listener: Arc<crate::assistant_rules_listener::AssistantRulesListener>,
 ) -> TeamRouterState {
     #[derive(Clone)]
     struct AssistantServiceTeamCatalog {
@@ -985,6 +987,7 @@ pub fn build_team_state(
         conv_repo,
         Arc::new(SqliteAgentMetadataRepository::new(services.database.pool().clone())),
         services.worker_task_manager.clone(),
+        assistant_rules_listener,
     ));
     let conversation_port: Arc<dyn TeamConversationProvisioningPort> = adapters.clone();
     let projection_store: Arc<dyn TeamProjectionMessageStore> = adapters.clone();

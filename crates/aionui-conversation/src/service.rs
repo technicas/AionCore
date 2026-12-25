@@ -27,6 +27,7 @@ use aionui_api_types::{
     SendMessageResponse, SessionMcpServer, SessionMcpTransport, TEAM_MCP_SERVER_NAME, TeamMcpSelection,
     TeamSessionBinding, UpdateConversationArtifactRequest, UpdateConversationRequest, WebSocketMessage,
     assistant_avatar_response_value, assistant_avatar_response_value_with_version, assistant_mcp_binding_fingerprint,
+    compose_effective_rules,
 };
 use aionui_api_types::{ChatFileRef, SessionRef};
 use aionui_common::constants::{CUA_MCP_SERVER_NAME, is_channel_conversation};
@@ -1442,6 +1443,7 @@ impl ConversationService {
             None => None,
         };
 
+        let mut created_effective_rules: Option<String> = None;
         if let Some(snapshot) = assistant_snapshot.as_ref()
             && let Some(obj) = extra.as_object_mut()
         {
@@ -1499,21 +1501,40 @@ impl ConversationService {
                     serde_json::Value::String(thought_level.clone()),
                 );
             }
-            if !snapshot.rules.content.trim().is_empty() {
+            // P5-1572: team-member conversations carry `member_rules` in extra;
+            // compose the effective rules (assistant + member) and record the
+            // assistant's own text as the baseline for later assistant-rule
+            // edits. When no member rules are present the legacy text path is
+            // kept byte-for-byte.
+            let member_rules = obj
+                .get("member_rules")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            let has_member_rules = member_rules.as_deref().is_some_and(|rules| !rules.trim().is_empty());
+            let effective_rules = if has_member_rules {
+                obj.insert(
+                    "assistant_rules_base".to_owned(),
+                    serde_json::Value::String(snapshot.rules.content.clone()),
+                );
+                compose_effective_rules(&snapshot.rules.content, member_rules.as_deref())
+            } else {
+                snapshot.rules.content.clone()
+            };
+            if !effective_rules.trim().is_empty() {
                 match effective_type {
                     // Antigravity joins ACP here: both carry rules through the
                     // session-init `preset_context` surface.
                     AgentType::Acp | AgentType::Antigravity => {
                         obj.insert(
                             "preset_context".to_owned(),
-                            serde_json::Value::String(snapshot.rules.content.clone()),
+                            serde_json::Value::String(effective_rules.clone()),
                         );
                         obj.remove("preset_rules");
                     }
                     AgentType::Aionrs => {
                         obj.insert(
                             "preset_rules".to_owned(),
-                            serde_json::Value::String(snapshot.rules.content.clone()),
+                            serde_json::Value::String(effective_rules.clone()),
                         );
                         obj.remove("preset_context");
                     }
@@ -1524,6 +1545,7 @@ impl ConversationService {
                     | AgentType::Nanobot => {}
                 }
             }
+            created_effective_rules = Some(effective_rules);
         }
 
         // Consume transient skill-shaping inputs and freeze the initial
@@ -1776,7 +1798,7 @@ impl ConversationService {
                         assistant_id: &snapshot.assistant_id,
                         assistant_source: &snapshot.assistant_source,
                         agent_id: &snapshot.agent_id,
-                        rules_content: &snapshot.rules.content,
+                        rules_content: created_effective_rules.as_deref().unwrap_or(&snapshot.rules.content),
                         default_model_mode: &snapshot.default_modes.model,
                         resolved_model_id: snapshot.resolved_defaults.model.as_deref(),
                         default_permission_mode: &snapshot.default_modes.permission,

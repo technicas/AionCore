@@ -245,7 +245,7 @@ pub use team::{
     TeamSkillRequestDecisionRequest, TeamSkillRequestDecisionResponse, TeamSkillRequestListResponse,
     TeamSkillRequestResponse, TeamSkillRequestStatus, TeamSlotBlockedReason, TeamSlotWorkChangedPayload,
     TeamSlotWorkPayload, TeamSlotWorkState, TeamTaskChange, TeamTaskChangedPayload, TeamTaskResponse,
-    TeammateMessagePayload, UpdateTeamAutonomyRequest, assistant_mcp_binding_fingerprint,
+    TeammateMessagePayload, UpdateTeamAutonomyRequest, assistant_mcp_binding_fingerprint, compose_effective_rules,
     team_autonomy_enabled_from_preferences,
 };
 pub use team_mcp::{TEAM_MCP_SERVER_NAME, TeamMcpStdioConfig};

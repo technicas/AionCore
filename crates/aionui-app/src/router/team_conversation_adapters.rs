@@ -33,6 +33,7 @@ pub struct TeamConversationAdapters {
     conversation_repo: Arc<dyn IConversationRepository>,
     agent_metadata_repo: Arc<dyn IAgentMetadataRepository>,
     task_manager: Arc<dyn IWorkerTaskManager>,
+    assistant_rules_listener: Arc<crate::assistant_rules_listener::AssistantRulesListener>,
 }
 
 impl TeamConversationAdapters {
@@ -41,12 +42,14 @@ impl TeamConversationAdapters {
         conversation_repo: Arc<dyn IConversationRepository>,
         agent_metadata_repo: Arc<dyn IAgentMetadataRepository>,
         task_manager: Arc<dyn IWorkerTaskManager>,
+        assistant_rules_listener: Arc<crate::assistant_rules_listener::AssistantRulesListener>,
     ) -> Self {
         Self {
             conversation_service,
             conversation_repo,
             agent_metadata_repo,
             task_manager,
+            assistant_rules_listener,
         }
     }
 
@@ -794,6 +797,17 @@ impl TeamConversationProvisioningPort for TeamConversationAdapters {
             )
             .await
             .map_err(map_conversation_update_error)
+    }
+    async fn apply_member_rules(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        member_rules: Option<&str>,
+    ) -> Result<(), TeamError> {
+        self.assistant_rules_listener
+            .apply_member_rules(user_id, conversation_id, member_rules)
+            .await
+            .map_err(TeamError::Internal)
     }
 
     async fn persist_confirmed_model(&self, conversation_id: &str, model: &str) -> Result<(), TeamError> {

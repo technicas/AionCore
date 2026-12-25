@@ -9497,6 +9497,98 @@ async fn assistant_backed_aionrs_build_options_include_snapshot_rule_as_preset_r
 }
 
 #[tokio::test]
+async fn assistant_backed_create_with_member_rules_composes_effective_rules() {
+    let resolver = Arc::new(FixedSkillResolver { names: vec![] });
+    let dispatcher = Arc::new(StaticAssistantDispatcher {
+        rules: std::collections::HashMap::from([("preset-member-rule".to_string(), "assistant rule body".to_string())]),
+    });
+    let (svc, _broadcaster, repo, definition_repo, state_repo, _preference_repo) =
+        make_service_with_assistant_support(resolver, dispatcher).await;
+    upsert_test_assistant_definition(
+        &definition_repo,
+        "asstdef_member_rule",
+        "preset-member-rule",
+        "codex",
+        "auto",
+        "auto",
+    )
+    .await;
+    state_repo
+        .upsert(&UpsertAssistantOverlayParams {
+            assistant_definition_id: "asstdef_member_rule",
+            enabled: true,
+            sort_order: 0,
+            agent_id_override: None,
+            last_used_at: None,
+        })
+        .await
+        .unwrap();
+    let workspace = ensure_test_workspace_path();
+    let req: CreateConversationRequest = serde_json::from_value(json!({
+        "type": "acp",
+        "name": "member rules",
+        "assistant": { "id": "preset-member-rule", "locale": "en-US" },
+        "extra": { "workspace": workspace, "backend": "codex", "member_rules": "  Member rule  " }
+    }))
+    .unwrap();
+    let conv = svc.create("user_1", req).await.unwrap();
+    let row = repo.get("user_1", &conv.id).await.unwrap().unwrap();
+    let extra: serde_json::Value = serde_json::from_str(&row.extra).unwrap();
+    assert_eq!(extra["assistant_rules_base"], "assistant rule body");
+    assert_eq!(extra["preset_context"], "assistant rule body\n\nMember rule");
+    assert!(extra.get("preset_rules").is_none());
+    let snapshot = repo.get_assistant_snapshot("user_1", &conv.id).await.unwrap().unwrap();
+    assert_eq!(snapshot.rules_content, "assistant rule body\n\nMember rule");
+
+    // aionrs writes the effective text into preset_rules instead.
+    let resolver = Arc::new(FixedSkillResolver { names: vec![] });
+    let dispatcher = Arc::new(StaticAssistantDispatcher {
+        rules: std::collections::HashMap::from([(
+            "preset-member-aionrs".to_string(),
+            "assistant rule body".to_string(),
+        )]),
+    });
+    let (svc, _broadcaster, repo, definition_repo, state_repo, _preference_repo) =
+        make_service_with_assistant_support(resolver, dispatcher).await;
+    upsert_test_assistant_definition(
+        &definition_repo,
+        "asstdef_member_aionrs",
+        "preset-member-aionrs",
+        "aionrs",
+        "auto",
+        "auto",
+    )
+    .await;
+    state_repo
+        .upsert(&UpsertAssistantOverlayParams {
+            assistant_definition_id: "asstdef_member_aionrs",
+            enabled: true,
+            sort_order: 0,
+            agent_id_override: None,
+            last_used_at: None,
+        })
+        .await
+        .unwrap();
+    let workspace = ensure_test_workspace_path();
+    let req: CreateConversationRequest = serde_json::from_value(json!({
+        "type": "aionrs",
+        "name": "member rules aionrs",
+        "assistant": { "id": "preset-member-aionrs", "locale": "en-US" },
+        "model": { "provider_id": "provider-1", "model": "model-a", "use_model": "model-a" },
+        "extra": { "workspace": workspace, "backend": "aionrs", "member_rules": "Member rule" }
+    }))
+    .unwrap();
+    let conv = svc.create("user_1", req).await.unwrap();
+    let row = repo.get("user_1", &conv.id).await.unwrap().unwrap();
+    let extra: serde_json::Value = serde_json::from_str(&row.extra).unwrap();
+    assert_eq!(extra["assistant_rules_base"], "assistant rule body");
+    assert_eq!(extra["preset_rules"], "assistant rule body\n\nMember rule");
+    assert!(extra.get("preset_context").is_none());
+    let snapshot = repo.get_assistant_snapshot("user_1", &conv.id).await.unwrap().unwrap();
+    assert_eq!(snapshot.rules_content, "assistant rule body\n\nMember rule");
+}
+
+#[tokio::test]
 async fn create_prefers_assistant_snapshot_over_legacy_runtime_seed_fields() {
     let resolver = Arc::new(FixedSkillResolver {
         names: vec!["cron".into(), "todo-tracker".into()],

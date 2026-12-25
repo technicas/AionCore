@@ -13,15 +13,7 @@ pub const MEMBER_RULES_MAX_CHARS: usize = 32_000;
 /// returns the assistant text unchanged, an empty assistant returns the
 /// member text, and both present are joined with a blank line (`"{a}\n\n{m}"`).
 pub fn compose_effective_rules(assistant_rules: &str, member_rules: Option<&str>) -> String {
-    let assistant = assistant_rules.trim_end();
-    let member = member_rules.unwrap_or("").trim();
-    if member.is_empty() {
-        return assistant.to_owned();
-    }
-    if assistant.is_empty() {
-        return member.to_owned();
-    }
-    format!("{assistant}\n\n{member}")
+    aionui_api_types::compose_effective_rules(assistant_rules, member_rules)
 }
 
 /// Normalize a member-rules input: trim, empty/whitespace → `None`, over the
