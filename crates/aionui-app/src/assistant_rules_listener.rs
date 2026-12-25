@@ -129,7 +129,18 @@ impl AssistantRulesUpdateListener for AssistantRulesListener {
                     object.insert("assistant_rules_base".into(), Value::String(content.clone()));
                     compose_effective_rules(&content, Some(member_rules))
                 }
-                None => content.clone(),
+                None => {
+                    // P5-1581: a member conversation with no/blank member rules
+                    // may still carry `assistant_rules_base` (cleared via
+                    // apply_member_rules). Keep that baseline in sync with the
+                    // new assistant rules so a later member-rules set composes
+                    // against the latest assistant text instead of a stale one.
+                    // Conversations without the key stay untouched (no new key).
+                    if object.contains_key("assistant_rules_base") {
+                        object.insert("assistant_rules_base".into(), Value::String(content.clone()));
+                    }
+                    content.clone()
+                }
             };
             object.insert("preset_rules".into(), Value::String(effective.clone()));
             // Legacy key read by some session paths; keep both in sync.
@@ -993,5 +1004,85 @@ mod tests {
             "blank member rules must not write assistant_rules_base: {extra}"
         );
         assert_eq!(snapshot_rules(&repo, "conv-blank-member").await, content);
+    }
+
+    /// P5-1581: set M -> clear -> assistant rules change to A2 -> set M2 must
+    /// compose against the latest assistant text (A2), not the stale base A1.
+    #[tokio::test]
+    async fn member_rules_clear_then_assistant_change_then_set_uses_latest_assistant_base() {
+        let (listener, repo, db, _bus) = listener_with_repo_and_bus().await;
+        seed_conversation_with_extra(
+            &repo,
+            &db,
+            "conv-seq",
+            "assistant-a",
+            serde_json::json!({"teamId": "team-1", "slot_id": "slot-1"}),
+        )
+        .await;
+
+        listener.apply_member_rules(USER, "conv-seq", Some("M")).await.unwrap();
+        assert_eq!(snapshot_rules(&repo, "conv-seq").await, "old rules\n\nM");
+        listener.apply_member_rules(USER, "conv-seq", None).await.unwrap();
+        assert_eq!(extra_of(&repo, "conv-seq").await["assistant_rules_base"], "old rules");
+
+        listener.on_rules_changed(USER, "assistant-a", None, "A2".into()).await;
+        let extra = extra_of(&repo, "conv-seq").await;
+        assert_eq!(
+            extra["assistant_rules_base"], "A2",
+            "assistant rule edit with no member rules must refresh the existing base: {extra}"
+        );
+        assert!(
+            extra.get("member_rules").is_none(),
+            "member rules stay cleared: {extra}"
+        );
+        assert_eq!(extra["preset_rules"], "A2");
+        assert_eq!(extra["preset_context"], "A2");
+        assert_eq!(snapshot_rules(&repo, "conv-seq").await, "A2");
+
+        listener.apply_member_rules(USER, "conv-seq", Some("M2")).await.unwrap();
+        let extra = extra_of(&repo, "conv-seq").await;
+        assert_eq!(extra["assistant_rules_base"], "A2");
+        assert_eq!(extra["member_rules"], "M2");
+        assert_eq!(extra["preset_rules"], "A2\n\nM2");
+        assert_eq!(extra["preset_context"], "A2\n\nM2");
+        assert_eq!(snapshot_rules(&repo, "conv-seq").await, "A2\n\nM2");
+    }
+
+    #[tokio::test]
+    async fn assistant_rule_change_empty_member_rules_with_existing_base_updates_base_verbatim() {
+        let (listener, repo, db, _bus) = listener_with_repo_and_bus().await;
+        seed_conversation_with_extra(
+            &repo,
+            &db,
+            "conv-base-none",
+            "assistant-a",
+            serde_json::json!({"assistant_rules_base": "A1"}),
+        )
+        .await;
+        seed_conversation_with_extra(
+            &repo,
+            &db,
+            "conv-base-blank",
+            "assistant-a",
+            serde_json::json!({"assistant_rules_base": "A1", "member_rules": "   "}),
+        )
+        .await;
+        let content = "A2  ";
+
+        listener
+            .on_rules_changed(USER, "assistant-a", None, content.into())
+            .await;
+
+        for id in ["conv-base-none", "conv-base-blank"] {
+            let extra = extra_of(&repo, id).await;
+            assert_eq!(extra["assistant_rules_base"], content, "{id}: {extra}");
+            assert_eq!(extra["preset_rules"], content, "{id}: {extra}");
+            assert_eq!(extra["preset_context"], content, "{id}: {extra}");
+            assert_eq!(
+                snapshot_rules(&repo, id).await,
+                content,
+                "{id}: content must stay verbatim"
+            );
+        }
     }
 }
