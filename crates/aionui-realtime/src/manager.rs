@@ -595,7 +595,10 @@ fn heartbeat_tick_at(connections: &DashMap<ConnectionId, ClientInfo>, token_vali
         // per-connection watch slot never fails and keeps only the newest ping;
         // the send loop drains it ahead of business frames. A closed ping watch
         // (receiver dropped with the send loop) keeps the old "Closed" cleanup.
-        if client.ping_tx.is_closed() {
+        if client.ping_tx.is_closed() || client.tx.is_closed() {
+            // No send loop remains: either the ping watch has no receiver or
+            // the business queue's receiver was dropped. This keeps the old
+            // `try_send` -> `Closed` cleanup semantics.
             to_remove.push(conn_id);
             continue;
         }
@@ -1667,6 +1670,21 @@ mod tests {
             rx.try_recv().is_err(),
             "the removed connection is not pinged or closed via the business queue"
         );
+        assert!(mgr.connections.get(&id).is_none());
+    }
+
+    // BUG-219: a legacy registration whose business receiver was dropped is
+    // still cleaned up by the heartbeat tick (old mpsc Closed semantics).
+    #[test]
+    fn heartbeat_tick_removes_legacy_connection_with_closed_business_receiver() {
+        let mgr = WebSocketManager::new();
+        let (tx, rx) = new_client_tx();
+        let (id, _close_rx) = mgr.add_client_with_shutdown("user-a".into(), "valid".into(), tx);
+        drop(rx);
+
+        heartbeat_tick(&mgr.connections, &always_valid());
+
+        assert_eq!(mgr.client_count(), 0);
         assert!(mgr.connections.get(&id).is_none());
     }
 
