@@ -1130,6 +1130,75 @@ async fn an3_rename_nonexistent_agent() {
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
 
+#[tokio::test]
+async fn member_rules_patch_http_roundtrip_400_and_404() {
+    let (mut app, services) = build_app().await;
+    let (token, csrf) = setup_and_login(&mut app, &services, "admin", "StrongP@ss1").await;
+    ensure_default_team_assistant(&mut app, &services, &token, &csrf).await;
+
+    let mut body = two_agent_body();
+    body["agents"][1]["member_rules"] = json!("  Prefill M  ");
+    let req = json_with_token("POST", "/api/teams", body, &token, &csrf);
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let created = body_json(resp).await;
+    assert_eq!(status, StatusCode::CREATED, "create body: {created}");
+    let team_id = created["data"]["id"].as_str().unwrap().to_owned();
+    let slot_id = created["data"]["assistants"][1]["slot_id"].as_str().unwrap().to_owned();
+    assert_eq!(created["data"]["assistants"][1]["member_rules"], "Prefill M");
+
+    let path = format!("/api/teams/{team_id}/agents/{slot_id}/rules");
+    let req = json_with_token("PATCH", &path, json!({"rules": "  Rule X  "}), &token, &csrf);
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let req = get_with_token(&format!("/api/teams/{team_id}"), &token);
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let json = body_json(resp).await;
+    let agent = json["data"]["assistants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["slot_id"] == slot_id.as_str())
+        .unwrap();
+    assert_eq!(agent["member_rules"], "Rule X");
+
+    // Clearing with whitespace removes the member_rules key from the response.
+    let req = json_with_token("PATCH", &path, json!({"rules": "   "}), &token, &csrf);
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let req = get_with_token(&format!("/api/teams/{team_id}"), &token);
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let json = body_json(resp).await;
+    let agent = json["data"]["assistants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["slot_id"] == slot_id.as_str())
+        .unwrap();
+    assert!(agent.get("member_rules").is_none(), "{agent}");
+
+    // Unknown field and missing rules are rejected by the strict body.
+    for bad in [json!({"rules": "X", "extra": 1}), json!({})] {
+        let req = json_with_token("PATCH", &path, bad, &token, &csrf);
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+    // Over-long rules → 400.
+    let req = json_with_token("PATCH", &path, json!({"rules": "x".repeat(32_001)}), &token, &csrf);
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    // Nonexistent slot → 404.
+    let req = json_with_token(
+        "PATCH",
+        &format!("/api/teams/{team_id}/agents/nonexistent/rules"),
+        json!({"rules": "X"}),
+        &token,
+        &csrf,
+    );
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
 // ===========================================================================
 // §3 Session Management (ES-*, SS-*)
 // ===========================================================================
