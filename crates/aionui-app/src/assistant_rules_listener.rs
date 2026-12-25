@@ -447,23 +447,27 @@ impl AssistantRulesRebuildPort for AssistantRulesListener {
 
         if outcome.success {
             let applied_at = now_ms();
-            self.mark_applied(&outcome, applied_at).await;
-            info!(
-                conversation_id = %outcome.conversation_id,
-                assistant_id,
-                revision = outcome.revision,
-                "assistant rules: applied on the rebuilt runtime"
-            );
-            self.broadcast(
-                &outcome.user_id,
-                CONVERSATION_ASSISTANT_RULES_APPLIED_EVENT,
-                ConversationAssistantRulesAppliedPayload {
-                    conversation_id: outcome.conversation_id,
+            // P5-1617: only announce an applied revision that was actually
+            // persisted; a stale rebuild outcome keeps the newer pending flag
+            // and must not emit an applied event the frontend would trust.
+            if self.mark_applied(&outcome, applied_at).await {
+                info!(
+                    conversation_id = %outcome.conversation_id,
                     assistant_id,
-                    revision: outcome.revision,
-                    applied_at,
-                },
-            );
+                    revision = outcome.revision,
+                    "assistant rules: applied on the rebuilt runtime"
+                );
+                self.broadcast(
+                    &outcome.user_id,
+                    CONVERSATION_ASSISTANT_RULES_APPLIED_EVENT,
+                    ConversationAssistantRulesAppliedPayload {
+                        conversation_id: outcome.conversation_id,
+                        assistant_id,
+                        revision: outcome.revision,
+                        applied_at,
+                    },
+                );
+            }
         } else {
             let error = outcome.error.unwrap_or_else(|| "unknown build error".to_owned());
             warn!(
@@ -535,24 +539,28 @@ impl AssistantRulesListener {
         }
     }
 
-    async fn mark_applied(&self, outcome: &AssistantRulesRebuildOutcome, applied_at: i64) {
+    /// Returns `true` only when the outcome's revision matches the persisted
+    /// revision and the applied state was written; a stale outcome, a missing
+    /// conversation or a repository error returns `false` so the caller does
+    /// not log/announce an applied event the persisted state does not reflect.
+    async fn mark_applied(&self, outcome: &AssistantRulesRebuildOutcome, applied_at: i64) -> bool {
         let row = match self.repository.get(&outcome.user_id, &outcome.conversation_id).await {
             Ok(Some(row)) => row,
-            Ok(None) => return,
+            Ok(None) => return false,
             Err(error) => {
                 warn!(
                     conversation_id = %outcome.conversation_id,
                     error = %error,
                     "assistant rules: cannot read the conversation to persist applied_at"
                 );
-                return;
+                return false;
             }
         };
         let Ok(mut extra) = serde_json::from_str::<Value>(&row.extra) else {
-            return;
+            return false;
         };
         let Some(object) = extra.as_object_mut() else {
-            return;
+            return false;
         };
         // P5-1612: a slow rebuild callback for an older revision must not clear
         // the pending flag of a newer revision saved while it was in flight.
@@ -564,7 +572,7 @@ impl AssistantRulesListener {
                 current_revision = ?current_revision,
                 "assistant rules: stale rebuild outcome ignored; newer pending revision kept"
             );
-            return;
+            return false;
         }
         object.remove("assistant_rules_pending");
         object.insert("assistant_rules_applied_at".into(), Value::from(applied_at));
@@ -583,7 +591,9 @@ impl AssistantRulesListener {
                 error = %error,
                 "assistant rules: failed to persist applied_at"
             );
+            return false;
         }
+        true
     }
 }
 
@@ -1226,11 +1236,12 @@ mod tests {
         );
     }
 
-    // P5-1612: a slow rebuild for an older revision must not clear the pending
-    // flag of a newer revision saved while it was in flight.
+    // P5-1612 / P5-1617: a slow rebuild for an older revision must not clear
+    // the pending flag of a newer revision saved while it was in flight, and
+    // must not announce an `assistantRulesApplied` for the stale revision.
     #[tokio::test]
     async fn slow_rebuild_for_stale_revision_keeps_newer_pending() {
-        let (listener, repo, db, _bus) = listener_with_repo_and_bus().await;
+        let (listener, repo, db, bus) = listener_with_repo_and_bus().await;
         seed_conversation_with_extra(
             &repo,
             &db,
@@ -1239,11 +1250,16 @@ mod tests {
             serde_json::json!({"assistant_rules_revision": 2, "assistant_rules_pending": true}),
         )
         .await;
+        let mut rx = bus.subscribe();
 
         listener
             .on_rules_rebuild(outcome(USER, "conv-stale-rev", 1, true, None))
             .await;
 
+        assert!(
+            rx.try_recv().is_err(),
+            "a stale rebuild must not broadcast conversation.assistantRulesApplied"
+        );
         let extra = extra_of(&repo, "conv-stale-rev").await;
         assert_eq!(extra["assistant_rules_revision"], 2);
         assert_eq!(
@@ -1254,5 +1270,117 @@ mod tests {
             extra.get("assistant_rules_applied_at").is_none(),
             "a stale rebuild must not write applied_at: {extra}"
         );
+    }
+
+    /// Thread-local log capture for current-thread async tests (same two
+    /// dispatch trick as `task_manager::tests::capture_logs`).
+    struct CapturedLogs {
+        buffer: Arc<Mutex<Vec<u8>>>,
+        _capture: tracing::subscriber::DefaultGuard,
+        _second: tracing::dispatcher::DefaultGuard,
+    }
+
+    impl CapturedLogs {
+        fn start() -> Self {
+            use std::io::Write;
+            use tracing_subscriber::fmt;
+
+            #[derive(Clone)]
+            struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+            impl Write for SharedBuf {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    self.0.lock().unwrap().extend_from_slice(buf);
+                    Ok(buf.len())
+                }
+
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+
+            let buffer = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let make_writer = {
+                let buffer = Arc::clone(&buffer);
+                move || SharedBuf(Arc::clone(&buffer))
+            };
+            let second = tracing::Dispatch::new(
+                fmt::Subscriber::builder()
+                    .with_max_level(tracing::Level::TRACE)
+                    .with_writer(std::io::sink)
+                    .with_ansi(false)
+                    .finish(),
+            );
+            let _second = tracing::dispatcher::set_default(&second);
+            let subscriber = fmt::Subscriber::builder()
+                .with_max_level(tracing::Level::INFO)
+                .with_writer(make_writer)
+                .with_ansi(false)
+                .finish();
+            let _capture = tracing::subscriber::set_default(subscriber);
+            tracing::callsite::rebuild_interest_cache();
+            Self {
+                buffer,
+                _capture,
+                _second,
+            }
+        }
+
+        fn text(&self) -> String {
+            String::from_utf8(self.buffer.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    // P5-1617: mark_applied returns false without writing state, logging the
+    // applied info or broadcasting when the revision is stale or the
+    // conversation is missing.
+    #[tokio::test]
+    async fn mark_applied_returns_false_without_info_or_broadcast_for_stale_or_missing_outcomes() {
+        let (listener, repo, db, bus) = listener_with_repo_and_bus().await;
+        seed_conversation_with_extra(
+            &repo,
+            &db,
+            "conv-mark-stale",
+            "assistant-a",
+            serde_json::json!({"assistant_rules_revision": 2, "assistant_rules_pending": true}),
+        )
+        .await;
+        let mut rx = bus.subscribe();
+        let logs = CapturedLogs::start();
+
+        assert!(
+            !listener
+                .mark_applied(&outcome(USER, "conv-mark-stale", 1, true, None), 123)
+                .await,
+            "a stale revision must return false"
+        );
+        assert!(
+            !listener
+                .mark_applied(&outcome(USER, "conv-missing", 1, true, None), 123)
+                .await,
+            "a missing conversation must return false"
+        );
+        // The same stale outcome through the port must not log the applied info.
+        listener
+            .on_rules_rebuild(outcome(USER, "conv-mark-stale", 1, true, None))
+            .await;
+
+        let text = logs.text();
+        assert!(
+            text.contains("assistant rules: stale rebuild outcome ignored; newer pending revision kept"),
+            "the stale warn must be emitted: {text}"
+        );
+        assert!(
+            !text.contains("assistant rules: applied on the rebuilt runtime"),
+            "a stale mark_applied must not log the applied info: {text}"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "a stale mark_applied must not broadcast an applied event"
+        );
+        let extra = extra_of(&repo, "conv-mark-stale").await;
+        assert_eq!(extra["assistant_rules_revision"], 2);
+        assert_eq!(extra["assistant_rules_pending"], true);
+        assert!(extra.get("assistant_rules_applied_at").is_none());
     }
 }
