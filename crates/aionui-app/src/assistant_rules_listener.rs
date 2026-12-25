@@ -114,12 +114,23 @@ impl AssistantRulesUpdateListener for AssistantRulesListener {
                 .and_then(Value::as_u64)
                 .unwrap_or(0)
                 .saturating_add(1);
-            // P5-1572: the assistant's own preview of its rules stays the
-            // baseline; a member's rules are appended after it and preserved
-            // across assistant-rule edits.
-            let member_rules = object.get("member_rules").and_then(Value::as_str).map(str::to_owned);
-            let effective = compose_effective_rules(&content, member_rules.as_deref());
-            object.insert("assistant_rules_base".into(), Value::String(content.clone()));
+            // P5-1572/P5-1579: only member conversations carrying non-blank
+            // member rules compose an effective text and record the assistant
+            // baseline. Every other conversation (solo chats / members without
+            // rules) keeps `content` verbatim — no trim, no new extra key.
+            let member_rules = object
+                .get("member_rules")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|rules| !rules.is_empty())
+                .map(str::to_owned);
+            let effective = match member_rules.as_deref() {
+                Some(member_rules) => {
+                    object.insert("assistant_rules_base".into(), Value::String(content.clone()));
+                    compose_effective_rules(&content, Some(member_rules))
+                }
+                None => content.clone(),
+            };
             object.insert("preset_rules".into(), Value::String(effective.clone()));
             // Legacy key read by some session paths; keep both in sync.
             object.insert("preset_context".into(), Value::String(effective.clone()));
@@ -929,5 +940,58 @@ mod tests {
         assert_eq!(extra["preset_context"], "M");
         assert_eq!(extra["assistant_rules_revision"], 2);
         assert_eq!(snapshot_rules(&repo, "conv-empty").await, "M");
+    }
+
+    #[tokio::test]
+    async fn assistant_rule_change_non_member_keeps_content_verbatim() {
+        let (listener, repo, db, _bus) = listener_with_repo_and_bus().await;
+        seed_conversation(&repo, &db, "conv-plain", "assistant-a").await;
+        let content = "  padded rules  \n\n";
+
+        listener
+            .on_rules_changed(USER, "assistant-a", None, content.into())
+            .await;
+
+        let extra = extra_of(&repo, "conv-plain").await;
+        assert_eq!(extra["preset_rules"], content, "non-member rules must stay verbatim");
+        assert_eq!(extra["preset_context"], content, "non-member rules must stay verbatim");
+        assert!(
+            extra.get("assistant_rules_base").is_none(),
+            "non-member conversations must not gain assistant_rules_base: {extra}"
+        );
+        assert_eq!(snapshot_rules(&repo, "conv-plain").await, content);
+    }
+
+    #[tokio::test]
+    async fn assistant_rule_change_blank_member_rules_keeps_content_verbatim() {
+        let (listener, repo, db, _bus) = listener_with_repo_and_bus().await;
+        seed_conversation_with_extra(
+            &repo,
+            &db,
+            "conv-blank-member",
+            "assistant-a",
+            serde_json::json!({"teamId": "team-1", "slot_id": "slot-1", "member_rules": "  \n"}),
+        )
+        .await;
+        let content = "A  ";
+
+        listener
+            .on_rules_changed(USER, "assistant-a", None, content.into())
+            .await;
+
+        let extra = extra_of(&repo, "conv-blank-member").await;
+        assert_eq!(
+            extra["preset_rules"], content,
+            "blank member rules keep content verbatim"
+        );
+        assert_eq!(
+            extra["preset_context"], content,
+            "blank member rules keep content verbatim"
+        );
+        assert!(
+            extra.get("assistant_rules_base").is_none(),
+            "blank member rules must not write assistant_rules_base: {extra}"
+        );
+        assert_eq!(snapshot_rules(&repo, "conv-blank-member").await, content);
     }
 }
