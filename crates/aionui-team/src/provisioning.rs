@@ -432,6 +432,7 @@ impl TeamAgentProvisioner {
             status: None,
             conversation_type: None,
             cli_path: None,
+            member_rules: None,
         });
 
         for (input, role) in inputs
@@ -473,6 +474,7 @@ impl TeamAgentProvisioner {
                 status: None,
                 conversation_type: None,
                 cli_path: None,
+                member_rules: None,
             });
         }
 
@@ -889,6 +891,7 @@ impl TeamAgentProvisioner {
             status: None,
             conversation_type: None,
             cli_path: None,
+            member_rules: None,
         })
     }
 
@@ -1688,6 +1691,7 @@ mod tests {
             status: None,
             conversation_type: None,
             cli_path: None,
+            member_rules: None,
         }
     }
 
@@ -1999,6 +2003,7 @@ mod tests {
             model: "test-model".into(),
             assistant_id: Some("assistant-1".into()),
             conversation_id: None,
+            member_rules: None,
         }];
 
         let error = match provisioner
@@ -2389,6 +2394,7 @@ mod tests {
                     backend: backend.map(str::to_owned),
                     model: model.into(),
                     assistant_id: None,
+                    member_rules: None,
                 },
             )
             .await
@@ -2430,6 +2436,7 @@ mod tests {
             model: "default".into(),
             assistant_id: None,
             conversation_id: None,
+            member_rules: None,
         }];
 
         let result = provisioner

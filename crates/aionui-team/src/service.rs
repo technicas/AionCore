@@ -4221,6 +4221,7 @@ mod tests {
                     model: "claude".into(),
                     assistant_id: None,
                     conversation_id: None,
+                    member_rules: None,
                 },
                 aionui_api_types::TeamAgentInput {
                     name: "Worker".into(),
@@ -4229,6 +4230,7 @@ mod tests {
                     model: "claude".into(),
                     assistant_id: None,
                     conversation_id: None,
+                    member_rules: None,
                 },
             ],
             workspace: None,
@@ -4244,6 +4246,7 @@ mod tests {
             model: "claude-sonnet".into(),
             assistant_id: None,
             conversation_id: None,
+            member_rules: None,
         });
         request
     }
@@ -6451,6 +6454,7 @@ mod tests {
                     backend: Some("acp".to_owned()),
                     model: "claude".to_owned(),
                     assistant_id: None,
+                    member_rules: None,
                 },
             )
             .await
@@ -6526,6 +6530,7 @@ mod tests {
                 backend: Some("acp".to_owned()),
                 model: "claude".to_owned(),
                 assistant_id: None,
+                member_rules: None,
             },
         )
         .await
@@ -6569,6 +6574,7 @@ mod tests {
                     backend: Some("acp".to_owned()),
                     model: "claude".to_owned(),
                     assistant_id: None,
+                    member_rules: None,
                 },
             )
             .await

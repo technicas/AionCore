@@ -85,6 +85,7 @@ async fn setup_team_with_lead() -> SmokeEnv {
             status: None,
             conversation_type: None,
             cli_path: None,
+            member_rules: None,
         },
         TeamAgent {
             slot_id: worker_slot_id.clone(),
@@ -97,6 +98,7 @@ async fn setup_team_with_lead() -> SmokeEnv {
             status: None,
             conversation_type: None,
             cli_path: None,
+            member_rules: None,
         },
     ];
     let scheduler = Arc::new(TeammateManager::new(

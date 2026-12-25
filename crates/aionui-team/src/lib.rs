@@ -10,6 +10,7 @@ pub mod event_loop;
 pub mod events;
 pub mod mailbox;
 pub mod mcp;
+pub mod member_rules;
 mod member_runtime;
 pub mod message_projection;
 pub mod ports;

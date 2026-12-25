@@ -19,6 +19,7 @@ fn two_agent_request(name: &str) -> aionui_api_types::CreateTeamRequest {
                 model: "claude".into(),
                 assistant_id: None,
                 conversation_id: None,
+                member_rules: None,
             },
             aionui_api_types::TeamAgentInput {
                 name: "Worker".into(),
@@ -27,6 +28,7 @@ fn two_agent_request(name: &str) -> aionui_api_types::CreateTeamRequest {
                 model: "claude".into(),
                 assistant_id: None,
                 conversation_id: None,
+                member_rules: None,
             },
         ],
         workspace: None,

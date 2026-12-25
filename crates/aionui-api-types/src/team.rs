@@ -57,6 +57,8 @@ pub struct TeamAgentInput {
     ///
     /// New Team creation requests must omit this field or set it to null/empty.
     pub conversation_id: Option<String>,
+    /// P5-1572: optional per-member rules prefilled when creating a team.
+    pub member_rules: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -69,6 +71,8 @@ struct TeamAgentInputCompat {
     pub model: String,
     #[serde(default)]
     pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub member_rules: Option<String>,
 }
 
 fn normalize_assistant_id(assistant_id: Option<String>) -> Option<String> {
@@ -93,6 +97,7 @@ impl<'de> Deserialize<'de> for TeamAgentInput {
             model: raw.model,
             assistant_id: Some(assistant_id),
             conversation_id: raw.conversation_id,
+            member_rules: raw.member_rules,
         })
     }
 }
@@ -131,6 +136,8 @@ pub struct AddAgentRequest {
     pub backend: Option<String>,
     pub model: String,
     pub assistant_id: Option<String>,
+    /// P5-1572: optional per-member rules prefilled when adding a member.
+    pub member_rules: Option<String>,
 }
 
 /// Request body for `PATCH /api/teams/:id/agents/:slot_id/role`.
@@ -156,6 +163,8 @@ struct AddAgentRequestCompat {
     model: Option<String>,
     #[serde(default)]
     assistant_id: Option<String>,
+    #[serde(default)]
+    member_rules: Option<String>,
 }
 
 impl<'de> Deserialize<'de> for AddAgentRequest {
@@ -171,6 +180,7 @@ impl<'de> Deserialize<'de> for AddAgentRequest {
                 backend: None,
                 model: assistant.model,
                 assistant_id: assistant.assistant_id,
+                member_rules: assistant.member_rules.or(raw.member_rules),
             });
         }
 
@@ -186,6 +196,7 @@ impl<'de> Deserialize<'de> for AddAgentRequest {
             backend: None,
             model,
             assistant_id: Some(assistant_id),
+            member_rules: raw.member_rules,
         })
     }
 }
@@ -697,6 +708,9 @@ pub struct TeamAgentResponse {
         alias = "customAgentId"
     )]
     pub assistant_id: Option<String>,
+    /// P5-1572: per-member rules text (None when unset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_rules: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
     #[serde(default)]
@@ -1786,6 +1800,7 @@ mod tests {
     #[test]
     fn serialize_team_agent_response_snake_case() {
         let agent = TeamAgentResponse {
+            member_rules: None,
             slot_id: "slot-1".into(),
             assistant_name: "Lead Agent".into(),
             name: "Lead Agent".into(),
@@ -1822,6 +1837,7 @@ mod tests {
     #[test]
     fn serialize_team_agent_response_optional_fields_omitted() {
         let agent = TeamAgentResponse {
+            member_rules: None,
             slot_id: "slot-2".into(),
             assistant_name: "Worker".into(),
             name: "Worker".into(),
@@ -1852,6 +1868,7 @@ mod tests {
             name: "Alpha".into(),
             workspace: "/workspace/team-1".into(),
             assistants: vec![TeamAgentResponse {
+                member_rules: None,
                 slot_id: "slot-1".into(),
                 assistant_name: "Lead".into(),
                 name: "Lead".into(),
@@ -1920,6 +1937,7 @@ mod tests {
         let payload = TeamAgentSpawnedPayload {
             team_id: "team-1".into(),
             assistant: TeamAgentResponse {
+                member_rules: None,
                 slot_id: "slot-3".into(),
                 assistant_name: "Dynamic Worker".into(),
                 name: "Dynamic Worker".into(),
@@ -1975,6 +1993,7 @@ mod tests {
     #[test]
     fn team_agent_response_roundtrip() {
         let agent = TeamAgentResponse {
+            member_rules: None,
             slot_id: "slot-1".into(),
             assistant_name: "Agent".into(),
             name: "Agent".into(),
@@ -2005,6 +2024,7 @@ mod tests {
             workspace: "/workspace/team-1".into(),
             assistants: vec![
                 TeamAgentResponse {
+                    member_rules: None,
                     slot_id: "s1".into(),
                     assistant_name: "Lead".into(),
                     name: "Lead".into(),
@@ -2023,6 +2043,7 @@ mod tests {
                     },
                 },
                 TeamAgentResponse {
+                    member_rules: None,
                     slot_id: "s2".into(),
                     assistant_name: "Worker".into(),
                     name: "Worker".into(),
@@ -2067,6 +2088,7 @@ mod tests {
         let payload = TeamAgentSpawnedPayload {
             team_id: "t1".into(),
             assistant: TeamAgentResponse {
+                member_rules: None,
                 slot_id: "s3".into(),
                 assistant_name: "New".into(),
                 name: "New".into(),

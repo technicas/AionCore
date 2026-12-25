@@ -945,6 +945,7 @@ mod tests {
                 model: "claude".into(),
                 assistant_id: None,
                 conversation_id: None,
+                member_rules: None,
             }],
             workspace: None,
         };
@@ -955,6 +956,7 @@ mod tests {
             model: "claude".into(),
             assistant_id: Some("locked-assistant".into()),
             conversation_id: None,
+            member_rules: None,
         });
         let created = svc.create_team("user-test", request).await.unwrap();
         let worker = created
@@ -1007,6 +1009,7 @@ mod tests {
                     model: "claude".into(),
                     assistant_id: None,
                     conversation_id: None,
+                    member_rules: None,
                 },
                 aionui_api_types::TeamAgentInput {
                     name: "Worker".into(),
@@ -1015,6 +1018,7 @@ mod tests {
                     model: "claude".into(),
                     assistant_id: Some("auto-assistant".into()),
                     conversation_id: None,
+                    member_rules: None,
                 },
             ],
             workspace: None,
@@ -1194,6 +1198,7 @@ mod tests {
                     backend: None,
                     model: "gpt-5-mini".into(),
                     assistant_id: Some("word-creator".into()),
+                    member_rules: None,
                 },
             )
             .await

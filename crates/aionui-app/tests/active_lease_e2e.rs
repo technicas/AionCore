@@ -71,6 +71,7 @@ fn team_agent(slot_id: &str, name: &str, role: TeammateRole, conversation_id: &s
         status: None,
         conversation_type: None,
         cli_path: None,
+        member_rules: None,
     }
 }
 

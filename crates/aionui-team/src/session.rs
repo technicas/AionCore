@@ -4467,6 +4467,7 @@ mod tests {
                     status: None,
                     conversation_type: None,
                     cli_path: None,
+                    member_rules: None,
                 },
                 TeamAgent {
                     slot_id: "worker-1".into(),
@@ -4479,6 +4480,7 @@ mod tests {
                     status: None,
                     conversation_type: None,
                     cli_path: None,
+                    member_rules: None,
                 },
             ],
             lead_agent_id: Some("lead-1".into()),
@@ -4689,6 +4691,7 @@ mod tests {
             status: None,
             conversation_type: None,
             cli_path: None,
+            member_rules: None,
         };
         session.add_agent(&new_agent).await;
 
@@ -8056,6 +8059,7 @@ mod tests {
                 status: None,
                 conversation_type: None,
                 cli_path: None,
+                member_rules: None,
             })
             .await;
         // Force a malformed two-lead roster: lead-1 + worker-1.

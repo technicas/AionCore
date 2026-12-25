@@ -224,6 +224,7 @@ mod tests {
             status: None,
             conversation_type: None,
             cli_path: None,
+            member_rules: None,
         }
     }
 
@@ -239,6 +240,7 @@ mod tests {
             status: None,
             conversation_type: None,
             cli_path: None,
+            member_rules: None,
         }
     }
 

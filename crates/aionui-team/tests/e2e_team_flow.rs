@@ -674,6 +674,7 @@ fn two_agents() -> Vec<TeamAgent> {
             status: None,
             conversation_type: None,
             cli_path: None,
+            member_rules: None,
         },
         TeamAgent {
             slot_id: "worker-1".into(),
@@ -686,6 +687,7 @@ fn two_agents() -> Vec<TeamAgent> {
             status: None,
             conversation_type: None,
             cli_path: None,
+            member_rules: None,
         },
     ]
 }
@@ -1256,6 +1258,7 @@ async fn s4_dynamic_agent_added_then_finish_propagates() {
         status: None,
         conversation_type: None,
         cli_path: None,
+        member_rules: None,
     };
 
     // Insert a recording agent for the new conversation
@@ -1528,6 +1531,7 @@ async fn s7_team_members_reflects_dynamic_roster() {
         status: None,
         conversation_type: None,
         cli_path: None,
+        member_rules: None,
     };
     session.add_agent(&new_agent).await;
 

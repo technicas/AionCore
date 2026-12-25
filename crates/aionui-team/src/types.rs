@@ -113,6 +113,10 @@ pub struct TeamAgent {
     pub conversation_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "cliPath")]
     pub cli_path: Option<String>,
+    /// P5-1572: per-member rules text appended after the bound assistant's
+    /// rules; stored in `teams.agents` JSON (no DB migration).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_rules: Option<String>,
 }
 
 impl TeamAgent {
@@ -132,6 +136,7 @@ impl TeamAgent {
             icon,
             model: self.model.clone(),
             assistant_id: self.assistant_id.clone(),
+            member_rules: self.member_rules.clone(),
             status: self.status.map(|s| s.to_string()),
             pending_confirmations: 0,
             context_reset: if self.role == TeammateRole::Lead {
@@ -557,6 +562,7 @@ mod tests {
             status: Some(TeammateStatus::Working),
             conversation_type: None,
             cli_path: None,
+            member_rules: None,
         };
         let resp = agent.to_response();
         assert_eq!(resp.slot_id, "s1");
@@ -579,6 +585,7 @@ mod tests {
             status: None,
             conversation_type: None,
             cli_path: None,
+            member_rules: None,
         };
 
         let resp = agent.to_response_with_icon(Some("/api/assets/logos/ai-major/claude.svg".into()));
@@ -599,6 +606,7 @@ mod tests {
             status: None,
             conversation_type: None,
             cli_path: None,
+            member_rules: None,
         };
         let json = serde_json::to_string(&agent).unwrap();
         let parsed: TeamAgent = serde_json::from_str(&json).unwrap();
@@ -618,6 +626,7 @@ mod tests {
             status: Some(TeammateStatus::Idle),
             conversation_type: None,
             cli_path: None,
+            member_rules: None,
         };
         let val = serde_json::to_value(&agent).unwrap();
         assert!(val.get("slot_id").is_some());
@@ -662,6 +671,7 @@ mod tests {
             status: None,
             conversation_type: None,
             cli_path: None,
+            member_rules: None,
         }])
         .unwrap();
         let row = TeamRow {
@@ -703,6 +713,7 @@ mod tests {
                 status: Some(TeammateStatus::Idle),
                 conversation_type: None,
                 cli_path: None,
+                member_rules: None,
             }],
             lead_agent_id: Some("s1".into()),
             created_at: 1000,
@@ -917,5 +928,31 @@ mod tests {
             updated_at: 0,
         };
         assert!(TeamTask::from_row(&row).is_err());
+    }
+
+    #[test]
+    fn team_agent_member_rules_defaults_to_none_for_old_json() {
+        let json = r#"{"slot_id":"s1","name":"Lead","role":"lead","conversation_id":"c1","backend":"acp","model":"m"}"#;
+        let agent: TeamAgent = serde_json::from_str(json).unwrap();
+        assert_eq!(agent.member_rules, None);
+        let response = agent.to_response();
+        assert_eq!(response.member_rules, None);
+        let reserialized = serde_json::to_string(&agent).unwrap();
+        assert!(
+            !reserialized.contains("member_rules"),
+            "None member_rules must be omitted when serializing: {reserialized}"
+        );
+    }
+
+    #[test]
+    fn team_agent_member_rules_roundtrips_and_reaches_response() {
+        let json = r#"{"slot_id":"s1","name":"Lead","role":"lead","conversation_id":"c1","backend":"acp","model":"m"}"#;
+        let mut agent: TeamAgent = serde_json::from_str(json).unwrap();
+        agent.member_rules = Some("Rule X".into());
+        let encoded = serde_json::to_string(&agent).unwrap();
+        assert!(encoded.contains(r#""member_rules":"Rule X""#), "{encoded}");
+        let decoded: TeamAgent = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.member_rules.as_deref(), Some("Rule X"));
+        assert_eq!(decoded.to_response().member_rules.as_deref(), Some("Rule X"));
     }
 }

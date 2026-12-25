@@ -2137,6 +2137,7 @@ pub(crate) mod workspace_harness {
                 model: "claude".into(),
                 assistant_id: None,
                 conversation_id: None,
+                member_rules: None,
             }],
             workspace: None,
         }

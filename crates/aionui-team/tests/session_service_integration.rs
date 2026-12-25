@@ -2742,6 +2742,7 @@ fn two_agent_input() -> Vec<TeamAgentInput> {
             model: "claude".into(),
             assistant_id: None,
             conversation_id: None,
+            member_rules: None,
         },
         TeamAgentInput {
             name: "Worker".into(),
@@ -2750,6 +2751,7 @@ fn two_agent_input() -> Vec<TeamAgentInput> {
             model: "claude".into(),
             assistant_id: None,
             conversation_id: None,
+            member_rules: None,
         },
     ]
 }
@@ -2772,6 +2774,7 @@ fn team_agent_input(name: &str, role: &str, model: &str) -> TeamAgentInput {
         model: model.into(),
         assistant_id: None,
         conversation_id: None,
+        member_rules: None,
     }
 }
 
@@ -3074,6 +3077,7 @@ async fn create_team_rejects_existing_conversation_id_request_side_adoption() {
                     model: "claude".into(),
                     assistant_id: None,
                     conversation_id: Some("solo-conv-1".into()),
+                    member_rules: None,
                 }],
                 workspace: None,
             },
@@ -3275,6 +3279,7 @@ async fn tc_create_team_prefers_assistant_avatar_over_backend_logo() {
                     model: "claude".into(),
                     assistant_id: Some("assistant-lead".into()),
                     conversation_id: None,
+                    member_rules: None,
                 }],
                 workspace: None,
             },
@@ -3345,6 +3350,7 @@ async fn tc_create_team_carries_assistant_identity_into_lead_conversation_extra(
                     model: "claude".into(),
                     assistant_id: Some("assistant-lead".into()),
                     conversation_id: None,
+                    member_rules: None,
                 }],
                 workspace: None,
             },
@@ -3431,6 +3437,7 @@ async fn tc_create_team_derives_backend_from_assistant_when_backend_missing() {
                     model: "gpt-5".into(),
                     assistant_id: Some("assistant-lead".into()),
                     conversation_id: None,
+                    member_rules: None,
                 }],
                 workspace: None,
             },
@@ -3517,6 +3524,7 @@ async fn tc_create_team_ignores_requested_backend_when_assistant_id_present() {
                     model: "gpt-5".into(),
                     assistant_id: Some("assistant-lead".into()),
                     conversation_id: None,
+                    member_rules: None,
                 }],
                 workspace: None,
             },
@@ -3584,6 +3592,7 @@ async fn team_preset_assistant_snapshot_is_frozen() {
                     model: "claude-sonnet-4".into(),
                     assistant_id: Some("word-creator".into()),
                     conversation_id: None,
+                    member_rules: None,
                 }],
                 workspace: None,
             },
@@ -3653,6 +3662,7 @@ async fn team_assistant_mcp_selection_wins_over_frozen_preset_defaults() {
                     model: "claude-sonnet-4".into(),
                     assistant_id: Some("word-creator".into()),
                     conversation_id: None,
+                    member_rules: None,
                 }],
                 workspace: None,
             },
@@ -3721,6 +3731,7 @@ async fn team_members_receive_only_their_own_assistant_mcp_binding() {
                         model: "claude-sonnet-4".into(),
                         assistant_id: Some("word-creator".into()),
                         conversation_id: None,
+                        member_rules: None,
                     },
                     TeamAgentInput {
                         name: "Review".into(),
@@ -3729,6 +3740,7 @@ async fn team_members_receive_only_their_own_assistant_mcp_binding() {
                         model: "claude-sonnet-4".into(),
                         assistant_id: Some("reviewer".into()),
                         conversation_id: None,
+                        member_rules: None,
                     },
                 ],
                 workspace: None,
@@ -3783,6 +3795,7 @@ async fn assistant_mcp_change_refreshes_dormant_idle_and_duplicate_revisions() {
                         model: "claude-sonnet-4".into(),
                         assistant_id: Some("word-creator".into()),
                         conversation_id: None,
+                        member_rules: None,
                     },
                     TeamAgentInput {
                         name: "Review".into(),
@@ -3791,6 +3804,7 @@ async fn assistant_mcp_change_refreshes_dormant_idle_and_duplicate_revisions() {
                         model: "claude-sonnet-4".into(),
                         assistant_id: Some("reviewer".into()),
                         conversation_id: None,
+                        member_rules: None,
                     },
                 ],
                 workspace: None,
@@ -3915,6 +3929,7 @@ async fn full_reconcile_recovers_a_binding_change_whose_event_was_never_delivere
                         model: "claude-sonnet-4".into(),
                         assistant_id: Some("word-creator".into()),
                         conversation_id: None,
+                        member_rules: None,
                     },
                     TeamAgentInput {
                         name: "Review".into(),
@@ -3923,6 +3938,7 @@ async fn full_reconcile_recovers_a_binding_change_whose_event_was_never_delivere
                         model: "claude-sonnet-4".into(),
                         assistant_id: Some("reviewer".into()),
                         conversation_id: None,
+                        member_rules: None,
                     },
                 ],
                 workspace: None,
@@ -4082,6 +4098,7 @@ async fn ta_add_agent_uses_model_fallback_for_acp_backend() {
                     model: "claude".into(),
                     assistant_id: None,
                     conversation_id: None,
+                    member_rules: None,
                 }],
                 workspace: None,
             },
@@ -4099,6 +4116,7 @@ async fn ta_add_agent_uses_model_fallback_for_acp_backend() {
                 backend: Some("acp".into()),
                 model: "codex".into(),
                 assistant_id: None,
+                member_rules: None,
             },
         )
         .await
@@ -4175,6 +4193,7 @@ async fn ta_add_agent_derives_backend_from_assistant_when_backend_missing() {
                     model: "claude".into(),
                     assistant_id: None,
                     conversation_id: None,
+                    member_rules: None,
                 }],
                 workspace: None,
             },
@@ -4192,6 +4211,7 @@ async fn ta_add_agent_derives_backend_from_assistant_when_backend_missing() {
                 backend: Some(String::new()),
                 model: "gpt-5".into(),
                 assistant_id: Some("assistant-worker".into()),
+                member_rules: None,
             },
         )
         .await
@@ -4269,6 +4289,7 @@ async fn ta_add_agent_ignores_requested_backend_when_assistant_id_present() {
                     model: "claude".into(),
                     assistant_id: None,
                     conversation_id: None,
+                    member_rules: None,
                 }],
                 workspace: None,
             },
@@ -4286,6 +4307,7 @@ async fn ta_add_agent_ignores_requested_backend_when_assistant_id_present() {
                 backend: Some("gemini".into()),
                 model: "gpt-5".into(),
                 assistant_id: Some("assistant-worker".into()),
+                member_rules: None,
             },
         )
         .await
@@ -4309,6 +4331,7 @@ async fn tc2_create_single_agent_team() {
                     model: "claude".into(),
                     assistant_id: None,
                     conversation_id: None,
+                    member_rules: None,
                 }],
                 workspace: None,
             },
@@ -4336,6 +4359,7 @@ async fn create_team_uses_explicit_leader_role_when_leader_is_not_first() {
                         model: "claude".into(),
                         assistant_id: None,
                         conversation_id: None,
+                        member_rules: None,
                     },
                     TeamAgentInput {
                         name: "Lead".into(),
@@ -4344,6 +4368,7 @@ async fn create_team_uses_explicit_leader_role_when_leader_is_not_first() {
                         model: "claude".into(),
                         assistant_id: None,
                         conversation_id: None,
+                        member_rules: None,
                     },
                 ],
                 workspace: None,
@@ -4374,6 +4399,7 @@ async fn create_team_rejects_zero_leaders() {
                     model: "claude".into(),
                     assistant_id: None,
                     conversation_id: None,
+                    member_rules: None,
                 }],
                 workspace: None,
             },
@@ -4399,6 +4425,7 @@ async fn create_team_rejects_multiple_leaders() {
                         model: "claude".into(),
                         assistant_id: None,
                         conversation_id: None,
+                        member_rules: None,
                     },
                     TeamAgentInput {
                         name: "Lead B".into(),
@@ -4407,6 +4434,7 @@ async fn create_team_rejects_multiple_leaders() {
                         model: "claude".into(),
                         assistant_id: None,
                         conversation_id: None,
+                        member_rules: None,
                     },
                 ],
                 workspace: None,
@@ -4432,6 +4460,7 @@ async fn create_team_rejects_unknown_role() {
                     model: "claude".into(),
                     assistant_id: None,
                     conversation_id: None,
+                    member_rules: None,
                 }],
                 workspace: None,
             },
@@ -4560,6 +4589,7 @@ async fn tl_list_teams_includes_pending_confirmation_counts_without_rebuilding_t
                     model: "claude".into(),
                     assistant_id: None,
                     conversation_id: None,
+                    member_rules: None,
                 }],
                 workspace: None,
             },
@@ -4732,6 +4762,7 @@ async fn aa1_add_agent_to_team() {
                     model: "claude".into(),
                     assistant_id: None,
                     conversation_id: None,
+                    member_rules: None,
                 }],
                 workspace: None,
             },
@@ -4749,6 +4780,7 @@ async fn aa1_add_agent_to_team() {
                 backend: Some("acp".into()),
                 model: "claude".into(),
                 assistant_id: None,
+                member_rules: None,
             },
         )
         .await
@@ -4780,6 +4812,7 @@ async fn manual_add_without_active_run_opens_system_lifecycle_run() {
                     model: "claude".into(),
                     assistant_id: None,
                     conversation_id: None,
+                    member_rules: None,
                 }],
                 workspace: None,
             },
@@ -4798,6 +4831,7 @@ async fn manual_add_without_active_run_opens_system_lifecycle_run() {
                 backend: Some("acp".into()),
                 model: "claude".into(),
                 assistant_id: None,
+                member_rules: None,
             },
         )
         .await
@@ -4861,6 +4895,7 @@ async fn add_agent_rejects_leader_role() {
                 backend: Some("acp".into()),
                 model: "claude".into(),
                 assistant_id: None,
+                member_rules: None,
             },
         )
         .await;
@@ -4902,6 +4937,7 @@ async fn add_agent_allows_same_assistant_id_multiple_times() {
                 backend: Some("acp".into()),
                 model: "claude".into(),
                 assistant_id: Some("word-creator".into()),
+                member_rules: None,
             },
         )
         .await
@@ -4948,6 +4984,7 @@ async fn manual_add_agent_active_session_attaches_runtime_in_background_without_
                     model: "claude".into(),
                     assistant_id: None,
                     conversation_id: None,
+                    member_rules: None,
                 }],
                 workspace: None,
             },
@@ -4969,6 +5006,7 @@ async fn manual_add_agent_active_session_attaches_runtime_in_background_without_
                 backend: Some("acp".into()),
                 model: "claude".into(),
                 assistant_id: None,
+                member_rules: None,
             },
         )
         .await
@@ -5026,6 +5064,7 @@ async fn manual_add_agent_attach_failure_marks_slot_error_without_leader_notice(
                     model: "claude".into(),
                     assistant_id: None,
                     conversation_id: None,
+                    member_rules: None,
                 }],
                 workspace: None,
             },
@@ -5048,6 +5087,7 @@ async fn manual_add_agent_attach_failure_marks_slot_error_without_leader_notice(
                 backend: Some("acp".into()),
                 model: "claude".into(),
                 assistant_id: None,
+                member_rules: None,
             },
         )
         .await
@@ -5201,6 +5241,7 @@ async fn reensure_with_failed_teammate_keeps_team_usable_and_inline() {
                     model: "claude".into(),
                     assistant_id: None,
                     conversation_id: None,
+                    member_rules: None,
                 }],
                 workspace: None,
             },
@@ -5219,6 +5260,7 @@ async fn reensure_with_failed_teammate_keeps_team_usable_and_inline() {
                 backend: Some("acp".into()),
                 model: "claude".into(),
                 assistant_id: None,
+                member_rules: None,
             },
         )
         .await
@@ -5315,6 +5357,7 @@ async fn failed_member_stays_inline_and_removal_restores_ready() {
                     model: "claude".into(),
                     assistant_id: None,
                     conversation_id: None,
+                    member_rules: None,
                 }],
                 workspace: None,
             },
@@ -5336,6 +5379,7 @@ async fn failed_member_stays_inline_and_removal_restores_ready() {
                 backend: Some("acp".into()),
                 model: "claude".into(),
                 assistant_id: None,
+                member_rules: None,
             },
         )
         .await
@@ -5412,6 +5456,7 @@ async fn remove_during_attach_cancels_work_and_rejects_late_ready() {
                     model: "claude".into(),
                     assistant_id: None,
                     conversation_id: None,
+                    member_rules: None,
                 }],
                 workspace: None,
             },
@@ -5430,6 +5475,7 @@ async fn remove_during_attach_cancels_work_and_rejects_late_ready() {
                 backend: Some("acp".into()),
                 model: "claude".into(),
                 assistant_id: None,
+                member_rules: None,
             },
         )
         .await
@@ -5492,6 +5538,7 @@ async fn aa_add_agent_inherits_team_workspace() {
                     model: "claude".into(),
                     assistant_id: None,
                     conversation_id: None,
+                    member_rules: None,
                 }],
                 workspace: Some(workspace.clone()),
             },
@@ -5509,6 +5556,7 @@ async fn aa_add_agent_inherits_team_workspace() {
                 backend: Some("acp".into()),
                 model: "claude".into(),
                 assistant_id: None,
+                member_rules: None,
             },
         )
         .await
@@ -5538,6 +5586,7 @@ async fn add_agent_backfills_empty_team_workspace_from_leader_workspace() {
                     model: "claude".into(),
                     assistant_id: None,
                     conversation_id: None,
+                    member_rules: None,
                 }],
                 workspace: None,
             },
@@ -5561,6 +5610,7 @@ async fn add_agent_backfills_empty_team_workspace_from_leader_workspace() {
                 backend: Some("acp".into()),
                 model: "claude".into(),
                 assistant_id: None,
+                member_rules: None,
             },
         )
         .await
@@ -5592,6 +5642,7 @@ async fn add_agent_uses_team_temp_workspace_when_team_and_leader_workspaces_are_
                     model: "claude".into(),
                     assistant_id: None,
                     conversation_id: None,
+                    member_rules: None,
                 }],
                 workspace: None,
             },
@@ -5617,6 +5668,7 @@ async fn add_agent_uses_team_temp_workspace_when_team_and_leader_workspaces_are_
                 backend: Some("acp".into()),
                 model: "claude".into(),
                 assistant_id: None,
+                member_rules: None,
             },
         )
         .await
@@ -5653,6 +5705,7 @@ async fn add_agent_does_not_create_teammate_when_workspace_writeback_fails() {
                     model: "claude".into(),
                     assistant_id: None,
                     conversation_id: None,
+                    member_rules: None,
                 }],
                 workspace: None,
             },
@@ -5674,6 +5727,7 @@ async fn add_agent_does_not_create_teammate_when_workspace_writeback_fails() {
                 backend: Some("acp".into()),
                 model: "claude".into(),
                 assistant_id: None,
+                member_rules: None,
             },
         )
         .await
@@ -5703,6 +5757,7 @@ async fn add_agent_continues_when_team_temp_leader_patch_fails() {
                     model: "claude".into(),
                     assistant_id: None,
                     conversation_id: None,
+                    member_rules: None,
                 }],
                 workspace: None,
             },
@@ -5731,6 +5786,7 @@ async fn add_agent_continues_when_team_temp_leader_patch_fails() {
                 backend: Some("acp".into()),
                 model: "claude".into(),
                 assistant_id: None,
+                member_rules: None,
             },
         )
         .await
@@ -5791,6 +5847,7 @@ async fn provisioning_writes_typed_team_binding_for_create_and_add_agent() {
                 backend: Some("acp".into()),
                 model: "claude".into(),
                 assistant_id: None,
+                member_rules: None,
             },
         )
         .await
@@ -5836,6 +5893,7 @@ async fn provisioning_resolves_acp_backend_from_agent_metadata() {
                     model: "model-x".into(),
                     assistant_id: None,
                     conversation_id: None,
+                    member_rules: None,
                 }],
                 workspace: None,
             },
@@ -5879,6 +5937,7 @@ async fn aa4_add_agent_to_nonexistent_team() {
                 backend: Some("acp".into()),
                 model: "claude".into(),
                 assistant_id: None,
+                member_rules: None,
             },
         )
         .await;
@@ -7360,6 +7419,7 @@ async fn direct_cli_ensure_session_persists_team_mcp_stdio_config_for_every_desc
                         model: backend.into(),
                         assistant_id: None,
                         conversation_id: None,
+                        member_rules: None,
                     }],
                     workspace: None,
                 },
@@ -7435,6 +7495,7 @@ async fn manual_add_then_immediate_ensure_joins_attach_without_rebuilding_sessio
                 backend: Some("acp".into()),
                 model: "claude".into(),
                 assistant_id: None,
+                member_rules: None,
             },
         )
         .await
@@ -7571,6 +7632,7 @@ async fn stopped_session_rejects_late_attach_completion() {
                 backend: Some("acp".into()),
                 model: "claude".into(),
                 assistant_id: None,
+                member_rules: None,
             },
         )
         .await
@@ -7798,6 +7860,7 @@ async fn ensure_session_serializes_manual_add_until_rebuild_completes() {
                     model: "claude".into(),
                     assistant_id: None,
                     conversation_id: None,
+                    member_rules: None,
                 }],
                 workspace: None,
             },
@@ -7825,6 +7888,7 @@ async fn ensure_session_serializes_manual_add_until_rebuild_completes() {
                     backend: Some("acp".into()),
                     model: "claude".into(),
                     assistant_id: None,
+                    member_rules: None,
                 },
             )
             .await
@@ -7973,6 +8037,7 @@ async fn w4_d23_concurrent_add_agent_preserves_every_insertion() {
                     model: "claude".into(),
                     assistant_id: None,
                     conversation_id: None,
+                    member_rules: None,
                 }],
                 workspace: None,
             },
@@ -7993,6 +8058,7 @@ async fn w4_d23_concurrent_add_agent_preserves_every_insertion() {
                     backend: Some("acp".into()),
                     model: "claude".into(),
                     assistant_id: None,
+                    member_rules: None,
                 },
             )
             .await
@@ -8011,6 +8077,7 @@ async fn w4_d23_concurrent_add_agent_preserves_every_insertion() {
                     backend: Some("acp".into()),
                     model: "claude".into(),
                     assistant_id: None,
+                    member_rules: None,
                 },
             )
             .await
@@ -10459,6 +10526,7 @@ async fn team_task_tools_eagerly_reset_long_running_empty_board_backoff() {
         status: None,
         conversation_type: None,
         cli_path: None,
+        member_rules: None,
     };
     let mailbox = Arc::new(aionui_team::Mailbox::new(harness.repo.clone()));
     let task_board = Arc::new(aionui_team::TaskBoard::new(harness.repo.clone()));

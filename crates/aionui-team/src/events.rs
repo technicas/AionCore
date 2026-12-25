@@ -393,6 +393,7 @@ mod tests {
             status: Some(TeammateStatus::Idle),
             conversation_type: None,
             cli_path: None,
+            member_rules: None,
         };
         emitter.broadcast_agent_spawned(&agent);
 
@@ -421,6 +422,7 @@ mod tests {
             status: Some(TeammateStatus::Idle),
             conversation_type: None,
             cli_path: None,
+            member_rules: None,
         };
 
         emitter.broadcast_agent_runtime_status(&agent, TeamAgentRuntimeStatus::Ready, None);

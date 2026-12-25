@@ -49,6 +49,7 @@ fn make_agents() -> Vec<TeamAgent> {
             status: None,
             conversation_type: None,
             cli_path: None,
+            member_rules: None,
         },
         TeamAgent {
             slot_id: "worker-1".into(),
@@ -61,6 +62,7 @@ fn make_agents() -> Vec<TeamAgent> {
             status: None,
             conversation_type: None,
             cli_path: None,
+            member_rules: None,
         },
     ]
 }
