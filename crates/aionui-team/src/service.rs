@@ -1649,6 +1649,9 @@ impl TeamSessionService {
                 error = %error,
                 "team member rules live roster sync failed"
             );
+            return Err(TeamError::Internal(format!(
+                "team member rules live roster sync failed: {error}"
+            )));
         }
 
         if let Err(error) = self
@@ -5353,6 +5356,51 @@ mod tests {
                 .as_deref(),
             Some("Rule F")
         );
+    }
+
+    #[tokio::test]
+    async fn update_agent_member_rules_returns_error_when_live_roster_sync_fails() {
+        let (svc, _repo, _conv_repo, probe) = setup_with_member_rules_probe();
+        let created = svc
+            .create_team("user-test", member_rules_team_request("Member Rules Roster Failure"))
+            .await
+            .unwrap();
+        svc.ensure_session("user-test", &created.id).await.unwrap();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .unwrap()
+            .clone();
+        let session = Arc::clone(&svc.sessions.get(&created.id).unwrap().session);
+        // Simulate a stale roster missing the slot: DB row exists, scheduler does not.
+        session.scheduler().slots.lock().await.remove(&worker.slot_id);
+
+        let err = svc
+            .update_agent_member_rules("user-test", &created.id, &worker.slot_id, "Rule X")
+            .await
+            .expect_err("live roster sync failure must not be swallowed");
+        assert!(
+            matches!(err, TeamError::Internal(ref message) if message.contains("team member rules live roster sync failed")),
+            "{err:?}"
+        );
+        assert!(
+            probe.calls().is_empty(),
+            "conversation sync must not run after roster sync failed: {:?}",
+            probe.calls()
+        );
+        let team = svc.load_owned_team("user-test", &created.id).await.unwrap();
+        assert_eq!(
+            team.agents
+                .iter()
+                .find(|agent| agent.slot_id == worker.slot_id)
+                .unwrap()
+                .member_rules
+                .as_deref(),
+            Some("Rule X"),
+            "the agents JSON write already happened before the roster sync failed"
+        );
+        svc.stop_session("user-test", &created.id).await.unwrap();
     }
 
     #[tokio::test]
