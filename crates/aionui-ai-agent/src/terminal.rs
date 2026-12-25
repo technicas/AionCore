@@ -452,7 +452,13 @@ impl TerminalRegistry {
     /// exits its direct child immediately, so the backgrounded grandchild is
     /// invisible to this count.
     pub fn running_count(&self) -> usize {
-        let now = Instant::now();
+        self.running_count_at(Instant::now())
+    }
+
+    /// [`Self::running_count`] at an explicit observation time. Tests advance
+    /// `now` instead of subtracting the window from `Instant::now()` (which
+    /// panics on freshly booted hosts where `Instant` is measured from boot).
+    fn running_count_at(&self, now: Instant) -> usize {
         let mut count = 0;
         for entry in self.running.iter() {
             let age = now.saturating_duration_since(entry.started_at);
@@ -602,15 +608,23 @@ mod tests {
         // A plain `sleep 30` would finish long before the 30-minute window, so
         // age the entry directly instead of waiting.
         let id = reg.create(params("sleep", &["30"])).await.unwrap();
+        // Advance the observation clock instead of aging `started_at` backwards:
+        // subtracting the window from `Instant::now()` underflows and panics on
+        // hosts whose uptime is shorter than the window.
+        let now = Instant::now();
         {
             let mut entry = reg.running.get_mut(&id).unwrap();
-            entry.started_at = Instant::now() - LIVE_BACKGROUND_MAX_AGE - Duration::from_secs(1);
+            entry.started_at = now;
         }
-        assert_eq!(reg.running_count(), 0);
-        assert!(reg.running.get(&id).unwrap().warned.load(Ordering::Relaxed));
+        let past = now + LIVE_BACKGROUND_MAX_AGE + Duration::from_secs(1);
+        assert_eq!(reg.running_count_at(past), 0);
+        assert!(
+            reg.running.get(&id).unwrap().warned.load(Ordering::Relaxed),
+            "warns once past the window"
+        );
         // The warning is once-per-terminal: a second probe stays silent but
         // still excludes the entry.
-        assert_eq!(reg.running_count(), 0);
+        assert_eq!(reg.running_count_at(past), 0);
     }
 
     #[tokio::test]
