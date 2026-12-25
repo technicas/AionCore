@@ -2514,3 +2514,89 @@ async fn full_team_lifecycle() {
     let json = body_json(resp).await;
     assert!(json["data"].as_array().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn autonomy_patch_http_roundtrip_conflict_400_and_opt_in() {
+    let (mut app, services) = build_app().await;
+    let (token, csrf) = setup_and_login(&mut app, &services, "admin", "StrongP@ss1").await;
+    ensure_default_team_assistant(&mut app, &services, &token, &csrf).await;
+
+    let req = json_with_token("POST", "/api/teams", two_agent_body(), &token, &csrf);
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let created = body_json(resp).await;
+    assert_eq!(status, StatusCode::CREATED, "create body: {created}");
+    let team_id = created["data"]["id"].as_str().unwrap().to_owned();
+    let autonomy_path = format!("/api/teams/{team_id}/autonomy");
+
+    // New team defaults to off while the global switch stays on.
+    let req = get_with_token(&autonomy_path, &token);
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let initial = body_json(resp).await;
+    assert_eq!(initial["data"]["enabled"], false, "default state: {initial}");
+    assert_eq!(initial["data"]["global_enabled"], true, "default state: {initial}");
+    assert_eq!(initial["data"]["paused"], false);
+
+    // Conflicting requests are rejected with 400 + the documented message.
+    for bad in [
+        json!({"enabled": true, "paused": true}),
+        json!({"enabled": false, "paused": false}),
+    ] {
+        let req = json_with_token("PATCH", &autonomy_path, bad, &token, &csrf);
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let error = body_json(resp).await;
+        assert_eq!(error["error"], "conflicting autonomy update", "{error}");
+        assert_eq!(error["success"], false);
+        assert_eq!(error["code"], "BAD_REQUEST");
+    }
+    // A rejected PATCH must not change the stored state.
+    let req = get_with_token(&autonomy_path, &token);
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(body_json(resp).await["data"]["enabled"], false);
+
+    // Explicit opt-in via enabled:true.
+    let req = json_with_token("PATCH", &autonomy_path, json!({"enabled": true}), &token, &csrf);
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let enabled = body_json(resp).await;
+    assert_eq!(enabled["data"]["enabled"], true, "{enabled}");
+    assert_eq!(enabled["data"]["global_enabled"], true);
+    assert_eq!(enabled["data"]["paused"], false);
+    assert_eq!(enabled["data"]["long_running_mode"], false);
+    assert_eq!(enabled["data"]["turns_used"], 0);
+    assert!(
+        enabled["data"]["wall_clock_started_at"].is_i64(),
+        "explicit enable anchors the wall clock: {enabled}"
+    );
+
+    // Explicit stop disarms and returns to off with a visible reason.
+    let req = json_with_token("POST", &format!("{autonomy_path}/stop"), json!({}), &token, &csrf);
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let stopped = body_json(resp).await;
+    assert_eq!(stopped["data"]["enabled"], false, "{stopped}");
+    assert_eq!(stopped["data"]["paused"], true);
+    assert_eq!(stopped["data"]["pause_reason"], "user_stop");
+    assert_eq!(stopped["data"]["last_stop_reason"], "user_stop");
+    assert_eq!(stopped["data"]["long_running_mode"], false);
+
+    // paused:false equals an explicit enable again.
+    let req = json_with_token("PATCH", &autonomy_path, json!({"paused": false}), &token, &csrf);
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let reenabled = body_json(resp).await;
+    assert_eq!(reenabled["data"]["enabled"], true, "{reenabled}");
+    assert_eq!(reenabled["data"]["paused"], false);
+    assert!(reenabled["data"]["last_stop_reason"].is_null(), "{reenabled}");
+
+    // enabled:false is the same explicit stop.
+    let req = json_with_token("PATCH", &autonomy_path, json!({"enabled": false}), &token, &csrf);
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let disabled = body_json(resp).await;
+    assert_eq!(disabled["data"]["enabled"], false, "{disabled}");
+    assert_eq!(disabled["data"]["paused"], true);
+    assert_eq!(disabled["data"]["last_stop_reason"], "user_stop");
+}

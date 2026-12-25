@@ -9270,6 +9270,7 @@ async fn autonomy_continues_until_task_board_completes() {
     );
     let (team_id, lead_slot, _lead_conv) = create_autonomy_team(&harness.svc).await;
     seed_task(&harness.repo, &team_id, "t1");
+    arm_autonomy(&harness, &team_id).await;
     harness.svc.ensure_session("user1", &team_id).await.unwrap();
 
     wait_until(
@@ -9310,6 +9311,10 @@ async fn autonomy_continues_until_task_board_completes() {
         Some(aionui_api_types::AutonomyStopReason::GoalComplete)
     );
     assert!(!state.long_running_mode);
+    assert!(
+        !state.enabled,
+        "goal_complete auto-stop must disarm the team-level opt-in"
+    );
 }
 
 #[tokio::test]
@@ -9325,6 +9330,7 @@ async fn autonomy_stops_when_max_turns_budget_is_exhausted() {
     );
     let (team_id, _lead, _conv) = create_autonomy_team(&harness.svc).await;
     seed_task(&harness.repo, &team_id, "t1");
+    arm_autonomy(&harness, &team_id).await;
     harness.svc.ensure_session("user1", &team_id).await.unwrap();
 
     wait_until(
@@ -9345,6 +9351,7 @@ async fn autonomy_stops_when_max_turns_budget_is_exhausted() {
         Some(aionui_api_types::AutonomyStopReason::MaxTurns)
     );
     assert_eq!(state.budget.max_turns, 2);
+    assert!(!state.enabled, "max_turns auto-stop must disarm the team-level opt-in");
 }
 
 #[tokio::test]
@@ -9352,6 +9359,7 @@ async fn autonomy_stops_after_three_no_progress_turns() {
     let (harness, port) = setup_scripted_autonomy_harness(vec![], &[], 40);
     let (team_id, _lead, _conv) = create_autonomy_team(&harness.svc).await;
     seed_task(&harness.repo, &team_id, "t1");
+    arm_autonomy(&harness, &team_id).await;
     harness.svc.ensure_session("user1", &team_id).await.unwrap();
 
     wait_until(
@@ -9375,6 +9383,10 @@ async fn autonomy_stops_after_three_no_progress_turns() {
     assert_eq!(
         state.last_stop_reason,
         Some(aionui_api_types::AutonomyStopReason::NoProgress)
+    );
+    assert!(
+        !state.enabled,
+        "no_progress auto-stop must disarm the team-level opt-in"
     );
 }
 
@@ -9496,6 +9508,7 @@ async fn autonomy_defers_while_teammate_has_live_background_tasks() {
     let worker_bg = Arc::clone(&controls_entry.live_background_tasks);
     controls.lock().unwrap().insert(worker_conv.clone(), controls_entry);
 
+    arm_autonomy(&harness, &team_id).await;
     harness.svc.ensure_session("user1", &team_id).await.unwrap();
     harness
         .svc
@@ -9548,6 +9561,7 @@ async fn autonomy_busy_deferral_emits_state_changed_with_wall_clock_started() {
     let worker_bg = Arc::clone(&controls_entry.live_background_tasks);
     controls.lock().unwrap().insert(worker_conv.clone(), controls_entry);
 
+    arm_autonomy(&harness, &team_id).await;
     harness.svc.ensure_session("user1", &team_id).await.unwrap();
     harness
         .svc
@@ -9606,6 +9620,7 @@ async fn autonomy_defers_while_teammate_batch_active() {
     let (team_id, _lead, _lead_conv) = create_autonomy_team(&harness.svc).await;
     let (worker_slot, _worker_conv) = teammate_of(&harness.svc, &team_id).await;
 
+    arm_autonomy(&harness, &team_id).await;
     harness.svc.ensure_session("user1", &team_id).await.unwrap();
     harness
         .svc
@@ -9659,6 +9674,7 @@ async fn autonomy_min_continue_interval_paces_reschedules() {
     harness.svc.with_autonomy_min_continue_interval_ms(150);
     let (team_id, _lead, _lead_conv) = create_autonomy_team(&harness.svc).await;
     seed_task(&harness.repo, &team_id, "t1");
+    arm_autonomy(&harness, &team_id).await;
     harness.svc.ensure_session("user1", &team_id).await.unwrap();
 
     wait_until(|| !port.requests().is_empty(), "first auto-continue turn").await;
@@ -9745,6 +9761,10 @@ async fn autonomy_wall_clock_budget_stops_while_team_busy() {
         Some(aionui_api_types::AutonomyStopReason::MaxWallClock)
     );
     assert!(!state.long_running_mode);
+    assert!(
+        !state.enabled,
+        "busy-deferral wall-clock stop must disarm the team-level opt-in"
+    );
     gate.add_permits(1);
 }
 
@@ -9811,6 +9831,10 @@ async fn long_running_approval_anchors_wall_clock_at_approval_before_first_turn(
         "wall_clock must anchor at approval now: wall={wall} before={before} after={after}"
     );
     assert_eq!(approved.turns_used, 0, "approval alone must not consume a turn");
+    assert!(
+        approved.enabled,
+        "long-running approval must enable the team-level switch"
+    );
     assert!(approved.long_running_mode);
 }
 
@@ -10642,6 +10666,10 @@ async fn backoff_wait_stops_immediately_when_turns_budget_exhausted() {
         Some(aionui_api_types::AutonomyStopReason::MaxTurns)
     );
     assert!(!state.long_running_mode);
+    assert!(
+        !state.enabled,
+        "max_turns backoff stop must disarm the team-level opt-in"
+    );
     assert_eq!(state.turns_used, 50);
 }
 
@@ -10686,6 +10714,10 @@ async fn backoff_wait_stops_immediately_when_wall_clock_budget_exhausted() {
         Some(aionui_api_types::AutonomyStopReason::MaxWallClock)
     );
     assert!(!state.long_running_mode);
+    assert!(
+        !state.enabled,
+        "max_wall_clock backoff stop must disarm the team-level opt-in"
+    );
 }
 
 #[tokio::test]
@@ -10725,10 +10757,14 @@ async fn long_running_user_message_does_not_shift_wall_clock_expiry() {
         Some(aionui_api_types::AutonomyStopReason::MaxWallClock)
     );
     assert!(!state.long_running_mode);
+    assert!(
+        !state.enabled,
+        "max_wall_clock auto-stop must disarm the team-level opt-in"
+    );
 }
 
 #[tokio::test]
-async fn long_running_stop_then_user_message_resets_epoch_as_ordinary() {
+async fn long_running_stop_then_user_message_does_not_resume_or_reset() {
     let (harness, _port) = setup_scripted_autonomy_harness(vec![], &[], 600_000);
     let (team_id, lead_slot, _lead_conv) = create_autonomy_team(&harness.svc).await;
     let (worker_slot, _worker_conv) = teammate_of(&harness.svc, &team_id).await;
@@ -10760,25 +10796,51 @@ async fn long_running_stop_then_user_message_resets_epoch_as_ordinary() {
         .unwrap();
     let stopped = harness.svc.get_autonomy_state("user1", &team_id).await.unwrap();
     assert!(stopped.paused);
+    assert!(!stopped.enabled, "stop tool must disarm the team-level opt-in");
     assert!(!stopped.long_running_mode);
-    assert_eq!(stopped.turns_used, 2, "stop keeps counters until the next epoch");
+    assert_eq!(
+        stopped.last_stop_reason,
+        Some(aionui_api_types::AutonomyStopReason::UserStop)
+    );
+    assert_eq!(stopped.turns_used, 2, "stop keeps counters until an explicit new epoch");
+    let state_events_before = event_count(&harness.broadcaster, "autonomy.stateChanged");
 
     harness
         .svc
         .send_message_to_agent("user1", &team_id, &worker_slot, "继续", None)
         .await
         .unwrap();
-    let resumed = harness.svc.get_autonomy_state("user1", &team_id).await.unwrap();
-    assert!(!resumed.paused);
-    assert_eq!(resumed.last_stop_reason, None);
-    assert_eq!(resumed.turns_used, 0, "post-stop user message opens an ordinary epoch");
-    assert_eq!(resumed.wall_clock_started_at, None);
-    assert_eq!(resumed.no_progress_count, 0);
-    assert!(!resumed.long_running_mode);
+    let after = harness.svc.get_autonomy_state("user1", &team_id).await.unwrap();
+    assert!(
+        !after.enabled,
+        "post-stop user message must not re-enable auto-continue"
+    );
+    assert!(after.paused, "post-stop user message must not clear paused");
+    assert_eq!(after.pause_reason.as_deref(), Some("user_stop"));
+    assert_eq!(
+        after.last_stop_reason,
+        Some(aionui_api_types::AutonomyStopReason::UserStop)
+    );
+    assert_eq!(after.turns_used, 2, "post-stop user message must not reset turns_used");
+    assert_eq!(
+        after.wall_clock_started_at,
+        Some(old_wall),
+        "post-stop user message must not reset the wall clock"
+    );
+    assert_eq!(after.no_progress_count, 1);
+    assert!(!after.long_running_mode);
+    assert_eq!(
+        event_count(&harness.broadcaster, "autonomy.stateChanged"),
+        state_events_before,
+        "post-stop user message must not rewrite/broadcast autonomy state"
+    );
+    let persisted = harness.autonomy.get_state(&team_id).await.unwrap().unwrap();
+    assert!(!persisted.enabled);
+    assert_eq!(persisted.last_progress_fingerprint.as_deref(), Some("fp-stop"));
 }
 
 #[tokio::test]
-async fn long_running_mixed_pause_recovers_via_resume_epoch_on_user_message() {
+async fn long_running_mixed_pause_is_not_recovered_by_user_message() {
     let (harness, _port) = setup_scripted_autonomy_harness(vec![], &[], 600_000);
     let (team_id, _lead, _lead_conv) = create_autonomy_team(&harness.svc).await;
     let (worker_slot, _worker_conv) = teammate_of(&harness.svc, &team_id).await;
@@ -10803,6 +10865,7 @@ async fn long_running_mixed_pause_recovers_via_resume_epoch_on_user_message() {
         Some("fp-mixed"),
     )
     .await;
+    let state_events_before = event_count(&harness.broadcaster, "autonomy.stateChanged");
 
     harness
         .svc
@@ -10810,12 +10873,26 @@ async fn long_running_mixed_pause_recovers_via_resume_epoch_on_user_message() {
         .await
         .unwrap();
     let state = harness.svc.get_autonomy_state("user1", &team_id).await.unwrap();
-    assert!(!state.paused, "mixed paused state is cleared by user-message recovery");
-    assert_eq!(state.last_stop_reason, None);
-    assert_eq!(state.turns_used, 0);
-    assert_eq!(state.wall_clock_started_at, None);
-    assert_eq!(state.no_progress_count, 0);
-    assert!(state.long_running_mode, "resume_epoch keeps the long-running flag");
+    assert!(
+        state.paused,
+        "a paused long-running team stays paused on a user message"
+    );
+    assert_eq!(
+        state.last_stop_reason,
+        Some(aionui_api_types::AutonomyStopReason::UserStop),
+        "user message must not clear the stop reason"
+    );
+    assert_eq!(state.turns_used, 2, "user message must not reset the budget epoch");
+    assert_eq!(state.wall_clock_started_at, Some(old_wall));
+    assert_eq!(state.no_progress_count, 1);
+    assert!(state.long_running_mode, "the stored long-running flag is unchanged");
+    assert_eq!(
+        event_count(&harness.broadcaster, "autonomy.stateChanged"),
+        state_events_before,
+        "user message must not rewrite/broadcast mixed pause state"
+    );
+    let persisted = harness.autonomy.get_state(&team_id).await.unwrap().unwrap();
+    assert_eq!(persisted.last_progress_fingerprint.as_deref(), Some("fp-mixed"));
 }
 
 #[tokio::test]
@@ -10857,10 +10934,15 @@ async fn autonomy_stops_when_wall_clock_budget_is_exceeded() {
         port.requests().is_empty(),
         "budget-exhausted watchdog must not schedule a turn"
     );
+    let state = harness.svc.get_autonomy_state("user1", &team_id).await.unwrap();
+    assert!(
+        !state.enabled,
+        "max_wall_clock auto-stop must disarm the team-level opt-in"
+    );
 }
 
 #[tokio::test]
-async fn autonomy_explicit_stop_pauses_and_user_message_resumes() {
+async fn autonomy_explicit_stop_disables_and_user_message_does_not_resume() {
     let (harness, port) = setup_scripted_autonomy_harness(
         vec![
             AutonomyAction::Touch("t1"),
@@ -10874,6 +10956,7 @@ async fn autonomy_explicit_stop_pauses_and_user_message_resumes() {
     );
     let (team_id, _lead, _conv) = create_autonomy_team(&harness.svc).await;
     seed_task(&harness.repo, &team_id, "t1");
+    arm_autonomy(&harness, &team_id).await;
     harness.svc.ensure_session("user1", &team_id).await.unwrap();
     wait_until(
         || event_count(&harness.broadcaster, "autonomy.continued") >= 1,
@@ -10883,6 +10966,7 @@ async fn autonomy_explicit_stop_pauses_and_user_message_resumes() {
 
     let stopped = harness.svc.stop_autonomy("user1", &team_id).await.unwrap();
     assert!(stopped.paused);
+    assert!(!stopped.enabled, "explicit Stop disarms the team-level opt-in");
     assert_eq!(stopped.pause_reason.as_deref(), Some("user_stop"));
     assert_eq!(
         stopped.last_stop_reason,
@@ -10890,31 +10974,55 @@ async fn autonomy_explicit_stop_pauses_and_user_message_resumes() {
     );
     assert!(has_stopped_reason(&harness.broadcaster, "user_stop"));
     let continued_after_stop = event_count(&harness.broadcaster, "autonomy.continued");
+    let turns_after_stop = stopped.turns_used;
+    let wall_after_stop = stopped.wall_clock_started_at;
     tokio::time::sleep(Duration::from_millis(250)).await;
     assert_eq!(
         event_count(&harness.broadcaster, "autonomy.continued"),
         continued_after_stop,
-        "paused team must not schedule more auto-continue turns"
+        "stopped team must not schedule more auto-continue turns"
     );
 
+    let state_events_before = event_count(&harness.broadcaster, "autonomy.stateChanged");
     harness.svc.send_message("user1", &team_id, "继续", None).await.unwrap();
-    let resumed = harness.svc.get_autonomy_state("user1", &team_id).await.unwrap();
-    assert!(!resumed.paused, "ordinary user message clears paused");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let after = harness.svc.get_autonomy_state("user1", &team_id).await.unwrap();
+    assert!(!after.enabled, "ordinary user message must not re-enable auto-continue");
+    assert!(after.paused, "ordinary user message must not clear paused");
+    assert_eq!(after.pause_reason.as_deref(), Some("user_stop"));
     assert_eq!(
-        resumed.last_stop_reason, None,
-        "ordinary user message clears last_stop_reason"
+        after.last_stop_reason,
+        Some(aionui_api_types::AutonomyStopReason::UserStop),
+        "ordinary user message must not clear last_stop_reason"
     );
-    wait_until(
-        || event_count(&harness.broadcaster, "autonomy.continued") > continued_after_stop,
-        "auto-continue resumes after user message",
-    )
-    .await;
+    assert!(!after.long_running_mode);
+    assert_eq!(
+        after.turns_used, turns_after_stop,
+        "ordinary user message must not reset the turn budget"
+    );
+    assert_eq!(
+        after.wall_clock_started_at, wall_after_stop,
+        "ordinary user message must not reset the wall clock"
+    );
+    assert_eq!(
+        event_count(&harness.broadcaster, "autonomy.stateChanged"),
+        state_events_before,
+        "ordinary user message after stop must not broadcast autonomy state"
+    );
+    assert_eq!(
+        event_count(&harness.broadcaster, "autonomy.continued"),
+        continued_after_stop,
+        "ordinary user message after stop must not schedule auto-continue"
+    );
     let auto_after = port
         .requests()
         .iter()
         .filter(|request| matches!(request.source, AgentTurnSource::AutoContinue))
         .count();
-    assert!(auto_after >= 2, "user message followed by resumed auto-continue turn");
+    assert!(
+        auto_after >= 1,
+        "the initial auto-continue turn happened before the stop"
+    );
 }
 
 #[tokio::test]
@@ -10922,6 +11030,7 @@ async fn autonomy_protects_pending_team_from_idle_cleanup() {
     let (harness, _port) = setup_scripted_autonomy_harness(vec![], &[], 600_000);
     let (team_id, _lead, lead_conv) = create_autonomy_team(&harness.svc).await;
     seed_task(&harness.repo, &team_id, "t1");
+    arm_autonomy(&harness, &team_id).await;
     harness.svc.ensure_session("user1", &team_id).await.unwrap();
 
     let leases = ActiveLeaseRegistry::new();
@@ -10999,6 +11108,7 @@ async fn autonomy_cancel_run_pauses_with_user_cancel_reason() {
         .unwrap();
     let state = harness.svc.get_autonomy_state("user1", &team_id).await.unwrap();
     assert!(state.paused);
+    assert!(!state.enabled, "cancel-run stop must disarm the team-level opt-in");
     assert_eq!(state.pause_reason.as_deref(), Some("user_cancel"));
     assert_eq!(
         state.last_stop_reason,
@@ -11042,6 +11152,10 @@ async fn long_running_request_is_idempotent_and_approval_persists_and_continues(
         .decide_long_running("user1", &team_id, &request_id, true)
         .await
         .unwrap();
+    assert!(
+        approved.enabled,
+        "long-running approval must enable the team-level switch"
+    );
     assert!(approved.long_running_mode);
     assert!(approved.pending_long_running_request.is_none());
     let persisted = harness.autonomy.get_state(&team_id).await.unwrap().unwrap();
@@ -11125,6 +11239,7 @@ async fn long_running_request_is_idempotent_and_approval_persists_and_continues(
     assert_eq!(stopped["status"], "stopped");
     let state = harness.svc.get_autonomy_state("user1", &team_id).await.unwrap();
     assert!(!state.long_running_mode, "stop clears long_running_mode");
+    assert!(!state.enabled, "stop tool must disarm the team-level opt-in");
     assert_eq!(
         state.last_stop_reason,
         Some(aionui_api_types::AutonomyStopReason::UserStop)
@@ -11149,6 +11264,7 @@ async fn long_running_decline_emits_reason_and_does_not_enable_mode() {
         .await
         .unwrap();
     assert!(!declined.long_running_mode);
+    assert!(!declined.enabled, "declining must not enable team auto-continue");
     assert!(declined.pending_long_running_request.is_none());
     assert!(has_stopped_reason(&harness.broadcaster, "long_running_declined"));
     // REQ-057: decline wakes the lead with the guidance notice only.
@@ -11199,5 +11315,522 @@ async fn long_running_stop_tool_pauses_and_clears_mode() {
         state.last_stop_reason,
         Some(aionui_api_types::AutonomyStopReason::UserStop)
     );
+    assert!(!state.enabled, "stop tool must also disarm the team-level opt-in");
     assert!(has_stopped_reason(&harness.broadcaster, "user_stop"));
+}
+
+// ---------------------------------------------------------------------------
+// P5-1599: auto-continue is an explicit opt-in (default off)
+// ---------------------------------------------------------------------------
+
+/// Explicitly opt a team in by seeding the durable row the way an enabled team
+/// looks with no budget consumed yet (wall clock still unset).
+async fn arm_autonomy(harness: &AutonomyHarness, team_id: &str) {
+    seed_autonomy_row(harness.autonomy.as_ref(), team_id, false, false, None, 0, None, 0, None).await;
+}
+
+fn invalid_request_message(error: &TeamError) -> Option<&str> {
+    match error {
+        TeamError::InvalidRequest(message) => Some(message.as_str()),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn new_team_defaults_to_autonomy_disabled_with_global_enabled() {
+    let (harness, port) = setup_scripted_autonomy_harness(vec![], &[], 40);
+    let (team_id, _lead, _conv) = create_autonomy_team(&harness.svc).await;
+    let state = harness.svc.get_autonomy_state("user1", &team_id).await.unwrap();
+    assert!(!state.enabled, "new teams must default to auto-continue off");
+    assert!(state.global_enabled, "global switch defaults to on");
+    assert!(!state.paused);
+    assert_eq!(state.last_stop_reason, None);
+    assert_eq!(state.turns_used, 0);
+    assert_eq!(state.wall_clock_started_at, None);
+    assert!(
+        harness.autonomy.get_state(&team_id).await.unwrap().is_none(),
+        "reading the default state must not materialize a row"
+    );
+
+    seed_task(&harness.repo, &team_id, "t1");
+    harness.svc.ensure_session("user1", &team_id).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    assert!(
+        port.requests()
+            .iter()
+            .all(|request| !matches!(request.source, AgentTurnSource::AutoContinue)),
+        "a default-off team must never auto-continue: {:?}",
+        port.requests()
+    );
+    let state = harness.svc.get_autonomy_state("user1", &team_id).await.unwrap();
+    assert_eq!(state.turns_used, 0);
+    assert_eq!(state.wall_clock_started_at, None);
+    assert!(!state.enabled);
+}
+
+#[tokio::test]
+async fn patch_enabled_true_opts_in_with_fresh_budget_epoch() {
+    let (harness, _port) = setup_scripted_autonomy_harness(vec![], &[], 600_000);
+    let (team_id, _lead, _conv) = create_autonomy_team(&harness.svc).await;
+    let old_wall = aionui_common::now_ms() - 1_800_000;
+    seed_autonomy_row(
+        &harness.autonomy,
+        &team_id,
+        true,
+        false,
+        Some(aionui_api_types::AutonomyStopReason::UserStop),
+        7,
+        Some(old_wall),
+        2,
+        Some("fp-old"),
+    )
+    .await;
+
+    let before = aionui_common::now_ms();
+    let enabled = harness
+        .svc
+        .update_autonomy_state(
+            "user1",
+            &team_id,
+            aionui_api_types::UpdateTeamAutonomyRequest {
+                enabled: Some(true),
+                paused: None,
+            },
+        )
+        .await
+        .unwrap();
+    let after = aionui_common::now_ms();
+
+    assert!(enabled.enabled, "PATCH enabled:true must switch the team on");
+    assert!(enabled.global_enabled);
+    assert!(!enabled.paused);
+    assert_eq!(enabled.pause_reason, None);
+    assert_eq!(enabled.last_stop_reason, None);
+    assert_eq!(enabled.turns_used, 0, "enabling starts a fresh budget epoch");
+    assert_eq!(enabled.no_progress_count, 0);
+    assert!(
+        !enabled.long_running_mode,
+        "plain explicit enable leaves long-running off"
+    );
+    let wall = enabled
+        .wall_clock_started_at
+        .expect("explicit enable anchors the wall clock at now");
+    assert!(
+        wall >= before && wall <= after,
+        "wall_clock_started_at must be the enable moment: wall={wall} before={before} after={after}"
+    );
+    let persisted = harness.autonomy.get_state(&team_id).await.unwrap().unwrap();
+    assert!(persisted.enabled);
+    assert_eq!(persisted.wall_clock_started_at, Some(wall));
+    assert_eq!(persisted.turns_used, 0);
+    assert_eq!(persisted.no_progress_count, 0);
+    assert_eq!(persisted.last_progress_fingerprint, None);
+    assert_eq!(persisted.last_stop_reason, None);
+    assert!(persisted.pause_reason.is_none());
+    assert!(!persisted.long_running_mode);
+    assert!(event_count(&harness.broadcaster, "autonomy.stateChanged") >= 1);
+}
+
+#[tokio::test]
+async fn patch_paused_false_equals_explicit_enable() {
+    let (harness, _port) = setup_scripted_autonomy_harness(vec![], &[], 600_000);
+    let (team_id, _lead, _conv) = create_autonomy_team(&harness.svc).await;
+    arm_autonomy(&harness, &team_id).await;
+    harness.svc.stop_autonomy("user1", &team_id).await.unwrap();
+
+    let before = aionui_common::now_ms();
+    let enabled = harness
+        .svc
+        .update_autonomy_state(
+            "user1",
+            &team_id,
+            aionui_api_types::UpdateTeamAutonomyRequest {
+                enabled: None,
+                paused: Some(false),
+            },
+        )
+        .await
+        .unwrap();
+    let after = aionui_common::now_ms();
+    assert!(enabled.enabled, "paused:false is an explicit enable");
+    assert!(!enabled.paused);
+    assert_eq!(enabled.pause_reason, None);
+    assert_eq!(enabled.last_stop_reason, None);
+    assert_eq!(enabled.turns_used, 0);
+    assert!(!enabled.long_running_mode);
+    let wall = enabled.wall_clock_started_at.expect("paused:false opens a fresh epoch");
+    assert!(wall >= before && wall <= after);
+}
+
+#[tokio::test]
+async fn stop_and_patch_disable_variants_disable_autonomy_and_broadcast_stopped() {
+    let (harness, _port) = setup_scripted_autonomy_harness(vec![], &[], 600_000);
+    let (team_id, _lead, _conv) = create_autonomy_team(&harness.svc).await;
+    let now = aionui_common::now_ms();
+    harness
+        .autonomy
+        .upsert_state(&aionui_db::models::TeamAutonomyStateRow {
+            team_id: team_id.clone(),
+            enabled: true,
+            paused: false,
+            pause_reason: None,
+            long_running_mode: true,
+            pending_long_running_request_id: Some("req-1".into()),
+            pending_long_running_reason: Some("keep going".into()),
+            pending_long_running_requested_at: Some(now),
+            turns_used: 4,
+            wall_clock_started_at: Some(now - 60_000),
+            no_progress_count: 0,
+            last_progress_fingerprint: None,
+            last_continue_at: None,
+            last_stop_reason: None,
+            updated_at: now,
+            empty_board_backoff_level: 0,
+        })
+        .await
+        .unwrap();
+
+    let stopped = harness.svc.stop_autonomy("user1", &team_id).await.unwrap();
+    assert!(!stopped.enabled, "stop disarms the team-level opt-in");
+    assert!(stopped.global_enabled);
+    assert!(stopped.paused);
+    assert_eq!(stopped.pause_reason.as_deref(), Some("user_stop"));
+    assert_eq!(
+        stopped.last_stop_reason,
+        Some(aionui_api_types::AutonomyStopReason::UserStop)
+    );
+    assert!(!stopped.long_running_mode);
+    assert!(
+        stopped.pending_long_running_request.is_none(),
+        "stop clears the pending long-running request"
+    );
+    assert_eq!(stopped.pending_request_id, None);
+    assert!(has_stopped_reason(&harness.broadcaster, "user_stop"));
+    let persisted = harness.autonomy.get_state(&team_id).await.unwrap().unwrap();
+    assert!(!persisted.enabled);
+    assert!(persisted.paused);
+    assert!(persisted.pending_long_running_request_id.is_none());
+
+    for request in [
+        aionui_api_types::UpdateTeamAutonomyRequest {
+            enabled: Some(false),
+            paused: None,
+        },
+        aionui_api_types::UpdateTeamAutonomyRequest {
+            enabled: None,
+            paused: Some(true),
+        },
+    ] {
+        arm_autonomy(&harness, &team_id).await;
+        let stopped_before = harness.broadcaster.events_by_name("autonomy.stopped").len();
+        let response = harness
+            .svc
+            .update_autonomy_state("user1", &team_id, request)
+            .await
+            .unwrap();
+        assert!(!response.enabled, "disable PATCH must switch the team off");
+        assert!(response.paused);
+        assert_eq!(response.pause_reason.as_deref(), Some("user_stop"));
+        assert_eq!(
+            response.last_stop_reason,
+            Some(aionui_api_types::AutonomyStopReason::UserStop)
+        );
+        assert!(!response.long_running_mode);
+        let stopped_events = harness.broadcaster.events_by_name("autonomy.stopped");
+        assert_eq!(
+            stopped_events.len(),
+            stopped_before + 1,
+            "disable PATCH must broadcast autonomy.stopped"
+        );
+        assert_eq!(stopped_events.last().unwrap().data["reason"], "user_stop");
+    }
+}
+
+#[tokio::test]
+async fn user_messages_after_stop_do_not_resume_or_reset_budget() {
+    let (harness, _port) = setup_scripted_autonomy_harness(vec![], &[], 600_000);
+    let (team_id, _lead, _conv) = create_autonomy_team(&harness.svc).await;
+    let (worker_slot, _worker_conv) = teammate_of(&harness.svc, &team_id).await;
+    harness.svc.ensure_session("user1", &team_id).await.unwrap();
+    harness
+        .svc
+        .attach_agent_runtime("user1", &team_id, &worker_slot)
+        .await
+        .unwrap();
+    wait_runtime_ready(&harness.broadcaster, &worker_slot).await;
+
+    let old_wall = aionui_common::now_ms() - 1_800_000;
+    seed_autonomy_row(
+        &harness.autonomy,
+        &team_id,
+        false,
+        false,
+        None,
+        3,
+        Some(old_wall),
+        1,
+        Some("fp-armed"),
+    )
+    .await;
+    let stopped = harness.svc.stop_autonomy("user1", &team_id).await.unwrap();
+    assert!(!stopped.enabled);
+    assert!(stopped.paused);
+    assert_eq!(stopped.turns_used, 3, "stop keeps counters until an explicit new epoch");
+    let state_events_before = event_count(&harness.broadcaster, "autonomy.stateChanged");
+
+    harness.svc.send_message("user1", &team_id, "继续", None).await.unwrap();
+    harness
+        .svc
+        .send_message_to_agent("user1", &team_id, &worker_slot, "继续", None)
+        .await
+        .unwrap();
+
+    let state = harness.svc.get_autonomy_state("user1", &team_id).await.unwrap();
+    assert!(!state.enabled, "ordinary messages must not re-enable auto-continue");
+    assert!(state.paused);
+    assert_eq!(state.pause_reason.as_deref(), Some("user_stop"));
+    assert_eq!(
+        state.last_stop_reason,
+        Some(aionui_api_types::AutonomyStopReason::UserStop)
+    );
+    assert!(!state.long_running_mode);
+    assert_eq!(state.turns_used, 3, "ordinary messages must not reset the turn budget");
+    assert_eq!(
+        state.wall_clock_started_at,
+        Some(old_wall),
+        "ordinary messages must not reset the wall clock"
+    );
+    assert_eq!(state.no_progress_count, 1);
+    assert_eq!(
+        event_count(&harness.broadcaster, "autonomy.stateChanged"),
+        state_events_before,
+        "ordinary messages after stop must not rewrite/broadcast autonomy state"
+    );
+    let persisted = harness.autonomy.get_state(&team_id).await.unwrap().unwrap();
+    assert!(!persisted.enabled);
+    assert_eq!(persisted.last_progress_fingerprint.as_deref(), Some("fp-armed"));
+    assert_eq!(persisted.turns_used, 3);
+    assert_eq!(persisted.wall_clock_started_at, Some(old_wall));
+    assert_eq!(persisted.last_stop_reason.as_deref(), Some("user_stop"));
+}
+
+#[tokio::test]
+async fn armed_ordinary_mode_user_message_to_member_preserves_budget_and_does_not_broadcast() {
+    let (harness, _port) = setup_scripted_autonomy_harness(vec![], &[], 600_000);
+    let (team_id, _lead, _conv) = create_autonomy_team(&harness.svc).await;
+    let (worker_slot, _worker_conv) = teammate_of(&harness.svc, &team_id).await;
+    harness.svc.ensure_session("user1", &team_id).await.unwrap();
+    harness
+        .svc
+        .attach_agent_runtime("user1", &team_id, &worker_slot)
+        .await
+        .unwrap();
+    wait_runtime_ready(&harness.broadcaster, &worker_slot).await;
+
+    let old_wall = aionui_common::now_ms() - 1_800_000;
+    seed_autonomy_row(
+        &harness.autonomy,
+        &team_id,
+        false,
+        false,
+        None,
+        5,
+        Some(old_wall),
+        2,
+        Some("fp-armed"),
+    )
+    .await;
+    let state_events_before = event_count(&harness.broadcaster, "autonomy.stateChanged");
+
+    harness
+        .svc
+        .send_message_to_agent("user1", &team_id, &worker_slot, "插话", None)
+        .await
+        .unwrap();
+
+    let state = harness.svc.get_autonomy_state("user1", &team_id).await.unwrap();
+    assert!(state.enabled, "an armed team stays armed");
+    assert!(!state.paused);
+    assert_eq!(
+        state.turns_used, 5,
+        "ordinary message must not reset turns_used while armed"
+    );
+    assert_eq!(
+        state.wall_clock_started_at,
+        Some(old_wall),
+        "ordinary message must not reset or extend the wall clock while armed"
+    );
+    assert_eq!(state.no_progress_count, 2);
+    assert_eq!(
+        event_count(&harness.broadcaster, "autonomy.stateChanged"),
+        state_events_before,
+        "ordinary message must not rewrite/broadcast armed autonomy state"
+    );
+    let persisted = harness.autonomy.get_state(&team_id).await.unwrap().unwrap();
+    assert_eq!(persisted.last_progress_fingerprint.as_deref(), Some("fp-armed"));
+    assert_eq!(persisted.turns_used, 5);
+    assert_eq!(persisted.wall_clock_started_at, Some(old_wall));
+}
+
+#[tokio::test]
+async fn armed_ordinary_mode_lead_user_message_does_not_extend_wall_clock() {
+    let (harness, _port) = setup_scripted_autonomy_harness(vec![], &[], 600_000);
+    let (team_id, _lead, _conv) = create_autonomy_team(&harness.svc).await;
+    harness.svc.ensure_session("user1", &team_id).await.unwrap();
+    let old_wall = aionui_common::now_ms() - 1_800_000;
+    seed_autonomy_row(
+        &harness.autonomy,
+        &team_id,
+        false,
+        false,
+        None,
+        5,
+        Some(old_wall),
+        2,
+        Some("fp-armed"),
+    )
+    .await;
+
+    harness.svc.send_message("user1", &team_id, "插话", None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let state = harness.svc.get_autonomy_state("user1", &team_id).await.unwrap();
+    assert_eq!(
+        state.wall_clock_started_at,
+        Some(old_wall),
+        "a lead user message must not re-anchor or extend the armed wall clock"
+    );
+    assert!(
+        state.turns_used >= 5,
+        "a lead user message must not reset turns_used while armed: {}",
+        state.turns_used
+    );
+}
+
+#[tokio::test]
+async fn long_running_approval_from_off_enables_team_and_starts_long_running() {
+    let (harness, _port) = setup_scripted_autonomy_harness(vec![], &[], 600_000);
+    let (team_id, lead_slot, _conv) = create_autonomy_team(&harness.svc).await;
+    let initial = harness.svc.get_autonomy_state("user1", &team_id).await.unwrap();
+    assert!(!initial.enabled, "team starts off");
+
+    let requested = harness
+        .svc
+        .request_long_running_from_agent(&team_id, &lead_slot, None)
+        .await
+        .unwrap();
+    let request_id = requested["request_id"].as_str().unwrap().to_owned();
+    let pending = harness.svc.get_autonomy_state("user1", &team_id).await.unwrap();
+    assert!(
+        !pending.enabled,
+        "a pending long-running request must not opt the team in"
+    );
+    assert_eq!(pending.pending_request_id.as_deref(), Some(request_id.as_str()));
+
+    let before = aionui_common::now_ms();
+    let approved = harness
+        .svc
+        .decide_long_running("user1", &team_id, &request_id, true)
+        .await
+        .unwrap();
+    let after = aionui_common::now_ms();
+    assert!(approved.enabled, "approval must explicitly enable team auto-continue");
+    assert!(approved.global_enabled);
+    assert!(approved.long_running_mode);
+    assert!(!approved.paused);
+    assert_eq!(approved.last_stop_reason, None);
+    let wall = approved
+        .wall_clock_started_at
+        .expect("approval anchors wall_clock_started_at");
+    assert!(wall >= before && wall <= after);
+    let persisted = harness.autonomy.get_state(&team_id).await.unwrap().unwrap();
+    assert!(persisted.enabled);
+    assert!(persisted.long_running_mode);
+}
+
+#[tokio::test]
+async fn long_running_decline_keeps_team_disabled() {
+    let (harness, _port) = setup_scripted_autonomy_harness(vec![], &[], 600_000);
+    let (team_id, lead_slot, _conv) = create_autonomy_team(&harness.svc).await;
+    let requested = harness
+        .svc
+        .request_long_running_from_agent(&team_id, &lead_slot, None)
+        .await
+        .unwrap();
+    let request_id = requested["request_id"].as_str().unwrap().to_owned();
+    let declined = harness
+        .svc
+        .decide_long_running("user1", &team_id, &request_id, false)
+        .await
+        .unwrap();
+    assert!(!declined.enabled, "declining must not enable team auto-continue");
+    assert!(declined.global_enabled);
+    assert!(!declined.long_running_mode);
+    assert!(!declined.paused);
+    let persisted = harness.autonomy.get_state(&team_id).await.unwrap().unwrap();
+    assert!(!persisted.enabled);
+    assert!(!persisted.long_running_mode);
+    assert!(persisted.pending_long_running_request_id.is_none());
+}
+
+#[tokio::test]
+async fn patch_autonomy_rejects_conflicting_fields() {
+    let (harness, _port) = setup_scripted_autonomy_harness(vec![], &[], 600_000);
+    let (team_id, _lead, _conv) = create_autonomy_team(&harness.svc).await;
+    for request in [
+        aionui_api_types::UpdateTeamAutonomyRequest {
+            enabled: Some(true),
+            paused: Some(true),
+        },
+        aionui_api_types::UpdateTeamAutonomyRequest {
+            enabled: Some(false),
+            paused: Some(false),
+        },
+    ] {
+        let error = harness
+            .svc
+            .update_autonomy_state("user1", &team_id, request)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            invalid_request_message(&error),
+            Some("conflicting autonomy update"),
+            "conflicting PATCH must be rejected as InvalidRequest: {error:?}"
+        );
+    }
+    assert!(
+        harness.autonomy.get_state(&team_id).await.unwrap().is_none(),
+        "a conflicting PATCH must not write state"
+    );
+    assert_eq!(
+        event_count(&harness.broadcaster, "autonomy.stateChanged"),
+        0,
+        "a conflicting PATCH must not broadcast"
+    );
+}
+
+#[tokio::test]
+async fn global_disabled_switch_folds_into_effective_enabled() {
+    let (harness, _port) = setup_scripted_autonomy_harness(vec![], &[("team.autoContinue.enabled", "false")], 600_000);
+    let (team_id, _lead, _conv) = create_autonomy_team(&harness.svc).await;
+    let initial = harness.svc.get_autonomy_state("user1", &team_id).await.unwrap();
+    assert!(!initial.global_enabled, "the global switch off must be reported");
+    assert!(!initial.enabled);
+
+    let enabled = harness
+        .svc
+        .update_autonomy_state(
+            "user1",
+            &team_id,
+            aionui_api_types::UpdateTeamAutonomyRequest {
+                enabled: Some(true),
+                paused: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!enabled.global_enabled);
+    assert!(!enabled.enabled, "effective enabled folds the global switch");
+    let persisted = harness.autonomy.get_state(&team_id).await.unwrap().unwrap();
+    assert!(persisted.enabled, "team-level opt-in is still persisted: {persisted:?}");
 }

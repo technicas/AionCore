@@ -113,6 +113,7 @@ impl TeamSessionService {
     ) -> TeamAutonomyStateResponse {
         let mut response = state.to_response(budget);
         response.enabled = state.enabled && global_enabled;
+        response.global_enabled = global_enabled;
         response
     }
 
@@ -150,28 +151,38 @@ impl TeamSessionService {
         Ok(Self::state_response(&state, budget, global_enabled))
     }
 
-    /// `PATCH /api/teams/{id}/autonomy`.
+    /// `PATCH /api/teams/{id}/autonomy`: explicit opt-in / stop switch.
+    ///
+    /// - `{enabled:true}` or `{paused:false}` → explicit enable: arms the team
+    ///   and opens a fresh budget epoch anchored at now (ordinary mode, not
+    ///   long-running mode).
+    /// - `{enabled:false}` or `{paused:true}` → explicit stop: disarms the team,
+    ///   applies the `user_stop` pause and broadcasts `autonomy.stopped`.
+    /// - Conflicting combinations (`enabled:true` + `paused:true`, or
+    ///   `enabled:false` + `paused:false`) are rejected with 400.
     pub async fn update_autonomy_state(
         &self,
         user_id: &str,
         team_id: &str,
         request: UpdateTeamAutonomyRequest,
     ) -> Result<TeamAutonomyStateResponse, TeamError> {
+        let enable = request.enabled == Some(true) || request.paused == Some(false);
+        let disable = request.enabled == Some(false) || request.paused == Some(true);
         let team = self.load_owned_team(user_id, team_id).await?;
+        if enable && disable {
+            return Err(TeamError::InvalidRequest("conflicting autonomy update".into()));
+        }
         let mut state = self.load_autonomy_state(team_id).await?;
         let now = now_ms();
-        if let Some(enabled) = request.enabled {
-            state.enabled = enabled;
-            state.updated_at = now;
-        }
         let mut stopped: Option<AutonomyStopReason> = None;
-        if let Some(paused) = request.paused {
-            if paused {
-                state.apply_stop(AutonomyStopReason::UserStop, PAUSE_REASON_USER_STOP, now);
-                stopped = Some(AutonomyStopReason::UserStop);
-            } else {
-                state.resume_epoch(now);
-            }
+        if enable {
+            state.enabled = true;
+            state.long_running_mode = false;
+            state.resume_epoch(now);
+            state.wall_clock_started_at = Some(now);
+        } else if disable {
+            state.apply_stop(AutonomyStopReason::UserStop, PAUSE_REASON_USER_STOP, now);
+            stopped = Some(AutonomyStopReason::UserStop);
         }
         self.save_autonomy_state(&state).await?;
         let (budget, global_enabled) = self.load_autonomy_budget(user_id).await;
@@ -245,6 +256,9 @@ impl TeamSessionService {
         state.clear_pending_long_running();
         let mut declined = false;
         if approve {
+            // P5-1599: user approval is an explicit opt-in — it enables the
+            // team-level auto-continue switch together with long-running mode.
+            state.enabled = true;
             state.long_running_mode = true;
             state.paused = false;
             state.pause_reason = None;
@@ -388,8 +402,14 @@ impl TeamSessionService {
 
     // ── Lifecycle hooks ─────────────────────────────────────────────────────
 
-    /// Ordinary user message (lead or targeted agent): clear paused/stop,
-    /// start a fresh budget epoch, keep `long_running_mode` and `enabled`.
+    /// Ordinary user message (lead or targeted agent): never resumes
+    /// auto-continue, never resets the budget epoch and never re-arms a
+    /// stopped or disabled team. The only state change kept is BUG-196 /
+    /// REQ-058 b: while a long-running epoch is actively running, a user
+    /// message clears the empty-board backoff so the lead is prompted again at
+    /// the base interval; the budget stays untouched. Every other state
+    /// (armed ordinary mode, paused, stopped, disabled) returns untouched —
+    /// no save, no broadcast.
     pub(crate) async fn resume_autonomy_for_user_message(&self, user_id: &str, team_id: &str) {
         if self.autonomy_store().is_none() {
             return;
@@ -397,39 +417,17 @@ impl TeamSessionService {
         let mut state = match self.load_autonomy_state(team_id).await {
             Ok(state) => state,
             Err(error) => {
-                warn!(team_id, error = %error, "autonomy user-message resume skipped");
+                warn!(team_id, error = %error, "autonomy user-message backoff load failed");
                 return;
             }
         };
-        // BUG-196: an ordinary user message during an active long-running epoch
-        // (not paused, no stop reason) must not reset the wall-clock/turn/
-        // no-progress budget. Recovery after Stop/pause keeps the existing
-        // resume_epoch behaviour below (ordinary mode is unchanged).
-        if state.is_active_long_running() {
-            // REQ-058 b: a new user message clears the empty-board backoff so
-            // the lead is prompted again at the base interval; budget stays.
-            if state.empty_board_backoff_level != 0 {
-                state.empty_board_backoff_level = 0;
-                state.updated_at = now_ms();
-                if let Err(error) = self.save_autonomy_state(&state).await {
-                    warn!(team_id, error = %error, "autonomy backoff reset save failed");
-                    return;
-                }
-                let (budget, global_enabled) = self.load_autonomy_budget(user_id).await;
-                self.emit_state_changed(team_id, user_id, &state, budget, global_enabled);
-            }
+        if !state.is_active_long_running() || state.empty_board_backoff_level == 0 {
             return;
         }
-        let engaged = state.turns_used > 0
-            || state.wall_clock_started_at.is_some()
-            || state.no_progress_count > 0
-            || state.last_progress_fingerprint.is_some();
-        if !state.paused && state.last_stop_reason.is_none() && !engaged {
-            return;
-        }
-        state.resume_epoch(now_ms());
+        state.empty_board_backoff_level = 0;
+        state.updated_at = now_ms();
         if let Err(error) = self.save_autonomy_state(&state).await {
-            warn!(team_id, error = %error, "autonomy user-message resume save failed");
+            warn!(team_id, error = %error, "autonomy backoff reset save failed");
             return;
         }
         let (budget, global_enabled) = self.load_autonomy_budget(user_id).await;
@@ -739,6 +737,7 @@ impl TeamSessionService {
             if wall_clock_expired {
                 state.last_stop_reason = Some(AutonomyStopReason::MaxWallClock);
                 state.long_running_mode = false;
+                state.enabled = false;
                 state.updated_at = now;
                 let _ = session.swap_autonomy_busy_signature(None);
                 self.persist_and_emit_autonomy_stop(
@@ -822,6 +821,7 @@ impl TeamSessionService {
                 if let Some(reason) = budget_reason {
                     state.last_stop_reason = Some(reason);
                     state.long_running_mode = false;
+                    state.enabled = false;
                     state.updated_at = now;
                     let _ = session.take_autonomy_terminal();
                     self.persist_and_emit_autonomy_stop(
@@ -852,10 +852,10 @@ impl TeamSessionService {
         };
 
         let before = state.clone();
-        let team_enabled = state.enabled;
-        state.enabled = team_enabled && global_enabled;
+        // The gate above already returned unless both the team switch and the
+        // global switch are on, so `state.enabled` is the effective switch and
+        // a Stop branch inside the evaluator may disarm it for persistence.
         let step = evaluate_autonomy(&mut state, &budget, now, &tasks, terminal, blocked);
-        state.enabled = team_enabled;
 
         match step {
             AutonomyStep::Idle => {}

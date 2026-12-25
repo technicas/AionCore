@@ -761,7 +761,7 @@ fn tool_specs() -> Vec<TeamToolSpec> {
         TeamToolSpec {
             name: TeamToolName::TeamRequestLongRunning,
             permission: TeamToolPermission::AnyTeamAgent,
-            description: "Ask the user to confirm enabling long-running mode for this team. Call this only when the user explicitly says to keep going / not stop / run until done (e.g. '一直跑', '别停', '直到没有为止'). This does NOT enable the mode immediately: it creates a pending confirmation card the user must approve. Idempotent: a duplicate call returns the existing pending request_id without emitting a new event. Optional reason (max 500 characters). After approval the user starts a fresh budget cycle (defaults: 4 hours wall clock / 50 turns, configurable in settings), and renewal by re-requesting while active also opens a new cycle. Auto-continue is driven by actionable tasks on the task board — the task board is the fuel: keep using `team_task_create` / `team_task_update` to put upcoming work on the board and assign owners, even when the board looks empty; call `team_stop_long_running` when the goal is complete or nothing is left to assign.",
+            description: "Ask the user to confirm enabling long-running mode for this team. Call this only when the user explicitly says to keep going / not stop / run until done (e.g. '一直跑', '别停', '直到没有为止'). This does NOT enable the mode immediately: it creates a pending confirmation card the user must approve. Idempotent: a duplicate call returns the existing pending request_id without emitting a new event. Optional reason (max 500 characters). After approval the team's auto-continue switch is explicitly enabled together with long-running mode and the user starts a fresh budget cycle (defaults: 4 hours wall clock / 50 turns, configurable in settings); renewal by re-requesting while active also opens a new cycle. Auto-continue is driven by actionable tasks on the task board — the task board is the fuel: keep using `team_task_create` / `team_task_update` to put upcoming work on the board and assign owners, even when the board looks empty; call `team_stop_long_running` when the goal is complete or nothing is left to assign.",
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -816,6 +816,12 @@ mod tests {
         assert!(request.description.contains("team_task_update"));
         assert!(request.description.contains("team_stop_long_running"));
         assert!(request.description.contains("fresh budget cycle"));
+        assert!(
+            request
+                .description
+                .contains("auto-continue switch is explicitly enabled"),
+            "approval must document that it also explicitly enables team auto-continue"
+        );
 
         let stop = descriptors
             .iter()

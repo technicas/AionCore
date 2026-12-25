@@ -1364,7 +1364,12 @@ impl AutonomyStopReason {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TeamAutonomyStateResponse {
     pub team_id: String,
+    /// Effective switch: team-level `enabled && global_enabled`.
     pub enabled: bool,
+    /// Global auto-continue switch (`team.autoContinue.enabled`, default true).
+    /// Lets clients tell "global feature off" apart from "team not opted in".
+    #[serde(default)]
+    pub global_enabled: bool,
     pub paused: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_reason: Option<String>,

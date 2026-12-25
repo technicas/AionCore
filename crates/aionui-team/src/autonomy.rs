@@ -84,7 +84,8 @@ impl AutonomyState {
     pub fn defaults(team_id: &str, now_ms: TimestampMs) -> Self {
         Self {
             team_id: team_id.to_owned(),
-            enabled: true,
+            // P5-1599: auto-continue is an explicit opt-in; new teams start off.
+            enabled: false,
             paused: false,
             pause_reason: None,
             long_running_mode: false,
@@ -159,6 +160,8 @@ impl AutonomyState {
         TeamAutonomyStateResponse {
             team_id: self.team_id.clone(),
             enabled: self.enabled,
+            // Filled in by the service from the global settings switch.
+            global_enabled: false,
             paused: self.paused,
             pause_reason: self.pause_reason.clone(),
             long_running_mode: self.long_running_mode,
@@ -216,9 +219,10 @@ impl AutonomyState {
     }
 
     /// Apply an explicit Stop/cancel: paused with `reason`, clear long-running
-    /// mode and any pending confirmation request. Budget counters are kept
-    /// until the next user message/resume starts a new epoch.
+    /// mode, disarm the team-level opt-in and clear any pending confirmation
+    /// request. Budget counters are kept until an explicit new epoch starts.
     pub fn apply_stop(&mut self, reason: AutonomyStopReason, pause_reason: &str, now_ms: TimestampMs) {
+        self.enabled = false;
         self.paused = true;
         self.pause_reason = Some(pause_reason.to_owned());
         self.long_running_mode = false;
@@ -305,6 +309,7 @@ pub(crate) fn evaluate_autonomy(
             if state.is_engaged() {
                 state.last_stop_reason = Some(AutonomyStopReason::ErrorTerminal);
                 state.long_running_mode = false;
+                state.enabled = false;
                 state.updated_at = now_ms;
                 return AutonomyStep::Stop {
                     reason: AutonomyStopReason::ErrorTerminal,
@@ -325,6 +330,7 @@ pub(crate) fn evaluate_autonomy(
             if state.no_progress_count >= budget.max_no_progress {
                 state.last_stop_reason = Some(AutonomyStopReason::NoProgress);
                 state.long_running_mode = false;
+                state.enabled = false;
                 state.updated_at = now_ms;
                 return AutonomyStep::Stop {
                     reason: AutonomyStopReason::NoProgress,
@@ -337,6 +343,7 @@ pub(crate) fn evaluate_autonomy(
         if terminal.is_some() && state.is_engaged() {
             state.last_stop_reason = Some(AutonomyStopReason::GoalComplete);
             state.long_running_mode = false;
+            state.enabled = false;
             state.updated_at = now_ms;
             return AutonomyStep::Stop {
                 reason: AutonomyStopReason::GoalComplete,
@@ -349,6 +356,7 @@ pub(crate) fn evaluate_autonomy(
     if state.turns_used >= budget.max_turns {
         state.last_stop_reason = Some(AutonomyStopReason::MaxTurns);
         state.long_running_mode = false;
+        state.enabled = false;
         state.updated_at = now_ms;
         return AutonomyStep::Stop {
             reason: AutonomyStopReason::MaxTurns,
@@ -359,6 +367,7 @@ pub(crate) fn evaluate_autonomy(
     {
         state.last_stop_reason = Some(AutonomyStopReason::MaxWallClock);
         state.long_running_mode = false;
+        state.enabled = false;
         state.updated_at = now_ms;
         return AutonomyStep::Stop {
             reason: AutonomyStopReason::MaxWallClock,
@@ -506,6 +515,7 @@ mod tests {
     #[test]
     fn continues_when_board_actionable_and_stops_goal_complete_when_done() {
         let mut state = AutonomyState::defaults("t1", 0);
+        state.enabled = true;
         let tasks = vec![task("a", TaskStatus::Pending, 1, &[])];
         let step = evaluate_autonomy(&mut state, &budget(), 1000, &tasks, terminal(false, false), false);
         assert_eq!(
@@ -540,6 +550,7 @@ mod tests {
     #[test]
     fn long_running_mode_keeps_continuing_on_empty_board_past_no_progress_limit() {
         let mut state = AutonomyState::defaults("t1", 0);
+        state.enabled = true;
         state.long_running_mode = true;
         // REQ-058 a: long-running mode never accumulates no_progress and never
         // stops with NoProgress, even past max_no_progress (3).
@@ -569,6 +580,7 @@ mod tests {
     #[test]
     fn long_running_backoff_level_increments_on_empty_board_and_caps() {
         let mut state = AutonomyState::defaults("t1", 0);
+        state.enabled = true;
         state.long_running_mode = true;
         let expected_levels: [u32; 7] = [1, 2, 3, 4, 5, 5, 5];
         for (index, expected) in expected_levels.into_iter().enumerate() {
@@ -593,6 +605,7 @@ mod tests {
     #[test]
     fn long_running_backoff_increments_on_unchanged_stagnant_board() {
         let mut state = AutonomyState::defaults("t1", 0);
+        state.enabled = true;
         state.long_running_mode = true;
         let tasks = vec![task("a", TaskStatus::InProgress, 1, &[])];
         // First continue records the fingerprint baseline.
@@ -618,6 +631,7 @@ mod tests {
     #[test]
     fn long_running_backoff_resets_on_board_progress() {
         let mut state = AutonomyState::defaults("t1", 0);
+        state.enabled = true;
         state.long_running_mode = true;
         state.empty_board_backoff_level = 4;
         // Actionable board whose fingerprint differs from the baseline.
@@ -634,6 +648,7 @@ mod tests {
     #[test]
     fn ordinary_mode_backoff_level_stays_zero_and_interval_uses_base() {
         let mut state = AutonomyState::defaults("t1", 0);
+        state.enabled = true;
         state.empty_board_backoff_level = 3;
         let tasks = vec![task("a", TaskStatus::InProgress, 1, &[])];
         let step = evaluate_autonomy(&mut state, &budget(), 1_000, &tasks, None, false);
@@ -683,6 +698,7 @@ mod tests {
     fn long_running_stops_on_error_terminal_and_hard_budgets() {
         let tasks = vec![task("a", TaskStatus::Pending, 1, &[])];
         let mut state = AutonomyState::defaults("t1", 0);
+        state.enabled = true;
         state.long_running_mode = true;
         state.turns_used = 1;
         let step = evaluate_autonomy(&mut state, &budget(), 2_000, &tasks, terminal(false, true), false);
@@ -696,6 +712,7 @@ mod tests {
         assert!(!state.long_running_mode);
 
         let mut state = AutonomyState::defaults("t1", 0);
+        state.enabled = true;
         state.long_running_mode = true;
         state.turns_used = 50;
         let step = evaluate_autonomy(&mut state, &budget(), 2_000, &tasks, None, false);
@@ -708,6 +725,7 @@ mod tests {
         assert!(!state.long_running_mode);
 
         let mut state = AutonomyState::defaults("t1", 0);
+        state.enabled = true;
         state.long_running_mode = true;
         state.wall_clock_started_at = Some(1_000);
         state.turns_used = 1;
@@ -724,6 +742,7 @@ mod tests {
     #[test]
     fn budget_stops_on_max_turns_and_wall_clock() {
         let mut state = AutonomyState::defaults("t1", 0);
+        state.enabled = true;
         state.turns_used = 50;
         let tasks = vec![task("a", TaskStatus::Pending, 1, &[])];
         let step = evaluate_autonomy(&mut state, &budget(), 1000, &tasks, None, false);
@@ -735,6 +754,7 @@ mod tests {
         );
 
         let mut state = AutonomyState::defaults("t1", 0);
+        state.enabled = true;
         state.wall_clock_started_at = Some(1000);
         state.turns_used = 1;
         let step = evaluate_autonomy(&mut state, &budget(), 1000 + 4 * 60 * 60 * 1000, &tasks, None, false);
@@ -749,6 +769,7 @@ mod tests {
     #[test]
     fn error_terminal_stops_only_when_engaged() {
         let mut state = AutonomyState::defaults("t1", 0);
+        state.enabled = true;
         let tasks = vec![task("a", TaskStatus::Pending, 1, &[])];
         let step = evaluate_autonomy(&mut state, &budget(), 1000, &tasks, terminal(false, true), false);
         assert_eq!(step, AutonomyStep::Idle, "unengaged error must not emit a stop");
@@ -790,6 +811,7 @@ mod tests {
     #[test]
     fn progress_resets_no_progress_counter() {
         let mut state = AutonomyState::defaults("t1", 0);
+        state.enabled = true;
         let mut tasks = vec![task("a", TaskStatus::InProgress, 1, &[])];
         assert!(matches!(
             evaluate_autonomy(&mut state, &budget(), 1000, &tasks, None, false),
@@ -813,10 +835,12 @@ mod tests {
     #[test]
     fn explicit_stop_clears_long_running_and_resume_clears_pause_but_keeps_flag() {
         let mut state = AutonomyState::defaults("t1", 0);
+        state.enabled = true;
         state.long_running_mode = true;
         state.apply_stop(AutonomyStopReason::UserStop, PAUSE_REASON_USER_STOP, 100);
         assert!(state.paused);
         assert!(!state.long_running_mode, "explicit Stop must clear long_running_mode");
+        assert!(!state.enabled, "explicit Stop must disarm the team-level opt-in");
         assert_eq!(state.last_stop_reason, Some(AutonomyStopReason::UserStop));
 
         // Paused without a stop having cleared the flag — an ordinary user
@@ -874,5 +898,122 @@ mod tests {
         assert_eq!(format_budget_minutes(45 * 60_000), "45 分钟");
         assert_eq!(format_budget_minutes(4 * 3_600_000), "4 小时 0 分钟");
         assert_eq!(format_budget_minutes(3 * 3_600_000 + 25 * 60_000), "3 小时 25 分钟");
+    }
+
+    #[test]
+    fn defaults_enabled_is_false() {
+        let state = AutonomyState::defaults("t1", 0);
+        assert!(
+            !state.enabled,
+            "new teams default to auto-continue off (explicit opt-in)"
+        );
+    }
+
+    #[test]
+    fn disabled_by_default_evaluates_idle() {
+        let mut state = AutonomyState::defaults("t1", 0);
+        let tasks = vec![task("a", TaskStatus::Pending, 1, &[])];
+        let step = evaluate_autonomy(&mut state, &budget(), 1_000, &tasks, terminal(false, false), false);
+        assert_eq!(
+            step,
+            AutonomyStep::Idle,
+            "a team that has not opted in must not auto-continue"
+        );
+        assert_eq!(state.turns_used, 0);
+        assert_eq!(state.wall_clock_started_at, None);
+    }
+
+    #[test]
+    fn stop_disarms_enabled() {
+        let mut state = AutonomyState::defaults("t1", 0);
+        state.enabled = true;
+        state.long_running_mode = true;
+        state.apply_stop(AutonomyStopReason::UserStop, PAUSE_REASON_USER_STOP, 100);
+        assert!(!state.enabled, "explicit stop returns the team to off");
+        assert!(state.paused);
+        assert_eq!(state.pause_reason.as_deref(), Some(PAUSE_REASON_USER_STOP));
+        assert_eq!(state.last_stop_reason, Some(AutonomyStopReason::UserStop));
+        assert!(!state.long_running_mode);
+    }
+
+    #[test]
+    fn budget_stop_disarms_enabled_for_every_automatic_reason() {
+        let tasks = vec![task("a", TaskStatus::Pending, 1, &[])];
+        let done = vec![task("a", TaskStatus::Completed, 2, &[])];
+
+        // ErrorTerminal
+        let mut state = AutonomyState::defaults("t1", 0);
+        state.enabled = true;
+        state.turns_used = 1;
+        let step = evaluate_autonomy(&mut state, &budget(), 2_000, &tasks, terminal(false, true), false);
+        assert_eq!(
+            step,
+            AutonomyStep::Stop {
+                reason: AutonomyStopReason::ErrorTerminal
+            }
+        );
+        assert!(!state.enabled, "error_terminal stop must disarm enabled");
+
+        // NoProgress
+        let mut state = AutonomyState::defaults("t1", 0);
+        state.enabled = true;
+        state.turns_used = 2;
+        state.last_progress_fingerprint = Some(board_fingerprint(&tasks));
+        state.no_progress_count = budget().max_no_progress;
+        let step = evaluate_autonomy(&mut state, &budget(), 2_000, &tasks, terminal(true, false), false);
+        assert_eq!(
+            step,
+            AutonomyStep::Stop {
+                reason: AutonomyStopReason::NoProgress
+            }
+        );
+        assert!(!state.enabled, "no_progress stop must disarm enabled");
+
+        // GoalComplete
+        let mut state = AutonomyState::defaults("t1", 0);
+        state.enabled = true;
+        state.turns_used = 1;
+        let step = evaluate_autonomy(&mut state, &budget(), 2_000, &done, terminal(true, false), false);
+        assert_eq!(
+            step,
+            AutonomyStep::Stop {
+                reason: AutonomyStopReason::GoalComplete
+            }
+        );
+        assert!(!state.enabled, "goal_complete stop must disarm enabled");
+
+        // MaxTurns
+        let mut state = AutonomyState::defaults("t1", 0);
+        state.enabled = true;
+        state.turns_used = budget().max_turns;
+        let step = evaluate_autonomy(&mut state, &budget(), 2_000, &tasks, None, false);
+        assert_eq!(
+            step,
+            AutonomyStep::Stop {
+                reason: AutonomyStopReason::MaxTurns
+            }
+        );
+        assert!(!state.enabled, "max_turns stop must disarm enabled");
+
+        // MaxWallClock
+        let mut state = AutonomyState::defaults("t1", 0);
+        state.enabled = true;
+        state.turns_used = 1;
+        state.wall_clock_started_at = Some(1_000);
+        let step = evaluate_autonomy(
+            &mut state,
+            &budget(),
+            1_000 + budget().max_wall_clock_ms(),
+            &tasks,
+            None,
+            false,
+        );
+        assert_eq!(
+            step,
+            AutonomyStep::Stop {
+                reason: AutonomyStopReason::MaxWallClock
+            }
+        );
+        assert!(!state.enabled, "max_wall_clock stop must disarm enabled");
     }
 }
