@@ -66,31 +66,63 @@ impl WebSocketManager {
         token: String,
         tx: mpsc::Sender<WsOutbound>,
     ) -> (ConnectionId, watch::Receiver<Option<ConnectionClose>>) {
-        self.add_client_with_heartbeat(user_id, token, tx, true)
+        // Legacy registration: no send loop receives `ping_rx`; the keepalive
+        // receiver inside ClientInfo keeps the ping watch open so the heartbeat
+        // tick does not treat it as a dead send loop.
+        let (id, close_rx, _ping_rx) = self.register_client(user_id, token, tx, true, true);
+        (id, close_rx)
     }
 
     /// Register a new authenticated client connection with an explicit
     /// heartbeat participation flag.
+    ///
+    /// Returns the connection id, the close-request receiver and the
+    /// out-of-band heartbeat ping receiver. The send loop must keep the ping
+    /// receiver alive: the heartbeat tick treats a closed ping channel (no
+    /// receiver left) as "send loop gone" and removes the connection.
     pub fn add_client_with_heartbeat(
         &self,
         user_id: String,
         token: String,
         tx: mpsc::Sender<WsOutbound>,
         heartbeat: bool,
-    ) -> (ConnectionId, watch::Receiver<Option<ConnectionClose>>) {
+    ) -> (
+        ConnectionId,
+        watch::Receiver<Option<ConnectionClose>>,
+        watch::Receiver<Option<String>>,
+    ) {
+        self.register_client(user_id, token, tx, heartbeat, false)
+    }
+
+    fn register_client(
+        &self,
+        user_id: String,
+        token: String,
+        tx: mpsc::Sender<WsOutbound>,
+        heartbeat: bool,
+        legacy_keepalive: bool,
+    ) -> (
+        ConnectionId,
+        watch::Receiver<Option<ConnectionClose>>,
+        watch::Receiver<Option<String>>,
+    ) {
         let id = ConnectionId(self.next_id.fetch_add(1, Ordering::Relaxed));
         let (close_tx, close_rx) = watch::channel::<Option<ConnectionClose>>(None);
+        let (ping_tx, ping_rx) = watch::channel::<Option<String>>(None);
+        let legacy_ping_keepalive = legacy_keepalive.then(|| ping_tx.subscribe());
         let info = ClientInfo {
             user_id,
             token,
             last_ping: Instant::now(),
             tx,
             close_tx,
+            ping_tx,
+            legacy_ping_keepalive,
             heartbeat,
         };
         self.connections.insert(id, info);
         debug!(%id, heartbeat, "client added");
-        (id, close_rx)
+        (id, close_rx, ping_rx)
     }
 
     /// Force-close a connection: remove it from the manager and signal its
@@ -236,6 +268,7 @@ impl WebSocketManager {
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     warn!(
                         %conn_id,
+                        event_name = %msg.name,
                         code = RealtimeError::Backpressure.code(),
                         "outbound channel full, broadcast message dropped"
                     );
@@ -275,6 +308,7 @@ impl WebSocketManager {
                     warn!(
                         %conn_id,
                         user_id = %user_id,
+                        event_name = %msg.name,
                         code = RealtimeError::Backpressure.code(),
                         "outbound channel full, user broadcast message dropped"
                     );
@@ -553,21 +587,24 @@ fn heartbeat_tick_at(connections: &DashMap<ConnectionId, ClientInfo>, token_vali
             continue;
         }
 
-        // 3. Send ping
+        // 3. Queue the heartbeat ping out-of-band (BUG-219).
+        //
+        // The ping no longer shares the bounded business queue: a full
+        // broadcast queue used to drop it, the client never answered, and the
+        // timeout check killed a live but slow connection. `send_replace` on the
+        // per-connection watch slot never fails and keeps only the newest ping;
+        // the send loop drains it ahead of business frames. A closed ping watch
+        // (receiver dropped with the send loop) keeps the old "Closed" cleanup.
+        if client.ping_tx.is_closed() {
+            to_remove.push(conn_id);
+            continue;
+        }
         let duration = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         let timestamp = duration.as_secs() * 1000 + u64::from(duration.subsec_millis());
 
         let ping = WebSocketMessage::new("ping", json!({"timestamp": timestamp}));
         if let Ok(text) = serde_json::to_string(&ping) {
-            match client.tx.try_send(WsOutbound::Text(text)) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    warn!(%conn_id, "outbound channel full, ping dropped");
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    to_remove.push(conn_id);
-                }
-            }
+            client.ping_tx.send_replace(Some(text));
         }
     }
 
@@ -702,6 +739,10 @@ mod tests {
         heartbeat: bool,
     ) -> (ClientInfo, watch::Receiver<Option<ConnectionClose>>) {
         let (close_tx, close_rx) = watch::channel(None);
+        let (ping_tx, _ping_rx) = watch::channel(None);
+        // Direct-ClientInfo helpers have no send loop, so keep the ping watch
+        // open the same way legacy manager registrations do.
+        let legacy_ping_keepalive = Some(ping_tx.subscribe());
         (
             ClientInfo {
                 user_id: user_id.into(),
@@ -709,9 +750,39 @@ mod tests {
                 last_ping,
                 tx,
                 close_tx,
+                ping_tx,
+                legacy_ping_keepalive,
                 heartbeat,
             },
             close_rx,
+        )
+    }
+
+    fn client_info_with_ping(
+        user_id: &str,
+        token: &str,
+        last_ping: Instant,
+        tx: mpsc::Sender<WsOutbound>,
+    ) -> (
+        ClientInfo,
+        watch::Receiver<Option<ConnectionClose>>,
+        watch::Receiver<Option<String>>,
+    ) {
+        let (close_tx, close_rx) = watch::channel(None);
+        let (ping_tx, ping_rx) = watch::channel(None);
+        (
+            ClientInfo {
+                user_id: user_id.into(),
+                token: token.into(),
+                last_ping,
+                tx,
+                close_tx,
+                ping_tx,
+                legacy_ping_keepalive: None,
+                heartbeat: true,
+            },
+            close_rx,
+            ping_rx,
         )
     }
 
@@ -1019,24 +1090,23 @@ mod tests {
         let connections = Arc::new(DashMap::new());
         let (tx, mut rx) = new_client_tx();
 
-        let (info, _close_rx) = client_info("user-a", "valid", Instant::now(), tx);
+        let (info, _close_rx, mut ping_rx) = client_info_with_ping("user-a", "valid", Instant::now(), tx);
         connections.insert(ConnectionId(1), info);
 
         heartbeat_tick(&connections, &always_valid());
 
         // Should still be connected
         assert_eq!(connections.len(), 1);
+        assert!(
+            rx.try_recv().is_err(),
+            "ping must not enter the bounded business queue (BUG-219)"
+        );
 
-        // Should have received a ping
-        let msg = rx.try_recv().unwrap();
-        match msg {
-            WsOutbound::Text(text) => {
-                let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
-                assert_eq!(parsed["name"], "ping");
-                assert!(parsed["data"]["timestamp"].is_u64());
-            }
-            _ => panic!("expected Text ping"),
-        }
+        // Should have queued a ping on the out-of-band watch slot
+        let text = ping_rx.borrow_and_update().clone().expect("ping queued out-of-band");
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["name"], "ping");
+        assert!(parsed["data"]["timestamp"].is_u64());
     }
 
     #[test]
@@ -1343,7 +1413,7 @@ mod tests {
     fn add_client_with_heartbeat_stores_flag_and_defaults_true() {
         let mgr = WebSocketManager::new();
         let (tx1, _rx1) = new_client_tx();
-        let (id1, _close1) = mgr.add_client_with_heartbeat("user-a".into(), "t".into(), tx1, false);
+        let (id1, _close1, _ping1) = mgr.add_client_with_heartbeat("user-a".into(), "t".into(), tx1, false);
         let (tx2, _rx2) = new_client_tx();
         let (id2, _close2) = mgr.add_client_with_shutdown("user-a".into(), "t".into(), tx2);
 
@@ -1355,9 +1425,10 @@ mod tests {
     async fn start_heartbeat_once_is_idempotent_and_pings_opt_in_connections() {
         let mgr = WebSocketManager::new();
         let (tx, mut rx) = new_client_tx();
-        let (_id, _close) = mgr.add_client_with_heartbeat("user-a".into(), "valid".into(), tx, true);
+        let (_id, _close, mut ping_rx) = mgr.add_client_with_heartbeat("user-a".into(), "valid".into(), tx, true);
         let (tx_old, mut rx_old) = new_client_tx();
-        let (_id_old, _close_old) = mgr.add_client_with_heartbeat("user-a".into(), "valid".into(), tx_old, false);
+        let (_id_old, _close_old, ping_rx_old) =
+            mgr.add_client_with_heartbeat("user-a".into(), "valid".into(), tx_old, false);
 
         let first = mgr.start_heartbeat_once(always_valid());
         assert!(first.is_some(), "first start returns the handle");
@@ -1367,19 +1438,26 @@ mod tests {
         );
 
         // The first interval tick fires immediately: only the opted-in
-        // connection receives the ping.
-        let msg = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+        // connection receives the ping (on its out-of-band watch slot).
+        tokio::time::timeout(std::time::Duration::from_secs(1), ping_rx.changed())
             .await
             .expect("ping within 1s")
-            .expect("channel open");
-        match msg {
-            WsOutbound::Text(text) => {
-                let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
-                assert_eq!(parsed["name"], "ping");
-            }
-            other => panic!("expected ping, got {other:?}"),
-        }
-        assert!(rx_old.try_recv().is_err(), "unmarked connection must not receive pings");
+            .expect("ping channel open");
+        let text = ping_rx.borrow_and_update().clone().expect("ping text");
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["name"], "ping");
+        assert!(
+            rx.try_recv().is_err(),
+            "ping must not enter the bounded business queue (BUG-219)"
+        );
+        assert!(
+            ping_rx_old.borrow().is_none(),
+            "unmarked connection must not receive pings"
+        );
+        assert!(
+            rx_old.try_recv().is_err(),
+            "unmarked connection gets no business frame either"
+        );
 
         first.unwrap().abort();
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -1404,9 +1482,9 @@ mod tests {
     async fn revalidate_sessions_once_closes_invalidated_opted_in_and_unmarked_connections() {
         let mgr = WebSocketManager::new();
         let (tx_a, mut rx_a) = new_client_tx();
-        let (id_a, close_a) = mgr.add_client_with_heartbeat("user-a".into(), "tok-a".into(), tx_a, true);
+        let (id_a, close_a, _ping_a) = mgr.add_client_with_heartbeat("user-a".into(), "tok-a".into(), tx_a, true);
         let (tx_b, mut rx_b) = new_client_tx();
-        let (id_b, close_b) = mgr.add_client_with_heartbeat("user-a".into(), "tok-a".into(), tx_b, false);
+        let (id_b, close_b, _ping_b) = mgr.add_client_with_heartbeat("user-a".into(), "tok-a".into(), tx_b, false);
 
         let closed = mgr.revalidate_sessions_once(&check_result(SessionCheck::Invalid)).await;
         assert_eq!(closed, 2, "both opted-in and unmarked connections must be closed");
@@ -1449,7 +1527,7 @@ mod tests {
     async fn revalidate_sessions_once_unavailable_keeps_connection() {
         let mgr = WebSocketManager::new();
         let (tx, mut rx) = new_client_tx();
-        let (id, close_rx) = mgr.add_client_with_heartbeat("user-a".into(), "tok".into(), tx, false);
+        let (id, close_rx, _ping) = mgr.add_client_with_heartbeat("user-a".into(), "tok".into(), tx, false);
 
         let closed = mgr
             .revalidate_sessions_once(&check_result(SessionCheck::Unavailable))
@@ -1466,7 +1544,7 @@ mod tests {
         let mgr = WebSocketManager::new();
         let (tx, mut rx) = mpsc::channel(1);
         tx.try_send(WsOutbound::Text("queued".into())).unwrap();
-        let (_id, close_rx) = mgr.add_client_with_heartbeat("user-a".into(), "tok".into(), tx, false);
+        let (_id, close_rx, _ping) = mgr.add_client_with_heartbeat("user-a".into(), "tok".into(), tx, false);
 
         assert_eq!(
             mgr.revalidate_sessions_once(&check_result(SessionCheck::Invalid)).await,
@@ -1487,7 +1565,7 @@ mod tests {
     async fn start_session_revalidation_once_is_idempotent_and_runs_periodically() {
         let mgr = WebSocketManager::new();
         let (tx, mut rx) = new_client_tx();
-        let (_id, _close) = mgr.add_client_with_heartbeat("user-a".into(), "tok".into(), tx, false);
+        let (_id, _close, _ping) = mgr.add_client_with_heartbeat("user-a".into(), "tok".into(), tx, false);
 
         let first = mgr.start_session_revalidation_once(
             check_result(SessionCheck::Invalid),
@@ -1512,5 +1590,103 @@ mod tests {
 
         first.unwrap().abort();
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // BUG-219: a full broadcast queue must not drop the heartbeat ping — it is
+    // queued on the per-connection watch slot and the connection stays alive.
+    #[test]
+    fn heartbeat_tick_queues_ping_out_of_band_when_broadcast_queue_full() {
+        let connections = Arc::new(DashMap::new());
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(WsOutbound::Text("queued".into())).unwrap();
+        let base = Instant::now();
+        let (info, close_rx, mut ping_rx) = client_info_with_ping("user-a", "valid", base, tx);
+        connections.insert(ConnectionId(1), info);
+
+        heartbeat_tick_at(&connections, &always_valid(), base + HEARTBEAT_INTERVAL);
+
+        assert_eq!(
+            connections.len(),
+            1,
+            "a full broadcast queue must not close the connection"
+        );
+        let text = ping_rx.borrow_and_update().clone().expect("ping queued out-of-band");
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["name"], "ping");
+        assert!(parsed["data"]["timestamp"].is_u64());
+        assert_eq!(rx.try_recv().unwrap(), WsOutbound::Text("queued".into()));
+        assert!(rx.try_recv().is_err(), "ping must not enter the business queue");
+        assert!(close_rx.borrow().is_none());
+    }
+
+    // BUG-219: the out-of-band ping does not fake liveness — a client that
+    // never answers pong is still closed at the 60s timeout.
+    #[test]
+    fn heartbeat_tick_still_times_out_when_ping_is_never_consumed() {
+        let connections = Arc::new(DashMap::new());
+        let (tx, mut rx) = new_client_tx();
+        let base = Instant::now();
+        let (info, _close_rx, ping_rx) = client_info_with_ping("user-a", "valid", base, tx);
+        connections.insert(ConnectionId(1), info);
+
+        // First tick queues a ping; the client never consumes/answers it.
+        heartbeat_tick_at(&connections, &always_valid(), base + HEARTBEAT_INTERVAL);
+        assert_eq!(connections.len(), 1);
+        assert!(ping_rx.borrow().is_some());
+
+        // No pong refreshed `last_ping`: the 60s timeout still fires.
+        heartbeat_tick_at(
+            &connections,
+            &always_valid(),
+            base + HEARTBEAT_TIMEOUT * 2 + Duration::from_secs(1),
+        );
+        assert_eq!(connections.len(), 0);
+        match rx.try_recv().unwrap() {
+            WsOutbound::TextThenClose(text, code, reason) => {
+                assert_realtime_heartbeat_timeout(&text);
+                assert_eq!(code, WebSocketCloseCode::TryAgainLater);
+                assert_eq!(reason, "heartbeat timeout");
+            }
+            other => panic!("expected realtime heartbeat-timeout terminal message, got {other:?}"),
+        }
+    }
+
+    // BUG-219: dropping the ping receiver (send loop gone) removes the
+    // connection on the next tick, equivalent to the old mpsc Closed branch.
+    #[test]
+    fn heartbeat_tick_removes_connection_when_ping_receiver_is_dropped() {
+        let mgr = WebSocketManager::new();
+        let (tx, mut rx) = new_client_tx();
+        let (id, _close_rx, ping_rx) = mgr.add_client_with_heartbeat("user-a".into(), "valid".into(), tx, true);
+        drop(ping_rx);
+
+        heartbeat_tick(&mgr.connections, &always_valid());
+
+        assert_eq!(mgr.client_count(), 0, "a closed ping watch means the send loop is gone");
+        assert!(
+            rx.try_recv().is_err(),
+            "the removed connection is not pinged or closed via the business queue"
+        );
+        assert!(mgr.connections.get(&id).is_none());
+    }
+
+    // Pong refreshes last_ping and the next tick queues another out-of-band ping.
+    #[test]
+    fn heartbeat_tick_ping_after_pong_keeps_connection() {
+        let connections = Arc::new(DashMap::new());
+        let (tx, mut rx) = new_client_tx();
+        let base = Instant::now();
+        let (info, _close_rx, ping_rx) = client_info_with_ping("user-a", "valid", base + Duration::from_secs(20), tx);
+        connections.insert(ConnectionId(1), info);
+
+        heartbeat_tick_at(
+            &connections,
+            &always_valid(),
+            base + HEARTBEAT_TIMEOUT + Duration::from_secs(1),
+        );
+
+        assert_eq!(connections.len(), 1, "a fresh pong keeps the connection alive");
+        assert!(ping_rx.borrow().is_some(), "ping queued out-of-band");
+        assert!(rx.try_recv().is_err());
     }
 }

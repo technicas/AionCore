@@ -162,6 +162,20 @@ pub struct ClientInfo {
     pub tx: mpsc::Sender<WsOutbound>,
     /// Server-initiated close request observed by the connection's send loop.
     pub close_tx: tokio::sync::watch::Sender<Option<ConnectionClose>>,
+    /// Out-of-band pending heartbeat ping (already-serialized text frame).
+    ///
+    /// Separate from the bounded business `tx` queue: the heartbeat tick uses
+    /// `send_replace` (overwrite, never Full/dropped) and the connection's
+    /// send loop drains it with higher priority than business frames. BUG-219.
+    pub ping_tx: tokio::sync::watch::Sender<Option<String>>,
+    /// Keeps the ping watch open for legacy registrations that do not hand a
+    /// `ping_rx` to a send loop (`add_client` / `add_client_with_shutdown`).
+    /// `None` for `add_client_with_heartbeat` callers: they own the returned
+    /// receiver, so dropping it makes `ping_tx.is_closed()` the "no send loop"
+    /// signal the heartbeat tick uses as its cleanup fallback.
+    /// Held only for its receiver lifetime — never read.
+    #[allow(dead_code)]
+    pub(crate) legacy_ping_keepalive: Option<tokio::sync::watch::Receiver<Option<String>>>,
     /// Whether the heartbeat loop (ping / timeout / token check) applies to
     /// this connection. Defaults to `true` for manager-level callers; the
     /// WebSocket handler sets it from the client's `?heartbeat=1` opt-in so

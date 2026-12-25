@@ -106,7 +106,7 @@ async fn handle_socket(socket: WebSocket, token: Option<String>, heartbeat: bool
     };
 
     let (tx, rx) = mpsc::channel::<WsOutbound>(PER_CONNECTION_BUFFER);
-    let (conn_id, close_rx) = state
+    let (conn_id, close_rx, ping_rx) = state
         .manager
         .add_client_with_heartbeat(user_id.clone(), token, tx, heartbeat);
 
@@ -115,7 +115,7 @@ async fn handle_socket(socket: WebSocket, token: Option<String>, heartbeat: bool
     let (ws_sender, ws_receiver) = socket.split();
     let close_observer = close_rx.clone();
 
-    let mut send_handle = tokio::spawn(send_loop(conn_id, rx, ws_sender, close_rx));
+    let mut send_handle = tokio::spawn(send_loop(conn_id, rx, ws_sender, close_rx, ping_rx));
 
     // Whichever side finishes first tears the whole connection down: a
     // server-initiated close (sent by send_loop) must end recv_loop too,
@@ -162,8 +162,54 @@ async fn send_realtime_error_and_close(mut socket: WebSocket, error: RealtimeErr
 /// is being torn down. A peer that stops reading must not pin teardown.
 const CLOSE_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// Result of writing one text frame while watching the close signal.
+enum SendOutcome {
+    /// Frame written.
+    Sent,
+    /// An explicit close request arrived while the frame was in flight; the
+    /// frame was cancelled and the loop should break to the close path.
+    CloseRequested,
+    /// The socket write failed; the loop should exit.
+    SocketClosed,
+    /// The close sender was dropped mid-send; the frame was dropped and the
+    /// loop should stop watching `close_rx` and drain the rest.
+    WatchDropped,
+}
+
+/// Write one text frame while staying close-aware (same cancellation shape as
+/// the original `WsOutbound::Text` branch): `close_rx` wins over an in-flight
+/// write, and a dropped close sender switches the loop to drain mode.
+async fn send_text_watched(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    conn_id: ConnectionId,
+    text: String,
+    close_rx: &mut watch::Receiver<Option<ConnectionClose>>,
+) -> SendOutcome {
+    let send_fut = sender.send(Message::Text(text.into()));
+    tokio::pin!(send_fut);
+    tokio::select! {
+        biased;
+        changed = close_rx.changed() => match changed {
+            // Explicit close requested while this frame was in flight.
+            Ok(()) => SendOutcome::CloseRequested,
+            // close_tx dropped mid-send: drop this frame and drain the rest.
+            Err(_) => SendOutcome::WatchDropped,
+        },
+        res = &mut send_fut => {
+            if res.is_err() {
+                debug!(%conn_id, "send loop: socket write failed, exiting");
+                SendOutcome::SocketClosed
+            } else {
+                SendOutcome::Sent
+            }
+        }
+    }
+}
+
 /// Reads `WsOutbound` from the per-connection channel and forwards them to the
-/// WebSocket sink, and honors server-initiated close requests on `close_rx`.
+/// WebSocket sink, honors server-initiated close requests on `close_rx`, and
+/// drains the out-of-band heartbeat ping slot (`ping_rx`) ahead of business
+/// frames (priority: close > ping > business, BUG-219).
 ///
 /// `Close` / `TextThenClose` frames and server-initiated closes are terminal:
 /// after sending the Close frame (bounded by [`CLOSE_WRITE_TIMEOUT`]) the loop
@@ -173,6 +219,7 @@ async fn send_loop(
     mut rx: mpsc::Receiver<WsOutbound>,
     mut sender: futures_util::stream::SplitSink<WebSocket, Message>,
     mut close_rx: watch::Receiver<Option<ConnectionClose>>,
+    mut ping_rx: watch::Receiver<Option<String>>,
 ) {
     // A close request may have arrived between registration and this task starting.
     let initial_close = close_rx.borrow_and_update().clone();
@@ -180,8 +227,12 @@ async fn send_loop(
         send_close(&mut sender, conn_id, close.code, close.reason).await;
         return;
     }
+    // Mark the initial `None` ping slot as seen so `changed()` only fires for
+    // pings queued after this send loop started.
+    let _ = ping_rx.borrow_and_update();
 
     let mut watch_open = true;
+    let mut ping_open = true;
     loop {
         let next = if watch_open {
             tokio::select! {
@@ -198,6 +249,27 @@ async fn send_loop(
                         }
                     }
                 }
+                changed = ping_rx.changed(), if ping_open => {
+                    match changed {
+                        Ok(()) => {
+                            let ping_text = ping_rx.borrow_and_update().clone();
+                            if let Some(text) = ping_text {
+                                match send_text_watched(&mut sender, conn_id, text, &mut close_rx).await {
+                                    SendOutcome::Sent => {}
+                                    SendOutcome::CloseRequested => break,
+                                    SendOutcome::SocketClosed => return,
+                                    SendOutcome::WatchDropped => {
+                                        watch_open = false;
+                                    }
+                                }
+                            }
+                        }
+                        // Ping sender dropped (connection removed): the branch
+                        // would be immediately ready forever; stop polling it.
+                        Err(_) => ping_open = false,
+                    }
+                    continue;
+                }
                 outbound = rx.recv() => outbound,
             }
         } else {
@@ -213,25 +285,12 @@ async fn send_loop(
                     }
                     continue;
                 }
-                let send_fut = sender.send(Message::Text(text.into()));
-                tokio::pin!(send_fut);
-                tokio::select! {
-                    biased;
-                    changed = close_rx.changed() => {
-                        match changed {
-                            // Explicit close requested while this frame was in flight.
-                            Ok(()) => break,
-                            // close_tx dropped mid-send: drop this frame and drain the rest.
-                            Err(_) => {
-                                watch_open = false;
-                            }
-                        }
-                    }
-                    res = &mut send_fut => {
-                        if res.is_err() {
-                            debug!(%conn_id, "send loop: socket write failed, exiting");
-                            return;
-                        }
+                match send_text_watched(&mut sender, conn_id, text, &mut close_rx).await {
+                    SendOutcome::Sent => {}
+                    SendOutcome::CloseRequested => break,
+                    SendOutcome::SocketClosed => return,
+                    SendOutcome::WatchDropped => {
+                        watch_open = false;
                     }
                 }
             }

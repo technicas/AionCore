@@ -167,24 +167,25 @@ fn send_to_reaches_only_target_connection() {
 async fn heartbeat_sends_ping_and_keeps_healthy_connections() {
     let mgr = WebSocketManager::new();
     let (tx, mut rx) = new_client_tx();
-    mgr.add_client("valid-token".into(), tx);
+    // BUG-219: the heartbeat ping rides the per-connection watch slot.
+    let (_id, _close, mut ping_rx) =
+        mgr.add_client_with_heartbeat("system_default_user".into(), "valid-token".into(), tx, true);
 
     let handle = mgr.start_heartbeat(always_valid());
 
     // Wait for first heartbeat tick (interval is 30s, but first tick fires immediately)
-    let msg = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+    tokio::time::timeout(Duration::from_secs(2), ping_rx.changed())
         .await
         .expect("timeout waiting for ping")
-        .expect("channel closed");
-
-    match msg {
-        WsOutbound::Text(text) => {
-            let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
-            assert_eq!(parsed["name"], "ping");
-            assert!(parsed["data"]["timestamp"].is_u64());
-        }
-        other => panic!("expected ping Text, got {other:?}"),
-    }
+        .expect("ping channel open");
+    let text = ping_rx.borrow_and_update().clone().expect("ping text");
+    let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(parsed["name"], "ping");
+    assert!(parsed["data"]["timestamp"].is_u64());
+    assert!(
+        rx.try_recv().is_err(),
+        "ping must not enter the bounded business queue (BUG-219)"
+    );
 
     // Connection should still be alive
     assert_eq!(mgr.client_count(), 1);
