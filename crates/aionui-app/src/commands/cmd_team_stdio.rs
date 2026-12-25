@@ -334,6 +334,15 @@ struct RenameAgentParams {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct SetMemberRulesParams {
+    /// Agent slot_id whose member rules to update.
+    slot_id: String,
+    /// Member rules text; empty or whitespace clears the member rules.
+    rules: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ClearAgentContextParams {
     /// Agent slot_id whose context should be cleared.
     slot_id: String,
@@ -496,6 +505,18 @@ impl TeamStdioServer {
         self.forward_to_tcp(
             "team_rename_agent",
             &serde_json::json!({ "slot_id": params.slot_id, "new_name": params.new_name }),
+        )
+        .await
+    }
+
+    #[tool(
+        name = "team_set_member_rules",
+        description = "Set or clear a team member's own rules (appended after the assistant rules; takes effect on the member's next turn). Lead only."
+    )]
+    async fn set_member_rules(&self, Parameters(params): Parameters<SetMemberRulesParams>) -> CallToolResult {
+        self.forward_to_tcp(
+            "team_set_member_rules",
+            &serde_json::json!({ "slot_id": params.slot_id, "rules": params.rules }),
         )
         .await
     }
@@ -1076,7 +1097,7 @@ mod tests {
     fn team_stdio_descriptions_match_prompt_registry() {
         let router = TeamStdioServer::tool_router();
         let tools = router.list_all();
-        assert_eq!(tools.len(), 20, "stdio must expose the complete shared registry");
+        assert_eq!(tools.len(), 21, "stdio must expose the complete shared registry");
         let mut actual_names: Vec<_> = tools.iter().map(|tool| tool.name.as_ref()).collect();
         actual_names.sort_unstable();
         let mut expected_names: Vec<_> = aionui_team_prompts::tools::team_tool_specs()

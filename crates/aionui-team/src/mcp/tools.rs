@@ -211,6 +211,13 @@ pub struct RenameAgentInput {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetMemberRulesInput {
+    pub slot_id: String,
+    pub rules: String,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct ClearAgentContextInput {
     pub slot_id: String,
 }
@@ -247,7 +254,7 @@ mod tests {
 
     #[test]
     fn all_descriptors_count() {
-        assert_eq!(all_tool_descriptors().len(), 20);
+        assert_eq!(all_tool_descriptors().len(), 21);
     }
 
     #[test]
@@ -256,7 +263,22 @@ mod tests {
         let mut names: Vec<&str> = descs.iter().map(|d| d.name.as_str()).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 20);
+        assert_eq!(names.len(), 21);
+    }
+
+    #[test]
+    fn member_rules_tool_is_lead_only() {
+        assert!(authorize_tool(TeammateRole::Lead, "team_set_member_rules").is_ok());
+        let err = authorize_tool(TeammateRole::Teammate, "team_set_member_rules").unwrap_err();
+        assert_eq!(err, "Only Lead can use team_set_member_rules");
+        let parsed: SetMemberRulesInput =
+            serde_json::from_value(json!({"slot_id": "worker-1", "rules": "Rule X"})).unwrap();
+        assert_eq!(parsed.slot_id, "worker-1");
+        assert_eq!(parsed.rules, "Rule X");
+        assert!(
+            serde_json::from_value::<SetMemberRulesInput>(json!({"slot_id": "worker-1", "rules": "X", "extra": 1}))
+                .is_err()
+        );
     }
 
     #[test]

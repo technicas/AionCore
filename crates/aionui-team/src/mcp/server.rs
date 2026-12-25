@@ -27,7 +27,8 @@ use super::protocol::{
 use super::tools::{
     ClearAgentContextInput, InterruptAgentInput, ListSkillRequestsInput, ListSkillsInput, ReadMessagesInput,
     RenameAgentInput, RequestSkillsInput, ReviewSkillRequestInput, SendMessageInput, SetAgentSkillsInput,
-    ShutdownAgentInput, SpawnAgentInput, TaskCreateInput, TaskListInput, TaskListStatusInput, TaskUpdateInput,
+    SetMemberRulesInput, ShutdownAgentInput, SpawnAgentInput, TaskCreateInput, TaskListInput, TaskListStatusInput,
+    TaskUpdateInput,
 };
 
 // ---------------------------------------------------------------------------
@@ -606,6 +607,7 @@ pub(crate) async fn dispatch_tool(
         "team_task_list" => exec_task_list(arguments, scheduler).await,
         "team_members" => exec_members(scheduler).await,
         "team_rename_agent" => exec_rename_agent(arguments, scheduler, service, team_id).await,
+        "team_set_member_rules" => exec_set_member_rules(arguments, scheduler, service, team_id).await,
         "team_clear_agent_context" => exec_clear_agent_context(arguments, scheduler, service, team_id).await,
         "team_shutdown_agent" => {
             exec_shutdown_agent(arguments, scheduler, service, team_id, caller_slot_id, caller_role).await
@@ -1842,6 +1844,45 @@ async fn exec_rename_agent(
     }))
 }
 
+async fn exec_set_member_rules(
+    args: &Value,
+    scheduler: &TeammateManager,
+    service: &Weak<TeamSessionService>,
+    team_id: &str,
+) -> Result<String, ToolCallError> {
+    let input: SetMemberRulesInput = serde_json::from_value(args.clone())
+        .map_err(|e| ToolCallError::from_message(format!("Invalid params: {e}")))?;
+    let resolved_slot = resolve_agent_target(scheduler, &input.slot_id, false)
+        .await
+        .map_err(ToolCallError::from_message)?;
+    let service = service
+        .upgrade()
+        .ok_or_else(|| ToolCallError::from_message("Team service not available"))?;
+    let user_id = service
+        .get_session_user_id(team_id)
+        .await
+        .ok_or_else(|| ToolCallError::from_message(format!("No active session for team {team_id}")))?;
+    service
+        .update_agent_member_rules(&user_id, team_id, &resolved_slot, &input.rules)
+        .await
+        .map_err(|e| ToolCallError::from_message(e.to_string()))?;
+    let team = service
+        .get_team(&user_id, team_id)
+        .await
+        .map_err(|e| ToolCallError::from_message(e.to_string()))?;
+    let member_rules = team
+        .assistants
+        .iter()
+        .find(|assistant| assistant.slot_id == resolved_slot)
+        .and_then(|assistant| assistant.member_rules.clone());
+    json_text(&json!({
+        "status": "ok",
+        "action": "member_rules_updated",
+        "slot_id": resolved_slot,
+        "member_rules": member_rules,
+    }))
+}
+
 async fn exec_clear_agent_context(
     args: &Value,
     scheduler: &TeammateManager,
@@ -2580,6 +2621,153 @@ mod tests {
     fn agent_json_keeps_populated_assistant_id() {
         let value = agent_json(&sample_agent(Some("claude"))).unwrap();
         assert_eq!(value["assistant_id"], "claude");
+    }
+
+    #[test]
+    fn agent_json_includes_member_rules_when_set_and_omits_when_unset() {
+        let mut agent = sample_agent(Some("claude"));
+        assert!(agent_json(&agent).unwrap().get("member_rules").is_none());
+        agent.member_rules = Some("Rule M".into());
+        assert_eq!(agent_json(&agent).unwrap()["member_rules"], "Rule M");
+    }
+
+    fn member_rules_team_request(name: &str, assistant_id: Option<&str>) -> aionui_api_types::CreateTeamRequest {
+        let agent = |name: &str, role: &str| aionui_api_types::TeamAgentInput {
+            name: name.into(),
+            role: role.into(),
+            backend: Some("acp".into()),
+            model: "claude".into(),
+            assistant_id: assistant_id.map(str::to_owned),
+            conversation_id: None,
+            member_rules: None,
+        };
+        aionui_api_types::CreateTeamRequest {
+            name: name.into(),
+            agents: vec![agent("Lead", "lead"), agent("Worker", "teammate")],
+            workspace: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn team_set_member_rules_lead_updates_persists_and_members_shows_rules() {
+        let (svc, _repo, _conv_repo, probe) = crate::test_utils::workspace_harness::setup_with_member_rules_probe();
+        let created = svc
+            .create_team(
+                "user-1",
+                member_rules_team_request("Member Rules MCP", Some("assistant-x")),
+            )
+            .await
+            .unwrap();
+        svc.ensure_session("user-1", &created.id).await.unwrap();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .unwrap()
+            .clone();
+        let lead_slot = created.leader_assistant_id.clone().unwrap();
+        let scheduler = svc.get_session_scheduler(&created.id).expect("session scheduler");
+        let weak = Arc::downgrade(&svc);
+
+        let text = dispatch_tool(
+            "team_set_member_rules",
+            &json!({"slot_id": worker.slot_id, "rules": "  Rule M  "}),
+            &scheduler,
+            &weak,
+            &created.id,
+            &lead_slot,
+            TeammateRole::Lead,
+        )
+        .await
+        .expect("lead can set member rules");
+        let payload: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(payload["status"], "ok");
+        assert_eq!(payload["slot_id"], worker.slot_id);
+        assert_eq!(payload["member_rules"], "Rule M");
+        assert_eq!(probe.calls().len(), 1);
+        assert_eq!(probe.calls()[0].2.as_deref(), Some("Rule M"));
+        let team = svc.get_team("user-1", &created.id).await.unwrap();
+        assert_eq!(
+            team.assistants
+                .iter()
+                .find(|agent| agent.slot_id == worker.slot_id)
+                .unwrap()
+                .member_rules
+                .as_deref(),
+            Some("Rule M")
+        );
+
+        let members_text = dispatch_tool(
+            "team_members",
+            &json!({}),
+            &scheduler,
+            &weak,
+            &created.id,
+            &lead_slot,
+            TeammateRole::Lead,
+        )
+        .await
+        .unwrap();
+        let members: Value = serde_json::from_str(&members_text).unwrap();
+        let worker_view = members
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|member| member["slot_id"] == worker.slot_id)
+            .unwrap();
+        assert_eq!(worker_view["member_rules"], "Rule M");
+        svc.stop_session("user-1", &created.id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn team_set_member_rules_rejects_teammate_and_unbound_member() {
+        let (svc, _repo, _conv_repo, probe) = crate::test_utils::workspace_harness::setup_with_member_rules_probe();
+        let created = svc
+            .create_team("user-1", member_rules_team_request("Member Rules Denied", None))
+            .await
+            .unwrap();
+        svc.ensure_session("user-1", &created.id).await.unwrap();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .unwrap()
+            .clone();
+        let lead_slot = created.leader_assistant_id.clone().unwrap();
+        let scheduler = svc.get_session_scheduler(&created.id).expect("session scheduler");
+        let weak = Arc::downgrade(&svc);
+
+        let err = dispatch_tool(
+            "team_set_member_rules",
+            &json!({"slot_id": worker.slot_id, "rules": "Rule M"}),
+            &scheduler,
+            &weak,
+            &created.id,
+            &worker.slot_id,
+            TeammateRole::Teammate,
+        )
+        .await
+        .expect_err("teammate must be rejected");
+        assert_eq!(err.message, "Only Lead can use team_set_member_rules");
+
+        let err = dispatch_tool(
+            "team_set_member_rules",
+            &json!({"slot_id": worker.slot_id, "rules": "Rule M"}),
+            &scheduler,
+            &weak,
+            &created.id,
+            &lead_slot,
+            TeammateRole::Lead,
+        )
+        .await
+        .expect_err("unbound member must be rejected");
+        assert!(
+            err.message.contains("member has no assistant bound"),
+            "got: {}",
+            err.message
+        );
+        assert!(probe.calls().is_empty(), "rejection must have zero side effects");
+        svc.stop_session("user-1", &created.id).await.unwrap();
     }
 
     #[test]

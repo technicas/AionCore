@@ -76,6 +76,7 @@ pub enum TeamToolName {
     TeamDescribeAssistant,
     TeamSpawnAgent,
     TeamRenameAgent,
+    TeamSetMemberRules,
     TeamClearAgentContext,
     TeamShutdownAgent,
     TeamSetAgentSkills,
@@ -101,6 +102,7 @@ impl TeamToolName {
             Self::TeamDescribeAssistant => "team_describe_assistant",
             Self::TeamSpawnAgent => "team_spawn_agent",
             Self::TeamRenameAgent => "team_rename_agent",
+            Self::TeamSetMemberRules => "team_set_member_rules",
             Self::TeamClearAgentContext => "team_clear_agent_context",
             Self::TeamShutdownAgent => "team_shutdown_agent",
             Self::TeamSetAgentSkills => "team_set_agent_skills",
@@ -126,6 +128,7 @@ impl TeamToolName {
             "team_describe_assistant" => Self::TeamDescribeAssistant,
             "team_spawn_agent" => Self::TeamSpawnAgent,
             "team_rename_agent" => Self::TeamRenameAgent,
+            "team_set_member_rules" => Self::TeamSetMemberRules,
             "team_clear_agent_context" => Self::TeamClearAgentContext,
             "team_shutdown_agent" => Self::TeamShutdownAgent,
             "team_set_agent_skills" => Self::TeamSetAgentSkills,
@@ -602,6 +605,23 @@ fn tool_specs() -> Vec<TeamToolSpec> {
             input_summary: "slot_id, new_name",
         },
         TeamToolSpec {
+            name: TeamToolName::TeamSetMemberRules,
+            permission: TeamToolPermission::LeadOnly,
+            description: "Set or clear a team member's own rules (appended after the assistant rules; takes effect on the member's next turn). Lead only.",
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "slot_id": { "type": "string", "description": "Agent slot_id whose member rules to update" },
+                    "rules": { "type": "string", "description": "Member rules text; empty or whitespace clears the member rules" }
+                },
+                "required": ["slot_id", "rules"]
+            }),
+            cli_command: &["set-member-rules"],
+            when: "Set member rules",
+            input_summary: "slot_id, rules",
+        },
+        TeamToolSpec {
             name: TeamToolName::TeamClearAgentContext,
             permission: TeamToolPermission::LeadOnly,
             description: "Start a fresh backend context for a teammate while preserving team membership, settings, visible chat history, tasks, files, and unread mailbox messages. Lead only.",
@@ -776,7 +796,7 @@ mod tests {
     #[test]
     fn descriptor_count_and_names_are_unique() {
         let descriptors = team_tool_descriptors();
-        assert_eq!(descriptors.len(), 20);
+        assert_eq!(descriptors.len(), 21);
         let names = descriptors
             .iter()
             .map(|descriptor| descriptor.name.as_str())
@@ -831,6 +851,7 @@ mod tests {
             ("team_describe_assistant", vec!["describe-assistant"]),
             ("team_spawn_agent", vec!["spawn-agent"]),
             ("team_rename_agent", vec!["rename-agent"]),
+            ("team_set_member_rules", vec!["set-member-rules"]),
             ("team_clear_agent_context", vec!["clear-agent-context"]),
             ("team_shutdown_agent", vec!["shutdown-agent"]),
             ("team_set_agent_skills", vec!["set-agent-skills"]),
@@ -856,6 +877,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(!names.contains(&"team_spawn_agent".to_owned()));
         assert!(!names.contains(&"team_rename_agent".to_owned()));
+        assert!(!names.contains(&"team_set_member_rules".to_owned()));
         assert!(!names.contains(&"team_clear_agent_context".to_owned()));
         assert!(!names.contains(&"team_shutdown_agent".to_owned()));
         assert!(!names.contains(&"team_interrupt_agent".to_owned()));
