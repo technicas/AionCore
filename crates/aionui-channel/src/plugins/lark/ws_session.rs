@@ -48,7 +48,15 @@ impl FragmentCache {
     }
 
     pub fn cleanup(&mut self, ttl: Duration) {
-        self.entries.retain(|_, entry| entry.created_at.elapsed() < ttl);
+        self.cleanup_at(Instant::now(), ttl);
+    }
+
+    /// Cleanup at an explicit observation time (tests advance `now` by addition
+    /// instead of subtracting from `Instant::now()`, which underflows on freshly
+    /// booted hosts).
+    fn cleanup_at(&mut self, now: Instant, ttl: Duration) {
+        self.entries
+            .retain(|_, entry| now.saturating_duration_since(entry.created_at) < ttl);
     }
 }
 
@@ -118,12 +126,22 @@ mod tests {
     #[test]
     fn cleanup_removes_old_entries() {
         let mut cache = FragmentCache::new();
+        let now = Instant::now();
         cache.push("old_msg", 3, 0, b"partial");
         if let Some(entry) = cache.entries.get_mut("old_msg") {
-            entry.created_at = Instant::now() - Duration::from_secs(600);
+            entry.created_at = now;
         }
-        cache.cleanup(Duration::from_secs(300));
+        cache.push("fresh_msg", 3, 0, b"partial");
+        if let Some(entry) = cache.entries.get_mut("fresh_msg") {
+            entry.created_at = now + Duration::from_secs(600);
+        }
+        let later = now + Duration::from_secs(600);
+        cache.cleanup_at(later, Duration::from_secs(300));
         assert!(!cache.entries.contains_key("old_msg"));
+        assert!(
+            cache.entries.contains_key("fresh_msg"),
+            "an entry within the ttl must be retained"
+        );
     }
 
     #[test]

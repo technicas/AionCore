@@ -45,15 +45,14 @@ async fn dedup_first_then_duplicate() {
 #[tokio::test]
 async fn cleanup_removes_expired_only() {
     let c = cache();
+    let base = Instant::now();
+    let now = base + DISCORD_EVENT_DEDUP_TTL + Duration::from_secs(1);
     {
         let mut map = c.lock().await;
-        map.insert(
-            "old".into(),
-            Instant::now() - DISCORD_EVENT_DEDUP_TTL - Duration::from_secs(1),
-        );
-        map.insert("new".into(), Instant::now());
+        map.insert("old".into(), base);
+        map.insert("new".into(), now);
     }
-    cleanup_expired_events(&c).await;
+    cleanup_expired_events_at(&c, now).await;
     let map = c.lock().await;
     assert!(!map.contains_key("old"));
     assert!(map.contains_key("new"));

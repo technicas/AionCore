@@ -297,9 +297,15 @@ pub(super) async fn is_duplicate(cache: &DedupCache, id: &str) -> bool {
 }
 
 pub(super) async fn cleanup_expired_events(cache: &DedupCache) {
+    cleanup_expired_events_at(cache, Instant::now()).await;
+}
+
+/// Dedup cleanup at an explicit observation time (tests advance `now` instead
+/// of subtracting the TTL from `Instant::now()` on freshly booted hosts).
+pub(super) async fn cleanup_expired_events_at(cache: &DedupCache, now: Instant) {
     let mut map = cache.lock().await;
     let before = map.len();
-    map.retain(|_, instant| instant.elapsed() < DISCORD_EVENT_DEDUP_TTL);
+    map.retain(|_, instant| now.saturating_duration_since(*instant) < DISCORD_EVENT_DEDUP_TTL);
     let removed = before - map.len();
     if removed > 0 {
         debug!(removed, remaining = map.len(), "Discord dedup cache cleanup");

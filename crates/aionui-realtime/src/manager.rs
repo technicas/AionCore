@@ -469,7 +469,13 @@ impl EventBroadcaster for WebSocketManager {
 
 /// Single heartbeat tick: check timeouts, token validity, send pings.
 fn heartbeat_tick(connections: &DashMap<ConnectionId, ClientInfo>, token_validator: &TokenValidator) {
-    let now = Instant::now();
+    heartbeat_tick_at(connections, token_validator, Instant::now());
+}
+
+/// [`heartbeat_tick`] at an explicit observation time. Tests advance `now` by
+/// addition instead of subtracting the timeout from `Instant::now()`, which
+/// underflows on freshly booted hosts.
+fn heartbeat_tick_at(connections: &DashMap<ConnectionId, ClientInfo>, token_validator: &TokenValidator, now: Instant) {
     let mut to_remove = Vec::new();
     let mut to_close = Vec::new();
 
@@ -1038,13 +1044,13 @@ mod tests {
         let connections = Arc::new(DashMap::new());
         let (tx, mut rx) = new_client_tx();
 
-        // Set last_ping to well past the timeout
-        let old_ping = Instant::now() - (HEARTBEAT_TIMEOUT * 2);
-
-        let (info, _close_rx) = client_info("user-a", "valid", old_ping, tx);
+        // Advance the tick clock past the timeout (don't subtract from now).
+        let base = Instant::now();
+        let (info, _close_rx) = client_info("user-a", "valid", base, tx);
         connections.insert(ConnectionId(1), info);
 
-        heartbeat_tick(&connections, &always_valid());
+        let tick_now = base + HEARTBEAT_TIMEOUT * 2 + Duration::from_secs(1);
+        heartbeat_tick_at(&connections, &always_valid(), tick_now);
 
         // Connection should be removed
         assert_eq!(connections.len(), 0);
@@ -1115,11 +1121,12 @@ mod tests {
         let (tx, mut rx) = new_client_tx();
 
         // Both timed out AND expired token
-        let old_ping = Instant::now() - (HEARTBEAT_TIMEOUT * 2);
-        let (info, _close_rx) = client_info("user-a", "expired", old_ping, tx);
+        let base = Instant::now();
+        let (info, _close_rx) = client_info("user-a", "expired", base, tx);
         connections.insert(ConnectionId(1), info);
 
-        heartbeat_tick(&connections, &always_expired());
+        let tick_now = base + HEARTBEAT_TIMEOUT * 2 + Duration::from_secs(1);
+        heartbeat_tick_at(&connections, &always_expired(), tick_now);
 
         assert_eq!(connections.len(), 0);
 
@@ -1141,18 +1148,21 @@ mod tests {
     fn heartbeat_tick_mixed_connections() {
         let connections = Arc::new(DashMap::new());
 
-        // Healthy connection
+        let base = Instant::now();
+        let tick_now = base + HEARTBEAT_TIMEOUT * 2 + Duration::from_secs(1);
+
+        // Healthy connection (last_ping == tick_now, never a future instant)
         let (tx1, _rx1) = new_client_tx();
-        let (info1, _close_rx1) = client_info("user-a", "good", Instant::now(), tx1);
+        let (info1, _close_rx1) = client_info("user-a", "good", tick_now, tx1);
         connections.insert(ConnectionId(1), info1);
 
         // Timed-out connection
         let (tx2, _rx2) = new_client_tx();
-        let (info2, _close_rx2) = client_info("user-a", "good", Instant::now() - (HEARTBEAT_TIMEOUT * 2), tx2);
+        let (info2, _close_rx2) = client_info("user-a", "good", base, tx2);
         connections.insert(ConnectionId(2), info2);
 
         let selective_validator: TokenValidator = Arc::new(|_| true);
-        heartbeat_tick(&connections, &selective_validator);
+        heartbeat_tick_at(&connections, &selective_validator, tick_now);
 
         // Only healthy connection remains
         assert_eq!(connections.len(), 1);
@@ -1248,11 +1258,12 @@ mod tests {
         let connections = Arc::new(DashMap::new());
         let (tx, mut rx) = mpsc::channel(1);
         tx.try_send(WsOutbound::Text("queued".into())).unwrap();
-        let old_ping = Instant::now() - (HEARTBEAT_TIMEOUT * 2);
-        let (info, close_rx) = client_info("user-a", "valid", old_ping, tx);
+        let base = Instant::now();
+        let (info, close_rx) = client_info("user-a", "valid", base, tx);
         connections.insert(ConnectionId(1), info);
 
-        heartbeat_tick(&connections, &always_valid());
+        let tick_now = base + HEARTBEAT_TIMEOUT * 2 + Duration::from_secs(1);
+        heartbeat_tick_at(&connections, &always_valid(), tick_now);
 
         assert_eq!(connections.len(), 0);
         let close = close_rx
@@ -1315,12 +1326,13 @@ mod tests {
     fn heartbeat_tick_skips_connections_that_did_not_opt_in() {
         let connections = Arc::new(DashMap::new());
         let (tx, mut rx) = new_client_tx();
-        let old_ping = Instant::now() - (HEARTBEAT_TIMEOUT * 2);
-        let (info, close_rx) = client_info_with_heartbeat("user-a", "expired", old_ping, tx, false);
+        let base = Instant::now();
+        let (info, close_rx) = client_info_with_heartbeat("user-a", "expired", base, tx, false);
         connections.insert(ConnectionId(1), info);
 
         // Timed out AND token expired, but the connection never opted in.
-        heartbeat_tick(&connections, &always_expired());
+        let tick_now = base + HEARTBEAT_TIMEOUT * 2 + Duration::from_secs(1);
+        heartbeat_tick_at(&connections, &always_expired(), tick_now);
 
         assert_eq!(connections.len(), 1, "unmarked connection must be skipped entirely");
         assert!(rx.try_recv().is_err(), "no ping / timeout / auth message");

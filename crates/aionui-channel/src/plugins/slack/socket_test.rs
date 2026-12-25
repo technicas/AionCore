@@ -44,15 +44,14 @@ async fn dedup_distinct_ids_not_duplicate() {
 #[tokio::test]
 async fn cleanup_removes_expired_only() {
     let cache = empty_cache();
+    let base = Instant::now();
+    let now = base + SLACK_EVENT_DEDUP_TTL + Duration::from_secs(1);
     {
         let mut map = cache.lock().await;
-        map.insert(
-            "old".into(),
-            Instant::now() - SLACK_EVENT_DEDUP_TTL - Duration::from_secs(1),
-        );
-        map.insert("recent".into(), Instant::now());
+        map.insert("old".into(), base);
+        map.insert("recent".into(), now);
     }
-    cleanup_expired_events(&cache).await;
+    cleanup_expired_events_at(&cache, now).await;
     let map = cache.lock().await;
     assert!(!map.contains_key("old"));
     assert!(map.contains_key("recent"));

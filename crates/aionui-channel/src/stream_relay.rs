@@ -476,7 +476,10 @@ impl ChannelStreamRelay {
         };
 
         let mut text_buffer = String::new();
-        let mut last_edit = Instant::now() - throttle;
+        // `None` = eligible to edit immediately (first chunk / after a segment
+        // break); avoids constructing `Instant::now() - throttle`, which
+        // underflows on freshly booted hosts.
+        let mut last_edit: Option<Instant> = None;
         let mut has_content = false;
         let mut segments_used = 1usize;
         let mut channel_send_filter = ChannelSendFilter::new();
@@ -499,7 +502,7 @@ impl ChannelStreamRelay {
                         Some(StreamAction::AppendText(chunk)) => {
                             text_buffer.push_str(&chunk);
                             has_content = true;
-                            if last_edit.elapsed() >= throttle {
+                            if last_edit.is_none_or(|at| at.elapsed() >= throttle) {
                                 let formatted = format_text_for_platform(&text_buffer, self.config.platform);
                                 let msg = ChannelMessageService::build_streaming_message(&formatted);
                                 match thinking_msg_id.as_deref() {
@@ -535,7 +538,7 @@ impl ChannelStreamRelay {
                                         ),
                                     },
                                 }
-                                last_edit = Instant::now();
+                                last_edit = Some(Instant::now());
                             }
                         }
                         Some(StreamAction::Thinking(_)) => {}
@@ -612,7 +615,7 @@ impl ChannelStreamRelay {
                             text_buffer.clear();
                             has_content = false;
                             thinking_msg_id = None;
-                            last_edit = Instant::now() - throttle;
+                            last_edit = None;
                         }
                         Some(StreamAction::Finish) => {
                             let tail = channel_send_filter.finish();

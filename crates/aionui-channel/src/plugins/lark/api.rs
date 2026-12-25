@@ -91,7 +91,14 @@ struct TokenCache {
 
 impl TokenCache {
     fn is_expired(&self) -> bool {
-        self.acquired_at.elapsed() + TOKEN_REFRESH_MARGIN >= self.expires_in
+        self.is_expired_at(Instant::now())
+    }
+
+    /// Expiry check at an explicit observation time (tests advance `now` by
+    /// addition instead of subtracting the TTL from `Instant::now()`, which
+    /// underflows on freshly booted hosts).
+    fn is_expired_at(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.acquired_at) + TOKEN_REFRESH_MARGIN >= self.expires_in
     }
 }
 
@@ -620,33 +627,36 @@ mod tests {
 
     #[test]
     fn token_cache_not_expired() {
+        let now = Instant::now();
         let cache = TokenCache {
             token: "test".into(),
-            acquired_at: Instant::now(),
+            acquired_at: now,
             expires_in: Duration::from_secs(7200),
         };
-        assert!(!cache.is_expired());
+        assert!(!cache.is_expired_at(now));
     }
 
     #[test]
     fn token_cache_expired() {
+        let now = Instant::now();
         let cache = TokenCache {
             token: "test".into(),
-            acquired_at: Instant::now() - Duration::from_secs(7200),
+            acquired_at: now,
             expires_in: Duration::from_secs(7200),
         };
-        assert!(cache.is_expired());
+        assert!(cache.is_expired_at(now + Duration::from_secs(7200)));
     }
 
     #[test]
     fn token_cache_near_expiry() {
-        // Token acquired 6900s ago with 7200s TTL — within 5min margin
+        // 6900s after acquisition with a 7200s TTL — within the 5min margin.
+        let now = Instant::now();
         let cache = TokenCache {
             token: "test".into(),
-            acquired_at: Instant::now() - Duration::from_secs(6900),
+            acquired_at: now,
             expires_in: Duration::from_secs(7200),
         };
-        assert!(cache.is_expired());
+        assert!(cache.is_expired_at(now + Duration::from_secs(6900)));
     }
 
     // --- Region selection (Feishu vs Lark international) ---
