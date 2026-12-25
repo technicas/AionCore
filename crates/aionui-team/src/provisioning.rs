@@ -76,6 +76,7 @@ struct NewAgentProvisioning {
     assistant_id: Option<String>,
     workspace: Option<String>,
     session_mode: Option<String>,
+    member_rules: Option<String>,
 }
 
 pub(crate) struct PersistSpawnedAgentRequest {
@@ -416,6 +417,7 @@ impl TeamAgentProvisioner {
                 shared_workspace,
                 None,
                 Some(&leader_mcp_selection),
+                leader_input.member_rules.as_deref(),
             )
             .await?;
 
@@ -444,7 +446,7 @@ impl TeamAgentProvisioner {
             status: None,
             conversation_type: None,
             cli_path: None,
-            member_rules: None,
+            member_rules: leader_input.member_rules.clone(),
         });
 
         for (input, role) in inputs
@@ -473,6 +475,7 @@ impl TeamAgentProvisioner {
                     Some(&team_workspace),
                     None,
                     Some(&mcp_selection),
+                    input.member_rules.as_deref(),
                 )
                 .await?;
             agents.push(TeamAgent {
@@ -486,7 +489,7 @@ impl TeamAgentProvisioner {
                 status: None,
                 conversation_type: None,
                 cli_path: None,
-                member_rules: None,
+                member_rules: input.member_rules.clone(),
             });
         }
 
@@ -544,6 +547,7 @@ impl TeamAgentProvisioner {
                     assistant_id,
                     workspace: Some(workspace),
                     session_mode: row.session_mode.clone(),
+                    member_rules: req.member_rules,
                 },
                 Some(&mcp_selection),
             )
@@ -604,6 +608,7 @@ impl TeamAgentProvisioner {
                     assistant_id: req.assistant_id,
                     workspace: Some(workspace),
                     session_mode: row.session_mode.clone(),
+                    member_rules: None,
                 },
                 Some(&mcp_selection),
             )
@@ -890,6 +895,7 @@ impl TeamAgentProvisioner {
                 input.workspace.as_deref(),
                 input.session_mode.as_deref(),
                 mcp_selection,
+                input.member_rules.as_deref(),
             )
             .await?;
         Ok(TeamAgent {
@@ -903,7 +909,7 @@ impl TeamAgentProvisioner {
             status: None,
             conversation_type: None,
             cli_path: None,
-            member_rules: None,
+            member_rules: input.member_rules,
         })
     }
 
@@ -921,6 +927,7 @@ impl TeamAgentProvisioner {
         workspace: Option<&str>,
         session_mode: Option<&str>,
         mcp_selection: Option<&TeamMcpSelection>,
+        member_rules: Option<&str>,
     ) -> Result<ProvisionedConversation, TeamError> {
         let cli_metadata = cli_backend_metadata(&self.agent_metadata_repo, user_id, backend).await?;
         let agent_type = agent_type_for_backend(cli_metadata.as_ref(), backend)?;
@@ -951,6 +958,7 @@ impl TeamAgentProvisioner {
             cli_metadata.as_ref(),
             session_mode.as_deref(),
             mcp_selection,
+            member_rules,
         );
         let (top_level_model, extra) = if agent_type == AgentType::Aionrs {
             (
@@ -1080,6 +1088,7 @@ impl TeamAgentProvisioner {
         cli_metadata: Option<&AgentMetadataRow>,
         session_mode: Option<&str>,
         mcp_selection: Option<&TeamMcpSelection>,
+        member_rules: Option<&str>,
     ) -> serde_json::Value {
         let session_mode = session_mode
             .map(str::trim)
@@ -1098,6 +1107,9 @@ impl TeamAgentProvisioner {
         }
         if let Some(assistant_id) = assistant_id {
             extra["assistant_id"] = serde_json::Value::String(assistant_id.to_owned());
+        }
+        if let Some(member_rules) = member_rules.map(str::trim).filter(|rules| !rules.is_empty()) {
+            extra["member_rules"] = serde_json::Value::String(member_rules.to_owned());
         }
         if let Some(workspace) = workspace {
             inherit_team_workspace(&mut extra, workspace);
@@ -2104,6 +2116,7 @@ mod tests {
             None,
             None,
             Some(&selection),
+            None,
         );
 
         // Final snapshot inputs are explicit; no request-only fields leak in.
@@ -2129,6 +2142,7 @@ mod tests {
             None,
             Some("/ws"),
             AgentType::Acp,
+            None,
             None,
             None,
             None,

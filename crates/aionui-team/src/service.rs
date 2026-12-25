@@ -861,6 +861,12 @@ impl TeamSessionService {
     }
 
     pub async fn create_team(&self, user_id: &str, req: CreateTeamRequest) -> Result<TeamResponse, TeamError> {
+        let mut req = req;
+        for agent in &mut req.agents {
+            agent.member_rules =
+                crate::member_rules::normalize_member_rules(agent.member_rules.as_deref().unwrap_or(""))
+                    .map_err(|error| TeamError::InvalidRequest(error.to_owned()))?;
+        }
         if req.agents.is_empty() {
             return Err(TeamError::InvalidRequest("at least one agent is required".into()));
         }
@@ -1120,6 +1126,9 @@ impl TeamSessionService {
         team_id: &str,
         req: AddAgentRequest,
     ) -> Result<TeamAgentResponse, TeamError> {
+        let mut req = req;
+        req.member_rules = crate::member_rules::normalize_member_rules(req.member_rules.as_deref().unwrap_or(""))
+            .map_err(|error| TeamError::InvalidRequest(error.to_owned()))?;
         let lock = self
             .add_agent_locks
             .entry(team_id.to_owned())
@@ -5344,6 +5353,144 @@ mod tests {
                 .as_deref(),
             Some("Rule F")
         );
+    }
+
+    #[tokio::test]
+    async fn member_rules_prefill_create_team_normalizes_and_writes_extra() {
+        let (svc, _repo, conv_repo, _probe) = setup_with_member_rules_probe();
+        let mut request = member_rules_team_request("Member Rules Prefill");
+        request.agents[0].member_rules = Some("  Lead rule  ".into());
+        request.agents[1].member_rules = Some("  M  ".into());
+        let created = svc.create_team("user-test", request).await.unwrap();
+        let lead = created.assistants.iter().find(|a| a.role == "lead").unwrap();
+        let worker = created.assistants.iter().find(|a| a.role == "teammate").unwrap();
+        assert_eq!(lead.member_rules.as_deref(), Some("Lead rule"));
+        assert_eq!(worker.member_rules.as_deref(), Some("M"));
+        let team = svc.load_owned_team("user-test", &created.id).await.unwrap();
+        assert_eq!(
+            team.agents
+                .iter()
+                .find(|a| a.slot_id == worker.slot_id)
+                .unwrap()
+                .member_rules
+                .as_deref(),
+            Some("M")
+        );
+        assert_eq!(
+            conv_repo.get_extra(&worker.conversation_id).unwrap()["member_rules"],
+            "M"
+        );
+        assert_eq!(
+            conv_repo.get_extra(&lead.conversation_id).unwrap()["member_rules"],
+            "Lead rule"
+        );
+    }
+
+    #[tokio::test]
+    async fn member_rules_prefill_blank_is_none_and_add_agent_normalizes() {
+        let (svc, _repo, conv_repo, _probe) = setup_with_member_rules_probe();
+        let mut request = member_rules_team_request("Member Rules Blank");
+        request.agents[1].member_rules = Some("  \n ".into());
+        let created = svc.create_team("user-test", request).await.unwrap();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|a| a.role == "teammate")
+            .unwrap()
+            .clone();
+        assert_eq!(worker.member_rules, None);
+        let extra = conv_repo.get_extra(&worker.conversation_id).unwrap();
+        assert!(
+            extra.get("member_rules").is_none(),
+            "blank must not be written: {extra}"
+        );
+
+        let added = svc
+            .add_agent(
+                "user-test",
+                &created.id,
+                aionui_api_types::AddAgentRequest {
+                    name: "Added".into(),
+                    role: "teammate".into(),
+                    backend: Some("acp".into()),
+                    model: "claude".into(),
+                    assistant_id: Some("assistant-x".into()),
+                    member_rules: Some("  M  ".into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(added.member_rules.as_deref(), Some("M"));
+        let team = svc.load_owned_team("user-test", &created.id).await.unwrap();
+        assert_eq!(
+            team.agents
+                .iter()
+                .find(|a| a.slot_id == added.slot_id)
+                .unwrap()
+                .member_rules
+                .as_deref(),
+            Some("M")
+        );
+        assert_eq!(
+            conv_repo.get_extra(&added.conversation_id).unwrap()["member_rules"],
+            "M"
+        );
+
+        let blank = svc
+            .add_agent(
+                "user-test",
+                &created.id,
+                aionui_api_types::AddAgentRequest {
+                    name: "Blank".into(),
+                    role: "teammate".into(),
+                    backend: Some("acp".into()),
+                    model: "claude".into(),
+                    assistant_id: Some("assistant-x".into()),
+                    member_rules: Some("   ".into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(blank.member_rules, None);
+        let extra = conv_repo.get_extra(&blank.conversation_id).unwrap();
+        assert!(extra.get("member_rules").is_none(), "blank add must not write: {extra}");
+    }
+
+    #[tokio::test]
+    async fn member_rules_prefill_rejects_overlong_on_create_and_add() {
+        let (svc, _repo, _conv_repo, _probe) = setup_with_member_rules_probe();
+        let too_long = "x".repeat(crate::member_rules::MEMBER_RULES_MAX_CHARS + 1);
+        let mut request = member_rules_team_request("Member Rules Too Long");
+        request.agents[1].member_rules = Some(too_long.clone());
+        let err = svc.create_team("user-test", request).await.unwrap_err();
+        assert!(matches!(err, TeamError::InvalidRequest(_)), "{err:?}");
+        assert!(
+            svc.list_teams("user-test").await.unwrap().is_empty(),
+            "overlong create must not persist a team"
+        );
+
+        let created = svc
+            .create_team("user-test", member_rules_team_request("Member Rules Add Too Long"))
+            .await
+            .unwrap();
+        let err = svc
+            .add_agent(
+                "user-test",
+                &created.id,
+                aionui_api_types::AddAgentRequest {
+                    name: "TooLong".into(),
+                    role: "teammate".into(),
+                    backend: Some("acp".into()),
+                    model: "claude".into(),
+                    assistant_id: Some("assistant-x".into()),
+                    member_rules: Some(too_long),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TeamError::InvalidRequest(_)), "{err:?}");
+        let team = svc.load_owned_team("user-test", &created.id).await.unwrap();
+        assert_eq!(team.agents.len(), 2, "overlong add must not add an agent");
     }
 
     // #4269: the leader is a role marker; the runtime derives permissions from
