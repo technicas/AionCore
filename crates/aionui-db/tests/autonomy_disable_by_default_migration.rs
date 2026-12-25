@@ -6,6 +6,25 @@ use std::path::Path;
 use sqlx::migrate::Migrator;
 use sqlx::sqlite::SqlitePoolOptions;
 
+/// Row selected from `team_autonomy_state` after migration 053: enabled,
+/// paused, pause_reason, long_running_mode, turns_used, wall_clock_started_at,
+/// no_progress_count, last_progress_fingerprint, last_continue_at,
+/// last_stop_reason, updated_at, empty_board_backoff_level.
+type ArmedRow = (
+    bool,
+    bool,
+    Option<String>,
+    bool,
+    i64,
+    Option<i64>,
+    i64,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+    i64,
+    i64,
+);
+
 async fn run_migrations_through(pool: &sqlx::SqlitePool, max_version: i64) {
     // Same PRAGMA setup as the other migration tests: migration 002 rebuilds
     // tables via RENAME+DROP.
@@ -76,20 +95,7 @@ async fn migration_053_disables_existing_enabled_autonomy_rows_and_keeps_other_c
         last_stop_reason,
         updated_at,
         empty_board_backoff_level,
-    ): (
-        bool,
-        bool,
-        Option<String>,
-        bool,
-        i64,
-        Option<i64>,
-        i64,
-        Option<String>,
-        Option<i64>,
-        Option<String>,
-        i64,
-        i64,
-    ) = sqlx::query_as(
+    ): ArmedRow = sqlx::query_as(
         "SELECT enabled, paused, pause_reason, long_running_mode, turns_used, wall_clock_started_at, \
                 no_progress_count, last_progress_fingerprint, last_continue_at, last_stop_reason, updated_at, \
                 empty_board_backoff_level \
