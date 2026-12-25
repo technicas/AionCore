@@ -350,6 +350,7 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
         // failure the cell stays empty so a later caller can retry.
         let factory = self.factory.clone();
         let runtime_capabilities = options.runtime_capabilities.clone();
+        let user_id = options.context.conversation.user_id.clone();
         // REQ-024: a build for a conversation this process already built is a
         // rebuild (idle reclamation, capability change) — announce it so the UI
         // can show "restoring" instead of appearing frozen. A first build (new
@@ -357,11 +358,17 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
         let is_rebuild = self.previously_built.contains(conversation_id);
         let broadcaster = self.broadcaster.clone();
         let conversation_id_for_events = conversation_id.to_owned();
+        let user_id_for_events = user_id.clone();
+        // P5-1612: set by the one caller whose initialiser actually builds the
+        // runtime (concurrent callers share the OnceCell and reuse the value).
+        let fresh_init = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fresh_init_for_factory = Arc::clone(&fresh_init);
         let managed = slot
             .get_or_try_init(|| async move {
                 if is_rebuild {
                     broadcast_runtime_lifecycle(
                         broadcaster.as_ref(),
+                        &user_id_for_events,
                         &conversation_id_for_events,
                         CONVERSATION_RUNTIME_RESTORING_EVENT,
                         None,
@@ -372,11 +379,13 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
                 if is_rebuild {
                     broadcast_runtime_lifecycle(
                         broadcaster.as_ref(),
+                        &user_id_for_events,
                         &conversation_id_for_events,
                         CONVERSATION_RUNTIME_READY_EVENT,
                         Some(started_at.elapsed().as_millis() as u64),
                     );
                 }
+                fresh_init_for_factory.store(true, std::sync::atomic::Ordering::SeqCst);
                 Ok::<ManagedAgentTask, AgentError>(ManagedAgentTask {
                     agent,
                     runtime_capabilities,
@@ -388,6 +397,17 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
         // visible to the next call. A failed build must not mark the
         // conversation, or its retry would be misclassified as a rebuild.
         self.previously_built.insert(conversation_id.to_owned());
+        // P5-1612: a fresh initialisation built the runtime from the latest
+        // persisted rules, so report the revision that was applied. Without
+        // this, rules saved while no runtime existed (restart, idle kill, lazy
+        // member attach) leave `assistant_rules_pending` set forever even
+        // though the build already used the new rules.
+        if fresh_init.load(std::sync::atomic::Ordering::SeqCst)
+            && let Some(revision) = managed.runtime_capabilities.assistant_rules_revision
+        {
+            self.report_rules_rebuild(&user_id, conversation_id, revision, None)
+                .await;
+        }
         Ok(managed.agent.clone())
     }
 
@@ -583,8 +603,12 @@ impl OnConversationDelete for WorkerTaskManagerImpl {
 
 /// REQ-024: broadcast one runtime lifecycle frame. Best-effort: a missing
 /// broadcaster or a serialization failure is logged and never affects the build.
+///
+/// P5-1612: the frame carries the owning `user_id` so the WebSocket bridge can
+/// route it to that user instead of dropping it.
 fn broadcast_runtime_lifecycle(
     broadcaster: Option<&Arc<dyn EventBroadcaster>>,
+    user_id: &str,
     conversation_id: &str,
     event_name: &'static str,
     elapsed_ms: Option<u64>,
@@ -603,7 +627,12 @@ fn broadcast_runtime_lifecycle(
         elapsed_ms,
     };
     match serde_json::to_value(payload) {
-        Ok(value) => broadcaster.broadcast(WebSocketMessage::new(event_name, value)),
+        Ok(mut value) => {
+            if let Some(object) = value.as_object_mut() {
+                object.insert("user_id".into(), serde_json::Value::String(user_id.to_owned()));
+            }
+            broadcaster.broadcast(WebSocketMessage::new(event_name, value));
+        }
         Err(error) => warn!(
             conversation_id,
             event = event_name,
@@ -1634,8 +1663,13 @@ mod tests {
         assert_eq!(ready.len(), 1, "one ready frame per rebuild");
         assert_eq!(restoring[0].data["conversation_id"], "conv-rebuild");
         assert_eq!(restoring[0].data["phase"], "restoring");
+        assert_eq!(
+            restoring[0].data["user_id"], "user-1",
+            "lifecycle events must carry data.user_id for the WS bridge"
+        );
         assert!(restoring[0].data.get("elapsed_ms").is_none());
         assert_eq!(ready[0].data["phase"], "ready");
+        assert_eq!(ready[0].data["user_id"], "user-1");
         assert!(ready[0].data["elapsed_ms"].is_u64());
         // One lock for both positions: a second `.lock()` in the same
         // expression would deadlock on the first guard (std Mutex, not reentrant).
@@ -1762,9 +1796,16 @@ mod tests {
         );
         assert!(same_mock(&replaced, &manager.get_task("conv-rules").unwrap()));
         let outcomes = recorder.outcomes.lock().unwrap();
-        assert_eq!(outcomes.len(), 1);
+        assert_eq!(
+            outcomes.len(),
+            2,
+            "fresh build reported revision 1; the rebuild reported revision 2"
+        );
         assert!(outcomes[0].success);
-        assert_eq!(outcomes[0].revision, 2);
+        assert_eq!(outcomes[0].revision, 1);
+        assert_eq!(outcomes[0].user_id, "user-1");
+        assert!(outcomes[1].success);
+        assert_eq!(outcomes[1].revision, 2);
     }
 
     // REQ-025: a failed rebuild keeps the old runtime and reports the failure —
@@ -1800,15 +1841,84 @@ mod tests {
         assert!(same_mock(&first, &served), "the old runtime must keep serving");
         assert!(same_mock(&served, &manager.get_task("conv-rules-fail").unwrap()));
         let outcomes = recorder.outcomes.lock().unwrap();
-        assert_eq!(outcomes.len(), 1);
-        assert!(!outcomes[0].success);
-        assert_eq!(outcomes[0].revision, 2);
+        assert_eq!(
+            outcomes.len(),
+            2,
+            "fresh build reported revision 1; the failed rebuild reported revision 2"
+        );
+        assert!(outcomes[0].success, "fresh build applies revision 1");
+        assert_eq!(outcomes[0].revision, 1);
+        assert!(!outcomes[1].success);
+        assert_eq!(outcomes[1].revision, 2);
         assert!(
-            outcomes[0]
+            outcomes[1]
                 .error
                 .as_deref()
                 .unwrap_or_default()
                 .contains("rules build failed")
+        );
+    }
+
+    // P5-1612: a fresh build (no runtime existed: restart / idle kill / lazy
+    // attach) still reports the revision it was built with, so `pending` is
+    // cleared and `conversation.assistantRulesApplied` is broadcast; an
+    // existing runtime with the same revision reports nothing again.
+    #[tokio::test]
+    async fn fresh_build_with_rules_revision_reports_once_and_same_revision_does_not_report_again() {
+        let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let builds_for_factory = Arc::clone(&builds);
+        let factory: AgentFactory = Arc::new(move |opts: BuildTaskOptions| {
+            let builds = Arc::clone(&builds_for_factory);
+            async move {
+                builds.fetch_add(1, Ordering::SeqCst);
+                Ok(mock_instance(MockAgent::new(opts.conversation_id(), None)))
+            }
+            .boxed()
+        });
+        let recorder = Arc::new(RecordingRulesRebuildPort::default());
+        let manager = WorkerTaskManagerImpl::new(factory).with_rules_rebuild_port(recorder.clone());
+
+        manager
+            .get_or_build_task("conv-fresh-rules", options_with_rules_revision("conv-fresh-rules", 1))
+            .await
+            .unwrap();
+        {
+            let outcomes = recorder.outcomes.lock().unwrap();
+            assert_eq!(
+                outcomes.len(),
+                1,
+                "a fresh build with a rules revision must report it once"
+            );
+            assert!(outcomes[0].success);
+            assert_eq!(outcomes[0].revision, 1);
+            assert_eq!(outcomes[0].conversation_id, "conv-fresh-rules");
+            assert_eq!(outcomes[0].user_id, "user-1");
+        }
+
+        manager
+            .get_or_build_task("conv-fresh-rules", options_with_rules_revision("conv-fresh-rules", 1))
+            .await
+            .unwrap();
+        assert_eq!(builds.load(Ordering::SeqCst), 1, "same revision reuses the runtime");
+        assert_eq!(
+            recorder.outcomes.lock().unwrap().len(),
+            1,
+            "an existing runtime with the same revision must not report again"
+        );
+    }
+
+    // P5-1612: a fresh build without a persisted revision has nothing to report.
+    #[tokio::test]
+    async fn fresh_build_without_rules_revision_does_not_report() {
+        let recorder = Arc::new(RecordingRulesRebuildPort::default());
+        let manager = make_manager().with_rules_rebuild_port(recorder.clone());
+        manager
+            .get_or_build_task("conv-fresh-no-rules", make_options("conv-fresh-no-rules"))
+            .await
+            .unwrap();
+        assert!(
+            recorder.outcomes.lock().unwrap().is_empty(),
+            "a fresh build without a rules revision must not report"
         );
     }
 }

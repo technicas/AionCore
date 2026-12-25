@@ -57,9 +57,21 @@ impl AssistantRulesListener {
         locks.entry(key).or_default().clone()
     }
 
-    fn broadcast<T: serde::Serialize>(&self, event: &'static str, payload: T) {
+    /// Broadcast one assistant-rules event addressed to its owning user.
+    ///
+    /// P5-1612: the WebSocket bridge routes an event by its top-level
+    /// `data.user_id` and drops anything without it, so the owning user is
+    /// injected here (same shape as `TeamEventEmitter::scoped_payload`). The
+    /// user id always comes from server-side ownership, never from a client
+    /// field, so routing can only target that user.
+    fn broadcast<T: serde::Serialize>(&self, user_id: &str, event: &'static str, payload: T) {
         match serde_json::to_value(payload) {
-            Ok(value) => self.broadcaster.broadcast(WebSocketMessage::new(event, value)),
+            Ok(mut value) => {
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("user_id".into(), Value::String(user_id.to_owned()));
+                }
+                self.broadcaster.broadcast(WebSocketMessage::new(event, value));
+            }
             Err(error) => warn!(event, error = %error, "failed to serialize assistant-rules event"),
         }
     }
@@ -227,6 +239,7 @@ impl AssistantRulesUpdateListener for AssistantRulesListener {
                 "assistant rules: team notified of pending rules"
             );
             self.broadcast(
+                user_id,
                 TEAM_ASSISTANT_RULES_UPDATED_EVENT,
                 TeamAssistantRulesUpdatedPayload {
                     team_id,
@@ -386,6 +399,7 @@ impl AssistantRulesListener {
                 .unwrap_or_default()
                 .to_owned();
             self.broadcast(
+                user_id,
                 TEAM_ASSISTANT_RULES_UPDATED_EVENT,
                 TeamAssistantRulesUpdatedPayload {
                     team_id: team_id.to_owned(),
@@ -441,6 +455,7 @@ impl AssistantRulesRebuildPort for AssistantRulesListener {
                 "assistant rules: applied on the rebuilt runtime"
             );
             self.broadcast(
+                &outcome.user_id,
                 CONVERSATION_ASSISTANT_RULES_APPLIED_EVENT,
                 ConversationAssistantRulesAppliedPayload {
                     conversation_id: outcome.conversation_id,
@@ -460,6 +475,7 @@ impl AssistantRulesRebuildPort for AssistantRulesListener {
                 "assistant rules: rebuild failed; previous runtime and rules retained"
             );
             self.broadcast(
+                &outcome.user_id,
                 CONVERSATION_ASSISTANT_RULES_REBUILD_FAILED_EVENT,
                 ConversationAssistantRulesRebuildFailedPayload {
                     conversation_id: outcome.conversation_id,
@@ -538,6 +554,18 @@ impl AssistantRulesListener {
         let Some(object) = extra.as_object_mut() else {
             return;
         };
+        // P5-1612: a slow rebuild callback for an older revision must not clear
+        // the pending flag of a newer revision saved while it was in flight.
+        let current_revision = object.get("assistant_rules_revision").and_then(Value::as_u64);
+        if current_revision != Some(outcome.revision) {
+            warn!(
+                conversation_id = %outcome.conversation_id,
+                revision = outcome.revision,
+                current_revision = ?current_revision,
+                "assistant rules: stale rebuild outcome ignored; newer pending revision kept"
+            );
+            return;
+        }
         object.remove("assistant_rules_pending");
         object.insert("assistant_rules_applied_at".into(), Value::from(applied_at));
         let update = ConversationRowUpdate {
@@ -851,6 +879,7 @@ mod tests {
 
         let event = rx.try_recv().expect("team.assistantRulesUpdated broadcast");
         assert_eq!(event.name, TEAM_ASSISTANT_RULES_UPDATED_EVENT);
+        assert_eq!(event.data["user_id"], USER, "WS bridge routes events by data.user_id");
         assert_eq!(event.data["team_id"], "team-1");
         assert_eq!(event.data["assistant_id"], "assistant-a");
         assert_eq!(event.data["members"][0]["slot_id"], "slot-1");
@@ -1084,5 +1113,146 @@ mod tests {
                 "{id}: content must stay verbatim"
             );
         }
+    }
+
+    fn outcome(
+        user_id: &str,
+        conversation_id: &str,
+        revision: u64,
+        success: bool,
+        error: Option<&str>,
+    ) -> AssistantRulesRebuildOutcome {
+        AssistantRulesRebuildOutcome {
+            user_id: user_id.to_owned(),
+            conversation_id: conversation_id.to_owned(),
+            revision,
+            success,
+            error: error.map(ToOwned::to_owned),
+        }
+    }
+
+    // P5-1612: the WebSocket bridge routes an event only when its payload
+    // carries the owning `user_id`; every assistant-rules broadcast must embed it.
+    #[tokio::test]
+    async fn on_rules_changed_team_broadcast_contains_user_id() {
+        let (listener, repo, db, bus) = listener_with_repo_and_bus().await;
+        seed_conversation_with_extra(
+            &repo,
+            &db,
+            "conv-change-team",
+            "assistant-a",
+            serde_json::json!({"teamId": "team-1", "slot_id": "slot-1"}),
+        )
+        .await;
+        let mut rx = bus.subscribe();
+
+        listener
+            .on_rules_changed(USER, "assistant-a", None, "new rules".into())
+            .await;
+
+        let event = rx.try_recv().expect("team.assistantRulesUpdated broadcast");
+        assert_eq!(event.name, TEAM_ASSISTANT_RULES_UPDATED_EVENT);
+        assert_eq!(event.data["user_id"], USER, "WS bridge routes events by data.user_id");
+        assert_eq!(event.data["team_id"], "team-1");
+        assert_eq!(event.data["assistant_id"], "assistant-a");
+        assert_eq!(event.data["members"][0]["slot_id"], "slot-1");
+        assert_eq!(event.data["members"][0]["conversation_id"], "conv-change-team");
+        assert_eq!(event.data["members"][0]["status"], "pending_next_turn");
+    }
+
+    #[tokio::test]
+    async fn on_rules_rebuild_applied_broadcast_contains_user_id() {
+        let (listener, repo, db, bus) = listener_with_repo_and_bus().await;
+        seed_conversation_with_extra(
+            &repo,
+            &db,
+            "conv-rebuild-ok",
+            "assistant-a",
+            serde_json::json!({"assistant_rules_revision": 1, "assistant_rules_pending": true}),
+        )
+        .await;
+        let mut rx = bus.subscribe();
+
+        listener
+            .on_rules_rebuild(outcome(USER, "conv-rebuild-ok", 1, true, None))
+            .await;
+
+        let event = rx.try_recv().expect("conversation.assistantRulesApplied broadcast");
+        assert_eq!(event.name, CONVERSATION_ASSISTANT_RULES_APPLIED_EVENT);
+        assert_eq!(event.data["user_id"], USER, "WS bridge routes events by data.user_id");
+        assert_eq!(event.data["conversation_id"], "conv-rebuild-ok");
+        assert_eq!(event.data["assistant_id"], "assistant-a");
+        assert_eq!(event.data["revision"], 1);
+        assert!(event.data["applied_at"].is_i64());
+        let extra = extra_of(&repo, "conv-rebuild-ok").await;
+        assert!(
+            extra.get("assistant_rules_pending").is_none(),
+            "matching revision clears pending: {extra}"
+        );
+        assert!(extra["assistant_rules_applied_at"].is_i64(), "{extra}");
+    }
+
+    #[tokio::test]
+    async fn on_rules_rebuild_failed_broadcast_contains_user_id() {
+        let (listener, repo, db, bus) = listener_with_repo_and_bus().await;
+        seed_conversation_with_extra(
+            &repo,
+            &db,
+            "conv-rebuild-fail",
+            "assistant-a",
+            serde_json::json!({"assistant_rules_revision": 1, "assistant_rules_pending": true}),
+        )
+        .await;
+        let mut rx = bus.subscribe();
+
+        listener
+            .on_rules_rebuild(outcome(USER, "conv-rebuild-fail", 1, false, Some("build failed")))
+            .await;
+
+        let event = rx
+            .try_recv()
+            .expect("conversation.assistantRulesRebuildFailed broadcast");
+        assert_eq!(event.name, CONVERSATION_ASSISTANT_RULES_REBUILD_FAILED_EVENT);
+        assert_eq!(event.data["user_id"], USER, "WS bridge routes events by data.user_id");
+        assert_eq!(event.data["conversation_id"], "conv-rebuild-fail");
+        assert_eq!(event.data["assistant_id"], "assistant-a");
+        assert_eq!(event.data["revision"], 1);
+        assert_eq!(event.data["error"], "build failed");
+        assert_eq!(event.data["kept"], "previous_rules");
+        let extra = extra_of(&repo, "conv-rebuild-fail").await;
+        assert_eq!(
+            extra["assistant_rules_pending"], true,
+            "a failed rebuild keeps pending: {extra}"
+        );
+    }
+
+    // P5-1612: a slow rebuild for an older revision must not clear the pending
+    // flag of a newer revision saved while it was in flight.
+    #[tokio::test]
+    async fn slow_rebuild_for_stale_revision_keeps_newer_pending() {
+        let (listener, repo, db, _bus) = listener_with_repo_and_bus().await;
+        seed_conversation_with_extra(
+            &repo,
+            &db,
+            "conv-stale-rev",
+            "assistant-a",
+            serde_json::json!({"assistant_rules_revision": 2, "assistant_rules_pending": true}),
+        )
+        .await;
+
+        listener
+            .on_rules_rebuild(outcome(USER, "conv-stale-rev", 1, true, None))
+            .await;
+
+        let extra = extra_of(&repo, "conv-stale-rev").await;
+        assert_eq!(extra["assistant_rules_revision"], 2);
+        assert_eq!(
+            extra["assistant_rules_pending"], true,
+            "a stale rebuild must keep the newer pending flag: {extra}"
+        );
+        assert!(
+            extra.get("assistant_rules_applied_at").is_none(),
+            "a stale rebuild must not write applied_at: {extra}"
+        );
     }
 }

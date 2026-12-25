@@ -937,4 +937,68 @@ mod tests {
         assert_eq!(delivered["data"]["sequence"], 4);
         bridge.abort();
     }
+
+    // P5-1612: assistant-rules events embed the owning user_id and are routed
+    // to that user only; without user_id the event is not whitelisted and the
+    // bridge keeps dropping it.
+    #[tokio::test]
+    async fn websocket_bridge_routes_assistant_rules_events_by_user_id_only() {
+        let event_bus = BroadcastEventBus::new(16);
+        let event_rx = event_bus.subscribe();
+        let ws_manager = Arc::new(WebSocketManager::new());
+        let (user_a_tx, mut user_a_rx) = tokio::sync::mpsc::channel(8);
+        let (user_b_tx, mut user_b_rx) = tokio::sync::mpsc::channel(8);
+        ws_manager.add_client_for_user("user-a".into(), "token-a".into(), user_a_tx);
+        ws_manager.add_client_for_user("user-b".into(), "token-b".into(), user_b_tx);
+
+        let bridge = tokio::spawn(forward_event_bus_to_websocket(event_rx, ws_manager));
+
+        event_bus.broadcast(WebSocketMessage::new(
+            "team.assistantRulesUpdated",
+            json!({
+                "team_id": "team-1",
+                "assistant_id": "assistant-a",
+                "updated_at": 1,
+                "members": [],
+                "user_id": "user-a",
+            }),
+        ));
+        event_bus.broadcast(WebSocketMessage::new(
+            "team.assistantRulesUpdated",
+            json!({
+                "team_id": "team-1",
+                "assistant_id": "assistant-a",
+                "updated_at": 2,
+                "members": [],
+            }),
+        ));
+
+        let delivered = tokio::time::timeout(std::time::Duration::from_secs(1), user_a_rx.recv())
+            .await
+            .expect("user-a must receive the addressed event")
+            .expect("user-a outbound channel");
+        let WsOutbound::Text(text) = delivered else {
+            panic!("expected a text websocket event, got {delivered:?}");
+        };
+        let event: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(event["name"], "team.assistantRulesUpdated");
+        assert_eq!(event["data"]["user_id"], "user-a");
+        assert_eq!(
+            event["data"]["updated_at"], 1,
+            "the addressed event is the one delivered"
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(80), user_a_rx.recv())
+                .await
+                .is_err(),
+            "the event without user_id must be dropped, not delivered"
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(80), user_b_rx.recv())
+                .await
+                .is_err(),
+            "another user must not receive the addressed event"
+        );
+        bridge.abort();
+    }
 }
