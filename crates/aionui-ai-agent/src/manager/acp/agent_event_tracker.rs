@@ -94,8 +94,10 @@ impl AcpAgentManager {
             crate::protocol::events::session_notification_to_events_with_todo_ids(
                 notif,
                 &mut todo_tool_call_ids,
-                Some(&crate::tool_images::ToolImageStore::for_workspace(
+                Some(&crate::tool_images::ToolImageStore::for_workspace_with_fallback(
                     &self.params.workspace.path,
+                    crate::tool_images::managed_tool_images_dir(&self.params.work_dir, &self.params.conversation_id),
+                    &self.params.conversation_id,
                 )),
             )
         };

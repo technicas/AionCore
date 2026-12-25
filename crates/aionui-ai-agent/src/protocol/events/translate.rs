@@ -489,7 +489,7 @@ fn map_tool_call_content(
                 ContentBlock::Image(img) => {
                     let bytes = decode_image_data(&img.data);
                     let persisted = match (images, bytes.as_deref()) {
-                        (Some(store), Some(bytes)) => store.persist(&img.mime_type, bytes),
+                        (Some(store), Some(bytes)) => store.persist(&img.mime_type, bytes).ok(),
                         _ => None,
                     };
                     if let (Some(path), None) = (persisted, image.as_ref()) {

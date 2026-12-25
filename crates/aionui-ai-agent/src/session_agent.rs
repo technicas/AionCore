@@ -31,7 +31,7 @@ use crate::protocol::events::{
 };
 use crate::protocol::send_error::AgentSendError;
 use crate::shared_kernel::PersistedSessionState;
-use crate::tool_images::ToolImageStore;
+use crate::tool_images::{ToolImageError, ToolImageStore, managed_tool_images_dir};
 use crate::types::{PromptMediaCaps, SendMessageData, SendMessageOrigin};
 use aionui_api_types::{AcpBuildExtra, TEAM_MCP_SERVER_NAME};
 use aionui_common::AgentType;
@@ -1041,6 +1041,7 @@ impl SessionAgentTask {
             None,
             false,
             None,
+            None,
         )
     }
 
@@ -1060,6 +1061,7 @@ impl SessionAgentTask {
         handshake: &aionui_api_types::AgentHandshake,
         prompt_dump: Option<SessionPromptDump>,
         broadcaster: Option<Arc<dyn EventBroadcaster>>,
+        tool_images_fallback_root: Option<std::path::PathBuf>,
     ) -> Arc<Self> {
         Self::build(
             agent_type,
@@ -1073,6 +1075,7 @@ impl SessionAgentTask {
             broadcaster,
             false,
             None,
+            tool_images_fallback_root,
         )
     }
 
@@ -1091,6 +1094,7 @@ impl SessionAgentTask {
         broadcaster: Option<Arc<dyn EventBroadcaster>>,
         belongs_to_team: bool,
         team_context_reset_port: Option<Arc<dyn crate::team_context_reset::TeamContextResetPort>>,
+        tool_images_fallback_root: Option<std::path::PathBuf>,
     ) -> Arc<Self> {
         Self::build(
             agent_type,
@@ -1104,10 +1108,10 @@ impl SessionAgentTask {
             broadcaster,
             belongs_to_team,
             team_context_reset_port,
+            tool_images_fallback_root,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     fn build(
         agent_type: AgentType,
@@ -1121,6 +1125,7 @@ impl SessionAgentTask {
         broadcaster: Option<Arc<dyn EventBroadcaster>>,
         belongs_to_team: bool,
         team_context_reset_port: Option<Arc<dyn crate::team_context_reset::TeamContextResetPort>>,
+        tool_images_fallback_root: Option<std::path::PathBuf>,
     ) -> Arc<Self> {
         let (tx, _rx) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let (compact_tx, compact_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1201,6 +1206,7 @@ impl SessionAgentTask {
             task.workspace.clone(),
             task.session_repo.clone(),
             broadcaster,
+            tool_images_fallback_root,
         );
         // REQ-021 compaction worker: the pump cannot dispatch (it holds no
         // backend Arc — see `spawn_event_pump`), so it signals here and this
@@ -2644,6 +2650,11 @@ pub struct SessionBuildInputs<'a> {
     pub user_id: String,
     /// The resolved workspace path (`SessionConfig.cwd`).
     pub workspace: String,
+    /// Application work dir (`work_dir`). Used to derive the managed fallback
+    /// directory for tool-result images (`<work_dir>/tool-images/<conv>/`,
+    /// BUG-218) when the workspace is not writable. `None` keeps the
+    /// workspace-only behaviour.
+    pub work_dir: Option<&'a std::path::Path>,
     /// The conversation's persisted build `extra` (mode/model/mcp/preset/skills).
     pub config: &'a AcpBuildExtra,
     /// The resolved catalog row. Used to normalize the persisted/requested mode
@@ -2901,6 +2912,7 @@ pub async fn build_antigravity_instance(
         conversation_id,
         user_id,
         workspace,
+        work_dir,
         config,
         metadata,
         skill_delivery,
@@ -3004,6 +3016,7 @@ pub async fn build_antigravity_instance(
         spawn_catalog_writeback(agent_id, user_id.clone(), backend.clone(), catalog_tx);
     }
 
+    let tool_images_fallback_root = work_dir.map(|dir| managed_tool_images_dir(dir, &conversation_id));
     let task = SessionAgentTask::new_with_preload(
         AgentType::Antigravity,
         conversation_id,
@@ -3014,6 +3027,7 @@ pub async fn build_antigravity_instance(
         &metadata.handshake,
         None,
         Some(broadcaster),
+        tool_images_fallback_root,
     );
     Ok(crate::agent_task::AgentInstance::Session(task))
 }
@@ -3039,6 +3053,7 @@ pub async fn build_session_instance(
         conversation_id,
         user_id,
         workspace,
+        work_dir,
         config,
         metadata,
         skill_delivery,
@@ -3408,6 +3423,7 @@ pub async fn build_session_instance(
         backend: if backend_label == "claude" { "claude" } else { "codex" },
     });
 
+    let tool_images_fallback_root = work_dir.map(|dir| managed_tool_images_dir(dir, &conversation_id));
     let task = SessionAgentTask::new_with_preload_and_team(
         AgentType::Acp,
         conversation_id,
@@ -3422,6 +3438,7 @@ pub async fn build_session_instance(
         Some(broadcaster),
         belongs_to_team,
         team_context_reset_port,
+        tool_images_fallback_root,
     );
     if wire_rules.is_some() {
         tracing::info!(
@@ -4060,6 +4077,7 @@ fn dispatch_team_context_auto_clear(runtime: &Arc<SessionRuntime>, user_id: &str
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_event_pump(
     mut events: BoxStream<'static, SessionEnvelope>,
     runtime: Arc<SessionRuntime>,
@@ -4068,8 +4086,15 @@ fn spawn_event_pump(
     workspace: String,
     session_repo: Option<Arc<dyn IAcpSessionRepository>>,
     broadcaster: Option<Arc<dyn EventBroadcaster>>,
+    tool_images_fallback_root: Option<std::path::PathBuf>,
 ) {
     use futures_util::StreamExt as _;
+    // Tool-result image store: workspace first, managed work-dir fallback when
+    // the workspace is not writable (BUG-218).
+    let image_store = match tool_images_fallback_root {
+        Some(root) => ToolImageStore::for_workspace_with_fallback(&workspace, root, &conversation_id),
+        None => ToolImageStore::for_workspace(&workspace),
+    };
     // The pump owns ONLY the event stream (a broadcast `Receiver` handle — see
     // `ClaudeSessionBackend::events`), NEVER an `Arc<dyn SessionBackend>`. Holding a
     // backend Arc here would be self-referential: the backend struct owns the
@@ -4847,12 +4872,7 @@ fn spawn_event_pump(
             } else {
                 None
             };
-            for mut ev in translate_event(
-                env.event,
-                &conversation_id,
-                terminal_result_seen,
-                Some(&ToolImageStore::for_workspace(&workspace)),
-            ) {
+            for mut ev in translate_event(env.event, &conversation_id, terminal_result_seen, Some(&image_store)) {
                 // Keep the tool name alive across a call's multi-frame lifecycle (see
                 // `stamp_tool_name`): the terminal ToolResult frame leaves the name
                 // empty, and the upsert-by-call_id persistence would otherwise clobber
@@ -6104,14 +6124,34 @@ fn translate_event(
             let had_image = content
                 .iter()
                 .any(|part| matches!(part, ToolResultContent::Image { .. }));
-            let (output, image) = tool_result_parts(&content, images);
+            let parts = tool_result_parts(&content, images);
+            let output = parts.output;
+            let image = parts.image;
             if had_image && image.is_none() {
                 // Persisting failed or the image was oversized/unsupported. The
                 // text placeholder carries only the mime/size, never the bytes.
+                // The legacy message text stays unchanged for log grep; BUG-218
+                // adds structured reason/index/size fields.
+                let failure = parts.failed_images.first();
                 tracing::warn!(
                     conversation_id,
                     tool_use_id = %tool_use_id,
+                    reason = failure.map(|f| f.error.reason()).unwrap_or("unknown"),
+                    mime_type = failure.map(|f| f.mime_type.as_str()).unwrap_or(""),
+                    byte_len = failure.map(|f| f.byte_len).unwrap_or(0),
+                    image_index = failure.map(|f| f.index).unwrap_or(0),
+                    image_count = parts.image_count,
                     "tool result image could not be persisted; degraded to a text placeholder"
+                );
+            } else if image.is_some() && parts.dropped_images > 0 {
+                // Protocol keeps a single image per tool result; extra images
+                // stay text placeholders (unchanged behaviour, now observable).
+                tracing::debug!(
+                    conversation_id,
+                    tool_use_id = %tool_use_id,
+                    image_count = parts.image_count,
+                    dropped_images = parts.dropped_images,
+                    "additional tool result images degraded to text placeholders"
                 );
             }
             vec![AgentStreamEvent::ToolCall(ToolCallEventData {
@@ -6483,19 +6523,47 @@ fn translate_event(
     }
 }
 
+/// One image in a tool result that could not be persisted.
+pub(crate) struct ToolImageFailure {
+    pub index: usize,
+    pub mime_type: String,
+    pub byte_len: usize,
+    pub error: ToolImageError,
+}
+
+/// Result of flattening a tool result's content parts.
+#[derive(Default)]
+pub(crate) struct ToolResultParts {
+    pub output: Option<String>,
+    pub image: Option<ToolResultImage>,
+    /// Number of image parts seen (persisted or not).
+    pub image_count: usize,
+    /// Images that could not be persisted, in content order.
+    pub failed_images: Vec<ToolImageFailure>,
+    /// Extra images beyond the first one that were flattened to placeholders
+    /// even though the first image persisted (the protocol keeps one image).
+    pub dropped_images: usize,
+}
+
 /// Flatten a tool result's content parts for the `ToolCallEventData.output`
-/// field, and persist the first image inside the workspace so the frontend can
+/// field, and persist the first image inside the workspace (or the managed
+/// fallback directory when the workspace is not writable) so the frontend can
 /// render it by path.
 ///
 /// Text parts keep their previous newline-joined form. Images that cannot be
-/// persisted (no store, oversized, unsupported mime, IO failure) degrade to an
-/// actionable text placeholder — the bytes are never logged.
-fn tool_result_parts(
-    content: &[ToolResultContent],
-    images: Option<&ToolImageStore>,
-) -> (Option<String>, Option<ToolResultImage>) {
+/// persisted (no store, empty/oversized, unsupported mime, IO failure, both
+/// roots failing) degrade to an actionable text placeholder — the bytes are
+/// never logged. Diagnostics (`failed_images`, `dropped_images`, `image_count`)
+/// feed the caller's structured warn/debug log.
+fn tool_result_parts(content: &[ToolResultContent], images: Option<&ToolImageStore>) -> ToolResultParts {
     let mut buf = String::new();
-    let mut image = None;
+    let mut parts = ToolResultParts::default();
+    let push_placeholder = |buf: &mut String, media_type: &str, byte_len: usize| {
+        if !buf.is_empty() {
+            buf.push('\n');
+        }
+        buf.push_str(&format!("[image: {media_type}, {byte_len} bytes]"));
+    };
     for part in content {
         match part {
             ToolResultContent::Text(t) => {
@@ -6505,25 +6573,47 @@ fn tool_result_parts(
                 buf.push_str(t);
             }
             ToolResultContent::Image { media_type, data } => {
-                let persisted = images.and_then(|store| store.persist(media_type, data));
-                if let (Some(path), None) = (persisted, image.as_ref()) {
-                    image = Some(ToolResultImage {
-                        path: path.to_string_lossy().into_owned(),
-                        mime_type: media_type.clone(),
-                        source: "tool_result".to_string(),
-                    });
-                } else {
-                    if !buf.is_empty() {
-                        buf.push('\n');
+                let index = parts.image_count;
+                parts.image_count += 1;
+                match images.map(|store| store.persist(media_type, data)) {
+                    Some(Ok(path)) => {
+                        if parts.image.is_none() {
+                            parts.image = Some(ToolResultImage {
+                                path: path.to_string_lossy().into_owned(),
+                                mime_type: media_type.clone(),
+                                source: "tool_result".to_string(),
+                            });
+                        } else {
+                            parts.dropped_images += 1;
+                            push_placeholder(&mut buf, media_type, data.len());
+                        }
                     }
-                    buf.push_str(&format!("[image: {media_type}, {} bytes]", data.len()));
+                    Some(Err(error)) => {
+                        parts.failed_images.push(ToolImageFailure {
+                            index,
+                            mime_type: media_type.clone(),
+                            byte_len: data.len(),
+                            error,
+                        });
+                        push_placeholder(&mut buf, media_type, data.len());
+                    }
+                    None => {
+                        parts.failed_images.push(ToolImageFailure {
+                            index,
+                            mime_type: media_type.clone(),
+                            byte_len: data.len(),
+                            error: ToolImageError::NoStore,
+                        });
+                        push_placeholder(&mut buf, media_type, data.len());
+                    }
                 }
             }
             // FilePath parts had no text projection before; keep that behaviour.
             ToolResultContent::FilePath { .. } => {}
         }
     }
-    (if buf.is_empty() { None } else { Some(buf) }, image)
+    parts.output = if buf.is_empty() { None } else { Some(buf) };
+    parts
 }
 
 #[cfg(test)]
@@ -6947,6 +7037,7 @@ mod build_mapping_tests {
                     .expect("current directory")
                     .to_string_lossy()
                     .into_owned(),
+                work_dir: None,
                 config: &config,
                 metadata: &metadata,
                 // This test is about MCP injection; skill delivery contributes
@@ -7015,6 +7106,7 @@ mod build_mapping_tests {
                     .expect("current directory")
                     .to_string_lossy()
                     .into_owned(),
+                work_dir: None,
                 config: &config,
                 metadata: &metadata,
                 skill_delivery: Default::default(),
@@ -7092,6 +7184,7 @@ mod build_mapping_tests {
                     .expect("current directory")
                     .to_string_lossy()
                     .into_owned(),
+                work_dir: None,
                 config: &config,
                 metadata: &metadata,
                 skill_delivery: Default::default(),
@@ -7146,6 +7239,7 @@ mod build_mapping_tests {
                     .expect("current directory")
                     .to_string_lossy()
                     .into_owned(),
+                work_dir: None,
                 config: &config,
                 metadata: &metadata,
                 skill_delivery: Default::default(),
@@ -12405,6 +12499,7 @@ mod pump_tests {
             None,
             false,
             None,
+            None,
         );
         crate::agent_task::IAgentTask::send_message(
             task.as_ref(),
@@ -12451,6 +12546,7 @@ mod pump_tests {
             None,
             false,
             None,
+            None,
         );
         // Inject an image directly onto the task's dump path via a content slice
         // containing an Image block.
@@ -12488,6 +12584,7 @@ mod pump_tests {
             None,
             None,
             false,
+            None,
             None,
         );
         crate::agent_task::IAgentTask::send_message(
@@ -14863,6 +14960,7 @@ mod pump_tests {
             &handshake_with_catalog(),
             None,
             None,
+            None,
         );
 
         // get_model serves the preloaded catalog + persisted current model.
@@ -14912,6 +15010,7 @@ mod pump_tests {
             &handshake_with_catalog(),
             None,
             None,
+            None,
         );
 
         let commands = task.get_slash_commands().await.unwrap();
@@ -14947,6 +15046,7 @@ mod pump_tests {
             backend,
             None,
             &stale,
+            None,
             None,
             None,
         );
@@ -15003,6 +15103,7 @@ mod pump_tests {
             backend,
             None,
             &handshake_with_catalog(),
+            None,
             None,
             None,
         );
@@ -15199,6 +15300,7 @@ mod pump_tests {
             None,
             belongs_to_team,
             port,
+            None,
         )
     }
 
@@ -16013,10 +16115,15 @@ mod catalog_writeback_tests {
             data: b"png-bytes".to_vec(),
         }];
 
-        let (output, image) = tool_result_parts(&content, Some(&store));
+        let parts = tool_result_parts(&content, Some(&store));
 
-        assert!(output.is_none(), "the image must not be flattened into text");
-        let image = image.expect("persisted image");
+        assert!(parts.output.is_none(), "the image must not be flattened into text");
+        assert!(
+            parts.failed_images.is_empty(),
+            "a persisted image must not be a failure"
+        );
+        assert_eq!(parts.image_count, 1);
+        let image = parts.image.expect("persisted image");
         assert_eq!(image.mime_type, "image/png");
         assert_eq!(image.source, "tool_result");
         assert_eq!(std::fs::read(&image.path).unwrap(), b"png-bytes");
@@ -16029,9 +16136,123 @@ mod catalog_writeback_tests {
             data: b"png-bytes".to_vec(),
         }];
 
-        let (output, image) = tool_result_parts(&content, None);
+        let parts = tool_result_parts(&content, None);
 
-        assert!(image.is_none());
-        assert_eq!(output.as_deref(), Some("[image: image/png, 9 bytes]"));
+        assert!(parts.image.is_none());
+        assert_eq!(parts.output.as_deref(), Some("[image: image/png, 9 bytes]"));
+        assert_eq!(parts.image_count, 1);
+        assert_eq!(parts.failed_images.len(), 1);
+        let failure = &parts.failed_images[0];
+        assert_eq!(failure.index, 0);
+        assert_eq!(failure.mime_type, "image/png");
+        assert_eq!(failure.byte_len, 9);
+        assert_eq!(failure.error, ToolImageError::NoStore);
+        assert_eq!(failure.error.reason(), "no_store");
+    }
+
+    // BUG-218: a read-only workspace falls back to the managed directory, so the
+    // image is attached (no text placeholder, no failure diagnostics).
+    #[test]
+    fn a_tool_result_image_falls_back_to_managed_dir_when_workspace_is_read_only() {
+        let workspace = tempfile::tempdir().unwrap();
+        // `.aionui` is a regular file → the workspace store cannot be created.
+        std::fs::write(workspace.path().join(".aionui"), b"not a directory").unwrap();
+        let work_dir = tempfile::tempdir().unwrap();
+        let fallback = managed_tool_images_dir(work_dir.path(), "conv-fallback");
+        let store = ToolImageStore::for_workspace_with_fallback(workspace.path(), &fallback, "conv-fallback");
+        let content = vec![aionui_session::ToolResultContent::Image {
+            media_type: "image/jpeg".to_string(),
+            data: b"jpeg-bytes".to_vec(),
+        }];
+
+        let parts = tool_result_parts(&content, Some(&store));
+
+        assert!(
+            parts.output.is_none(),
+            "no placeholder when the fallback persisted the image"
+        );
+        assert!(parts.failed_images.is_empty(), "a fallback success is not a failure");
+        assert_eq!(parts.dropped_images, 0);
+        assert_eq!(parts.image_count, 1);
+        let image = parts.image.expect("fallback image");
+        assert!(
+            image.path.starts_with(&fallback.to_string_lossy().to_string()),
+            "{} must be under {}",
+            image.path,
+            fallback.display()
+        );
+        assert_eq!(image.mime_type, "image/jpeg");
+        assert_eq!(image.source, "tool_result");
+        assert_eq!(std::fs::read(&image.path).unwrap(), b"jpeg-bytes");
+    }
+
+    #[test]
+    fn multi_image_result_keeps_first_image_and_reports_dropped_extra() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ToolImageStore::for_workspace(dir.path());
+        let content = vec![
+            aionui_session::ToolResultContent::Image {
+                media_type: "image/png".to_string(),
+                data: b"first".to_vec(),
+            },
+            aionui_session::ToolResultContent::Image {
+                media_type: "image/png".to_string(),
+                data: b"second".to_vec(),
+            },
+        ];
+
+        let parts = tool_result_parts(&content, Some(&store));
+
+        assert!(parts.image.is_some(), "first image is attached");
+        assert_eq!(
+            parts.output.as_deref(),
+            Some("[image: image/png, 6 bytes]"),
+            "the extra image stays a text placeholder"
+        );
+        assert_eq!(parts.image_count, 2);
+        assert_eq!(parts.dropped_images, 1);
+        assert!(parts.failed_images.is_empty());
+    }
+
+    #[test]
+    fn failed_images_carry_reason_mime_bytes_and_index() {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join(".aionui"), b"not a directory").unwrap();
+        let work_dir = tempfile::tempdir().unwrap();
+        let fallback = managed_tool_images_dir(work_dir.path(), "conv-both-fail");
+        // Block the fallback dir too (a regular file where the conv dir goes).
+        std::fs::create_dir_all(work_dir.path().join("tool-images")).unwrap();
+        std::fs::write(work_dir.path().join("tool-images").join("conv-both-fail"), b"file").unwrap();
+        let store = ToolImageStore::for_workspace_with_fallback(workspace.path(), &fallback, "conv-both-fail");
+        let content = vec![
+            aionui_session::ToolResultContent::Image {
+                media_type: "application/pdf".to_string(),
+                data: b"pdf-bytes".to_vec(),
+            },
+            aionui_session::ToolResultContent::Image {
+                media_type: "image/png".to_string(),
+                data: b"png-bytes".to_vec(),
+            },
+        ];
+
+        let parts = tool_result_parts(&content, Some(&store));
+
+        assert!(parts.image.is_none());
+        assert_eq!(
+            parts.output.as_deref(),
+            Some("[image: application/pdf, 9 bytes]\n[image: image/png, 9 bytes]")
+        );
+        assert_eq!(parts.image_count, 2);
+        assert_eq!(parts.failed_images.len(), 2);
+        assert_eq!(parts.failed_images[0].index, 0);
+        assert_eq!(parts.failed_images[0].mime_type, "application/pdf");
+        assert_eq!(parts.failed_images[0].byte_len, 9);
+        assert_eq!(parts.failed_images[0].error, ToolImageError::UnsupportedMime);
+        assert_eq!(parts.failed_images[0].error.reason(), "unsupported_mime");
+        assert_eq!(parts.failed_images[1].index, 1);
+        assert_eq!(parts.failed_images[1].mime_type, "image/png");
+        assert_eq!(parts.failed_images[1].byte_len, 9);
+        assert_eq!(parts.failed_images[1].error, ToolImageError::FallbackFailed);
+        assert_eq!(parts.failed_images[1].error.reason(), "fallback_failed");
     }
 }

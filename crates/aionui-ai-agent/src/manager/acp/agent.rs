@@ -304,6 +304,10 @@ async fn spawn_and_connect_acp_once(
         // agent delegates to this client.
         crate::types::conversation_runtime_env(&params.command_spec),
         crate::protocol::acp_init_budget::init_budget(&params.command_spec),
+        Some(crate::tool_images::managed_tool_images_dir(
+            &params.work_dir,
+            &params.conversation_id,
+        )),
     );
     tokio::pin!(connect_fut);
     let protocol = tokio::select! {

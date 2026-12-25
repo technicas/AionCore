@@ -157,6 +157,7 @@ pub(super) async fn build(
                 conversation_id: ctx.conversation_id.clone(),
                 user_id: ctx.user_id.clone(),
                 workspace: ctx.workspace.clone(),
+                work_dir: Some(deps.work_dir.as_path()),
                 config: &config,
                 metadata: &meta,
                 skill_delivery: delivery,
@@ -344,6 +345,7 @@ pub(super) async fn build(
             session_mcp_servers,
             session_snapshot,
             deps.data_dir.clone(),
+            deps.work_dir.clone(),
             deps.dump_prompts,
             is_channel_session,
         )

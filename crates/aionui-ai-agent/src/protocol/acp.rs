@@ -187,14 +187,19 @@ impl AcpProtocol {
         terminal_cwd: Option<std::path::PathBuf>,
         terminal_env: Vec<(String, String)>,
         init_budget: InitBudget,
+        tool_images_fallback_root: Option<std::path::PathBuf>,
     ) -> Result<Self, AcpError> {
         let alive = Arc::new(AtomicBool::new(true));
         let replay_suppression = Arc::new(AtomicBool::new(false));
         // Tool-result images land inside the session workspace so the image
-        // sandbox can serve them by path.
-        let image_store = terminal_cwd
-            .clone()
-            .map(crate::tool_images::ToolImageStore::for_workspace);
+        // sandbox can serve them by path; a read-only workspace (BUG-218) falls
+        // back to the managed work-dir directory for this conversation.
+        let image_store = terminal_cwd.clone().map(|cwd| match tool_images_fallback_root {
+            Some(fallback_root) => {
+                crate::tool_images::ToolImageStore::for_workspace_with_fallback(cwd, fallback_root, terminal_label)
+            }
+            None => crate::tool_images::ToolImageStore::for_workspace(cwd),
+        });
         let terminal_registry = Arc::new(crate::terminal::TerminalRegistry::with_runtime_env(
             terminal_label,
             terminal_cwd,

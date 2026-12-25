@@ -303,6 +303,8 @@ async fn run_handshake(proc: &CliAgentProcess, init_timeout: Duration) -> ProbeO
             timeout: init_timeout,
             cold_start: false,
         },
+        // Probe sessions never persist tool-result images.
+        None,
     );
     let protocol = tokio::select! {
         biased;

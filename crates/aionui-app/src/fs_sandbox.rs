@@ -95,6 +95,24 @@ fn allowed_roots_from(configured: Option<&std::ffi::OsStr>, work_dir: Option<&Pa
                 tracing::error!(
                     "AIONUI_FS_ALLOWED_ROOTS produced no usable sandbox roots; all filesystem paths will be refused"
                 );
+            } else if let Some(wd) = work_dir
+                && !wd.as_os_str().is_empty()
+                && let Ok(canonical_wd) = std::fs::canonicalize(wd)
+                && canonical_wd.is_dir()
+            {
+                // BUG-218: tool-result images fall back to
+                // `<work_dir>/tool-images/<conversation_id>/` when the workspace
+                // is read-only; keep that managed directory readable even when
+                // AIONUI_FS_ALLOWED_ROOTS replaced the defaults. Only this
+                // subdirectory is added (never widens to the whole work_dir),
+                // and an empty configured result stays fail-closed above. The
+                // directory itself may not exist yet — the sandbox
+                // canonicalizes roots per request, so it works as soon as the
+                // first fallback image is written.
+                let tool_images_root = canonical_wd.join("tool-images");
+                if !roots.iter().any(|root| root == &tool_images_root) {
+                    roots.push(tool_images_root);
+                }
             }
             return roots;
         }
@@ -184,6 +202,60 @@ mod tests {
             roots.is_empty(),
             "invalid configured roots must fail closed instead of falling back to wider defaults"
         );
+        // Fail-closed wins over the BUG-218 tool-images addition as well.
+        let existing_work_dir = tempfile::tempdir().unwrap();
+        let roots = allowed_roots_from(Some(missing.as_os_str()), Some(existing_work_dir.path()));
+        assert!(
+            roots.is_empty(),
+            "an existing work_dir must not revive an empty configured roots list"
+        );
+    }
+
+    #[test]
+    fn configured_roots_include_work_dir_tool_images_when_work_dir_exists() {
+        let first = tempfile::tempdir().unwrap();
+        let work_dir = tempfile::tempdir().unwrap();
+        let value = first.path().display().to_string();
+        let roots = allowed_roots_from(Some(std::ffi::OsStr::new(&value)), Some(work_dir.path()));
+        let expected_tool_images = std::fs::canonicalize(work_dir.path()).unwrap().join("tool-images");
+        assert_eq!(
+            roots,
+            vec![std::fs::canonicalize(first.path()).unwrap(), expected_tool_images],
+            "configured roots plus the managed tool-images fallback directory"
+        );
+        assert!(
+            !roots.contains(&std::fs::canonicalize(work_dir.path()).unwrap()),
+            "only the tool-images subdirectory is added, not the whole work_dir"
+        );
+
+        // An explicit tool-images root is not duplicated.
+        let value = format!(
+            "{}{}{}",
+            first.path().display(),
+            if cfg!(windows) { ";" } else { ":" },
+            std::fs::canonicalize(work_dir.path())
+                .unwrap()
+                .join("tool-images")
+                .display()
+        );
+        // The explicit tool-images dir must exist to be accepted as a configured entry.
+        std::fs::create_dir_all(work_dir.path().join("tool-images")).unwrap();
+        let roots = allowed_roots_from(Some(std::ffi::OsStr::new(&value)), Some(work_dir.path()));
+        let expected_tool_images = std::fs::canonicalize(work_dir.path()).unwrap().join("tool-images");
+        assert_eq!(
+            roots.iter().filter(|root| **root == expected_tool_images).count(),
+            1,
+            "an explicit tool-images root must not be duplicated"
+        );
+    }
+
+    #[test]
+    fn configured_roots_without_existing_work_dir_are_unchanged() {
+        let first = tempfile::tempdir().unwrap();
+        let value = first.path().display().to_string();
+        let missing_work_dir = first.path().join("no-such-work-dir");
+        let roots = allowed_roots_from(Some(std::ffi::OsStr::new(&value)), Some(&missing_work_dir));
+        assert_eq!(roots, vec![std::fs::canonicalize(first.path()).unwrap()]);
     }
 
     #[test]

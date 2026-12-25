@@ -31,6 +31,9 @@ pub struct AgentFactoryDeps {
     pub agent_registry: Arc<AgentRegistry>,
     pub acp_agent_service: Arc<AcpSessionSyncService>,
     pub data_dir: PathBuf,
+    /// Application work dir (`AppConfig.work_dir`): managed fallback root for
+    /// tool-result images (`<work_dir>/tool-images/<conv>/`, BUG-218).
+    pub work_dir: PathBuf,
     pub dump_prompts: bool,
     pub broadcaster: Arc<dyn EventBroadcaster>,
     /// Absolute path to the backend binary, reused as the `command` of the

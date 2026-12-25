@@ -56,6 +56,9 @@ pub struct AcpSessionParams {
     /// Backend data directory (`AppConfig.data_dir`) used for process
     /// registration and optional prompt diagnostics.
     pub data_dir: PathBuf,
+    /// Application work dir (`AppConfig.work_dir`): the managed fallback root
+    /// for tool-result images (`<work_dir>/tool-images/<conv>/`, BUG-218).
+    pub work_dir: PathBuf,
     /// Whether prompt diagnostics should be dumped under `data_dir/prompt-dumps`.
     pub dump_prompts: bool,
     /// BUG-119: runtime-only history probe for the empty-history reset gate.
@@ -79,6 +82,7 @@ impl std::fmt::Debug for AcpSessionParams {
             .field("preset_context", &self.preset_context)
             .field("session_snapshot", &self.session_snapshot)
             .field("data_dir", &self.data_dir)
+            .field("work_dir", &self.work_dir)
             .field("dump_prompts", &self.dump_prompts)
             .field("history_probe", &self.history_probe.as_ref().map(|_| "configured"))
             .field("is_channel_session", &self.is_channel_session)
@@ -132,6 +136,7 @@ pub async fn assemble_acp_params(
     user_mcp_servers: Vec<McpServer>,
     session_snapshot: Option<PersistedSessionState>,
     data_dir: PathBuf,
+    work_dir: PathBuf,
     dump_prompts: bool,
     is_channel_session: bool,
 ) -> AcpSessionParams {
@@ -149,6 +154,7 @@ pub async fn assemble_acp_params(
         preset_context,
         session_snapshot,
         data_dir,
+        work_dir,
         dump_prompts,
         history_probe: None,
         is_channel_session,
@@ -282,6 +288,7 @@ mod tests {
             vec![user_stdio("mcp-docs")],
             None,
             PathBuf::from("/tmp/data"),
+            PathBuf::from("/tmp/work"),
             true,
             false,
         )
@@ -365,6 +372,7 @@ mod tests {
             vec![user_stdio("mcp-docs"), user_stdio("chrome-devtools")],
             None,
             PathBuf::from("/tmp/data"),
+            PathBuf::from("/tmp/work"),
             false,
             false,
         )
