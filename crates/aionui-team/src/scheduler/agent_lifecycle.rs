@@ -50,6 +50,17 @@ impl TeammateManager {
         self.finalized_turns.remove(conversation_id);
     }
 
+    /// P5-1572: keep the live roster's member rules in sync with the DB row
+    /// (team_members MCP reads scheduler.list_agents()).
+    pub async fn set_member_rules(&self, slot_id: &str, member_rules: Option<String>) -> Result<(), TeamError> {
+        let mut slots = self.slots.lock().await;
+        let slot = slots
+            .get_mut(slot_id)
+            .ok_or_else(|| TeamError::AgentNotFound(slot_id.to_owned()))?;
+        slot.agent.member_rules = member_rules;
+        Ok(())
+    }
+
     pub async fn rename_agent(&self, slot_id: &str, new_name: &str) -> Result<(), TeamError> {
         let normalized = super::normalize_name(new_name);
         if normalized.is_empty() {

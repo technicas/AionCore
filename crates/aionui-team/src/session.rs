@@ -2321,6 +2321,11 @@ impl TeamSession {
         self.scheduler.rename_agent(slot_id, new_name).await
     }
 
+    /// P5-1572: sync the live roster's member rules after a DB update.
+    pub async fn set_member_rules(&self, slot_id: &str, member_rules: Option<String>) -> Result<(), TeamError> {
+        self.scheduler.set_member_rules(slot_id, member_rules).await
+    }
+
     fn start_pending_mcp_refresh(&self, slot_id: &str) -> bool {
         let Some(fingerprint) = self.work_coordinator.claim_pending_mcp_refresh(slot_id) else {
             return false;

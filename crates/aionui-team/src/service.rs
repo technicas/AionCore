@@ -1581,6 +1581,85 @@ impl TeamSessionService {
         Ok(())
     }
 
+    /// P5-1572: save a team member's own rules text (empty/blank clears it),
+    /// then push the effective-rules sync to that member's conversation.
+    pub async fn update_agent_member_rules(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        slot_id: &str,
+        rules: &str,
+    ) -> Result<(), TeamError> {
+        let lock = self
+            .add_agent_locks
+            .entry(team_id.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        let _guard = lock.lock().await;
+
+        let mut team = self.load_owned_team(user_id, team_id).await?;
+        let target = team
+            .agents
+            .iter()
+            .find(|agent| agent.slot_id == slot_id)
+            .ok_or_else(|| TeamError::AgentNotFound(slot_id.to_owned()))?;
+        if target
+            .assistant_id
+            .as_deref()
+            .is_none_or(|assistant_id| assistant_id.trim().is_empty())
+        {
+            return Err(TeamError::InvalidRequest("member has no assistant bound".into()));
+        }
+        let normalized = crate::member_rules::normalize_member_rules(rules)
+            .map_err(|error| TeamError::InvalidRequest(error.to_owned()))?;
+        let conversation_id = target.conversation_id.clone();
+
+        for agent in &mut team.agents {
+            if agent.slot_id == slot_id {
+                agent.member_rules = normalized.clone();
+            }
+        }
+        let agents_json = serde_json::to_string(&team.agents)?;
+        self.repo
+            .update_team(
+                user_id,
+                team_id,
+                &UpdateTeamParams {
+                    agents: Some(agents_json),
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+        if let Some(session) = self.sessions.get(team_id).map(|e| Arc::clone(&e.session))
+            && let Err(error) = session.set_member_rules(slot_id, normalized.clone()).await
+        {
+            warn!(
+                team_id,
+                slot_id,
+                error = %error,
+                "team member rules live roster sync failed"
+            );
+        }
+
+        if let Err(error) = self
+            .conversation_port
+            .apply_member_rules(user_id, &conversation_id, normalized.as_deref())
+            .await
+        {
+            warn!(
+                team_id,
+                slot_id,
+                conversation_id = %conversation_id,
+                error = %error,
+                "team member rules conversation sync failed"
+            );
+            return Err(error);
+        }
+
+        Ok(())
+    }
+
     pub async fn update_agent_model(
         &self,
         user_id: &str,
@@ -3936,7 +4015,7 @@ mod tests {
         setup_with_factory_metadata_team_repo_and_conversation_repo,
         setup_with_factory_metadata_team_repo_conversation_repo_and_broadcaster,
         setup_with_factory_metadata_team_repo_conversation_repo_broadcaster_and_task_manager,
-        single_agent_team_request,
+        setup_with_member_rules_probe, single_agent_team_request,
     };
     use crate::types::{MailboxMessageType, TeammateStatus};
     use crate::work_coordinator::{CausalBinding, EnqueueRequest, ReconcileDecision, RuntimeConstraint};
@@ -4235,6 +4314,14 @@ mod tests {
             ],
             workspace: None,
         }
+    }
+
+    fn member_rules_team_request(name: &str) -> aionui_api_types::CreateTeamRequest {
+        let mut request = two_agent_team_request(name);
+        for agent in &mut request.agents {
+            agent.assistant_id = Some("assistant-x".into());
+        }
+        request
     }
 
     fn team_with_aionrs_worker_request(name: &str) -> aionui_api_types::CreateTeamRequest {
@@ -5066,6 +5153,196 @@ mod tests {
         assert_eq!(
             coordinator.slot_snapshot(slot_id).unwrap().state,
             crate::work_coordinator::SlotPhase::Paused
+        );
+    }
+
+    #[tokio::test]
+    async fn update_agent_member_rules_persists_clears_and_syncs() {
+        let (svc, _repo, _conv_repo, probe) = setup_with_member_rules_probe();
+        let created = svc
+            .create_team("user-test", member_rules_team_request("Member Rules"))
+            .await
+            .unwrap();
+        svc.ensure_session("user-test", &created.id).await.unwrap();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .unwrap()
+            .clone();
+
+        svc.update_agent_member_rules("user-test", &created.id, &worker.slot_id, "  Rule X  ")
+            .await
+            .unwrap();
+        let team = svc.load_owned_team("user-test", &created.id).await.unwrap();
+        let saved = team.agents.iter().find(|a| a.slot_id == worker.slot_id).unwrap();
+        assert_eq!(saved.member_rules.as_deref(), Some("Rule X"));
+        assert_eq!(
+            probe.calls(),
+            vec![(
+                "user-test".to_string(),
+                worker.conversation_id.clone(),
+                Some("Rule X".to_string())
+            )]
+        );
+        let response = svc.get_team("user-test", &created.id).await.unwrap();
+        assert_eq!(
+            response
+                .assistants
+                .iter()
+                .find(|a| a.slot_id == worker.slot_id)
+                .unwrap()
+                .member_rules
+                .as_deref(),
+            Some("Rule X")
+        );
+        let session = Arc::clone(&svc.sessions.get(&created.id).unwrap().session);
+        assert_eq!(
+            session
+                .scheduler()
+                .get_agent(&worker.slot_id)
+                .await
+                .unwrap()
+                .member_rules
+                .as_deref(),
+            Some("Rule X")
+        );
+
+        svc.update_agent_member_rules("user-test", &created.id, &worker.slot_id, "  \n ")
+            .await
+            .unwrap();
+        let team = svc.load_owned_team("user-test", &created.id).await.unwrap();
+        let saved = team.agents.iter().find(|a| a.slot_id == worker.slot_id).unwrap();
+        assert_eq!(saved.member_rules, None);
+        assert_eq!(probe.calls().len(), 2);
+        assert_eq!(probe.calls()[1].2, None);
+        assert_eq!(
+            session
+                .scheduler()
+                .get_agent(&worker.slot_id)
+                .await
+                .unwrap()
+                .member_rules,
+            None
+        );
+        svc.stop_session("user-test", &created.id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn update_agent_member_rules_rejects_invalid_and_has_no_side_effects() {
+        let (svc, _repo, _conv_repo, probe) = setup_with_member_rules_probe();
+        let created = svc
+            .create_team("user-test", member_rules_team_request("Member Rules Invalid"))
+            .await
+            .unwrap();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .unwrap()
+            .clone();
+
+        let err = svc
+            .update_agent_member_rules("user-test", &created.id, "ghost", "X")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TeamError::AgentNotFound(ref id) if id == "ghost"),
+            "{err:?}"
+        );
+
+        let too_long = "x".repeat(crate::member_rules::MEMBER_RULES_MAX_CHARS + 1);
+        let err = svc
+            .update_agent_member_rules("user-test", &created.id, &worker.slot_id, &too_long)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TeamError::InvalidRequest(_)), "{err:?}");
+        let team = svc.load_owned_team("user-test", &created.id).await.unwrap();
+        assert!(
+            team.agents
+                .iter()
+                .find(|a| a.slot_id == worker.slot_id)
+                .unwrap()
+                .member_rules
+                .is_none()
+        );
+        assert!(probe.calls().is_empty());
+
+        // Unbound member: zero side effects.
+        let unbound = svc
+            .create_team("user-test", two_agent_team_request("Member Rules Unbound"))
+            .await
+            .unwrap();
+        let unbound_worker = unbound
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .unwrap()
+            .clone();
+        let err = svc
+            .update_agent_member_rules("user-test", &unbound.id, &unbound_worker.slot_id, "Rule U")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TeamError::InvalidRequest(ref msg) if msg == "member has no assistant bound"),
+            "{err:?}"
+        );
+        let team = svc.load_owned_team("user-test", &unbound.id).await.unwrap();
+        assert!(
+            team.agents
+                .iter()
+                .find(|a| a.slot_id == unbound_worker.slot_id)
+                .unwrap()
+                .member_rules
+                .is_none()
+        );
+        assert!(probe.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn update_agent_member_rules_sync_failure_returns_error_and_retry_is_idempotent() {
+        let (svc, _repo, _conv_repo, probe) = setup_with_member_rules_probe();
+        let created = svc
+            .create_team("user-test", member_rules_team_request("Member Rules Failure"))
+            .await
+            .unwrap();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .unwrap()
+            .clone();
+        probe.set_fail(true);
+        let err = svc
+            .update_agent_member_rules("user-test", &created.id, &worker.slot_id, "Rule F")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TeamError::InvalidRequest(_)), "{err:?}");
+        let team = svc.load_owned_team("user-test", &created.id).await.unwrap();
+        assert_eq!(
+            team.agents
+                .iter()
+                .find(|a| a.slot_id == worker.slot_id)
+                .unwrap()
+                .member_rules
+                .as_deref(),
+            Some("Rule F")
+        );
+        probe.set_fail(false);
+        svc.update_agent_member_rules("user-test", &created.id, &worker.slot_id, "Rule F")
+            .await
+            .unwrap();
+        assert_eq!(probe.calls().len(), 2);
+        assert_eq!(probe.calls()[1].2.as_deref(), Some("Rule F"));
+        let team = svc.load_owned_team("user-test", &created.id).await.unwrap();
+        assert_eq!(
+            team.agents
+                .iter()
+                .find(|a| a.slot_id == worker.slot_id)
+                .unwrap()
+                .member_rules
+                .as_deref(),
+            Some("Rule F")
         );
     }
 

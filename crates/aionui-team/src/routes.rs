@@ -8,6 +8,8 @@ use axum::extract::{Extension, Json, Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, patch, post, put};
 
+use serde::Deserialize;
+
 use aionui_ai_agent::ActiveLeaseRegistry;
 use aionui_api_types::{
     AddAgentRequest, ApiResponse, CancelTeamChildTurnRequest, CancelTeamRunRequest, CreateTeamRequest,
@@ -280,6 +282,10 @@ pub fn team_routes(state: TeamRouterState) -> Router {
         .route(
             "/api/teams/{id}/agents/{slot_id}/model",
             axum::routing::patch(update_agent_model),
+        )
+        .route(
+            "/api/teams/{id}/agents/{slot_id}/rules",
+            axum::routing::patch(update_agent_rules),
         )
         .route("/api/teams/{id}/messages", post(send_message))
         .route("/api/teams/{id}/agents/{slot_id}/messages", post(send_message_to_agent))
@@ -637,6 +643,27 @@ async fn rename_agent(
     state
         .service
         .rename_agent(&user.id, &params.id, &params.slot_id, &req.name)
+        .await?;
+    Ok(Json(ApiResponse::success()))
+}
+
+/// Body for `PATCH /api/teams/{id}/agents/{slot_id}/rules` (P5-1572).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateAgentRulesRequest {
+    rules: String,
+}
+
+async fn update_agent_rules(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(params): Path<AgentPathParams>,
+    body: Result<Json<UpdateAgentRulesRequest>, JsonRejection>,
+) -> Result<Json<ApiResponse<()>>, ApiError> {
+    let Json(req) = body.map_err(ApiError::from)?;
+    state
+        .service
+        .update_agent_member_rules(&user.id, &params.id, &params.slot_id, &req.rules)
         .await?;
     Ok(Json(ApiResponse::success()))
 }
@@ -1186,5 +1213,24 @@ mod tests {
         let json_err = serde_json::from_str::<serde_json::Value>("bad").unwrap_err();
         let err: ApiError = TeamError::Json(json_err).into();
         assert!(matches!(err, ApiError::Internal(_)));
+    }
+
+    #[test]
+    fn update_agent_rules_request_body_requires_rules_and_rejects_unknown_fields() {
+        let valid: UpdateAgentRulesRequest = serde_json::from_str(r#"{"rules":"Rule X"}"#).unwrap();
+        assert_eq!(valid.rules, "Rule X");
+        let empty: UpdateAgentRulesRequest = serde_json::from_str(r#"{"rules":""}"#).unwrap();
+        assert_eq!(empty.rules, "");
+        assert!(serde_json::from_str::<UpdateAgentRulesRequest>(r#"{}"#).is_err());
+        assert!(serde_json::from_str::<UpdateAgentRulesRequest>(r#"{"rules":"X","extra":1}"#).is_err());
+        assert!(serde_json::from_str::<UpdateAgentRulesRequest>(r#"{"rules":null}"#).is_err());
+    }
+
+    #[test]
+    fn update_agent_rules_error_mapping_uses_400_and_404() {
+        let bad: ApiError = TeamError::InvalidRequest("member has no assistant bound".into()).into();
+        assert_eq!(bad.status_code(), StatusCode::BAD_REQUEST);
+        let missing: ApiError = TeamError::AgentNotFound("slot-9".into()).into();
+        assert_eq!(missing.status_code(), StatusCode::NOT_FOUND);
     }
 }

@@ -959,10 +959,31 @@ pub(crate) mod workspace_harness {
         }
     }
 
+    /// P5-1572: records `apply_member_rules` calls from the service and can
+    /// force a sync failure to exercise the error path.
+    pub(crate) type MemberRulesCall = (String, String, Option<String>);
+
+    #[derive(Clone, Default)]
+    pub(crate) struct MemberRulesProbe {
+        calls: Arc<Mutex<Vec<MemberRulesCall>>>,
+        fail: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl MemberRulesProbe {
+        pub(crate) fn calls(&self) -> Vec<MemberRulesCall> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        pub(crate) fn set_fail(&self, fail: bool) {
+            self.fail.store(fail, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     struct FakeConversationPorts {
         repo: Arc<MockConversationRepo>,
         workspace_root: std::path::PathBuf,
         skill_catalog: Mutex<Vec<aionui_api_types::TeamSkillCatalogEntry>>,
+        member_rules: MemberRulesProbe,
     }
 
     fn default_fake_skill_catalog() -> Vec<aionui_api_types::TeamSkillCatalogEntry> {
@@ -979,6 +1000,10 @@ pub(crate) mod workspace_harness {
 
     impl FakeConversationPorts {
         fn new(repo: Arc<MockConversationRepo>) -> Self {
+            Self::new_with_member_rules(repo, MemberRulesProbe::default())
+        }
+
+        fn new_with_member_rules(repo: Arc<MockConversationRepo>, member_rules: MemberRulesProbe) -> Self {
             Self {
                 repo,
                 workspace_root: std::env::temp_dir().join(format!(
@@ -986,6 +1011,7 @@ pub(crate) mod workspace_harness {
                     aionui_common::generate_id()
                 )),
                 skill_catalog: Mutex::new(default_fake_skill_catalog()),
+                member_rules,
             }
         }
     }
@@ -1318,6 +1344,23 @@ pub(crate) mod workspace_harness {
                 .join(format!("team-temp-{team_id}"));
             std::fs::create_dir_all(&path).unwrap();
             Ok(path.to_string_lossy().into_owned())
+        }
+
+        async fn apply_member_rules(
+            &self,
+            user_id: &str,
+            conversation_id: &str,
+            member_rules: Option<&str>,
+        ) -> Result<(), TeamError> {
+            self.member_rules.calls.lock().unwrap().push((
+                user_id.to_owned(),
+                conversation_id.to_owned(),
+                member_rules.map(str::to_owned),
+            ));
+            if self.member_rules.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(TeamError::InvalidRequest("forced member rules failure".into()));
+            }
+            Ok(())
         }
 
         async fn patch_runtime_config(&self, conversation_id: &str, patch: serde_json::Value) -> Result<(), TeamError> {
@@ -2125,6 +2168,63 @@ pub(crate) mod workspace_harness {
         )
         .await
         .expect("force workspace");
+    }
+
+    struct MemberRulesAssistantCatalog;
+
+    #[async_trait]
+    impl TeamAssistantCatalogPort for MemberRulesAssistantCatalog {
+        async fn list_team_selectable_assistants(
+            &self,
+            _user_id: &str,
+        ) -> Result<Vec<TeamAssistantCatalogEntry>, TeamError> {
+            Ok(vec![TeamAssistantCatalogEntry {
+                assistant_id: "assistant-x".into(),
+                name: "Assistant X".into(),
+                backend: "acp".into(),
+                description: "test assistant".into(),
+                skills: Vec::new(),
+            }])
+        }
+    }
+
+    /// P5-1572: like `setup_with_factory_metadata_team_repo_and_conversation_repo`
+    /// but returns the member-rules probe shared with the fake conversation port.
+    pub(crate) fn setup_with_member_rules_probe() -> (
+        Arc<TeamSessionService>,
+        Arc<FullMockTeamRepo>,
+        Arc<MockConversationRepo>,
+        MemberRulesProbe,
+    ) {
+        let team_repo = Arc::new(FullMockTeamRepo::new());
+        let team_repo_dyn: Arc<dyn ITeamRepository> = team_repo.clone();
+        let conv_repo = Arc::new(MockConversationRepo::new());
+        let broadcaster = Arc::new(RecordingBroadcaster::new());
+        let broadcaster_dyn: Arc<dyn EventBroadcaster> = broadcaster.clone();
+        let probe = MemberRulesProbe::default();
+        let conversation_ports = Arc::new(FakeConversationPorts::new_with_member_rules(
+            conv_repo.clone(),
+            probe.clone(),
+        ));
+        let conversation_port: Arc<dyn TeamConversationProvisioningPort> = conversation_ports.clone();
+        let projection_store: Arc<dyn TeamProjectionMessageStore> = conversation_ports.clone();
+        let task_manager: Arc<dyn IWorkerTaskManager> = Arc::new(NoopTaskManager);
+        let svc = TeamSessionService::new(
+            team_repo_dyn,
+            Arc::new(EmptyAgentMetadataRepo),
+            Arc::new(MemberRulesAssistantCatalog),
+            Arc::new(EmptyAssistantDefinitionRepo),
+            Arc::new(EmptyAssistantOverlayRepo),
+            Arc::new(DefaultProviderRepo),
+            conversation_port,
+            projection_store,
+            broadcaster_dyn,
+            task_manager,
+            Arc::new(NoopTurnPort),
+            Arc::new(NoopCancellationPort),
+            Arc::new(std::path::PathBuf::from("/tmp/aioncore-test")),
+        );
+        (svc, team_repo, conv_repo, probe)
     }
 
     pub(crate) fn single_agent_team_request(name: &str) -> CreateTeamRequest {

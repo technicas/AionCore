@@ -201,6 +201,18 @@ pub trait TeamConversationProvisioningPort: Send + Sync {
 
     async fn patch_runtime_config(&self, conversation_id: &str, patch: serde_json::Value) -> Result<(), TeamError>;
 
+    /// P5-1572: sync a member's rules change into its conversation session
+    /// (compose with the assistant rules and mark the next-turn rebuild).
+    /// Default no-op so test/mock ports remain valid.
+    async fn apply_member_rules(
+        &self,
+        _user_id: &str,
+        _conversation_id: &str,
+        _member_rules: Option<&str>,
+    ) -> Result<(), TeamError> {
+        Ok(())
+    }
+
     async fn persist_confirmed_model(&self, conversation_id: &str, model: &str) -> Result<(), TeamError> {
         self.patch_runtime_config(conversation_id, serde_json::json!({ "current_model_id": model }))
             .await
