@@ -625,23 +625,36 @@ impl SkillMarketService {
                 version_fallback: None,
                 validate_remote: true,
             };
-            let mut imported = Vec::new();
+            let mut imported: Vec<RemoteImportedSkill> = Vec::new();
             for dir in &skill_dirs {
                 let relative = dir
                     .strip_prefix(&extract_root)
                     .map(|path| path.to_string_lossy().replace('\\', "/"))
                     .ok();
-                imported.push(
-                    skill_service::import_remote_skill_dir_for_user(
-                        &self.skill_paths,
-                        repo,
-                        user_id,
-                        dir,
-                        relative.as_deref(),
-                        &ctx,
-                    )
-                    .await?,
-                );
+                match skill_service::import_remote_skill_dir_for_user(
+                    &self.skill_paths,
+                    repo,
+                    user_id,
+                    dir,
+                    relative.as_deref(),
+                    &ctx,
+                )
+                .await
+                {
+                    Ok(skill) => imported.push(skill),
+                    Err(err) => {
+                        // P5-1772 (REQ-056): a failed batch rolls back the
+                        // newly created skills that already landed (newest
+                        // first) and then surfaces the original failure.
+                        // Overwritten skills keep their new content (see
+                        // `rollback_imported_skill_for_user`).
+                        for skill in imported.iter().rev() {
+                            skill_service::rollback_imported_skill_for_user(&self.skill_paths, repo, user_id, skill)
+                                .await;
+                        }
+                        return Err(err);
+                    }
+                }
             }
             Ok::<Vec<RemoteImportedSkill>, ExtensionError>(imported)
         }

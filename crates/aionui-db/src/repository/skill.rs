@@ -63,6 +63,11 @@ pub trait ISkillRepository: Send + Sync {
         params: CreateSkillImportRecordParams<'_>,
     ) -> Result<SkillImportRecordRow, DbError>;
 
+    /// Deletes one import-history record owned by `user_id` (rollback of a
+    /// partially imported batch, P5-1772). Returns `true` when a row was
+    /// removed.
+    async fn delete_import_record_for_user(&self, user_id: &str, id: &str) -> Result<bool, DbError>;
+
     /// Lists recent import records ordered by creation time descending.
     async fn list_import_records(&self, limit: i64) -> Result<Vec<SkillImportRecordRow>, DbError>;
 

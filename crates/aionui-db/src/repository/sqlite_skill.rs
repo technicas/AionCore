@@ -324,6 +324,15 @@ impl ISkillRepository for SqliteSkillRepository {
         .await?;
         Ok(rows)
     }
+
+    async fn delete_import_record_for_user(&self, user_id: &str, id: &str) -> Result<bool, DbError> {
+        let result = sqlx::query("DELETE FROM skill_import_records WHERE id = ? AND user_id = ?")
+            .bind(id)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
 }
 
 #[cfg(test)]

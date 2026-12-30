@@ -2571,6 +2571,8 @@ pub struct RemoteSkillImportContext {
 pub struct RemoteImportedSkill {
     pub name: String,
     pub skill_id: Option<String>,
+    /// Import-history record written for this import (used by rollback).
+    pub import_record_id: Option<String>,
     pub overwritten: bool,
     pub copied_bytes: u64,
     pub source_path: Option<String>,
@@ -2618,7 +2620,11 @@ pub async fn import_remote_skill_dir_for_user(
     let copied = copy_skill_into_user_dir_for_user(paths, user_id, skill_dir).await?;
     let overwritten = repo.find_by_name_for_user(user_id, &copied.name).await?.is_some();
     let now = aionui_common::now_ms();
-    let row = repo
+    // P5-1772 (REQ-056): the directory copy already happened. If either of the
+    // DB writes below fails, compensate what this call has written so a failed
+    // import leaves no half-imported skill behind (see `rollback_import_parts`
+    // for the overwrite limitation).
+    let row = match repo
         .upsert_imported_for_user(
             user_id,
             UpsertSkillParams {
@@ -2639,36 +2645,61 @@ pub async fn import_remote_skill_dir_for_user(
                 imported_at: Some(now),
             },
         )
-        .await?;
+        .await
+    {
+        Ok(row) => row,
+        Err(err) => {
+            rollback_import_parts(paths, repo, user_id, &copied.name, None, None, overwritten).await;
+            return Err(err.into());
+        }
+    };
 
-    repo.create_import_record_for_user(
-        user_id,
-        CreateSkillImportRecordParams {
-            operation_id: &ctx.operation_id,
-            source_label: &ctx.source_label,
-            source_path: source_path.or(Some(&ctx.source_url)),
-            source_name: &copied.name,
-            skill_id: Some(&row.id),
-            skill_name: Some(&copied.name),
-            status: if overwritten { "overwritten" } else { "imported" },
-            error_code: None,
-            error_path: None,
-            actual_bytes: Some(u64_to_i64(copied.copied_bytes)),
-            limit_bytes: None,
-            line: None,
-            column: None,
-            source_url: Some(&ctx.source_url),
-            source_ref: ctx.source_ref.as_deref(),
-            source_version: version.as_deref(),
-            content_sha256: Some(&content_sha256),
-            license: license.as_deref(),
-        },
-    )
-    .await?;
+    let record = match repo
+        .create_import_record_for_user(
+            user_id,
+            CreateSkillImportRecordParams {
+                operation_id: &ctx.operation_id,
+                source_label: &ctx.source_label,
+                source_path: source_path.or(Some(&ctx.source_url)),
+                source_name: &copied.name,
+                skill_id: Some(&row.id),
+                skill_name: Some(&copied.name),
+                status: if overwritten { "overwritten" } else { "imported" },
+                error_code: None,
+                error_path: None,
+                actual_bytes: Some(u64_to_i64(copied.copied_bytes)),
+                limit_bytes: None,
+                line: None,
+                column: None,
+                source_url: Some(&ctx.source_url),
+                source_ref: ctx.source_ref.as_deref(),
+                source_version: version.as_deref(),
+                content_sha256: Some(&content_sha256),
+                license: license.as_deref(),
+            },
+        )
+        .await
+    {
+        Ok(record) => record,
+        Err(err) => {
+            rollback_import_parts(
+                paths,
+                repo,
+                user_id,
+                &copied.name,
+                Some(row.id.as_str()),
+                None,
+                overwritten,
+            )
+            .await;
+            return Err(err.into());
+        }
+    };
 
     Ok(RemoteImportedSkill {
         name: copied.name,
         skill_id: Some(row.id),
+        import_record_id: Some(record.id),
         overwritten,
         copied_bytes: copied.copied_bytes,
         source_path: source_path.map(str::to_owned),
@@ -2677,6 +2708,103 @@ pub async fn import_remote_skill_dir_for_user(
         content_sha256,
         has_scripts,
     })
+}
+
+/// Remove a skill directory previously copied into the user's skill storage
+/// (rollback helper, P5-1772). Reuses the import replacement path so file
+/// links, directory links and junctions are unlinked the same way an overwrite
+/// would remove them.
+pub(crate) async fn remove_imported_skill_dir_for_user(
+    paths: &SkillPaths,
+    user_id: &str,
+    skill_name: &str,
+) -> Result<(), ExtensionError> {
+    validate_filename(skill_name)?;
+    let target = user_skill_root_for_user(paths, user_id).join(skill_name);
+    replace_existing_path(&target).await
+}
+
+/// Best-effort rollback of a skill imported by the current batch after a later
+/// step failed (P5-1772 / REQ-056). Newly created skills lose their directory,
+/// DB row and import record; an overwritten skill keeps the new content (its
+/// previous directory and row were already replaced and cannot be restored).
+/// Every failure is logged and never masks the original error.
+pub(crate) async fn rollback_imported_skill_for_user(
+    paths: &SkillPaths,
+    repo: &dyn ISkillRepository,
+    user_id: &str,
+    skill: &RemoteImportedSkill,
+) {
+    rollback_import_parts(
+        paths,
+        repo,
+        user_id,
+        &skill.name,
+        skill.skill_id.as_deref(),
+        skill.import_record_id.as_deref(),
+        skill.overwritten,
+    )
+    .await;
+}
+
+/// Shared implementation of [`rollback_imported_skill_for_user`] for skills
+/// that have not produced a [`RemoteImportedSkill`] yet (the copy/upsert steps
+/// of the failed skill itself).
+async fn rollback_import_parts(
+    paths: &SkillPaths,
+    repo: &dyn ISkillRepository,
+    user_id: &str,
+    name: &str,
+    skill_id: Option<&str>,
+    import_record_id: Option<&str>,
+    overwritten: bool,
+) {
+    if overwritten {
+        warn!(
+            skill = %name,
+            "rollback skipped: an overwritten skill keeps its new content (the previous content is not recoverable)"
+        );
+        return;
+    }
+    if let Err(err) = remove_imported_skill_dir_for_user(paths, user_id, name).await {
+        warn!(skill = %name, error = %err, "failed to roll back the imported skill directory");
+    }
+    if let Some(skill_id) = skill_id {
+        // Fencing: only soft-delete the row this import wrote.
+        match repo.find_by_name_for_user(user_id, name).await {
+            Ok(Some(row)) if row.id == skill_id => {
+                if let Err(err) = repo.delete_by_name_for_user(user_id, name).await {
+                    warn!(skill = %name, error = %err, "failed to roll back the imported skill row");
+                }
+            }
+            Ok(Some(_)) => warn!(
+                skill = %name,
+                "skipped row rollback: the skill row changed after this import wrote it"
+            ),
+            Ok(None) => {}
+            Err(err) => warn!(
+                skill = %name,
+                error = %err,
+                "failed to look up the imported skill row for rollback"
+            ),
+        }
+    }
+    if let Some(record_id) = import_record_id {
+        match repo.delete_import_record_for_user(user_id, record_id).await {
+            Ok(true) => {}
+            Ok(false) => warn!(
+                skill = %name,
+                record_id,
+                "import record was already gone during rollback"
+            ),
+            Err(err) => warn!(
+                skill = %name,
+                record_id,
+                error = %err,
+                "failed to roll back the import record"
+            ),
+        }
+    }
 }
 
 #[cfg(test)]

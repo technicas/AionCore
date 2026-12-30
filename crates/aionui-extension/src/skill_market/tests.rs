@@ -1063,3 +1063,102 @@ async fn import_url_fetch_type_size_timeout_and_redirect_errors() {
         );
     }
 }
+
+#[tokio::test]
+async fn import_url_rolls_back_earlier_skills_when_a_later_one_fails() {
+    let server = MockServer::new();
+    // Sorted order: a-good imports first, z-bad fails on its invalid name
+    // (`validate_filename` runs inside the loop, after pre-validation passed).
+    let mixed = build_zip(&[
+        (
+            "repo-main/skills/a-good/SKILL.md",
+            skill_md("good", "Good skill").as_bytes(),
+        ),
+        (
+            "repo-main/skills/z-bad/SKILL.md",
+            skill_md("bad/name", "Bad name").as_bytes(),
+        ),
+    ]);
+    server.set("/mixed.zip", MockRoute::ok_bytes(mixed, "application/zip"));
+    let base = start_mock(server.clone()).await;
+    let (_tmp, paths) = test_paths();
+    let repo = test_repo().await;
+    let service = SkillMarketService::with_config(paths.clone(), market_config(overrides(&base, &[])));
+
+    let err = service
+        .import_url(USER, &repo, &format!("{base}/mixed.zip"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ExtensionError::PathTraversal(_)),
+        "the invalid second skill name must fail the batch, got {err:?}"
+    );
+
+    // P5-1772: the first skill had already landed (directory + DB row + import
+    // record) when the batch failed; rollback must undo all three.
+    let user_root = paths
+        .user_skills_dir
+        .join("users")
+        .join(aionui_common::user_dir_name(USER).unwrap_or_else(|_| USER.to_owned()));
+    assert!(
+        !user_root.join("good").exists(),
+        "rollback must remove the earlier skill directory ({})",
+        user_root.join("good").display()
+    );
+    assert!(
+        repo.find_by_name_for_user(USER, "good").await.unwrap().is_none(),
+        "rollback must soft-delete the earlier skill row"
+    );
+    let records = repo.list_import_records_for_user(USER, 20).await.unwrap();
+    assert!(
+        records
+            .iter()
+            .all(|record| record.skill_name.as_deref() != Some("good")),
+        "rollback must delete the earlier import record, got {records:?}"
+    );
+}
+
+#[tokio::test]
+async fn import_url_keeps_an_overwritten_skill_when_a_later_one_fails() {
+    let server = MockServer::new();
+    let first = build_zip(&[("v1/skills/dup/SKILL.md", skill_md("dup", "Original dup").as_bytes())]);
+    let second = build_zip(&[
+        (
+            "v2/skills/a-dup/SKILL.md",
+            skill_md("dup", "Replacement dup").as_bytes(),
+        ),
+        ("v2/skills/z-bad/SKILL.md", skill_md("bad/name", "Bad name").as_bytes()),
+    ]);
+    server.set("/v1.zip", MockRoute::ok_bytes(first, "application/zip"));
+    server.set("/v2.zip", MockRoute::ok_bytes(second, "application/zip"));
+    let base = start_mock(server.clone()).await;
+    let (_tmp, paths) = test_paths();
+    let repo = test_repo().await;
+    let service = SkillMarketService::with_config(paths.clone(), market_config(overrides(&base, &[])));
+
+    let seeded = service
+        .import_url(USER, &repo, &format!("{base}/v1.zip"))
+        .await
+        .unwrap();
+    assert_eq!(seeded.skill_names, vec!["dup".to_string()]);
+
+    // The batch overwrites `dup` first and then fails on `bad/name`.
+    let err = service
+        .import_url(USER, &repo, &format!("{base}/v2.zip"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ExtensionError::PathTraversal(_)), "got {err:?}");
+
+    // P5-1772 known limitation: an overwritten skill keeps its new content —
+    // the previous directory was already replaced at copy time and cannot be
+    // restored, so rollback must not soft-delete the row.
+    let row = repo
+        .find_by_name_for_user(USER, "dup")
+        .await
+        .unwrap()
+        .expect("the overwritten skill must stay active");
+    assert!(
+        std::path::Path::new(&row.path).is_dir(),
+        "the overwritten skill directory must stay in place"
+    );
+}
