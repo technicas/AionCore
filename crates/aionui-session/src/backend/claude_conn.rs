@@ -8719,8 +8719,23 @@ mod tests {
     // ─── P5-1673: P5-1669 follow-ups (stdin failure, single winner, metadata) ──
 
     /// A stdin writer that always fails with a broken pipe: models a dead child
-    /// process the auto-approval write cannot reach.
-    struct FailingStdin;
+    /// process the auto-approval write cannot reach. `writes` counts attempted
+    /// `poll_write` calls so tests can prove the write was actually attempted.
+    struct FailingStdin {
+        writes: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl FailingStdin {
+        fn new() -> (Self, Arc<std::sync::atomic::AtomicUsize>) {
+            let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            (
+                Self {
+                    writes: Arc::clone(&writes),
+                },
+                writes,
+            )
+        }
+    }
 
     impl tokio::io::AsyncWrite for FailingStdin {
         fn poll_write(
@@ -8728,6 +8743,7 @@ mod tests {
             _cx: &mut std::task::Context<'_>,
             _buf: &[u8],
         ) -> std::task::Poll<std::io::Result<usize>> {
+            self.writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             std::task::Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 "simulated broken pipe",
@@ -8749,25 +8765,34 @@ mod tests {
         }
     }
 
-    /// Whether a second `PermissionResolved` for `request_id` shows up within
-    /// 200ms of the first one scanned past (must be `false`).
-    async fn has_duplicate_permission_resolved(
+    /// Negative-assertion window for resolution sequences: the local fake IO
+    /// emits promptly, so 200ms is far beyond scheduling latency.
+    const NEGATIVE_WINDOW_MS: u64 = 200;
+
+    /// Collect every `PermissionResolved` decision for `request_id` observed
+    /// from the stream's current position within `window_ms` (does not stop at
+    /// the first: the whole sequence in the window is returned).
+    async fn permission_resolutions_in_window(
         events: &mut BoxStream<'static, SessionEnvelope>,
         request_id: &str,
-    ) -> bool {
-        let mut duplicate = false;
-        let _ = tokio::time::timeout(std::time::Duration::from_millis(200), async {
+        window_ms: u64,
+    ) -> Vec<crate::event::ResolutionDecision> {
+        let mut decisions = Vec::new();
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(window_ms), async {
             while let Some(env) = events.next().await {
-                if let SessionEvent::PermissionResolved { request_id: rid, .. } = env.event
+                if let SessionEvent::PermissionResolved {
+                    request_id: rid,
+                    decision,
+                    ..
+                } = env.event
                     && rid == request_id
                 {
-                    duplicate = true;
-                    break;
+                    decisions.push(decision);
                 }
             }
         })
         .await;
-        duplicate
+        decisions
     }
 
     /// P5-1669 P2-1(a): bypass + whitelisted tool auto-approval whose stdin
@@ -8787,15 +8812,17 @@ mod tests {
                 serde_json::json!({"command": "rm -rf /tmp/x"}),
             ));
             let fake = FakeAgentIo::never_exits(Vec::new()).with_gated_tail(fixture.into_bytes());
-            let captured = fake.captured_stdin();
             let release = fake.stdout_releaser();
             let backend = ClaudeSessionBackend::build_with_io("s", Box::new(fake)).await;
             let mut events = backend.events();
 
+            let mut failing_writes: Option<Arc<std::sync::atomic::AtomicUsize>> = None;
             if case == "stdin_none" {
                 *backend.stdin.lock().await = None;
             } else {
-                *backend.stdin.lock().await = Some(Box::new(FailingStdin) as aionui_process::BoxedStdin);
+                let (failing, writes) = FailingStdin::new();
+                failing_writes = Some(writes);
+                *backend.stdin.lock().await = Some(Box::new(failing) as aionui_process::BoxedStdin);
             }
             release();
 
@@ -8804,24 +8831,29 @@ mod tests {
                 Some(true),
                 "{case}: marked Permission is emitted before the write attempt"
             );
+            let decisions = permission_resolutions_in_window(&mut events, "req-160", NEGATIVE_WINDOW_MS).await;
             assert_eq!(
-                wait_permission_resolved(&mut events, "req-160").await,
-                Some(crate::event::ResolutionDecision::Unknown),
-                "{case}: stdin failure must resolve Unknown, never Allow"
+                decisions,
+                vec![crate::event::ResolutionDecision::Unknown],
+                "{case}: stdin failure must resolve exactly once with Unknown, never Allow"
             );
-            assert!(
-                !has_duplicate_permission_resolved(&mut events, "req-160").await,
-                "{case}: exactly one PermissionResolved per request"
-            );
+            if let Some(writes) = failing_writes {
+                assert!(
+                    writes.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+                    "{case}: auto-approval must actually attempt the write on the failing stdin"
+                );
+            }
             tokio::time::sleep(std::time::Duration::from_millis(60)).await;
             assert!(
                 backend.pending_permission_requests().is_empty(),
                 "{case}: pending record is consumed even when the write fails"
             );
-            assert!(
-                captured_stdin_text(&captured).await.is_empty(),
-                "{case}: failed stdin must not capture a control_response"
-            );
+            // NOTE: no `captured_stdin` assertion here — the backend's stdin slot
+            // was replaced above, so the fake's captured sink is no longer a
+            // write target and emptiness would hold trivially. The non-trivial
+            // discriminators are the Unknown decision (+ write attempt count for
+            // the failing writer); real-stdin frame counts are asserted by the
+            // P2-1(b) tests below.
         }
     }
 
@@ -8844,9 +8876,11 @@ mod tests {
         let mut events = backend.events();
 
         assert_eq!(wait_permission_flag(&mut events, "req-170").await, Some(true));
+        let resolutions = permission_resolutions_in_window(&mut events, "req-170", NEGATIVE_WINDOW_MS).await;
         assert_eq!(
-            wait_permission_resolved(&mut events, "req-170").await,
-            Some(crate::event::ResolutionDecision::Allow)
+            resolutions,
+            vec![crate::event::ResolutionDecision::Allow],
+            "exactly one PermissionResolved (Allow) for the auto-approved request"
         );
         let written = wait_for_captured_stdin(&captured, r#""request_id":"req-170""#).await;
         assert_eq!(written.matches("control_response").count(), 1);
@@ -8873,7 +8907,11 @@ mod tests {
             1,
             "the losing user answer must not write a second control_response"
         );
-        assert!(!has_duplicate_permission_resolved(&mut events, "req-170").await);
+        let later = permission_resolutions_in_window(&mut events, "req-170", NEGATIVE_WINDOW_MS).await;
+        assert!(
+            later.is_empty(),
+            "the losing user answer must not emit another PermissionResolved, got {later:?}"
+        );
         assert!(backend.pending_permission_requests().is_empty());
     }
 
@@ -8917,10 +8955,11 @@ mod tests {
             })
             .await
             .expect("user answer wins while the pending record exists");
+        let resolutions = permission_resolutions_in_window(&mut events, "req-180", NEGATIVE_WINDOW_MS).await;
         assert_eq!(
-            wait_permission_resolved(&mut events, "req-180").await,
-            Some(crate::event::ResolutionDecision::Allow),
-            "user answer resolves Allow"
+            resolutions,
+            vec![crate::event::ResolutionDecision::Allow],
+            "user answer resolves Allow exactly once"
         );
         assert!(backend.pending_permission_requests().is_empty());
 
@@ -8941,7 +8980,11 @@ mod tests {
             written.contains(r#""toolUseID":"toolu-180""#),
             "the user's frame echoes its pending record, got: {written}"
         );
-        assert!(!has_duplicate_permission_resolved(&mut events, "req-180").await);
+        let later = permission_resolutions_in_window(&mut events, "req-180", NEGATIVE_WINDOW_MS).await;
+        assert!(
+            later.is_empty(),
+            "the skipped auto-approval must not emit a PermissionResolved, got {later:?}"
+        );
     }
 
     /// P5-1669 P3-2: the auto-approved mark is merged into existing metadata
