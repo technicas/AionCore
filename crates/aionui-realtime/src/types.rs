@@ -1,6 +1,6 @@
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
@@ -181,6 +181,11 @@ pub struct ClientInfo {
     /// WebSocket handler sets it from the client's `?heartbeat=1` opt-in so
     /// old clients keep the previous no-heartbeat behavior.
     pub heartbeat: bool,
+    /// Per-connection 1s broadcast drop-warn aggregation state. `all` and
+    /// `to_user` keep independent windows (the two broadcast paths log
+    /// different messages). Lives with the connection so removal frees it.
+    /// (p1634 A)
+    pub(crate) broadcast_drop: Mutex<BroadcastDropWarn>,
 }
 
 /// Outcome of one periodic WebSocket session re-validation.
@@ -210,6 +215,99 @@ pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Bounded capacity of the per-connection outbound message channel.
 pub const PER_CONNECTION_BUFFER: usize = 64;
+
+/// Window for aggregating per-connection broadcast drop WARNs. (p1634 A)
+pub(crate) const BROADCAST_DROP_WARN_WINDOW: Duration = Duration::from_secs(1);
+
+/// Per-connection broadcast drop-warn aggregation state for both broadcast
+/// sources. `broadcast_all` and `broadcast_to_user` log different messages, so
+/// each keeps its own window. (p1634 A)
+#[derive(Default)]
+pub(crate) struct BroadcastDropWarn {
+    pub(crate) all: DropWarnState,
+    pub(crate) to_user: DropWarnState,
+}
+
+/// One aggregation window: the first drop in a window is logged immediately,
+/// further drops within the window are folded into the counters (no log), and
+/// the first drop at/after the window boundary emits the closed window summary
+/// followed by the new window's first drop.
+#[derive(Default)]
+pub(crate) struct DropWarnState {
+    window_start: Option<Instant>,
+    pub(crate) total: u32,
+    pub(crate) by_event: Vec<(String, u32)>,
+}
+
+/// Aggregated WARN payload emitted for one drop-warn window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DropWarnSummary {
+    pub dropped_count: u32,
+    pub window_ms: u64,
+    /// Event name with the highest count in the window; ties keep the first
+    /// event seen in the window. The first-drop summary reports the triggering
+    /// event.
+    pub event_name: String,
+    /// `event=count` pairs ordered by count descending, ties in first-seen
+    /// order, joined with `,` (e.g. `message.stream=2,team.x=1`).
+    pub event_counts: String,
+}
+
+impl DropWarnState {
+    /// Record one dropped broadcast at `now` and return the summaries that
+    /// must be logged immediately (0, 1 or 2 entries). Deterministic in `now`,
+    /// so window semantics are unit-testable without sleeping.
+    pub(crate) fn record(&mut self, now: Instant, event_name: &str) -> Vec<DropWarnSummary> {
+        match self.window_start {
+            None => {
+                self.window_start = Some(now);
+                self.total = 1;
+                self.by_event = vec![(event_name.to_owned(), 1)];
+                vec![self.snapshot(now)]
+            }
+            Some(start) => {
+                let elapsed = now.saturating_duration_since(start);
+                if elapsed < BROADCAST_DROP_WARN_WINDOW {
+                    self.total = self.total.saturating_add(1);
+                    if let Some((_, count)) = self.by_event.iter_mut().find(|(name, _)| name.as_str() == event_name) {
+                        *count = count.saturating_add(1);
+                    } else {
+                        self.by_event.push((event_name.to_owned(), 1));
+                    }
+                    Vec::new()
+                } else {
+                    let closed = self.snapshot(now);
+                    self.window_start = Some(now);
+                    self.total = 1;
+                    self.by_event = vec![(event_name.to_owned(), 1)];
+                    vec![closed, self.snapshot(now)]
+                }
+            }
+        }
+    }
+
+    fn snapshot(&self, now: Instant) -> DropWarnSummary {
+        let elapsed = self
+            .window_start
+            .map(|start| now.saturating_duration_since(start))
+            .unwrap_or_default();
+        let mut ranked: Vec<&(String, u32)> = self.by_event.iter().collect();
+        // Stable sort: ties keep the first-seen event order.
+        ranked.sort_by_key(|entry| std::cmp::Reverse(entry.1));
+        let event_name = ranked.first().map(|(name, _)| name.clone()).unwrap_or_default();
+        let event_counts = ranked
+            .iter()
+            .map(|(name, count)| format!("{name}={count}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        DropWarnSummary {
+            dropped_count: self.total,
+            window_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+            event_name,
+            event_counts,
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

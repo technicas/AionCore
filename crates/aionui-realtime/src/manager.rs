@@ -1,6 +1,6 @@
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aionui_api_types::WebSocketMessage;
@@ -12,8 +12,8 @@ use tracing::{debug, info, warn};
 
 use crate::broadcaster::EventBroadcaster;
 use crate::types::{
-    ClientInfo, ConnectionClose, ConnectionId, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT, RealtimeError, SessionCheck,
-    SessionRevalidator, WebSocketCloseCode, WsOutbound,
+    BroadcastDropWarn, ClientInfo, ConnectionClose, ConnectionId, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT, RealtimeError,
+    SessionCheck, SessionRevalidator, WebSocketCloseCode, WsOutbound,
 };
 
 /// Validates whether a JWT token is still valid.
@@ -119,6 +119,7 @@ impl WebSocketManager {
             ping_tx,
             legacy_ping_keepalive,
             heartbeat,
+            broadcast_drop: Mutex::new(BroadcastDropWarn::default()),
         };
         self.connections.insert(id, info);
         debug!(%id, heartbeat, "client added");
@@ -261,22 +262,40 @@ impl WebSocketManager {
         };
 
         let mut disconnected = Vec::new();
+        let mut pending_logs = Vec::new();
         for entry in self.connections.iter() {
             let conn_id = *entry.key();
             match entry.value().tx.try_send(WsOutbound::Text(text.clone())) {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(_)) => {
-                    warn!(
-                        %conn_id,
-                        event_name = %msg.name,
-                        code = RealtimeError::Backpressure.code(),
-                        "outbound channel full, broadcast message dropped"
-                    );
+                    let now = Instant::now();
+                    let mut state = entry
+                        .value()
+                        .broadcast_drop
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let summaries = state.all.record(now, &msg.name);
+                    drop(state);
+                    pending_logs.extend(summaries.into_iter().map(|summary| (conn_id, summary)));
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
                     disconnected.push(conn_id);
                 }
             }
+        }
+
+        // Log outside the DashMap loop and without holding the per-connection
+        // state lock: at most two WARNs per connection per 1s window.
+        for (conn_id, summary) in pending_logs {
+            warn!(
+                %conn_id,
+                event_name = %summary.event_name,
+                dropped_count = summary.dropped_count,
+                window_ms = summary.window_ms,
+                event_counts = %summary.event_counts,
+                code = RealtimeError::Backpressure.code(),
+                "outbound channel full, broadcast message dropped"
+            );
         }
 
         for conn_id in disconnected {
@@ -295,6 +314,7 @@ impl WebSocketManager {
         };
 
         let mut disconnected = Vec::new();
+        let mut pending_logs = Vec::new();
         for entry in self.connections.iter() {
             let conn_id = *entry.key();
             let client = entry.value();
@@ -305,18 +325,34 @@ impl WebSocketManager {
             match client.tx.try_send(WsOutbound::Text(text.clone())) {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(_)) => {
-                    warn!(
-                        %conn_id,
-                        user_id = %user_id,
-                        event_name = %msg.name,
-                        code = RealtimeError::Backpressure.code(),
-                        "outbound channel full, user broadcast message dropped"
-                    );
+                    let now = Instant::now();
+                    let mut state = client
+                        .broadcast_drop
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let summaries = state.to_user.record(now, &msg.name);
+                    drop(state);
+                    pending_logs.extend(summaries.into_iter().map(|summary| (conn_id, summary)));
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
                     disconnected.push(conn_id);
                 }
             }
+        }
+
+        // Log outside the DashMap loop and without holding the per-connection
+        // state lock: at most two WARNs per connection per 1s window.
+        for (conn_id, summary) in pending_logs {
+            warn!(
+                %conn_id,
+                user_id = %user_id,
+                event_name = %summary.event_name,
+                dropped_count = summary.dropped_count,
+                window_ms = summary.window_ms,
+                event_counts = %summary.event_counts,
+                code = RealtimeError::Backpressure.code(),
+                "outbound channel full, user broadcast message dropped"
+            );
         }
 
         for conn_id in disconnected {
@@ -720,7 +756,7 @@ fn terminal_realtime_error(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::PER_CONNECTION_BUFFER;
+    use crate::types::{BROADCAST_DROP_WARN_WINDOW, DropWarnState, DropWarnSummary, PER_CONNECTION_BUFFER};
 
     fn always_valid() -> TokenValidator {
         Arc::new(|_| true)
@@ -756,6 +792,7 @@ mod tests {
                 ping_tx,
                 legacy_ping_keepalive,
                 heartbeat,
+                broadcast_drop: Mutex::new(BroadcastDropWarn::default()),
             },
             close_rx,
         )
@@ -783,6 +820,7 @@ mod tests {
                 ping_tx,
                 legacy_ping_keepalive: None,
                 heartbeat: true,
+                broadcast_drop: Mutex::new(BroadcastDropWarn::default()),
             },
             close_rx,
             ping_rx,
@@ -1706,5 +1744,187 @@ mod tests {
         assert_eq!(connections.len(), 1, "a fresh pong keeps the connection alive");
         assert!(ping_rx.borrow().is_some(), "ping queued out-of-band");
         assert!(rx.try_recv().is_err());
+    }
+
+    // p1634 A: broadcast drop-warn aggregation window state machine.
+    #[test]
+    fn broadcast_drop_warn_first_drop_is_immediate() {
+        let t0 = Instant::now();
+        let mut state = DropWarnState::default();
+
+        let out = state.record(t0, "message.stream");
+
+        assert_eq!(
+            out,
+            vec![DropWarnSummary {
+                dropped_count: 1,
+                window_ms: 0,
+                event_name: "message.stream".to_owned(),
+                event_counts: "message.stream=1".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn broadcast_drop_warn_aggregates_within_window() {
+        let t0 = Instant::now();
+        let mut state = DropWarnState::default();
+
+        assert_eq!(state.record(t0, "message.stream").len(), 1);
+        assert!(
+            state
+                .record(t0 + Duration::from_millis(100), "message.stream")
+                .is_empty()
+        );
+        assert!(
+            state
+                .record(t0 + Duration::from_millis(999), "message.stream")
+                .is_empty()
+        );
+
+        let out = state.record(t0 + BROADCAST_DROP_WARN_WINDOW, "message.stream");
+
+        assert_eq!(out.len(), 2);
+        assert_eq!(
+            out[0],
+            DropWarnSummary {
+                dropped_count: 3,
+                window_ms: 1000,
+                event_name: "message.stream".to_owned(),
+                event_counts: "message.stream=3".to_owned(),
+            }
+        );
+        assert_eq!(
+            out[1],
+            DropWarnSummary {
+                dropped_count: 1,
+                window_ms: 0,
+                event_name: "message.stream".to_owned(),
+                event_counts: "message.stream=1".to_owned(),
+            }
+        );
+        // Four drops total: #1 emitted immediately, #2/#3 folded into the
+        // closed window (which reports all three window drops), #4 is the new
+        // window's immediate first drop.
+    }
+
+    #[test]
+    fn broadcast_drop_warn_tracks_multiple_event_names() {
+        let t0 = Instant::now();
+        let mut state = DropWarnState::default();
+
+        assert_eq!(state.record(t0, "message.stream").len(), 1);
+        assert!(
+            state
+                .record(t0 + Duration::from_millis(10), "message.stream")
+                .is_empty()
+        );
+        assert!(state.record(t0 + Duration::from_millis(20), "team.x").is_empty());
+
+        let out = state.record(t0 + Duration::from_millis(1000), "team.x");
+
+        assert_eq!(out.len(), 2);
+        assert_eq!(
+            out[0],
+            DropWarnSummary {
+                dropped_count: 3,
+                window_ms: 1000,
+                event_name: "message.stream".to_owned(),
+                event_counts: "message.stream=2,team.x=1".to_owned(),
+            }
+        );
+        assert_eq!(
+            out[1],
+            DropWarnSummary {
+                dropped_count: 1,
+                window_ms: 0,
+                event_name: "team.x".to_owned(),
+                event_counts: "team.x=1".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn broadcast_drop_warn_window_resets_and_recomputes() {
+        let t0 = Instant::now();
+        let mut state = DropWarnState::default();
+
+        state.record(t0, "a");
+        state.record(t0 + Duration::from_millis(100), "a");
+        let out = state.record(t0 + Duration::from_millis(1000), "b");
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].dropped_count, 2);
+        assert_eq!(out[0].event_name, "a");
+        assert_eq!(out[1].event_name, "b");
+
+        // The new window starts from scratch: only its own drops count, and a
+        // tie in event counts keeps the event that appeared first.
+        assert!(state.record(t0 + Duration::from_millis(1100), "a").is_empty());
+        let out = state.record(t0 + Duration::from_millis(2000), "b");
+        assert_eq!(out.len(), 2);
+        assert_eq!(
+            out[0],
+            DropWarnSummary {
+                dropped_count: 2,
+                window_ms: 1000,
+                event_name: "b".to_owned(),
+                event_counts: "b=1,a=1".to_owned(),
+            }
+        );
+        assert_eq!(out[1].event_name, "b");
+        assert_eq!(out[1].dropped_count, 1);
+        assert_eq!(out[1].window_ms, 0);
+    }
+
+    #[test]
+    fn broadcast_drop_warn_saturates_counts() {
+        let t0 = Instant::now();
+        let mut state = DropWarnState::default();
+        state.record(t0, "e");
+        state.total = u32::MAX;
+        state.by_event = vec![("e".to_owned(), u32::MAX)];
+
+        assert!(state.record(t0 + Duration::from_millis(1), "e").is_empty());
+        assert_eq!(state.total, u32::MAX);
+
+        let out = state.record(t0 + Duration::from_millis(1000), "f");
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].dropped_count, u32::MAX);
+        assert_eq!(out[0].event_counts, "e=4294967295");
+        assert_eq!(out[1].dropped_count, 1);
+    }
+
+    #[test]
+    fn broadcast_full_records_drop_state_per_source() {
+        let mgr = WebSocketManager::new();
+        let (tx, _rx) = mpsc::channel(1);
+        tx.try_send(WsOutbound::Text("pre-fill".into())).unwrap();
+        let probe = tx.clone();
+        assert!(matches!(
+            probe.try_send(WsOutbound::Text("probe".into())),
+            Err(mpsc::error::TrySendError::Full(_))
+        ));
+        let conn_id = mgr.add_client_for_user("user-a".into(), "tok".into(), tx);
+
+        for _ in 0..3 {
+            mgr.broadcast_to_user("user-a", WebSocketMessage::new("user.event", json!(null)));
+        }
+        {
+            let entry = mgr.connections.get(&conn_id).unwrap();
+            let state = entry.broadcast_drop.lock().unwrap();
+            assert_eq!(state.to_user.total, 3);
+            assert_eq!(state.all.total, 0);
+        }
+
+        for _ in 0..3 {
+            mgr.broadcast_all(WebSocketMessage::new("all.event", json!(null)));
+        }
+        {
+            let entry = mgr.connections.get(&conn_id).unwrap();
+            let state = entry.broadcast_drop.lock().unwrap();
+            assert_eq!(state.all.total, 3);
+            assert_eq!(state.to_user.total, 3);
+        }
+        assert_eq!(mgr.client_count(), 1, "Full broadcasts keep the connection");
     }
 }
