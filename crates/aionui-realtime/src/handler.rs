@@ -918,9 +918,20 @@ mod tests {
         // Immediate tick queues the ping out of band.
         let heartbeat = manager.start_heartbeat_once(Arc::new(|_| true));
         assert!(heartbeat.is_some(), "first start returns the heartbeat handle");
-        // The immediate tick runs in the spawned heartbeat task; yield once so
-        // it queues the ping before the client starts reading.
-        tokio::task::yield_now().await;
+        // The immediate tick runs in the spawned heartbeat task; wait (bounded
+        // yield loop) until the ping is actually queued in the watch slot so the
+        // client cannot start reading before the tick ran — no scheduling-order
+        // assumption. (p1699 C2)
+        for _ in 0..200 {
+            if manager.ping_pending(conn_id) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            manager.ping_pending(conn_id),
+            "heartbeat tick did not queue the ping before the client started reading"
+        );
 
         // Read until ping: only flood frames may precede it, and the send loop
         // drains the out-of-band ping ahead of the backlog (at most an
@@ -938,14 +949,19 @@ mod tests {
         })
         .await
         .expect("ping must be delivered while the broadcast queue is saturated");
-        // Frames already accepted by the kernel socket buffers (plus the
-        // in-flight write) precede the ping in the TCP stream; that count
-        // depends on OS socket buffering (observed 3-5 with 128 KiB frames)
-        // and is far below the 64-slot backlog the out-of-band ping skips.
-        // The pre-BUG-219 path drops the ping on Full, so no ping ever arrives.
+        // Frames already accepted by the kernel socket buffers before the ping
+        // was queued (plus the in-flight write) precede the ping in the TCP
+        // stream; that count depends on OS socket buffering (observed 3-5 with
+        // 128 KiB frames) and must stay well below the saturated backlog (~64
+        // slots) the out-of-band ping skips. Relative limit: 25% of the flooded
+        // backlog, floored at 8. The pre-BUG-219 path drops the ping on Full, so
+        // no ping ever arrives; a ping ordered behind the backlog lands at
+        // ~backlog > limit.
+        let backlog = seq;
+        let limit = (backlog / 4).max(8);
         assert!(
-            before_ping <= 8,
-            "ping must jump ahead of the backlog: {before_ping} flood frames arrived first"
+            before_ping <= limit,
+            "ping must jump ahead of the backlog: before_ping={before_ping} backlog={backlog} capacity={capacity:?} limit={limit}"
         );
         assert!(ping["data"]["timestamp"].is_u64());
 

@@ -194,6 +194,15 @@ impl WebSocketManager {
         self.connections.get(&conn_id).map(|client| client.tx.capacity())
     }
 
+    /// Test seam: whether the connection's out-of-band ping watch currently
+    /// holds a queued ping. Returns `false` for unknown connections. (p1699 C2)
+    #[cfg(test)]
+    pub(crate) fn ping_pending(&self, conn_id: ConnectionId) -> bool {
+        self.connections
+            .get(&conn_id)
+            .is_some_and(|client| client.ping_tx.borrow().is_some())
+    }
+
     /// Close and remove every active connection authenticated as `user_id`.
     ///
     /// Returns the number of connections removed. Connections with room in
