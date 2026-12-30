@@ -78,6 +78,7 @@ use crate::provisioning::PersistSpawnedAgentRequest;
 use crate::scheduler::{TeammateManager, normalize_name};
 use crate::service::TeamSessionService;
 use crate::task_board::TaskBoard;
+use crate::team_mentions::{build_team_mentions_block, insert_team_mentions_block, validate_mentions};
 use crate::team_run::{TeamRunManager, target_role_for};
 use crate::types::{MailboxMessage, MailboxMessageType, TaskStatus, Team, TeamAgent, TeammateRole, TeammateStatus};
 use crate::work_coordinator::{
@@ -1059,12 +1060,28 @@ impl TeamSession {
         content: &str,
         files: Option<Vec<String>>,
     ) -> Result<TeamRunAckResponse, TeamError> {
+        self.send_message_with_mentions(content, files, &[]).await
+    }
+
+    /// Write a user message to the lead's mailbox and trigger a wake, with an
+    /// optional team-member `mentions` list (REQ-027 option A).
+    ///
+    /// `mentions` are validated against the current team roster and, unless the
+    /// message is a recognized native slash command, the agent-facing
+    /// `[[AION_TEAM_MENTIONS]]` block is appended to the mailbox/steer content
+    /// (the user-visible projection keeps the original `content`).
+    pub async fn send_message_with_mentions(
+        &self,
+        content: &str,
+        files: Option<Vec<String>>,
+        mentions: &[String],
+    ) -> Result<TeamRunAckResponse, TeamError> {
         let lead_slot_id = self
             .scheduler
             .find_lead_slot_id()
             .await
             .ok_or_else(|| TeamError::AgentNotFound("no lead agent in team".into()))?;
-        self.enqueue_user_message(&lead_slot_id, TeamRunTargetRole::Lead, content, files)
+        self.enqueue_user_message(&lead_slot_id, TeamRunTargetRole::Lead, content, files, mentions)
             .await
     }
 
@@ -1074,8 +1091,22 @@ impl TeamSession {
         content: &str,
         files: Option<Vec<String>>,
     ) -> Result<TeamRunAckResponse, TeamError> {
+        self.send_message_to_agent_with_mentions(slot_id, content, files, &[])
+            .await
+    }
+
+    /// Write a user message to a specific agent's mailbox and trigger a wake,
+    /// with an optional team-member `mentions` list (REQ-027 option A; same
+    /// validation/injection semantics as [`Self::send_message_with_mentions`]).
+    pub async fn send_message_to_agent_with_mentions(
+        &self,
+        slot_id: &str,
+        content: &str,
+        files: Option<Vec<String>>,
+        mentions: &[String],
+    ) -> Result<TeamRunAckResponse, TeamError> {
         let agent = self.scheduler.get_agent(slot_id).await?;
-        self.enqueue_user_message(slot_id, target_role_for(agent.role), content, files)
+        self.enqueue_user_message(slot_id, target_role_for(agent.role), content, files, mentions)
             .await
     }
 
@@ -1313,7 +1344,16 @@ impl TeamSession {
         role: TeamRunTargetRole,
         content: &str,
         files: Option<Vec<String>>,
+        mentions: &[String],
     ) -> Result<TeamRunAckResponse, TeamError> {
+        // REQ-027 option A: validate the mentioned slot ids against the current
+        // team roster before any runtime side effect or persistence (atomic
+        // failure → 400, no mailbox row, no wake).
+        let mentions = if mentions.is_empty() {
+            Vec::new()
+        } else {
+            validate_mentions(&self.scheduler.list_agents().await, mentions)?
+        };
         // Human-direct delivery: lazily wake a dormant teammate. Failures stay
         // inline for the user, so do NOT notify the leader.
         self.ensure_member_runtime_lazy(slot_id, false).await?;
@@ -1335,8 +1375,10 @@ impl TeamSession {
         // trimmed or rewritten — so the dispatched command is byte-identical to
         // a direct send (AC9). Logs carry only the command NAME + source, never
         // `content`/args (§14).
+        let mut is_native_command = false;
         let source = match self.slash_command_port.recognize(&agent.conversation_id, content).await {
             SlashCommandRecognition::Recognized { command, source } => {
+                is_native_command = true;
                 info!(
                     team_id = %self.team.id,
                     slot_id,
@@ -1386,6 +1428,26 @@ impl TeamSession {
             }
             SlashCommandRecognition::NotCommand => fallback_source,
         };
+        // REQ-027 option A: append the agent-facing mentions hint block to the
+        // mailbox/steer copy of the message; the user-visible projection below
+        // keeps the original `content` (option B). A recognized native slash
+        // command is dispatched byte-identically as a bare command, so mentions
+        // are ignored there.
+        let enriched_content;
+        let agent_content: &str = if mentions.is_empty() {
+            content
+        } else if is_native_command {
+            tracing::debug!(
+                team_id = %self.team.id,
+                slot_id,
+                mentions_count = mentions.len(),
+                "team mentions ignored for native slash command"
+            );
+            content
+        } else {
+            enriched_content = insert_team_mentions_block(content, &build_team_mentions_block(&mentions));
+            &enriched_content
+        };
         let lease = self.work_coordinator.acquire_enqueue(EnqueueRequest {
             slot_id: slot_id.to_owned(),
             role,
@@ -1399,7 +1461,7 @@ impl TeamSession {
                 slot_id,
                 "user",
                 MailboxMessageType::Message,
-                content,
+                agent_content,
                 None,
                 Some(files.as_slice()),
             )
@@ -1439,7 +1501,7 @@ impl TeamSession {
         // a steered intent is completed immediately after the handshake.
         let run_before_steer = self.team_run_manager.current_payload(&self.work_coordinator.snapshot());
         if let Some(_active_turn_id) = self
-            .try_steer_enqueued_message(&commit, &agent, content, &files, &mailbox_message.id, None)
+            .try_steer_enqueued_message(&commit, &agent, agent_content, &files, &mailbox_message.id, None)
             .await
         {
             let run = run_before_steer
@@ -9771,6 +9833,231 @@ mod tests {
         assert!(
             lead_unread.is_empty(),
             "fresh start retries for the replacement must not notify the lead: {lead_unread:?}"
+        );
+        session.stop();
+    }
+
+    // ─── REQ-027 option A: team-member mentions ──────────────────────────────
+
+    /// Build a direct `TeamSession` over a shared in-memory repo so the
+    /// mailbox rows can be inspected byte-for-byte.
+    async fn start_repo_session() -> (Arc<TeamSession>, Arc<MockTeamRepo>) {
+        let repo = Arc::new(MockTeamRepo::new());
+        let repo_dyn: Arc<dyn ITeamRepository> = repo.clone();
+        let session = TeamSession::start(
+            make_team(),
+            repo_dyn,
+            Arc::new(NullBroadcaster),
+            backend_path(),
+            empty_task_manager(),
+            noop_turn_port(),
+            noop_cancellation_port(),
+            noop_projection_store(),
+            "user-test".into(),
+            Weak::<TeamSessionService>::new(),
+        )
+        .await
+        .unwrap();
+        (Arc::new(session), repo)
+    }
+
+    #[tokio::test]
+    async fn team_mentions_block_is_injected_into_mailbox_content() {
+        let (session, repo) = start_repo_session().await;
+        session
+            .send_message_with_mentions("please ask w1", None, &["worker-1".to_owned()])
+            .await
+            .unwrap();
+
+        let state = repo.state.lock().unwrap();
+        assert_eq!(state.messages.len(), 1);
+        let content = &state.messages[0].content;
+        assert_eq!(state.messages[0].to_agent_id, "lead-1");
+        assert!(
+            content.starts_with("please ask w1\n\n[[AION_TEAM_MENTIONS]]\n"),
+            "{content}"
+        );
+        assert!(
+            content.lines().any(|line| line == "Worker\tworker-1\trole: teammate"),
+            "{content}"
+        );
+        assert!(content.ends_with("[[/AION_TEAM_MENTIONS]]"), "{content}");
+        assert!(content.contains("team_send_message"), "{content}");
+        // The mention alone must never deliver anything to the mentioned member.
+        assert!(
+            state.messages.iter().all(|message| message.to_agent_id == "lead-1"),
+            "mention must not write to the mentioned member's mailbox: {:?}",
+            state.messages
+        );
+        drop(state);
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn team_mentions_duplicate_slots_are_listed_once() {
+        let (session, repo) = start_repo_session().await;
+        session
+            .send_message_with_mentions(
+                "hi",
+                None,
+                &["worker-1".to_owned(), " worker-1 ".to_owned(), "lead-1".to_owned()],
+            )
+            .await
+            .unwrap();
+
+        let state = repo.state.lock().unwrap();
+        let content = &state.messages[0].content;
+        assert_eq!(
+            content
+                .lines()
+                .filter(|line| *line == "Worker\tworker-1\trole: teammate")
+                .count(),
+            1,
+            "{content}"
+        );
+        assert_eq!(content.matches("[[AION_TEAM_MENTIONS]]").count(), 1, "{content}");
+        assert_eq!(
+            content
+                .lines()
+                .filter(|line| *line == "Lead\tlead-1\trole: lead")
+                .count(),
+            1,
+            "{content}"
+        );
+        drop(state);
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn team_mentions_block_precedes_files_marker() {
+        let (session, repo) = start_repo_session().await;
+        session
+            .send_message_with_mentions(
+                "see file\n\n[[AION_FILES]]\n/tmp/a.png\n/tmp/b.png",
+                None,
+                &["worker-1".to_owned()],
+            )
+            .await
+            .unwrap();
+
+        let state = repo.state.lock().unwrap();
+        let content = &state.messages[0].content;
+        let mentions_pos = content.find("[[AION_TEAM_MENTIONS]]").expect("mentions block");
+        let files_pos = content.find("[[AION_FILES]]").expect("files block");
+        assert!(mentions_pos < files_pos, "{content}");
+        let after_files = content.split_once("[[AION_FILES]]\n").unwrap().1;
+        assert_eq!(after_files, "/tmp/a.png\n/tmp/b.png", "{content}");
+        drop(state);
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn send_message_to_agent_with_mentions_injects_block_into_teammate_mailbox() {
+        let (session, repo) = start_repo_session().await;
+        session
+            .send_message_to_agent_with_mentions("worker-1", "do X", None, &["lead-1".to_owned()])
+            .await
+            .unwrap();
+
+        let state = repo.state.lock().unwrap();
+        assert_eq!(state.messages.len(), 1);
+        let message = &state.messages[0];
+        assert_eq!(message.to_agent_id, "worker-1");
+        assert!(
+            message.content.starts_with("do X\n\n[[AION_TEAM_MENTIONS]]\n"),
+            "{}",
+            message.content
+        );
+        assert!(
+            message.content.lines().any(|line| line == "Lead\tlead-1\trole: lead"),
+            "{}",
+            message.content
+        );
+        assert!(
+            message.content.ends_with("[[/AION_TEAM_MENTIONS]]"),
+            "{}",
+            message.content
+        );
+        drop(state);
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn invalid_team_mentions_reject_before_mailbox_write() {
+        let (session, repo) = start_repo_session().await;
+        for bad in ["ghost", "", "   "] {
+            let err = session
+                .send_message_with_mentions("hi", None, &[bad.to_owned()])
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, TeamError::InvalidRequest(message) if message.contains("team mention slot_id")),
+                "mentions [{bad:?}] must be rejected with InvalidRequest, got {err:?}"
+            );
+            assert!(
+                repo.state.lock().unwrap().messages.is_empty(),
+                "no mailbox row for {bad:?}"
+            );
+        }
+        // Over-limit list is rejected before any slot lookup.
+        let many: Vec<String> = (0..21).map(|i| format!("slot-{i}")).collect();
+        let err = session.send_message_with_mentions("hi", None, &many).await.unwrap_err();
+        assert!(
+            matches!(&err, TeamError::InvalidRequest(message) if message.contains("at most 20 team mentions")),
+            "got {err:?}"
+        );
+        assert!(repo.state.lock().unwrap().messages.is_empty());
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn empty_team_mentions_keeps_legacy_mailbox_bytes() {
+        let (legacy_session, legacy_repo) = start_repo_session().await;
+        legacy_session.send_message("plain hello", None).await.unwrap();
+        let (mentions_session, mentions_repo) = start_repo_session().await;
+        mentions_session
+            .send_message_with_mentions("plain hello", None, &[])
+            .await
+            .unwrap();
+
+        let legacy_content = legacy_repo.state.lock().unwrap().messages[0].content.clone();
+        let mentions_content = mentions_repo.state.lock().unwrap().messages[0].content.clone();
+        assert_eq!(mentions_content, legacy_content);
+        assert_eq!(mentions_content, "plain hello");
+        legacy_session.stop();
+        mentions_session.stop();
+    }
+
+    #[tokio::test]
+    async fn team_mentions_ignored_for_native_slash_command() {
+        let (session, port) = start_board_session_with(0, Some(Arc::new(CompactSlashPort))).await;
+        session
+            .send_message_with_mentions("/compact", None, &["worker-1".to_owned()])
+            .await
+            .unwrap();
+        wait_for_slot_turns(&session, &port, 1, "lead-1").await;
+        assert_eq!(
+            port.contents()[0],
+            "/compact",
+            "native slash command stays byte-identical; mentions are ignored"
+        );
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn team_mentions_reach_the_wake_prompt() {
+        let (session, port) = start_board_session_with(0, None).await;
+        session
+            .send_message_with_mentions("please ask w1", None, &["worker-1".to_owned()])
+            .await
+            .unwrap();
+        wait_for_slot_turns(&session, &port, 1, "lead-1").await;
+        let wake = port.contents()[0].clone();
+        assert!(wake.contains("please ask w1"), "{wake}");
+        assert!(wake.contains("[[AION_TEAM_MENTIONS]]"), "{wake}");
+        assert!(
+            wake.lines().any(|line| line == "Worker\tworker-1\trole: teammate"),
+            "wake prompt carries the mentions block: {wake}"
         );
         session.stop();
     }

@@ -23,6 +23,7 @@ pub mod scheduler;
 pub mod service;
 pub mod session;
 pub mod task_board;
+mod team_mentions;
 pub mod team_run;
 #[cfg(test)]
 pub(crate) mod test_utils;

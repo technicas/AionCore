@@ -11834,3 +11834,192 @@ async fn global_disabled_switch_folds_into_effective_enabled() {
     let persisted = harness.autonomy.get_state(&team_id).await.unwrap().unwrap();
     assert!(persisted.enabled, "team-level opt-in is still persisted: {persisted:?}");
 }
+
+// ===========================================================================
+// REQ-027 option A: team-member mentions at the service boundary
+// ===========================================================================
+
+#[tokio::test]
+async fn team_mentions_inject_block_into_mailbox_but_not_user_projection() {
+    let (svc, team_repo, _turn_port, conv_repo) = setup_with_recording_turn_port();
+    let created = svc
+        .create_team(
+            "user1",
+            CreateTeamRequest {
+                name: "Mentions".into(),
+                agents: two_agent_input(),
+                workspace: None,
+            },
+        )
+        .await
+        .unwrap();
+    svc.ensure_session("user1", &created.id).await.unwrap();
+    let lead = created.assistants.iter().find(|a| a.role == "lead").unwrap();
+    let worker = created.assistants.iter().find(|a| a.role == "teammate").unwrap();
+
+    let ack = svc
+        .send_message_with_mentions(
+            "user1",
+            &created.id,
+            "please ask w1 about it",
+            None,
+            std::slice::from_ref(&worker.slot_id),
+        )
+        .await
+        .unwrap();
+
+    let mailbox_rows = team_repo
+        .list_messages_by_ids(std::slice::from_ref(&ack.message_id))
+        .await
+        .unwrap();
+    assert_eq!(mailbox_rows.len(), 1);
+    assert_eq!(mailbox_rows[0].to_agent_id, lead.slot_id);
+    let content = &mailbox_rows[0].content;
+    assert!(
+        content.starts_with("please ask w1 about it\n\n[[AION_TEAM_MENTIONS]]\n"),
+        "{content}"
+    );
+    let worker_line = format!("Worker\t{}\trole: teammate", worker.slot_id);
+    assert!(content.lines().any(|line| line == worker_line), "{content}");
+    assert!(content.ends_with("[[/AION_TEAM_MENTIONS]]"), "{content}");
+
+    // Option B: the user-visible projection keeps the original content.
+    let leader_messages = conv_repo.messages_for(&lead.conversation_id);
+    let user_bubble = leader_messages
+        .iter()
+        .find(|row| row.position.as_deref() == Some("right"))
+        .expect("projected user bubble");
+    let json: serde_json::Value = serde_json::from_str(&user_bubble.content).unwrap();
+    assert_eq!(json["content"], "please ask w1 about it");
+    assert!(
+        !user_bubble.content.contains("[[AION_TEAM_MENTIONS]]"),
+        "{}",
+        user_bubble.content
+    );
+
+    // The mention alone does not deliver to the mentioned teammate's mailbox.
+    let all_rows = team_repo.list_messages_by_team(&created.id, 100).await.unwrap();
+    assert!(
+        all_rows.iter().all(|row| row.to_agent_id != worker.slot_id),
+        "mention must not write a mailbox row for the mentioned member: {all_rows:?}"
+    );
+}
+
+#[tokio::test]
+async fn send_message_to_agent_with_mentions_targets_teammate_mailbox() {
+    let (svc, team_repo, _turn_port, conv_repo) = setup_with_recording_turn_port();
+    let created = svc
+        .create_team(
+            "user1",
+            CreateTeamRequest {
+                name: "MentionsDirect".into(),
+                agents: two_agent_input(),
+                workspace: None,
+            },
+        )
+        .await
+        .unwrap();
+    svc.ensure_session("user1", &created.id).await.unwrap();
+    let lead = created.assistants.iter().find(|a| a.role == "lead").unwrap();
+    let worker = created.assistants.iter().find(|a| a.role == "teammate").unwrap();
+
+    let ack = svc
+        .send_message_to_agent_with_mentions(
+            "user1",
+            &created.id,
+            &worker.slot_id,
+            "do X",
+            None,
+            std::slice::from_ref(&lead.slot_id),
+        )
+        .await
+        .unwrap();
+
+    let rows = team_repo
+        .list_messages_by_ids(std::slice::from_ref(&ack.message_id))
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].to_agent_id, worker.slot_id);
+    let lead_line = format!("Lead\t{}\trole: lead", lead.slot_id);
+    assert!(
+        rows[0].content.starts_with("do X\n\n[[AION_TEAM_MENTIONS]]\n"),
+        "{}",
+        rows[0].content
+    );
+    assert!(
+        rows[0].content.lines().any(|line| line == lead_line),
+        "{}",
+        rows[0].content
+    );
+
+    let worker_messages = conv_repo.messages_for(&worker.conversation_id);
+    let user_bubble = worker_messages
+        .iter()
+        .find(|row| row.position.as_deref() == Some("right"))
+        .expect("projected user bubble for the teammate");
+    let json: serde_json::Value = serde_json::from_str(&user_bubble.content).unwrap();
+    assert_eq!(json["content"], "do X");
+    assert!(!user_bubble.content.contains("[[AION_TEAM_MENTIONS]]"));
+}
+
+#[tokio::test]
+async fn invalid_team_mentions_are_rejected_atomically() {
+    let (svc, team_repo, _turn_port, conv_repo) = setup_with_recording_turn_port();
+    let created = svc
+        .create_team(
+            "user1",
+            CreateTeamRequest {
+                name: "MentionsInvalid".into(),
+                agents: two_agent_input(),
+                workspace: None,
+            },
+        )
+        .await
+        .unwrap();
+    svc.ensure_session("user1", &created.id).await.unwrap();
+    let lead = created.assistants.iter().find(|a| a.role == "lead").unwrap();
+    let worker = created.assistants.iter().find(|a| a.role == "teammate").unwrap();
+
+    let before_mailbox = team_repo.list_messages_by_team(&created.id, 100).await.unwrap().len();
+    let before_conv = conv_repo.messages_for(&lead.conversation_id).len();
+
+    let err = svc
+        .send_message_with_mentions("user1", &created.id, "hi", None, &["ghost-slot".to_owned()])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, TeamError::InvalidRequest(message) if message.contains("invalid team mention slot_id: ghost-slot")),
+        "got {err:?}"
+    );
+
+    let blank = svc
+        .send_message_to_agent_with_mentions("user1", &created.id, &worker.slot_id, "hi", None, &["   ".to_owned()])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&blank, TeamError::InvalidRequest(message) if message.contains("must not be empty")),
+        "got {blank:?}"
+    );
+
+    let many: Vec<String> = (0..21).map(|i| format!("slot-{i}")).collect();
+    let over = svc
+        .send_message_with_mentions("user1", &created.id, "hi", None, &many)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&over, TeamError::InvalidRequest(message) if message.contains("at most 20 team mentions")),
+        "got {over:?}"
+    );
+
+    assert_eq!(
+        team_repo.list_messages_by_team(&created.id, 100).await.unwrap().len(),
+        before_mailbox,
+        "invalid mentions must not write any mailbox row"
+    );
+    assert_eq!(
+        conv_repo.messages_for(&lead.conversation_id).len(),
+        before_conv,
+        "invalid mentions must not project any user bubble"
+    );
+}

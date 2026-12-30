@@ -3141,12 +3141,27 @@ impl TeamSessionService {
         content: &str,
         files: Option<Vec<ChatFileRef>>,
     ) -> Result<TeamRunAckResponse, TeamError> {
+        self.send_message_with_mentions(user_id, team_id, content, files, &[])
+            .await
+    }
+
+    /// Send a user message to the team lead's mailbox with an optional list of
+    /// mentioned team-member slot ids (REQ-027 option A). Invalid mentions fail
+    /// the whole send before anything is written (atomic, HTTP 400).
+    pub async fn send_message_with_mentions(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        content: &str,
+        files: Option<Vec<ChatFileRef>>,
+        mentions: &[String],
+    ) -> Result<TeamRunAckResponse, TeamError> {
         self.load_owned_team(user_id, team_id).await?;
         self.ensure_session_inner(team_id, Some(user_id)).await?;
         self.resume_autonomy_for_user_message(user_id, team_id).await;
         let (content, files) = self.resolve_message_attachments(user_id, content, files).await?;
         let session = self.published_session(team_id)?;
-        session.send_message(&content, files).await
+        session.send_message_with_mentions(&content, files, mentions).await
     }
 
     pub async fn send_message_to_agent(
@@ -3157,12 +3172,29 @@ impl TeamSessionService {
         content: &str,
         files: Option<Vec<ChatFileRef>>,
     ) -> Result<TeamRunAckResponse, TeamError> {
+        self.send_message_to_agent_with_mentions(user_id, team_id, slot_id, content, files, &[])
+            .await
+    }
+
+    /// Send a user message directly to a specific agent's mailbox with an
+    /// optional list of mentioned team-member slot ids (REQ-027 option A).
+    pub async fn send_message_to_agent_with_mentions(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        slot_id: &str,
+        content: &str,
+        files: Option<Vec<ChatFileRef>>,
+        mentions: &[String],
+    ) -> Result<TeamRunAckResponse, TeamError> {
         self.load_owned_team(user_id, team_id).await?;
         self.ensure_session_inner(team_id, Some(user_id)).await?;
         self.resume_autonomy_for_user_message(user_id, team_id).await;
         let (content, files) = self.resolve_message_attachments(user_id, content, files).await?;
         let session = self.published_session(team_id)?;
-        session.send_message_to_agent(slot_id, &content, files).await
+        session
+            .send_message_to_agent_with_mentions(slot_id, &content, files, mentions)
+            .await
     }
 
     pub async fn interrupt_agent(

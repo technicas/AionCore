@@ -11,6 +11,13 @@ pub const AIONUI_FILES_MARKER: &str = "[[AION_FILES]]";
 pub const AIONUI_SESSIONS_MARKER: &str = "[[AION_SESSIONS]]";
 pub const AIONUI_SESSIONS_END_MARKER: &str = "[[/AION_SESSIONS]]";
 
+/// Agent-facing block appended to a team conversation user message that
+/// mentioned members of the same team (REQ-027 option A). Lists the mentioned
+/// members and points the receiving agent at the existing `team_send_message`
+/// tool; the block alone delivers nothing.
+pub const AIONUI_TEAM_MENTIONS_MARKER: &str = "[[AION_TEAM_MENTIONS]]";
+pub const AIONUI_TEAM_MENTIONS_END_MARKER: &str = "[[/AION_TEAM_MENTIONS]]";
+
 /// Recipient-side block prepended to a cross-session delivery. Tells the
 /// receiving agent who sent it, whether the sender's workspace matches, and
 /// the reply address.

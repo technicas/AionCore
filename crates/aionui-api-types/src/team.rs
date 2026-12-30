@@ -324,17 +324,26 @@ pub struct SendTeamMessageRequest {
     pub content: String,
     #[serde(default)]
     pub files: Option<Vec<ChatFileRef>>,
+    /// REQ-027 option A: team member slot ids mentioned in the input box
+    /// (`@@`). Validated against the team roster; an agent-facing
+    /// `[[AION_TEAM_MENTIONS]]` hint block is injected into the delivered
+    /// message. Absent/empty keeps the legacy behavior.
+    #[serde(default)]
+    pub mentions: Vec<String>,
 }
 
 /// Request body for `POST /api/teams/:id/agents/:slotId/messages`.
 ///
 /// Sends a user message directly to a specific agent's mailbox.
-/// `files` semantics match [`SendTeamMessageRequest`].
+/// `files` and `mentions` semantics match [`SendTeamMessageRequest`].
 #[derive(Debug, Deserialize)]
 pub struct SendAgentMessageRequest {
     pub content: String,
     #[serde(default)]
     pub files: Option<Vec<ChatFileRef>>,
+    /// REQ-027 option A: see [`SendTeamMessageRequest::mentions`].
+    #[serde(default)]
+    pub mentions: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1816,6 +1825,32 @@ mod tests {
         let raw = json!({});
         let result = serde_json::from_value::<SendAgentMessageRequest>(raw);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn deserialize_send_team_message_request_mentions_defaults_to_empty() {
+        let absent: SendTeamMessageRequest = serde_json::from_value(json!({ "content": "hi" })).unwrap();
+        assert!(absent.mentions.is_empty(), "absent mentions → empty (legacy clients)");
+        // `null` is not coerced to empty: callers must omit the field or send [].
+        assert!(
+            serde_json::from_value::<SendTeamMessageRequest>(json!({ "content": "hi", "mentions": null })).is_err()
+        );
+        let explicit: SendTeamMessageRequest =
+            serde_json::from_value(json!({ "content": "hi", "mentions": [] })).unwrap();
+        assert!(explicit.mentions.is_empty());
+        let present: SendTeamMessageRequest =
+            serde_json::from_value(json!({ "content": "hi", "mentions": ["worker-1", "lead-1"] })).unwrap();
+        assert_eq!(present.mentions, vec!["worker-1".to_owned(), "lead-1".to_owned()]);
+        assert_eq!(present.content, "hi");
+    }
+
+    #[test]
+    fn deserialize_send_agent_message_request_mentions_defaults_to_empty() {
+        let absent: SendAgentMessageRequest = serde_json::from_value(json!({ "content": "hi" })).unwrap();
+        assert!(absent.mentions.is_empty(), "absent mentions → empty (legacy clients)");
+        let present: SendAgentMessageRequest =
+            serde_json::from_value(json!({ "content": "hi", "mentions": ["worker-1"] })).unwrap();
+        assert_eq!(present.mentions, vec!["worker-1".to_owned()]);
     }
 
     // -- D. Response DTOs -----------------------------------------------------
