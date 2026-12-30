@@ -1384,7 +1384,15 @@ fn create_worktree_blocking(
     let out_of_scope = || ScmError::worktree("worktree_out_of_scope", serde_json::json!({ "pe_id": pe_id }));
     let worktrees_dir = primary_workdir.join(".worktrees");
     match std::fs::symlink_metadata(&worktrees_dir) {
-        Ok(_) => {
+        Ok(meta) => {
+            // P5-1768 (REQ-053): a link that cannot be resolved (a dangling
+            // symlink) is not trusted as in-scope — `canonical_key` would fall
+            // back to the lexical path and hide wherever the link points.
+            // Reject it as a scope escape instead of reporting the generic
+            // "not a directory".
+            if meta.file_type().is_symlink() && std::fs::canonicalize(&worktrees_dir).is_err() {
+                return Err(out_of_scope());
+            }
             let protected = canonical_key(&worktrees_dir);
             if !protected.starts_with(&primary_key) {
                 return Err(out_of_scope());

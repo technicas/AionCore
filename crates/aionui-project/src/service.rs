@@ -332,6 +332,11 @@ impl ProjectService {
     /// `(pe_id, folder_id)` for the deepest matching entry. Ownership-checked
     /// via [`Self::get_project`]; `None` when the workspace is outside every
     /// entry (callers reject rather than falling back to a new project).
+    ///
+    /// Containment prefers the on-disk real paths when both sides resolve
+    /// (P5-1768), so a symlink inside a root that points outside it cannot
+    /// pass the lexical prefix check; when either side cannot be resolved the
+    /// lexical comparison decides (the previous behaviour).
     pub async fn match_workspace_in_project(
         &self,
         user_id: &str,
@@ -342,6 +347,7 @@ impl ProjectService {
         let ws_uri = canonical::to_file_uri(Path::new(workspace_path))?;
         let ws_canonical = canonical::canonicalize(&ws_uri)?;
         let ws_path = canonical::fs_path(&ws_canonical)?;
+        let ws_real = real_containment_key(&ws_path);
         let mut best: Option<(usize, String, String)> = None;
         for entry in project.explorer.entries {
             let resolved = self
@@ -356,11 +362,11 @@ impl ProjectService {
                 .await?;
             let root_canonical = canonical::canonicalize(&resolved.root_resource_canonical)?;
             let root_path = canonical::fs_path(&root_canonical)?;
-            if ws_path.starts_with(&root_path) {
-                let depth = root_path.components().count();
-                if best.as_ref().is_none_or(|(best_depth, _, _)| depth > *best_depth) {
-                    best = Some((depth, entry.pe_id, entry.folder_id));
-                }
+            let root_real = real_containment_key(&root_path);
+            if let Some(depth) = workspace_matches_root(&ws_path, ws_real.as_deref(), &root_path, root_real.as_deref())
+                && best.as_ref().is_none_or(|(best_depth, _, _)| depth > *best_depth)
+            {
+                best = Some((depth, entry.pe_id, entry.folder_id));
             }
         }
         Ok(best.map(|(_, pe_id, folder_id)| (pe_id, folder_id)))
@@ -584,3 +590,41 @@ fn runtime_status_of(folder: &FolderRow) -> (RuntimeStatus, Option<String>) {
         },
     }
 }
+
+/// Real on-disk key for workspace containment (REQ-053 / P5-1768): resolves
+/// symlinks, junctions and short names, then applies the same platform casing
+/// fold as [`canonical::canonicalize`]. `None` when the path cannot be
+/// resolved (missing, dangling link, no permission); callers fall back to the
+/// lexical paths then.
+///
+/// Only used for the containment comparison inside this module — never
+/// persisted or returned, so the `\\?\` prefix Windows adds stays internal.
+fn real_containment_key(path: &Path) -> Option<PathBuf> {
+    let real = std::fs::canonicalize(path).ok()?;
+    Some(if canonical::IGNORE_PATH_CASING {
+        PathBuf::from(real.to_string_lossy().to_ascii_lowercase())
+    } else {
+        real
+    })
+}
+
+/// Whether `ws_path` is `root_path` or a descendant, returning the matched
+/// depth used to pick the deepest explorer entry. When both sides resolved
+/// on disk their real paths decide (an escaping symlink is rejected);
+/// otherwise the lexical paths decide, which keeps the previous behaviour for
+/// roots that are missing or otherwise unresolvable (REQ-053 / P5-1768).
+fn workspace_matches_root(
+    ws_path: &Path,
+    ws_real: Option<&Path>,
+    root_path: &Path,
+    root_real: Option<&Path>,
+) -> Option<usize> {
+    if let (Some(ws_real), Some(root_real)) = (ws_real, root_real) {
+        return ws_real.starts_with(root_real).then(|| root_real.components().count());
+    }
+    ws_path.starts_with(root_path).then(|| root_path.components().count())
+}
+
+#[cfg(test)]
+#[path = "service_test.rs"]
+mod service_test;

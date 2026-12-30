@@ -3038,3 +3038,50 @@ async fn create_worktree_rejects_escaping_dot_worktrees_symlink() {
         "nothing written outside the root"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn create_worktree_rejects_dangling_dot_worktrees_symlink() {
+    let tmp = TempDir::new().expect("tempdir");
+    let outside = TempDir::new().expect("outside");
+    let _repo = init_committed_repo(tmp.path());
+    // Dangling link: the target does not exist, so canonicalize() fails and
+    // `canonical_key` would fall back to the lexical `.worktrees` path.
+    let dangling_target = outside.path().join("missing");
+    std::os::unix::fs::symlink(&dangling_target, tmp.path().join(".worktrees")).expect("symlink");
+    let (provider, primary_ref) = discovered(tmp.path()).await;
+    let wt = provider.worktree().expect("git advertises worktree");
+    let err = wt.create_worktree(&primary_ref, "escape", None).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ScmError::Worktree {
+                reason: "worktree_out_of_scope",
+                ..
+            }
+        ),
+        "dangling .worktrees symlink must be out_of_scope, got {err:?}"
+    );
+    assert!(!dangling_target.exists(), "nothing written through the dangling link");
+    assert!(!tmp.path().join(".worktrees").join("escape").exists());
+}
+
+#[tokio::test]
+async fn create_worktree_reports_not_a_directory_for_plain_file_dot_worktrees() {
+    let tmp = TempDir::new().expect("tempdir");
+    let _repo = init_committed_repo(tmp.path());
+    // A regular file at `.worktrees` is not a link: it keeps the generic
+    // "exists but is not a directory" failure instead of out_of_scope.
+    std::fs::write(tmp.path().join(".worktrees"), "not a directory").expect("write file");
+    let (provider, primary_ref) = discovered(tmp.path()).await;
+    let wt = provider.worktree().expect("git advertises worktree");
+    let err = wt.create_worktree(&primary_ref, "plain", None).await.unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            ScmError::OperationFailed { context: "worktree_create", message }
+                if message.contains("exists but is not a directory")
+        ),
+        "a plain file at .worktrees must stay operation_failed, got {err:?}"
+    );
+}
