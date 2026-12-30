@@ -627,7 +627,9 @@ fn map_tool_call_locations(locations: &[SdkToolCallLocation]) -> Option<Vec<AcpT
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client_protocol::schema::v1::{AvailableCommand, ImageContent, ToolCallUpdateFields};
+    use agent_client_protocol::schema::v1::{
+        AvailableCommand, ImageContent, ToolCall as SdkToolCall, ToolCallUpdateFields,
+    };
     #[test]
     fn empty_available_commands_update_emits_nothing() {
         let update = AvailableCommandsUpdate::new(Vec::new());
@@ -983,5 +985,191 @@ mod tests {
         assert!(logs.contains("dropped_images=1"), "logs dropped_images: {logs}");
         assert!(logs.contains("image_count=2"), "logs image_count: {logs}");
         assert!(!logs.contains("conversation_id"), "{logs}");
+    }
+
+    // ─── P5-1699 C3a: ToolCall branch + extra-failure debug + payload guard ──
+
+    fn tool_call_with_content(tool_call_id: &str, content: Vec<SdkToolCallContent>) -> SessionNotification {
+        SessionNotification::new(
+            "sess-1",
+            SessionUpdate::ToolCall(SdkToolCall::new(tool_call_id.to_string(), "run").content(content)),
+        )
+    }
+
+    #[test]
+    fn tool_call_branch_emits_structured_warn_with_session_id() {
+        let (_dir, store) = blocked_workspace_store();
+        let notif = tool_call_with_content("tool-img", vec![image_content(b"fake-png-bytes", "image/png")]);
+        let mut events = Vec::new();
+        let logs = capture_logs(tracing::Level::WARN, || {
+            let mut todo_tool_call_ids = TodoToolCallIds::new();
+            events = session_notification_to_events_with_todo_ids(&notif, &mut todo_tool_call_ids, Some(&store));
+        });
+
+        assert_eq!(events.len(), 1, "{events:?}");
+        let json = serde_json::to_value(&events[0]).unwrap();
+        assert!(
+            json["data"]["update"]["rawOutput"].is_null(),
+            "a failed ToolCall image must not expose rawOutput: {json}"
+        );
+        assert_eq!(
+            json["data"]["update"]["content"][0]["content"]["text"],
+            "[image: image/png, 14 bytes]"
+        );
+
+        assert!(
+            logs.contains("tool result image could not be persisted; degraded to a text placeholder"),
+            "missing legacy message: {logs}"
+        );
+        assert!(
+            logs.contains("session_id=sess-1") || logs.contains("session_id=\"sess-1\""),
+            "ACP ToolCall path logs session_id: {logs}"
+        );
+        assert!(
+            logs.contains("tool_use_id=tool-img") || logs.contains("tool_use_id=\"tool-img\""),
+            "{logs}"
+        );
+        assert!(
+            logs.contains("reason=\"create_dir_failed\"") || logs.contains("reason=create_dir_failed"),
+            "{logs}"
+        );
+        assert!(
+            logs.contains("mime_type=image/png") || logs.contains("mime_type=\"image/png\""),
+            "{logs}"
+        );
+        assert!(logs.contains("byte_len=14"), "{logs}");
+        assert!(logs.contains("image_index=0"), "{logs}");
+        assert!(logs.contains("image_count=1"), "{logs}");
+        assert!(
+            !logs.contains("conversation_id"),
+            "ACP path must not log the ACP session id as conversation_id: {logs}"
+        );
+        let encoded = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(b"fake-png-bytes")
+        };
+        assert!(!logs.contains(&encoded), "image payload must never be logged: {logs}");
+    }
+
+    #[test]
+    fn first_image_persists_extra_failure_emits_debug() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ToolImageStore::for_workspace(dir.path());
+        let notif = tool_call_with_content(
+            "tool-img",
+            vec![
+                image_content(b"first-image", "image/png"),
+                image_content(b"pdf-bytes", "application/pdf"),
+            ],
+        );
+        let mut events = Vec::new();
+        let logs = capture_logs(tracing::Level::TRACE, || {
+            let mut todo_tool_call_ids = TodoToolCallIds::new();
+            events = session_notification_to_events_with_todo_ids(&notif, &mut todo_tool_call_ids, Some(&store));
+        });
+
+        assert_eq!(events.len(), 1, "{events:?}");
+        let json = serde_json::to_value(&events[0]).unwrap();
+        // ToolCall (unlike ToolCallUpdate) carries the persisted image object
+        // directly as `rawOutput` (`{path, mime_type, source}`).
+        assert_eq!(json["data"]["update"]["rawOutput"]["mime_type"], "image/png");
+        assert_eq!(json["data"]["update"]["rawOutput"]["source"], "tool_result");
+        assert_eq!(
+            json["data"]["update"]["content"][0]["content"]["text"],
+            "[image: application/pdf, 9 bytes]"
+        );
+
+        assert!(
+            logs.contains("additional tool result images degraded to text placeholders"),
+            "missing extra-image debug: {logs}"
+        );
+        assert!(
+            logs.contains("session_id=sess-1") || logs.contains("session_id=\"sess-1\""),
+            "{logs}"
+        );
+        assert!(
+            logs.contains("dropped_images=0"),
+            "second image failed instead of being dropped: {logs}"
+        );
+        assert!(logs.contains("failed_images=1"), "{logs}");
+        assert!(logs.contains("image_count=2"), "{logs}");
+        assert!(
+            !logs.contains("tool result image could not be persisted"),
+            "a persisted first image must not warn: {logs}"
+        );
+    }
+
+    #[test]
+    fn multi_image_all_fail_emits_single_warn_for_first_index() {
+        let (_dir, store) = blocked_workspace_store();
+        let notif = tool_call_with_content(
+            "tool-img",
+            vec![
+                image_content(b"png-bytes-1", "image/png"),
+                image_content(b"png-bytes-22", "image/jpeg"),
+            ],
+        );
+        let mut events = Vec::new();
+        let logs = capture_logs(tracing::Level::WARN, || {
+            let mut todo_tool_call_ids = TodoToolCallIds::new();
+            events = session_notification_to_events_with_todo_ids(&notif, &mut todo_tool_call_ids, Some(&store));
+        });
+
+        assert_eq!(events.len(), 1, "{events:?}");
+        let json = serde_json::to_value(&events[0]).unwrap();
+        assert_eq!(
+            json["data"]["update"]["content"][0]["content"]["text"],
+            "[image: image/png, 11 bytes]"
+        );
+        assert_eq!(
+            json["data"]["update"]["content"][1]["content"]["text"],
+            "[image: image/jpeg, 12 bytes]"
+        );
+        assert_eq!(
+            logs.matches("tool result image could not be persisted; degraded to a text placeholder")
+                .count(),
+            1,
+            "both failures collapse into one warn (first image only): {logs}"
+        );
+        assert!(logs.contains("image_index=0"), "{logs}");
+        assert!(logs.contains("image_count=2"), "{logs}");
+        assert!(
+            !logs.contains("additional tool result images degraded"),
+            "no image persisted → debug extra-images branch must not fire: {logs}"
+        );
+    }
+
+    #[test]
+    fn decode_failed_tool_call_emits_structured_warn() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ToolImageStore::for_workspace(dir.path());
+        let bad = ImageContent::new("!!!not-base64!!!", "image/png");
+        let notif = tool_call_with_content("tool-img", vec![SdkToolCallContent::from(ContentBlock::Image(bad))]);
+        let mut events = Vec::new();
+        let logs = capture_logs(tracing::Level::WARN, || {
+            let mut todo_tool_call_ids = TodoToolCallIds::new();
+            events = session_notification_to_events_with_todo_ids(&notif, &mut todo_tool_call_ids, Some(&store));
+        });
+
+        assert_eq!(events.len(), 1, "{events:?}");
+        let json = serde_json::to_value(&events[0]).unwrap();
+        assert_eq!(
+            json["data"]["update"]["content"][0]["content"]["text"],
+            "[image: image/png]"
+        );
+        assert!(
+            logs.contains("tool result image could not be persisted; degraded to a text placeholder"),
+            "{logs}"
+        );
+        assert!(
+            logs.contains("reason=\"decode_failed\"") || logs.contains("reason=decode_failed"),
+            "{logs}"
+        );
+        assert!(logs.contains("byte_len=0"), "{logs}");
+        assert!(logs.contains("image_index=0"), "{logs}");
+        assert!(
+            logs.contains("session_id=sess-1") || logs.contains("session_id=\"sess-1\""),
+            "{logs}"
+        );
     }
 }

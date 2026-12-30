@@ -16346,4 +16346,156 @@ mod catalog_writeback_tests {
         assert_eq!(parts.failed_images[1].error, ToolImageError::FallbackFailed);
         assert_eq!(parts.failed_images[1].error.reason(), "fallback_failed");
     }
+
+    // ─── P5-1699 C3a: direct-CLI (session_agent) image diagnostics capture ──
+    // The shared helper's conversation branch was previously only covered by
+    // code review; capture its structured warn/debug output here.
+
+    fn capture_logs(max_level: tracing::Level, f: impl FnOnce()) -> String {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::fmt;
+
+        #[derive(Clone)]
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buffer = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let make_writer = {
+            let buffer = Arc::clone(&buffer);
+            move || SharedBuf(Arc::clone(&buffer))
+        };
+
+        // Same double-dispatch technique as `translate.rs` / `task_manager.rs`
+        // capture_logs helpers (nextest runs each test in its own process).
+        let _second_dispatch = tracing::Dispatch::new(
+            fmt::Subscriber::builder()
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer(std::io::sink)
+                .with_ansi(false)
+                .finish(),
+        );
+
+        let subscriber = fmt::Subscriber::builder()
+            .with_max_level(max_level)
+            .with_writer(make_writer)
+            .with_ansi(false)
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            f()
+        });
+
+        String::from_utf8(buffer.lock().unwrap().clone()).unwrap()
+    }
+
+    fn tool_result_event(tool_use_id: &str, content: Vec<ToolResultContent>) -> SessionEvent {
+        SessionEvent::ToolResult {
+            tool_use_id: tool_use_id.to_owned(),
+            is_error: false,
+            content,
+            parent_tool_use_id: None,
+        }
+    }
+
+    fn blocked_workspace_tool_store() -> (tempfile::TempDir, ToolImageStore) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".aionui"), b"not a directory").unwrap();
+        let store = ToolImageStore::for_workspace(dir.path());
+        (dir, store)
+    }
+
+    #[test]
+    fn tool_result_image_warn_uses_conversation_branch() {
+        let (_dir, store) = blocked_workspace_tool_store();
+        let event = tool_result_event(
+            "tool-1",
+            vec![ToolResultContent::Image {
+                media_type: "image/png".to_string(),
+                data: b"png-bytes".to_vec(),
+            }],
+        );
+        let mut events = Vec::new();
+        let logs = capture_logs(tracing::Level::WARN, || {
+            events = translate_event(event, "conv-1", false, Some(&store));
+        });
+
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(
+            logs.contains("tool result image could not be persisted; degraded to a text placeholder"),
+            "missing legacy message: {logs}"
+        );
+        assert!(
+            logs.contains("conversation_id=conv-1") || logs.contains("conversation_id=\"conv-1\""),
+            "direct-CLI path logs conversation_id: {logs}"
+        );
+        assert!(
+            logs.contains("tool_use_id=tool-1") || logs.contains("tool_use_id=\"tool-1\""),
+            "{logs}"
+        );
+        assert!(
+            logs.contains("reason=\"create_dir_failed\"") || logs.contains("reason=create_dir_failed"),
+            "{logs}"
+        );
+        assert!(logs.contains("image_index=0"), "{logs}");
+        assert!(logs.contains("image_count=1"), "{logs}");
+        assert!(
+            !logs.contains("session_id"),
+            "direct-CLI path must not log conversation_id as session_id: {logs}"
+        );
+    }
+
+    #[test]
+    fn tool_result_extra_image_failure_emits_debug_with_failed_images_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ToolImageStore::for_workspace(dir.path());
+        let event = tool_result_event(
+            "tool-1",
+            vec![
+                ToolResultContent::Image {
+                    media_type: "image/png".to_string(),
+                    data: b"first-image".to_vec(),
+                },
+                ToolResultContent::Image {
+                    media_type: "application/pdf".to_string(),
+                    data: b"pdf-bytes".to_vec(),
+                },
+            ],
+        );
+        let mut events = Vec::new();
+        let logs = capture_logs(tracing::Level::TRACE, || {
+            events = translate_event(event, "conv-1", false, Some(&store));
+        });
+
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(
+            logs.contains("additional tool result images degraded to text placeholders"),
+            "missing extra-image debug: {logs}"
+        );
+        assert!(
+            logs.contains("conversation_id=conv-1") || logs.contains("conversation_id=\"conv-1\""),
+            "{logs}"
+        );
+        assert!(logs.contains("dropped_images=0"), "{logs}");
+        assert!(
+            logs.contains("failed_images=1"),
+            "the extra image failed to persist; debug must count it: {logs}"
+        );
+        assert!(logs.contains("image_count=2"), "{logs}");
+        assert!(
+            !logs.contains("tool result image could not be persisted"),
+            "the first image persisted, so no warn may fire: {logs}"
+        );
+    }
 }
