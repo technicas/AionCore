@@ -8765,13 +8765,18 @@ mod tests {
         }
     }
 
-    /// Negative-assertion window for resolution sequences: the local fake IO
-    /// emits promptly, so 200ms is far beyond scheduling latency.
+    /// Negative-assertion window for `permission_resolutions_in_window`: the
+    /// local fake IO emits promptly, so 200ms is far beyond scheduling latency.
+    /// Positive first-resolution waits use `wait_permission_resolved` (2s
+    /// timeout, returns as soon as the event arrives).
     const NEGATIVE_WINDOW_MS: u64 = 200;
 
     /// Collect every `PermissionResolved` decision for `request_id` observed
-    /// from the stream's current position within `window_ms` (does not stop at
-    /// the first: the whole sequence in the window is returned).
+    /// from the stream's current position within `window_ms`. Negative-window
+    /// helper only (collects the whole window, does not stop at the first):
+    /// assert `is_empty()` after a positive wait to prove no further resolution
+    /// (late Allow / duplicate) arrives. Positive expectations belong to
+    /// `wait_permission_resolved` (2s timeout, early exit).
     async fn permission_resolutions_in_window(
         events: &mut BoxStream<'static, SessionEnvelope>,
         request_id: &str,
@@ -8831,11 +8836,15 @@ mod tests {
                 Some(true),
                 "{case}: marked Permission is emitted before the write attempt"
             );
-            let decisions = permission_resolutions_in_window(&mut events, "req-160", NEGATIVE_WINDOW_MS).await;
             assert_eq!(
-                decisions,
-                vec![crate::event::ResolutionDecision::Unknown],
-                "{case}: stdin failure must resolve exactly once with Unknown, never Allow"
+                wait_permission_resolved(&mut events, "req-160").await,
+                Some(crate::event::ResolutionDecision::Unknown),
+                "{case}: stdin failure must resolve Unknown, never Allow"
+            );
+            let later = permission_resolutions_in_window(&mut events, "req-160", NEGATIVE_WINDOW_MS).await;
+            assert!(
+                later.is_empty(),
+                "{case}: exactly one PermissionResolved (no late Allow/duplicate), got {later:?}"
             );
             if let Some(writes) = failing_writes {
                 assert!(
@@ -8876,11 +8885,10 @@ mod tests {
         let mut events = backend.events();
 
         assert_eq!(wait_permission_flag(&mut events, "req-170").await, Some(true));
-        let resolutions = permission_resolutions_in_window(&mut events, "req-170", NEGATIVE_WINDOW_MS).await;
         assert_eq!(
-            resolutions,
-            vec![crate::event::ResolutionDecision::Allow],
-            "exactly one PermissionResolved (Allow) for the auto-approved request"
+            wait_permission_resolved(&mut events, "req-170").await,
+            Some(crate::event::ResolutionDecision::Allow),
+            "auto-approved request resolves Allow"
         );
         let written = wait_for_captured_stdin(&captured, r#""request_id":"req-170""#).await;
         assert_eq!(written.matches("control_response").count(), 1);
@@ -8955,11 +8963,10 @@ mod tests {
             })
             .await
             .expect("user answer wins while the pending record exists");
-        let resolutions = permission_resolutions_in_window(&mut events, "req-180", NEGATIVE_WINDOW_MS).await;
         assert_eq!(
-            resolutions,
-            vec![crate::event::ResolutionDecision::Allow],
-            "user answer resolves Allow exactly once"
+            wait_permission_resolved(&mut events, "req-180").await,
+            Some(crate::event::ResolutionDecision::Allow),
+            "user answer resolves Allow"
         );
         assert!(backend.pending_permission_requests().is_empty());
 
