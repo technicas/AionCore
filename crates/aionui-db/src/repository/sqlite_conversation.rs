@@ -1401,8 +1401,13 @@ impl IConversationRepository for SqliteConversationRepository {
     }
 
     async fn list_stale_runtime_messages(&self) -> Result<Vec<StaleRuntimeMessageRow>, DbError> {
+        // P5-1646 (REQ-066): partial index `idx_messages_stale_runtime`
+        // (migration 054) covers exactly these rows. INDEXED BY is required:
+        // without it SQLite keeps choosing idx_messages_type and scans the
+        // whole 4-type range (~1.8-2.0 s on the live 842 MiB DB).
         let rows = sqlx::query(
             "SELECT c.user_id, m.* FROM messages m \
+             INDEXED BY idx_messages_stale_runtime \
              INNER JOIN conversations c ON c.id = m.conversation_id \
              WHERE m.position = 'left' \
                AND m.status IN ('work', 'pending') \
