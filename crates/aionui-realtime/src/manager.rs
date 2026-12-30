@@ -186,6 +186,14 @@ impl WebSocketManager {
             .count()
     }
 
+    /// Test seam: remaining capacity of the connection's business outbound
+    /// queue (`Some(0)` means saturated). Returns `None` for unknown
+    /// connections. (p1634 C)
+    #[cfg(test)]
+    pub(crate) fn outbound_capacity(&self, conn_id: ConnectionId) -> Option<usize> {
+        self.connections.get(&conn_id).map(|client| client.tx.capacity())
+    }
+
     /// Close and remove every active connection authenticated as `user_id`.
     ///
     /// Returns the number of connections removed. Connections with room in

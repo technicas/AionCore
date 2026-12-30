@@ -667,52 +667,7 @@ async fn heartbeat_closes_expired_token_opt_in_connection_with_1008() {
     wait_for(|| manager.client_count() == 0).await;
 }
 
-// BUG-219: a saturated broadcast queue used to drop the heartbeat ping
-// (`try_send` Full) and kill a live connection at the 60s timeout. The ping now
-// rides an out-of-band watch slot that the send loop drains ahead of business
-// frames, so the client still receives it while the queue is full.
-#[tokio::test]
-async fn heartbeat_ping_delivered_when_broadcast_queue_is_saturated() {
-    let (state, manager) = default_state();
-    let addr = start_server(state).await;
-
-    let (mut tx, mut rx) = connect_with_token_query(addr, "valid-token", "?heartbeat=1").await;
-    wait_for(|| manager.client_count() == 1).await;
-
-    // Flood the bounded outbound queue while the client is not reading: large
-    // frames fill the socket buffers and block the send loop, so the 64-slot
-    // channel fills and the manager starts dropping business broadcasts.
-    let payload = "x".repeat(128 * 1024);
-    for seq in 0..80 {
-        manager.broadcast_to_user(
-            "test-user",
-            WebSocketMessage::new("flood", json!({ "seq": seq, "payload": payload })),
-        );
-    }
-
-    // Start the heartbeat loop: the immediate tick queues the ping out of band.
-    let heartbeat = manager.start_heartbeat_once(Arc::new(|_| true));
-    assert!(heartbeat.is_some(), "first start returns the heartbeat handle");
-
-    // Now read: the send loop prefers the pending ping over the remaining
-    // business backlog, so the ping arrives even though the queue was full.
-    let ping = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let msg = read_text(&mut rx).await;
-            if msg["name"] == "ping" {
-                break msg;
-            }
-        }
-    })
-    .await
-    .expect("ping must be delivered while the broadcast queue is saturated");
-    assert!(ping["data"]["timestamp"].is_u64());
-
-    tx.send(send_json(r#"{"name":"pong","data":{}}"#)).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(manager.client_count(), 1, "the healthy connection stays open");
-
-    tx.send(tungstenite::Message::Close(None)).await.unwrap();
-    wait_for(|| manager.client_count() == 0).await;
-    heartbeat.unwrap().abort();
-}
+// BUG-219 saturation coverage lives in `src/handler.rs` tests
+// (`heartbeat_ping_delivered_when_broadcast_queue_is_saturated`) where the
+// crate-internal `outbound_capacity` seam can prove the queue is full before
+// the ping is queued (p1634 C).

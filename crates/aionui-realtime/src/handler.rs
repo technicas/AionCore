@@ -780,4 +780,183 @@ mod tests {
         }
         assert!(!heartbeat_opt_in_from_query(None));
     }
+
+    // -----------------------------------------------------------------------
+    // p1634 C: BUG-219 saturation discriminator. A saturated broadcast queue
+    // used to drop the heartbeat ping (`try_send` Full) and kill a live
+    // connection at the 60s timeout. The ping now rides an out-of-band watch
+    // slot that the send loop drains ahead of business frames, so the client
+    // still receives it while the queue is provably full.
+    // -----------------------------------------------------------------------
+
+    type TestWsStream = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+    async fn start_test_server(state: WsHandlerState) -> std::net::SocketAddr {
+        let app = axum::Router::new()
+            .route("/ws", axum::routing::get(ws_upgrade_handler))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        addr
+    }
+
+    fn saturation_state() -> (WsHandlerState, Arc<WebSocketManager>) {
+        let manager = Arc::new(WebSocketManager::new());
+        let state = WsHandlerState {
+            manager: manager.clone(),
+            router: Arc::new(crate::router::NoopMessageRouter),
+            token_validator: Arc::new(|t| t == "valid-token"),
+            token_user_resolver: Arc::new(|t| {
+                Box::pin(async move { (t == "valid-token").then(|| "test-user".to_owned()) })
+            }),
+            token_extractor: Arc::new(|headers| {
+                headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.strip_prefix("Bearer "))
+                    .map(|s| s.to_owned())
+            }),
+        };
+        (state, manager)
+    }
+
+    async fn connect_heartbeat_stream(
+        addr: std::net::SocketAddr,
+    ) -> (
+        futures_util::stream::SplitSink<TestWsStream, tokio_tungstenite::tungstenite::Message>,
+        futures_util::stream::SplitStream<TestWsStream>,
+    ) {
+        use tokio_tungstenite::tungstenite;
+        let url = format!("ws://{addr}/ws?heartbeat=1");
+        let request = tungstenite::http::Request::builder()
+            .uri(&url)
+            .header("Host", addr.to_string())
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", tungstenite::handshake::client::generate_key())
+            .header("Authorization", "Bearer valid-token")
+            .body(())
+            .unwrap();
+        let (ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        ws.split()
+    }
+
+    async fn wait_for(predicate: impl Fn() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if predicate() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("condition not met within 3s");
+    }
+
+    async fn read_json_text<S>(stream: &mut S) -> Value
+    where
+        S: StreamExt<Item = Result<tokio_tungstenite::tungstenite::Message, tokio_tungstenite::tungstenite::Error>>
+            + Unpin,
+    {
+        let timeout = Duration::from_secs(5);
+        tokio::time::timeout(timeout, async {
+            loop {
+                match stream.next().await {
+                    Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t))) => {
+                        return serde_json::from_str::<Value>(&t).unwrap();
+                    }
+                    Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) => {
+                        panic!("unexpected close frame");
+                    }
+                    Some(Err(e)) => panic!("read error: {e}"),
+                    None => panic!("stream ended"),
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .expect("read timed out")
+    }
+
+    #[tokio::test]
+    async fn heartbeat_ping_delivered_when_broadcast_queue_is_saturated() {
+        use tokio_tungstenite::tungstenite;
+
+        let (state, manager) = saturation_state();
+        let addr = start_test_server(state).await;
+
+        let (mut tx, mut rx) = connect_heartbeat_stream(addr).await;
+        wait_for(|| manager.client_count() == 1).await;
+        let conn_id = manager.connection_ids_for_user("test-user")[0];
+
+        // The client is not reading. Flood until the bounded outbound queue is
+        // provably full (`capacity() == Some(0)`): the send loop is blocked on
+        // the socket write and the 64-slot channel is saturated, so a ping
+        // sent through `tx` (the pre-BUG-219 path) would be dropped as Full.
+        let payload = "x".repeat(128 * 1024);
+        let mut seq = 0usize;
+        let capacity = loop {
+            let cap = manager.outbound_capacity(conn_id);
+            if cap == Some(0) {
+                break cap;
+            }
+            assert!(
+                seq < 300,
+                "broadcast queue never saturated after {seq} floods: capacity={cap:?}"
+            );
+            manager.broadcast_to_user(
+                "test-user",
+                WebSocketMessage::new("flood", json!({ "seq": seq, "payload": payload })),
+            );
+            seq += 1;
+        };
+        assert_eq!(capacity, Some(0), "the outbound queue must be saturated");
+
+        // Immediate tick queues the ping out of band.
+        let heartbeat = manager.start_heartbeat_once(Arc::new(|_| true));
+        assert!(heartbeat.is_some(), "first start returns the heartbeat handle");
+        // The immediate tick runs in the spawned heartbeat task; yield once so
+        // it queues the ping before the client starts reading.
+        tokio::task::yield_now().await;
+
+        // Read until ping: only flood frames may precede it, and the send loop
+        // drains the out-of-band ping ahead of the backlog (at most an
+        // in-flight frame is ahead of it).
+        let (ping, before_ping) = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut before_ping = 0usize;
+            loop {
+                let msg = read_json_text(&mut rx).await;
+                match msg["name"].as_str() {
+                    Some("ping") => break (msg, before_ping),
+                    Some("flood") => before_ping += 1,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("ping must be delivered while the broadcast queue is saturated");
+        // Frames already accepted by the kernel socket buffers (plus the
+        // in-flight write) precede the ping in the TCP stream; that count
+        // depends on OS socket buffering (observed 3-5 with 128 KiB frames)
+        // and is far below the 64-slot backlog the out-of-band ping skips.
+        // The pre-BUG-219 path drops the ping on Full, so no ping ever arrives.
+        assert!(
+            before_ping <= 8,
+            "ping must jump ahead of the backlog: {before_ping} flood frames arrived first"
+        );
+        assert!(ping["data"]["timestamp"].is_u64());
+
+        tx.send(tungstenite::Message::Text(r#"{"name":"pong","data":{}}"#.into()))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(manager.client_count(), 1, "the healthy connection stays open");
+
+        tx.send(tungstenite::Message::Close(None)).await.unwrap();
+        wait_for(|| manager.client_count() == 0).await;
+        heartbeat.unwrap().abort();
+    }
 }
