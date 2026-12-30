@@ -71,6 +71,10 @@ pub struct RouterRuntime {
     /// drop so a pending-owner wait or reconcile loop never outlives the
     /// runtime.
     pub channel_restore_handle: Option<tokio::task::JoinHandle<()>>,
+    /// Fired by the loopback graceful-shutdown endpoint (`/internal/shutdown`,
+    /// P5-1646). `run_server` selects on `notified()` alongside the OS-signal
+    /// future to enter the same graceful-shutdown path.
+    pub local_shutdown_notify: Arc<tokio::sync::Notify>,
 }
 
 impl Drop for RouterRuntime {
@@ -260,7 +264,14 @@ pub async fn create_router_with_runtime(services: &AppServices) -> Result<(Route
         }
     });
 
-    let router = create_router_with_all_state_and_owner_hook(services, states, ws_state, Some(owner_ready_hook));
+    let local_shutdown_notify = Arc::new(tokio::sync::Notify::new());
+    let router = create_router_with_all_state_and_owner_hook(
+        services,
+        states,
+        ws_state,
+        Some(owner_ready_hook),
+        local_shutdown_notify.clone(),
+    );
     tracing::info!(
         elapsed_ms = boot.elapsed().as_millis(),
         "startup: router assembly completed"
@@ -273,6 +284,7 @@ pub async fn create_router_with_runtime(services: &AppServices) -> Result<(Route
             heartbeat_handle,
             session_revalidation_handle,
             channel_restore_handle,
+            local_shutdown_notify,
         },
     ))
 }
@@ -293,17 +305,20 @@ pub fn create_router_with_states(services: &AppServices, states: ModuleStates) -
 /// Full-control variant used by tests that need to override
 /// module services and WebSocket behaviour.
 pub fn create_router_with_all_state(services: &AppServices, states: ModuleStates, ws_state: WsHandlerState) -> Router {
-    create_router_with_all_state_and_owner_hook(services, states, ws_state, None)
+    create_router_with_all_state_and_owner_hook(services, states, ws_state, None, Arc::new(tokio::sync::Notify::new()))
 }
 
 /// Same as [`create_router_with_all_state`], with an optional owner-ready hook
 /// wired into the auth routes (BUG-121). Only the runtime assembly path passes
-/// a hook; test/sync paths pass `None`.
+/// a hook; test/sync paths pass `None`. `local_shutdown_notify` is fired by the
+/// loopback graceful-shutdown endpoint (mounted only when the launcher passed
+/// `AIONCORE_SHUTDOWN_TOKEN`, P5-1646).
 fn create_router_with_all_state_and_owner_hook(
     services: &AppServices,
     states: ModuleStates,
     ws_state: WsHandlerState,
     owner_ready_hook: Option<Arc<OwnerReadyHook>>,
+    local_shutdown_notify: Arc<tokio::sync::Notify>,
 ) -> Router {
     let boot = Instant::now();
     tracing::info!("startup: route tree build with states started");
@@ -558,8 +573,21 @@ fn create_router_with_all_state_and_owner_hook(
     .merge(session_message_runtime)
     .merge(conversation_runtime)
     .merge(office_proxy)
-    .merge(public_assets)
-    .layer(middleware::from_fn(security_headers_middleware));
+    .merge(public_assets);
+    // P5-1646 (P1.2): loopback graceful-shutdown endpoint, mounted ONLY when
+    // the launcher passed a non-empty AIONCORE_SHUTDOWN_TOKEN. Self-
+    // authenticated (loopback + token header), outside auth_middleware and
+    // outside the /api/* proxy surface; an old launcher gets no route (404).
+    let router = match crate::router::local_shutdown::local_shutdown_token_from_env() {
+        Some(token) => router.merge(crate::router::local_shutdown::local_shutdown_routes(
+            crate::router::local_shutdown::LocalShutdownRouterState {
+                token,
+                notify: local_shutdown_notify,
+            },
+        )),
+        None => router,
+    };
+    let router = router.layer(middleware::from_fn(security_headers_middleware));
 
     // BUG-145 Phase 1 capability header: non-local modes advertise that this
     // build carries the P1 auth hardening (used by AionUi's remote-bind probe).

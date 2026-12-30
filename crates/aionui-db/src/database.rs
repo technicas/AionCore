@@ -40,9 +40,24 @@ const RECOVERABLE_DATABASE_CORRUPTION_STAGE: &str = "database.recoverable_corrup
 /// (BUG-073 / upstream #4339: on Windows a restart could leave the main file
 /// intact while the WAL view disagreed, so model/CSS/history looked missing).
 const DATABASE_STARTUP_CHECK_STAGE: &str = "database.startup_check";
-/// Environment switch for the startup self-check and WAL checkpoint. On by
-/// default; `AIONUI_DB_STARTUP_CHECK=0` (or `false`/`no`/`off`) skips both.
+/// Environment switch for the startup self-check and WAL checkpoint.
+/// P5-1646 / REQ-066: three-state — falsy (`0`/`false`/`no`/`off`) skips the
+/// quick check AND the WAL checkpoint; truthy (`1`/`true`/`yes`/`on`) forces
+/// the quick check; unset (or an unrecognized value) selects the conditional
+/// mode driven by the sidecar state file (see `decide_startup_check`).
 const DB_STARTUP_CHECK_ENV: &str = "AIONUI_DB_STARTUP_CHECK";
+/// Sidecar JSON file next to the database (`{db_file}.startup-check.json`)
+/// recording whether the previous session shut down cleanly and when the last
+/// full `PRAGMA quick_check` ran.
+const STARTUP_CHECK_STATE_SUFFIX: &str = ".startup-check.json";
+/// Sidecar schema version written/read by this build; any other value is
+/// treated as "no state" (conservative: run the full check).
+const STARTUP_CHECK_STATE_VERSION: u32 = 1;
+/// Auto mode re-runs the full `PRAGMA quick_check` at least this often
+/// (7 days) even after clean shutdowns.
+const STARTUP_CHECK_INTERVAL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+/// Auto mode re-runs the full check at least every N startups.
+const STARTUP_CHECK_MAX_STARTS: u64 = 30;
 /// Stage reported when the database was created by a NEWER app version than
 /// this binary: `_sqlx_migrations` contains a version the embedded migrator
 /// does not know (sqlx `MigrateError::VersionMissing`). This is a downgrade
@@ -61,6 +76,10 @@ pub fn latest_known_migration_version() -> Option<i64> {
 #[derive(Clone, Debug)]
 pub struct Database {
     pool: SqlitePool,
+    /// On-disk database path (absent for in-memory test databases). Needed by
+    /// [`Database::mark_clean_shutdown`] to locate the sidecar startup-check
+    /// state file next to the database.
+    path: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -110,9 +129,26 @@ impl Database {
         &self.pool
     }
 
+    /// On-disk database path; `None` for in-memory databases.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
     /// Closes all connections in the pool.
     pub async fn close(&self) {
         self.pool.close().await;
+    }
+
+    /// Record a clean shutdown for the next startup's self-check decision
+    /// (P5-1646 / REQ-066). Call ONLY after [`Database::close`] has completed
+    /// successfully from the server's graceful-shutdown tail. Returns `false`
+    /// when the state could not be persisted (best-effort; the previous state
+    /// stays in place, which is the conservative "run the check" direction).
+    pub fn mark_clean_shutdown(&self) -> bool {
+        match self.path.as_deref() {
+            Some(path) => mark_clean_shutdown_at(path),
+            None => false,
+        }
     }
 }
 
@@ -282,7 +318,7 @@ async fn init_database_memory_fresh() -> Result<Database, DbError> {
     // needed (and there is no on-disk path we could create one against).
     run_migrations(&pool).await?;
     ensure_system_user(&pool).await?;
-    Ok(Database { pool })
+    Ok(Database { pool, path: None })
 }
 
 /// Apply a serialized template to a fresh in-memory connection.
@@ -314,7 +350,7 @@ async fn init_database_memory_from_template(template: &[u8]) -> Result<Database,
     // INSERT OR IGNORE on the new database); a cached template carries the
     // build-time value, so refresh it to keep the observable state identical.
     refresh_system_user_timestamps(&pool).await?;
-    Ok(Database { pool })
+    Ok(Database { pool, path: None })
 }
 
 async fn refresh_system_user_timestamps(pool: &SqlitePool) -> Result<(), DbError> {
@@ -599,7 +635,10 @@ async fn try_init_file_staged(path: &Path) -> Result<Database, DatabaseInitError
     // BUG-073: check and checkpoint once, on the fresh startup pool, before any
     // business query. A failed check returns an error (after writing a
     // recoverable copy) instead of running on an inconsistent database.
-    if let Err(error) = run_startup_check(path, &pool, startup_check_enabled()).await {
+    // P5-1646 (REQ-066): the full `PRAGMA quick_check` is now conditional
+    // (clean-shutdown + periodic + env override); the WAL checkpoint still runs
+    // on every startup.
+    if let Err(error) = run_startup_self_check(path, &pool).await {
         pool.close().await;
         return Err(error);
     }
@@ -610,7 +649,10 @@ async fn try_init_file_staged(path: &Path) -> Result<Database, DatabaseInitError
     }
 
     info!("Database initialized at {}", path.display());
-    Ok(Database { pool })
+    Ok(Database {
+        pool,
+        path: Some(path.to_path_buf()),
+    })
 }
 
 /// Path of the cross-process advisory lock file used to serialize concurrent
@@ -748,33 +790,222 @@ struct StartupCheckReport {
     wal_bytes_after: u64,
 }
 
-/// Whether the startup self-check runs. On unless explicitly disabled.
+/// How the startup self-check is driven for this launch (P5-1646 / REQ-066).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupCheckMode {
+    /// `AIONUI_DB_STARTUP_CHECK=0|false|no|off`: skip quick check AND checkpoint.
+    Off,
+    /// Unset / empty / unrecognized: decide from the sidecar state file.
+    Auto,
+    /// `AIONUI_DB_STARTUP_CHECK=1|true|yes|on`: always run the full check.
+    Force,
+}
+
+/// Legacy predicate kept for tests: `true` unless explicitly Off.
+#[cfg(test)]
 fn startup_check_enabled_from(value: Option<&str>) -> bool {
+    parse_startup_check_mode(value) != StartupCheckMode::Off
+}
+
+fn parse_startup_check_mode(value: Option<&str>) -> StartupCheckMode {
     match value {
-        None => true,
-        Some(raw) => !matches!(raw.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "no" | "off" => StartupCheckMode::Off,
+            "1" | "true" | "yes" | "on" => StartupCheckMode::Force,
+            _ => StartupCheckMode::Auto,
+        },
+        None => StartupCheckMode::Auto,
     }
 }
 
-fn startup_check_enabled() -> bool {
-    startup_check_enabled_from(std::env::var(DB_STARTUP_CHECK_ENV).ok().as_deref())
+fn startup_check_mode() -> StartupCheckMode {
+    parse_startup_check_mode(std::env::var(DB_STARTUP_CHECK_ENV).ok().as_deref())
 }
 
-/// Run the self-check (and checkpoint) when `enabled`; `Ok(None)` means skipped.
+/// What [`decide_startup_check`] decided for this launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StartupCheckPlan {
+    /// Skip both the integrity check and the WAL checkpoint (env Off only).
+    skip_all: bool,
+    /// Run `PRAGMA quick_check` (escalating to `PRAGMA integrity_check` on failure).
+    run_integrity: bool,
+    /// Stable reason label that is logged and asserted by tests.
+    reason: &'static str,
+}
+
+/// Outcome of [`run_startup_self_check_at`], kept for tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StartupCheckOutcome {
+    plan: StartupCheckPlan,
+    checkpoint: Option<StartupCheckReport>,
+}
+
+/// Sidecar state of the startup self-check (`{db_file}.startup-check.json`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct StartupCheckState {
+    version: u32,
+    #[serde(default)]
+    last_full_check_ms: i64,
+    #[serde(default)]
+    starts_since_full_check: u64,
+    #[serde(default)]
+    clean_shutdown: bool,
+    #[serde(default)]
+    clean_shutdown_ms: i64,
+}
+
+impl StartupCheckState {
+    fn empty() -> Self {
+        Self {
+            version: STARTUP_CHECK_STATE_VERSION,
+            last_full_check_ms: 0,
+            starts_since_full_check: 0,
+            clean_shutdown: false,
+            clean_shutdown_ms: 0,
+        }
+    }
+}
+
+/// Path of the sidecar state file for `db_path` (`aionui-backend.db` ->
+/// `aionui-backend.db.startup-check.json` in the same directory).
+fn startup_check_state_path(db_path: &Path) -> PathBuf {
+    let mut p = db_path.to_path_buf();
+    let new_name = match p.file_name().and_then(|s| s.to_str()) {
+        Some(name) => format!("{name}{STARTUP_CHECK_STATE_SUFFIX}"),
+        None => "aionui.startup-check.json".to_string(),
+    };
+    p.set_file_name(new_name);
+    p
+}
+
+/// Read the sidecar state. A missing file, unreadable JSON or an unknown
+/// schema version all yield `None` (conservative: the caller treats that as
+/// "run the full check").
+fn read_startup_check_state(db_path: &Path) -> Option<StartupCheckState> {
+    let path = startup_check_state_path(db_path);
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let state: StartupCheckState = serde_json::from_str(&raw).ok()?;
+    (state.version == STARTUP_CHECK_STATE_VERSION).then_some(state)
+}
+
+/// Atomically persist the sidecar state (temp file + rename). Best-effort: a
+/// failure is logged and returns `false`, leaving the previous state in place.
+fn write_startup_check_state(db_path: &Path, state: &StartupCheckState) -> bool {
+    let path = startup_check_state_path(db_path);
+    let mut tmp_name = path.as_os_str().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = PathBuf::from(tmp_name);
+    let serialized = match serde_json::to_vec(state) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            warn!(error = %error, "failed to serialize the database startup-check state");
+            return false;
+        }
+    };
+    if let Err(error) = std::fs::write(&tmp, &serialized) {
+        warn!(
+            path = %tmp.display(),
+            error = %error,
+            "failed to write the database startup-check state temp file"
+        );
+        return false;
+    }
+    if let Err(error) = std::fs::rename(&tmp, &path) {
+        if let Err(cleanup_error) = std::fs::remove_file(&tmp) {
+            warn!(
+                path = %tmp.display(),
+                error = %cleanup_error,
+                "failed to remove the database startup-check state temp file"
+            );
+        }
+        warn!(
+            path = %path.display(),
+            error = %error,
+            "failed to replace the database startup-check state file"
+        );
+        return false;
+    }
+    true
+}
+
+/// Decide whether this launch runs the full `PRAGMA quick_check` and/or the
+/// WAL checkpoint (P5-1646 / REQ-066).
 ///
-/// Runs once, on the fresh startup pool, before any business query. It never
-/// truncates or repairs silently: a failed check is reported with an actionable
-/// error after a recoverable copy has been written next to the database.
-async fn run_startup_check(
-    path: &Path,
-    pool: &SqlitePool,
-    enabled: bool,
-) -> Result<Option<StartupCheckReport>, DatabaseInitError> {
-    if !enabled {
-        info!("Database startup self-check disabled by {DB_STARTUP_CHECK_ENV}");
-        return Ok(None);
+/// - `Off`   -> skip both (legacy `AIONUI_DB_STARTUP_CHECK=0` semantics).
+/// - `Force` -> always run the integrity check (env opt-in).
+/// - `Auto`  -> run on first launch, after an unclean shutdown, when a WAL was
+///   left behind, when the periodic interval elapsed, or after `max_starts`
+///   skipped starts; otherwise skip the quick check (the WAL checkpoint still
+///   runs on every startup).
+fn decide_startup_check(
+    mode: StartupCheckMode,
+    state: Option<&StartupCheckState>,
+    now_ms: i64,
+    wal_bytes: u64,
+    interval_ms: i64,
+    max_starts: u64,
+) -> StartupCheckPlan {
+    match mode {
+        StartupCheckMode::Off => StartupCheckPlan {
+            skip_all: true,
+            run_integrity: false,
+            reason: "disabled_by_env",
+        },
+        StartupCheckMode::Force => StartupCheckPlan {
+            skip_all: false,
+            run_integrity: true,
+            reason: "forced_by_env",
+        },
+        StartupCheckMode::Auto => {
+            let Some(state) = state else {
+                return StartupCheckPlan {
+                    skip_all: false,
+                    run_integrity: true,
+                    reason: "first_run",
+                };
+            };
+            if !state.clean_shutdown {
+                return StartupCheckPlan {
+                    skip_all: false,
+                    run_integrity: true,
+                    reason: "unclean",
+                };
+            }
+            if wal_bytes > 0 {
+                return StartupCheckPlan {
+                    skip_all: false,
+                    run_integrity: true,
+                    reason: "wal_residual",
+                };
+            }
+            if state.last_full_check_ms <= 0 || now_ms.saturating_sub(state.last_full_check_ms) >= interval_ms {
+                return StartupCheckPlan {
+                    skip_all: false,
+                    run_integrity: true,
+                    reason: "interval_expired",
+                };
+            }
+            if state.starts_since_full_check >= max_starts {
+                return StartupCheckPlan {
+                    skip_all: false,
+                    run_integrity: true,
+                    reason: "starts_expired",
+                };
+            }
+            StartupCheckPlan {
+                skip_all: false,
+                run_integrity: false,
+                reason: "clean_fresh",
+            }
+        }
     }
+}
 
+/// Run `PRAGMA quick_check` (escalating to `PRAGMA integrity_check` on
+/// failure). A failed check writes a recoverable copy next to the database and
+/// refuses to continue — the same behaviour as the pre-P5-1646 unconditional
+/// path.
+async fn run_integrity_check(path: &Path, pool: &SqlitePool) -> Result<(), DatabaseInitError> {
     // quick_check is much faster than integrity_check; escalate only on failure
     // so the error log carries the diagnostic detail.
     let quick = match sqlx::query_scalar::<_, String>("PRAGMA quick_check")
@@ -803,9 +1034,12 @@ async fn run_startup_check(
             format!("PRAGMA quick_check reported corruption: {quick}; integrity_check: {detail}"),
         ));
     }
+    Ok(())
+}
 
-    // Move the WAL back into the main file so the next open sees one consistent
-    // view. TRUNCATE also leaves an empty WAL instead of a growing one.
+/// Move the WAL back into the main file so the next open sees one consistent
+/// view. TRUNCATE also leaves an empty WAL instead of a growing one.
+async fn run_wal_checkpoint(path: &Path, pool: &SqlitePool) -> Result<StartupCheckReport, DatabaseInitError> {
     let wal = sqlite_sidecar_path(path, "-wal");
     let wal_bytes_before = file_size(&wal);
     let (busy, log, checkpointed): (i64, i64, i64) = sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -833,13 +1067,119 @@ async fn run_startup_check(
             "Database WAL checkpointed at startup"
         );
     }
-    Ok(Some(StartupCheckReport {
+    Ok(StartupCheckReport {
         checkpoint_busy: busy,
         checkpoint_log: log,
         checkpoint_done: checkpointed,
         wal_bytes_before,
         wal_bytes_after,
-    }))
+    })
+}
+
+/// Startup self-check entry point (P5-1646 / REQ-066): reads the sidecar
+/// state, decides, runs the conditional integrity check, always folds the WAL
+/// (unless the env switches everything Off), and persists the next state.
+async fn run_startup_self_check(path: &Path, pool: &SqlitePool) -> Result<StartupCheckOutcome, DatabaseInitError> {
+    let mode = startup_check_mode();
+    let now_ms = aionui_common::now_ms();
+    run_startup_self_check_at(path, pool, mode, now_ms).await
+}
+
+async fn run_startup_self_check_at(
+    path: &Path,
+    pool: &SqlitePool,
+    mode: StartupCheckMode,
+    now_ms: i64,
+) -> Result<StartupCheckOutcome, DatabaseInitError> {
+    let previous = read_startup_check_state(path);
+    let wal_bytes = file_size(&sqlite_sidecar_path(path, "-wal"));
+    let plan = decide_startup_check(
+        mode,
+        previous.as_ref(),
+        now_ms,
+        wal_bytes,
+        STARTUP_CHECK_INTERVAL_MS,
+        STARTUP_CHECK_MAX_STARTS,
+    );
+    let starts_since_full_check = previous.as_ref().map_or(0, |s| s.starts_since_full_check);
+    let last_check_age_ms = previous
+        .as_ref()
+        .map(|s| s.last_full_check_ms)
+        .filter(|ms| *ms > 0)
+        .map(|ms| now_ms.saturating_sub(ms));
+    info!(
+        ran = plan.run_integrity,
+        reason = plan.reason,
+        wal_bytes,
+        starts_since_full_check,
+        last_check_age_ms,
+        "Database startup self-check decision"
+    );
+    if plan.skip_all {
+        info!("Database startup self-check disabled by {DB_STARTUP_CHECK_ENV}");
+        return Ok(StartupCheckOutcome { plan, checkpoint: None });
+    }
+
+    // A failed check returns early WITHOUT touching the sidecar state, so the
+    // previous (unclean / expired) state keeps the check armed for next launch.
+    if plan.run_integrity {
+        run_integrity_check(path, pool).await?;
+    }
+    let report = run_wal_checkpoint(path, pool).await?;
+
+    let next_state = StartupCheckState {
+        version: STARTUP_CHECK_STATE_VERSION,
+        last_full_check_ms: if plan.run_integrity {
+            now_ms
+        } else {
+            previous.as_ref().map_or(0, |s| s.last_full_check_ms)
+        },
+        starts_since_full_check: if plan.run_integrity {
+            0
+        } else {
+            starts_since_full_check.saturating_add(1)
+        },
+        clean_shutdown: false,
+        clean_shutdown_ms: previous.as_ref().map_or(0, |s| s.clean_shutdown_ms),
+    };
+    write_startup_check_state(path, &next_state);
+
+    Ok(StartupCheckOutcome {
+        plan,
+        checkpoint: Some(report),
+    })
+}
+
+/// Record a successful graceful shutdown in the sidecar state so the next
+/// start may skip the full `quick_check`. Called from the server's
+/// graceful-shutdown tail only after `Database::close()` completed.
+fn mark_clean_shutdown_at(db_path: &Path) -> bool {
+    let mut state = read_startup_check_state(db_path).unwrap_or_else(StartupCheckState::empty);
+    state.version = STARTUP_CHECK_STATE_VERSION;
+    state.clean_shutdown = true;
+    state.clean_shutdown_ms = aionui_common::now_ms();
+    if !write_startup_check_state(db_path, &state) {
+        return false;
+    }
+    info!(path = %db_path.display(), "Database clean-shutdown marker recorded");
+    true
+}
+
+/// Legacy/full entry point kept for tests: `enabled=true` runs the
+/// unconditional integrity check + checkpoint (the pre-P5-1646 behaviour);
+/// `enabled=false` skips both.
+#[cfg(test)]
+async fn run_startup_check(
+    path: &Path,
+    pool: &SqlitePool,
+    enabled: bool,
+) -> Result<Option<StartupCheckReport>, DatabaseInitError> {
+    if !enabled {
+        info!("Database startup self-check disabled by {DB_STARTUP_CHECK_ENV}");
+        return Ok(None);
+    }
+    run_integrity_check(path, pool).await?;
+    Ok(Some(run_wal_checkpoint(path, pool).await?))
 }
 
 fn file_size(path: &Path) -> u64 {
@@ -1864,6 +2204,261 @@ mod tests {
                 "{value:?} must keep the check enabled"
             );
         }
+    }
+
+    // P5-1646 (REQ-066): three-state env parsing.
+    #[test]
+    fn parse_startup_check_mode_three_states() {
+        assert_eq!(parse_startup_check_mode(None), StartupCheckMode::Auto);
+        for value in ["0", "false", " FALSE ", "no", "off", "OFF"] {
+            assert_eq!(
+                parse_startup_check_mode(Some(value)),
+                StartupCheckMode::Off,
+                "{value:?}"
+            );
+        }
+        for value in ["1", "true", " TRUE ", "yes", "on"] {
+            assert_eq!(
+                parse_startup_check_mode(Some(value)),
+                StartupCheckMode::Force,
+                "{value:?}"
+            );
+        }
+        for value in ["", " ", "maybe", "auto"] {
+            assert_eq!(
+                parse_startup_check_mode(Some(value)),
+                StartupCheckMode::Auto,
+                "{value:?}"
+            );
+        }
+    }
+
+    fn check_state(clean: bool, last_full_check_ms: i64, starts: u64) -> StartupCheckState {
+        StartupCheckState {
+            version: STARTUP_CHECK_STATE_VERSION,
+            last_full_check_ms,
+            starts_since_full_check: starts,
+            clean_shutdown: clean,
+            clean_shutdown_ms: 0,
+        }
+    }
+
+    #[test]
+    fn decide_startup_check_matrix() {
+        let now = 1_800_000_000_000i64;
+        let day = 24 * 60 * 60 * 1000i64;
+        let interval = 7 * day;
+        let max_starts = 30u64;
+
+        // Env Off -> skip everything; Force -> run even when clean + fresh.
+        let off = decide_startup_check(StartupCheckMode::Off, None, now, 0, interval, max_starts);
+        assert!(off.skip_all && !off.run_integrity && off.reason == "disabled_by_env");
+        let fresh = check_state(true, now - 1000, 0);
+        let force = decide_startup_check(StartupCheckMode::Force, Some(&fresh), now, 0, interval, max_starts);
+        assert!(!force.skip_all && force.run_integrity && force.reason == "forced_by_env");
+
+        // Auto: no state -> first run.
+        let first = decide_startup_check(StartupCheckMode::Auto, None, now, 0, interval, max_starts);
+        assert!(first.run_integrity && first.reason == "first_run");
+
+        // Auto: clean + fresh + no WAL -> skip the quick check.
+        let skip = decide_startup_check(StartupCheckMode::Auto, Some(&fresh), now, 0, interval, max_starts);
+        assert!(!skip.skip_all && !skip.run_integrity && skip.reason == "clean_fresh");
+
+        // Auto: unclean -> run.
+        let unclean = decide_startup_check(
+            StartupCheckMode::Auto,
+            Some(&check_state(false, now - 1000, 0)),
+            now,
+            0,
+            interval,
+            max_starts,
+        );
+        assert!(unclean.run_integrity && unclean.reason == "unclean");
+
+        // Auto: clean but a WAL was left behind -> run.
+        let wal = decide_startup_check(StartupCheckMode::Auto, Some(&fresh), now, 4096, interval, max_starts);
+        assert!(wal.run_integrity && wal.reason == "wal_residual");
+
+        // Auto: clean but never checked yet -> run.
+        let never = decide_startup_check(
+            StartupCheckMode::Auto,
+            Some(&check_state(true, 0, 0)),
+            now,
+            0,
+            interval,
+            max_starts,
+        );
+        assert!(never.run_integrity && never.reason == "interval_expired");
+
+        // Auto: interval boundary (exactly 7d) -> expired.
+        let expired = decide_startup_check(
+            StartupCheckMode::Auto,
+            Some(&check_state(true, now - interval, 0)),
+            now,
+            0,
+            interval,
+            max_starts,
+        );
+        assert!(expired.run_integrity && expired.reason == "interval_expired");
+
+        // Auto: start-count boundary (30th skipped start) -> run; below -> skip.
+        let starts_hit = decide_startup_check(
+            StartupCheckMode::Auto,
+            Some(&check_state(true, now - 1000, max_starts)),
+            now,
+            0,
+            interval,
+            max_starts,
+        );
+        assert!(starts_hit.run_integrity && starts_hit.reason == "starts_expired");
+        let starts_below = decide_startup_check(
+            StartupCheckMode::Auto,
+            Some(&check_state(true, now - 1000, max_starts - 1)),
+            now,
+            0,
+            interval,
+            max_starts,
+        );
+        assert!(!starts_below.run_integrity && starts_below.reason == "clean_fresh");
+    }
+
+    #[test]
+    fn startup_check_state_file_roundtrip_and_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state-test.db");
+        assert!(read_startup_check_state(&db_path).is_none(), "missing state -> None");
+
+        let state = StartupCheckState {
+            version: STARTUP_CHECK_STATE_VERSION,
+            last_full_check_ms: 1234,
+            starts_since_full_check: 7,
+            clean_shutdown: true,
+            clean_shutdown_ms: 5678,
+        };
+        assert!(write_startup_check_state(&db_path, &state));
+        assert_eq!(read_startup_check_state(&db_path), Some(state.clone()));
+        let state_path = startup_check_state_path(&db_path);
+        assert!(state_path.exists());
+        let mut tmp_name = state_path.as_os_str().to_os_string();
+        tmp_name.push(".tmp");
+        assert!(
+            !PathBuf::from(tmp_name).exists(),
+            "atomic write must not leave a temp file"
+        );
+
+        // Corrupted JSON -> None.
+        std::fs::write(&state_path, "{not json").unwrap();
+        assert!(read_startup_check_state(&db_path).is_none());
+
+        // Unknown schema version -> None.
+        std::fs::write(
+            &state_path,
+            r#"{"version":999,"last_full_check_ms":1,"starts_since_full_check":0,"clean_shutdown":true,"clean_shutdown_ms":1}"#,
+        )
+        .unwrap();
+        assert!(read_startup_check_state(&db_path).is_none());
+
+        // mark_clean_shutdown_at flips clean_shutdown and keeps the counters.
+        assert!(write_startup_check_state(&db_path, &state));
+        assert!(mark_clean_shutdown_at(&db_path));
+        let after = read_startup_check_state(&db_path).unwrap();
+        assert!(after.clean_shutdown);
+        assert!(after.clean_shutdown_ms > 0);
+        assert_eq!(after.last_full_check_ms, state.last_full_check_ms);
+        assert_eq!(after.starts_since_full_check, state.starts_since_full_check);
+    }
+
+    #[tokio::test]
+    async fn startup_self_check_skips_after_clean_shutdown_and_reruns_after_unclean() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("conditional.db");
+
+        // 1st start: no state file -> first_run -> integrity check ran; state written.
+        let db = init_database(&db_path).await.unwrap();
+        let after_first = read_startup_check_state(&db_path).expect("state written after first start");
+        assert!(
+            after_first.last_full_check_ms > 0,
+            "first start must record a full check"
+        );
+        assert_eq!(after_first.starts_since_full_check, 0);
+        assert!(
+            !after_first.clean_shutdown,
+            "a running session starts with clean_shutdown=false"
+        );
+        db.close().await;
+
+        // Clean shutdown -> next start skips the quick_check (starts counter increments, last check unchanged).
+        assert!(db.mark_clean_shutdown());
+        let db = init_database(&db_path).await.unwrap();
+        let after_clean = read_startup_check_state(&db_path).expect("state after clean restart");
+        assert_eq!(
+            after_clean.starts_since_full_check, 1,
+            "clean start skipped the quick check"
+        );
+        assert_eq!(after_clean.last_full_check_ms, after_first.last_full_check_ms);
+        assert!(!after_clean.clean_shutdown);
+        db.close().await;
+
+        // No clean marker (crash/kill) -> next start runs the full check again.
+        let db = init_database(&db_path).await.unwrap();
+        let after_unclean = read_startup_check_state(&db_path).expect("state after unclean restart");
+        assert_eq!(
+            after_unclean.starts_since_full_check, 0,
+            "unclean start ran the full check"
+        );
+        assert!(after_unclean.last_full_check_ms >= after_clean.last_full_check_ms);
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn startup_self_check_planned_modes_force_and_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("planned.db");
+        let db = init_database(&db_path).await.unwrap();
+        db.close().await;
+        assert!(db.mark_clean_shutdown());
+        let now = aionui_common::now_ms();
+        let pool = open_file_pool(&db_path).await;
+        // A clean shutdown may still leave a non-empty WAL behind (observed
+        // 20,632 bytes right after `close()`); `clean && wal_bytes > 0` is the
+        // conservative `wal_residual` -> run path. Fold the WAL first so this
+        // case deterministically exercises the `clean_fresh` -> skip path.
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            file_size(&sqlite_sidecar_path(&db_path, "-wal")),
+            0,
+            "WAL must be empty before the clean_fresh case"
+        );
+
+        // clean + fresh + Auto -> skip the integrity check, still checkpoint.
+        let auto = run_startup_self_check_at(&db_path, &pool, StartupCheckMode::Auto, now)
+            .await
+            .unwrap();
+        assert_eq!(auto.plan.reason, "clean_fresh");
+        assert!(!auto.plan.run_integrity);
+        assert!(auto.checkpoint.is_some(), "the WAL checkpoint always runs unless Off");
+
+        // Force -> run the integrity check regardless of the clean state.
+        let force = run_startup_self_check_at(&db_path, &pool, StartupCheckMode::Force, now)
+            .await
+            .unwrap();
+        assert_eq!(force.plan.reason, "forced_by_env");
+        assert!(force.plan.run_integrity);
+        assert!(force.checkpoint.is_some());
+
+        // Off -> skip both the integrity check and the checkpoint (legacy semantics).
+        let off = run_startup_self_check_at(&db_path, &pool, StartupCheckMode::Off, now)
+            .await
+            .unwrap();
+        assert_eq!(off.plan.reason, "disabled_by_env");
+        assert!(off.plan.skip_all);
+        assert!(off.checkpoint.is_none());
+
+        pool.close().await;
     }
 
     async fn open_file_pool(path: &Path) -> SqlitePool {

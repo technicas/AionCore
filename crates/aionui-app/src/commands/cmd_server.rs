@@ -71,6 +71,8 @@ enum ShutdownReason {
     #[cfg(unix)]
     Sigterm,
     ParentExit,
+    /// Loopback HTTP request to `/internal/shutdown` (P5-1646 / P1.2).
+    LocalShutdown,
 }
 
 #[derive(Debug)]
@@ -289,6 +291,10 @@ pub(crate) async fn run_server(
     let (router, router_runtime) = create_router_with_runtime(&services)
         .await
         .map_err(router_build_error_to_bootstrap)?;
+    // P5-1646 (P1.2): fired by the loopback `/internal/shutdown` endpoint
+    // (mounted only when the launcher passed AIONCORE_SHUTDOWN_TOKEN) to enter
+    // the same graceful-shutdown path as the OS signals below.
+    let local_shutdown_notify = router_runtime.local_shutdown_notify.clone();
     info!(
         elapsed_ms = boot.elapsed().as_millis(),
         "startup: router ready for bound socket"
@@ -381,7 +387,10 @@ pub(crate) async fn run_server(
 
     let serve_future = axum::serve(listener, http_service(router))
         .with_graceful_shutdown(async move {
-            let signal_result = shutdown_signal(parent_exit).await;
+            let signal_result = tokio::select! {
+                result = shutdown_signal(parent_exit) => result,
+                _ = local_shutdown_notify.notified() => Ok(ShutdownReason::LocalShutdown),
+            };
             // From here on the process must exit in bounded time so the
             // data-dir instance flock is released for the next backend.
             if watchdog_for_signal.arm() {
@@ -411,6 +420,9 @@ pub(crate) async fn run_server(
                         #[cfg(unix)]
                         ShutdownReason::Sigterm => info!("Received SIGTERM, shutting down..."),
                         ShutdownReason::ParentExit => info!("Detected desktop parent exit, shutting down..."),
+                        ShutdownReason::LocalShutdown => {
+                            info!("Received local shutdown request over HTTP, shutting down...")
+                        }
                     }
                     let active_turn_count = conversation_runtime_state.mark_shutting_down();
                     info!(
@@ -506,7 +518,18 @@ pub(crate) async fn run_server(
     // `sqlx::Pool::close()` waits for all checked-out connections to be
     // returned, which is unbounded if a detached task still holds one.
     match tokio::time::timeout(SHUTDOWN_DB_CLOSE_TIMEOUT, services.database.close()).await {
-        Ok(()) => info!(stage = "shutdown.database_close", "shutdown: database closed"),
+        Ok(()) => {
+            info!(stage = "shutdown.database_close", "shutdown: database closed");
+            // P5-1646 (REQ-066): a clean shutdown is recorded ONLY after the
+            // pool closed successfully, so the next startup may skip the full
+            // `PRAGMA quick_check`. Any failure/timeout/crash leaves the
+            // previous (unclean) state in place -> the next start re-checks.
+            let clean_shutdown_marker = services.database.mark_clean_shutdown();
+            info!(
+                stage = "shutdown.database_close",
+                clean_shutdown_marker, "shutdown: clean-shutdown marker persisted"
+            );
+        }
         Err(_) => warn_stage_timeout(
             "shutdown.database_close",
             SHUTDOWN_DB_CLOSE_TIMEOUT,
