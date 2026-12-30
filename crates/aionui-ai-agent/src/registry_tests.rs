@@ -1032,3 +1032,185 @@ fn derive_management_diagnostics_adds_bounded_stderr_tail_for_acp_init_failed() 
     let diagnostics = derive_management_diagnostics(&meta, AgentManagementStatus::Offline, None);
     assert!(diagnostics.details.expect("details").get("stderr_tail").is_none());
 }
+
+// ── P5-1646 (REQ-066) P3: two-phase startup hydrate ────────────────────────
+
+fn platform_shell_for_probe() -> String {
+    // An existing executable path that both `probe_command_candidate` and
+    // `cli_probe::validate_with_budget` (`which::which`) can resolve on every
+    // platform: the test binary itself.
+    std::env::current_exe().unwrap().to_string_lossy().to_string()
+}
+
+async fn upsert_probe_row(repo: &Arc<dyn IAgentMetadataRepository>, id: &str) {
+    let command = platform_shell_for_probe();
+    let source_info = serde_json::json!({ "binary_name": command }).to_string();
+    repo.upsert(&UpsertAgentMetadataParams {
+        id,
+        icon: None,
+        name: "P3 Probe Agent",
+        name_i18n: None,
+        description: None,
+        description_i18n: None,
+        backend: Some("custom"),
+        agent_type: "acp",
+        agent_source: "builtin",
+        agent_source_info: Some(&source_info),
+        enabled: true,
+        command: Some(&command),
+        args: Some("[]"),
+        env: Some("[]"),
+        native_skills_dirs: None,
+        skill_delivery: None,
+        behavior_policy: None,
+        yolo_id: None,
+        agent_capabilities: None,
+        auth_methods: None,
+        config_options: None,
+        available_modes: None,
+        available_models: None,
+        available_commands: None,
+        sort_order: 100,
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn hydrate_path_only_loads_rows_without_running_version_probes() {
+    let db = init_database_memory().await.unwrap();
+    let repo: Arc<dyn IAgentMetadataRepository> = Arc::new(SqliteAgentMetadataRepository::new(db.pool().clone()));
+    upsert_probe_row(&repo, "agent-p3-path-only").await;
+
+    // Zero inline budget: if hydrate_path_only ran a `--version` probe on the
+    // available builtin row, it would time out and land in pending_recheck.
+    let policy = ProbePolicy {
+        inline_budget: std::time::Duration::ZERO,
+        ..ProbePolicy::default()
+    };
+    let registry = AgentRegistry::new_with_probe_policy(repo, policy);
+
+    registry.hydrate_path_only().await.unwrap();
+
+    let meta = registry
+        .get("agent-p3-path-only")
+        .await
+        .expect("row is loaded by phase 1");
+    assert!(
+        meta.available,
+        "PATH resolution must mark the shell-backed row available"
+    );
+    assert!(
+        meta.last_check_status.is_none(),
+        "no `--version` probe may run during the synchronous phase"
+    );
+    assert!(
+        registry.pending_slow_probe_rechecks().await.is_empty(),
+        "hydrate_path_only must not queue any pending recheck"
+    );
+    assert!(
+        registry
+            .list_all_including_hidden()
+            .await
+            .iter()
+            .any(|row| row.id == "agent-p3-path-only"),
+        "the path-only hydrate must load the row into the registry"
+    );
+}
+
+#[tokio::test]
+async fn run_startup_version_probe_marks_version_failed_row_offline() {
+    let db = init_database_memory().await.unwrap();
+    let repo: Arc<dyn IAgentMetadataRepository> = Arc::new(SqliteAgentMetadataRepository::new(db.pool().clone()));
+    upsert_probe_row(&repo, "agent-p3-version-failed").await;
+
+    let registry = AgentRegistry::new_with_probe_policy(repo, ProbePolicy::default());
+    registry.hydrate_path_only().await.unwrap();
+    let before = registry.get("agent-p3-version-failed").await.unwrap();
+    assert!(before.available);
+    assert!(before.last_check_status.is_none(), "phase 1 must not have probed");
+
+    registry.run_startup_version_probe().await;
+
+    // The test binary rejects `--version` (exit 101) -> VersionFailed keeps the
+    // row available but marks last_check_status = Offline (semantics preserved
+    // from the old synchronous hydrate, now applied in the background phase).
+    let after = registry.get("agent-p3-version-failed").await.unwrap();
+    assert!(
+        after.available,
+        "a failing --version does not make the install unavailable"
+    );
+    assert_eq!(after.last_check_status, Some(AgentSnapshotCheckStatus::Offline));
+    assert_eq!(after.last_check_kind, Some(AgentSnapshotCheckKind::Startup));
+    assert_eq!(after.last_check_error_code.as_deref(), Some("version_probe_failed"));
+    assert!(
+        !registry
+            .pending_slow_probe_rechecks()
+            .await
+            .iter()
+            .any(|id| id == "agent-p3-version-failed"),
+        "a failing --version settles inline (no pending recheck)"
+    );
+}
+
+#[tokio::test]
+async fn run_startup_version_probe_queues_slow_probe_history_rows_for_recheck() {
+    let db = init_database_memory().await.unwrap();
+    let repo: Arc<dyn IAgentMetadataRepository> = Arc::new(SqliteAgentMetadataRepository::new(db.pool().clone()));
+    upsert_probe_row(&repo, "agent-p3-slow-history").await;
+    repo.update_availability_snapshot(
+        "agent-p3-slow-history",
+        &aionui_db::UpdateAgentAvailabilitySnapshotParams {
+            last_check_status: Some("online"),
+            last_check_kind: Some("startup"),
+            last_check_error_code: Some("version_probe_timeout"),
+            last_check_error_message: None,
+            last_check_guidance: None,
+            last_check_latency_ms: Some(3_000),
+            last_check_at: Some(1),
+            last_success_at: None,
+            last_failure_at: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let registry = AgentRegistry::new_with_probe_policy(repo, ProbePolicy::default());
+    registry.hydrate_path_only().await.unwrap();
+    registry.run_startup_version_probe().await;
+
+    let pending = registry.pending_slow_probe_rechecks().await;
+    assert!(
+        pending.iter().any(|id| id == "agent-p3-slow-history"),
+        "a row with slow-probe history must be queued for the background recheck, got {pending:?}"
+    );
+}
+
+#[tokio::test]
+async fn run_startup_version_probe_with_skipped_probes_settles_without_pending() {
+    let db = init_database_memory().await.unwrap();
+    let repo: Arc<dyn IAgentMetadataRepository> = Arc::new(SqliteAgentMetadataRepository::new(db.pool().clone()));
+    upsert_probe_row(&repo, "agent-p3-skip").await;
+
+    let registry = AgentRegistry::new_with_probe_policy(repo, ProbePolicy::skip_version_probes());
+    registry.hydrate_path_only().await.unwrap();
+    registry.run_startup_version_probe().await;
+
+    assert!(registry.pending_slow_probe_rechecks().await.is_empty());
+    let meta = registry.get("agent-p3-skip").await.expect("row stays in registry");
+    assert!(meta.available);
+}
+
+#[tokio::test]
+async fn hydrate_path_only_propagates_repository_errors() {
+    let db = init_database_memory().await.unwrap();
+    let repo: Arc<dyn IAgentMetadataRepository> = Arc::new(SqliteAgentMetadataRepository::new(db.pool().clone()));
+    db.pool().close().await;
+
+    let registry = AgentRegistry::new_with_probe_policy(repo, ProbePolicy::skip_version_probes());
+    let err = registry.hydrate_path_only().await.unwrap_err();
+    assert!(
+        format!("{err:?}").contains("load agent_metadata"),
+        "repository failure must surface as an error, got {err:?}"
+    );
+}

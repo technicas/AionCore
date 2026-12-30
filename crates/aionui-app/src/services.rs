@@ -334,13 +334,15 @@ impl AppServices {
         let agent_metadata_repo: Arc<dyn IAgentMetadataRepository> =
             Arc::new(SqliteAgentMetadataRepository::new(database.pool().clone()));
         let agent_registry = AgentRegistry::new_with_probe_policy(agent_metadata_repo, probe_policy);
+        // P5-1646 (REQ-066): startup phase 1 loads rows + PATH availability
+        // only (no subprocess probes). The bounded `--version` probes run in
+        // the background and fold their verdicts into the live registry; any
+        // slow probe is then settled by the existing slow-probe recheck.
         agent_registry
-            .hydrate()
+            .hydrate_path_only()
             .await
             .map_err(|e| anyhow::anyhow!("Failed to hydrate agent registry: {e}"))?;
-        // Settle any slow version probes off the readiness path (#675):
-        // hydrate never waits beyond the inline budget per agent.
-        agent_registry.spawn_slow_probe_recheck();
+        agent_registry.spawn_startup_version_probe();
 
         let acp_session_repo: Arc<dyn IAcpSessionRepository> =
             Arc::new(SqliteAcpSessionRepository::new(database.pool().clone()));

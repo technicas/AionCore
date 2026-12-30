@@ -27,7 +27,7 @@ use aionui_runtime::{RuntimeCommandProbe, probe_node_runtime_supported, probe_ru
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tokio::sync::{RwLock, mpsc};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::error::AgentError;
 use crate::manager::acp::config_option_catalog::{
@@ -316,6 +316,151 @@ impl AgentRegistry {
         *self.unavailable_reasons.write().await = reasons;
         *self.pending_recheck.write().await = pending;
         Ok(())
+    }
+
+    /// Startup phase 1 (P5-1646 / REQ-066): load every row and project PATH
+    /// availability only — NO `--version` subprocess probes. Returns in
+    /// milliseconds so the readiness path never waits for slow CLIs; the
+    /// bounded version probes run in the background via
+    /// [`AgentRegistry::spawn_startup_version_probe`] and fold their verdicts
+    /// into the live registry when they settle.
+    pub async fn hydrate_path_only(&self) -> Result<(), AgentError> {
+        let rows = self
+            .repo
+            .list_all()
+            .await
+            .map_err(|e| AgentError::internal(format!("load agent_metadata: {e}")))?;
+
+        let mut map = HashMap::with_capacity(rows.len());
+        let mut reasons = HashMap::new();
+        for row in rows {
+            let Some((meta, reason)) = decode_row(row, AvailabilityProjection::Probe) else {
+                continue;
+            };
+            if let Some(reason) = reason {
+                reasons.insert(meta.id.clone(), reason);
+            }
+            map.insert(meta.id.clone(), meta);
+        }
+        log_availability_summary(
+            map.values(),
+            "AgentRegistry hydrated (path-only; version probes deferred)",
+        );
+        *self.by_id.write().await = map;
+        *self.unavailable_reasons.write().await = reasons;
+        *self.pending_recheck.write().await = Vec::new();
+        Ok(())
+    }
+
+    /// Startup phase 2 (P5-1646 / REQ-066): run the bounded `--version`
+    /// probes for the rows loaded by [`AgentRegistry::hydrate_path_only`] and
+    /// fold their verdicts into the live registry.
+    ///
+    /// Folding rules (mirrors the old synchronous `hydrate` semantics without
+    /// clobbering concurrent work):
+    /// - `VersionFailed` -> `last_check_status = Offline` (+ kind/code/message)
+    /// - other probe failure -> `available = false`, `resolved_command = None`
+    /// - success / timeout -> only the pending-recheck queue changes
+    ///
+    /// Verdict fields are folded ONLY while the live row still matches the
+    /// availability snapshot that was probed (`available` + `resolved_command`):
+    /// a concurrent `reload_one` / `refresh_availability` / handshake wins and
+    /// is not overwritten. Rows added while probing are kept.
+    pub async fn run_startup_version_probe(&self) {
+        let snapshot: Vec<(AgentMetadata, Option<UnavailableReason>)> = {
+            let by_id = self.by_id.read().await;
+            let reasons = self.unavailable_reasons.read().await;
+            by_id
+                .values()
+                .map(|meta| (meta.clone(), reasons.get(&meta.id).cloned()))
+                .collect()
+        };
+        let snapshot_availability: HashMap<String, (bool, Option<PathBuf>)> = snapshot
+            .iter()
+            .map(|(meta, _)| (meta.id.clone(), (meta.available, meta.resolved_command.clone())))
+            .collect();
+        let validated = validate_cli_candidates(snapshot, self.probe_policy).await;
+
+        let mut pending = Vec::new();
+        let mut reason_updates: Vec<(String, Option<UnavailableReason>)> = Vec::new();
+        {
+            let mut by_id = self.by_id.write().await;
+            for (validated_meta, reason, outcome) in validated {
+                if outcome == InlineProbeOutcome::PendingRecheck {
+                    pending.push(validated_meta.id.clone());
+                }
+                let Some(current) = by_id.get_mut(&validated_meta.id) else {
+                    continue;
+                };
+                let Some((snapshot_available, snapshot_resolved)) = snapshot_availability.get(&validated_meta.id)
+                else {
+                    continue;
+                };
+                let unchanged_availability =
+                    current.available == *snapshot_available && current.resolved_command == *snapshot_resolved;
+                if !unchanged_availability {
+                    debug!(
+                        id = %validated_meta.id,
+                        "AgentRegistry startup version probe: row changed while probing; verdict not applied"
+                    );
+                    continue;
+                }
+                current.last_check_status = validated_meta.last_check_status;
+                current.last_check_kind = validated_meta.last_check_kind;
+                current.last_check_error_code = validated_meta.last_check_error_code.clone();
+                current.last_check_error_message = validated_meta.last_check_error_message.clone();
+                current.available = validated_meta.available;
+                current.resolved_command = validated_meta.resolved_command.clone();
+                reason_updates.push((validated_meta.id.clone(), reason));
+            }
+        }
+        {
+            let mut reasons = self.unavailable_reasons.write().await;
+            for (id, reason) in reason_updates {
+                match reason {
+                    Some(reason) => {
+                        reasons.insert(id, reason);
+                    }
+                    None => {
+                        reasons.remove(&id);
+                    }
+                }
+            }
+        }
+        pending.sort();
+        *self.pending_recheck.write().await = pending;
+
+        let metas: Vec<AgentMetadata> = self.by_id.read().await.values().cloned().collect();
+        log_availability_summary(metas.iter(), "AgentRegistry hydrated");
+    }
+
+    /// Startup phase 2 wrapper (P5-1646 / REQ-066): spawn the background
+    /// version probe off the readiness path. A panic/join error in the probe
+    /// task is logged (never propagated), and the slow-probe recheck is still
+    /// scheduled whenever the probe queued any pending agents.
+    pub fn spawn_startup_version_probe(self: &Arc<Self>) {
+        let registry = self.clone();
+        tokio::spawn(async move {
+            let probe = tokio::spawn({
+                let registry = registry.clone();
+                async move { registry.run_startup_version_probe().await }
+            });
+            let probe_failed = match probe.await {
+                Ok(()) => false,
+                Err(join_error) => {
+                    error!(error = %join_error, "AgentRegistry startup version probe task failed to join");
+                    true
+                }
+            };
+            let pending_count = registry.pending_recheck.read().await.len();
+            if pending_count > 0 {
+                registry.spawn_slow_probe_recheck();
+            } else if probe_failed {
+                warn!("AgentRegistry startup version probe failed and no pending slow probes were scheduled");
+            } else {
+                debug!("AgentRegistry startup version probe: no pending slow probes to schedule");
+            }
+        });
     }
 
     /// Agent ids waiting for the background version-probe recheck.
