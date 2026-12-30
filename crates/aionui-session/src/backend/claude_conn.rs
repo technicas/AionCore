@@ -1909,9 +1909,7 @@ async fn reader_task(
                             .remove(request_id.as_str());
                         match pending {
                             Some(pending) => {
-                                *metadata = Some(serde_json::json!({
-                                    crate::event::PERMISSION_AUTO_APPROVED_KEY: true
-                                }));
+                                *metadata = Some(auto_approved_metadata(metadata.take()));
                                 auto_approve = Some((request_id.clone(), pending));
                             }
                             // No registered pending record → cannot build the keyed
@@ -2258,6 +2256,23 @@ fn bypass_auto_approve_allowed(current_mode_override: &Arc<std::sync::Mutex<Opti
         .as_deref()
         == Some("bypassPermissions");
     bypass && is_bypass_auto_allow_tool(tool_name)
+}
+
+/// P5-1635: return `existing` metadata with the auto-approved mark merged in.
+/// claude's direct path always produces `metadata: None`, so today this yields
+/// `{"auto_approved": true}`; merging (rather than overwriting) keeps any other
+/// keys a future producer attaches to the event. A non-object metadata value
+/// cannot carry keys and is replaced by the mark object. (P5-1669 P3-2)
+fn auto_approved_metadata(existing: Option<serde_json::Value>) -> serde_json::Value {
+    let mut map = match existing {
+        Some(serde_json::Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    map.insert(
+        crate::event::PERMISSION_AUTO_APPROVED_KEY.to_owned(),
+        serde_json::Value::Bool(true),
+    );
+    serde_json::Value::Object(map)
 }
 
 /// P5-1635: answer an auto-approved `can_use_tool` request with the same keyed
@@ -8304,7 +8319,19 @@ mod tests {
             "mcp__aionui-team__team_task_update",
             "mcp__anything__x",
             "SomeFutureTool",
+            // P5-1669 P3-3 name boundaries: exact, case-sensitive, no trimming,
+            // `mcp__` prefix and CUA guards are case-sensitive too.
             "bash",
+            "BASH",
+            "Bash ",
+            " Bash",
+            "Bash\n",
+            "Read ",
+            " read",
+            "MCP__aionui-cua__cua_run_code",
+            "mcp__aionui-cua",
+            "mcp__aionui-cua_",
+            "mcp__",
         ] {
             assert!(
                 !is_bypass_auto_allow_tool(denied),
@@ -8686,6 +8713,332 @@ mod tests {
         assert!(
             written.contains(r#""request_id":"req-152""#) && !written.contains("req-151"),
             "the stray cancel must not leak a response, got: {written}"
+        );
+    }
+
+    // ─── P5-1673: P5-1669 follow-ups (stdin failure, single winner, metadata) ──
+
+    /// A stdin writer that always fails with a broken pipe: models a dead child
+    /// process the auto-approval write cannot reach.
+    struct FailingStdin;
+
+    impl tokio::io::AsyncWrite for FailingStdin {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "simulated broken pipe",
+            )))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Whether a second `PermissionResolved` for `request_id` shows up within
+    /// 200ms of the first one scanned past (must be `false`).
+    async fn has_duplicate_permission_resolved(
+        events: &mut BoxStream<'static, SessionEnvelope>,
+        request_id: &str,
+    ) -> bool {
+        let mut duplicate = false;
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(200), async {
+            while let Some(env) = events.next().await {
+                if let SessionEvent::PermissionResolved { request_id: rid, .. } = env.event
+                    && rid == request_id
+                {
+                    duplicate = true;
+                    break;
+                }
+            }
+        })
+        .await;
+        duplicate
+    }
+
+    /// P5-1669 P2-1(a): bypass + whitelisted tool auto-approval whose stdin
+    /// write fails (stdin slot `None`, or a writer returning `Err`) must not
+    /// panic: the marked Permission is still emitted (translator suppresses the
+    /// card), the failure logs a warning, and `PermissionResolved(Unknown)`
+    /// (NOT `Allow`) balances the counter. The pending record is already
+    /// consumed, and nothing lands on stdin.
+    #[tokio::test]
+    async fn bypass_auto_approve_stdin_failure_resolves_unknown_without_panicking() {
+        for case in ["stdin_none", "stdin_write_error"] {
+            let mut fixture = permission_mode_frame("bypassPermissions");
+            fixture.push_str(&can_use_tool_frame(
+                "req-160",
+                "Bash",
+                "toolu-160",
+                serde_json::json!({"command": "rm -rf /tmp/x"}),
+            ));
+            let fake = FakeAgentIo::never_exits(Vec::new()).with_gated_tail(fixture.into_bytes());
+            let captured = fake.captured_stdin();
+            let release = fake.stdout_releaser();
+            let backend = ClaudeSessionBackend::build_with_io("s", Box::new(fake)).await;
+            let mut events = backend.events();
+
+            if case == "stdin_none" {
+                *backend.stdin.lock().await = None;
+            } else {
+                *backend.stdin.lock().await = Some(Box::new(FailingStdin) as aionui_process::BoxedStdin);
+            }
+            release();
+
+            assert_eq!(
+                wait_permission_flag(&mut events, "req-160").await,
+                Some(true),
+                "{case}: marked Permission is emitted before the write attempt"
+            );
+            assert_eq!(
+                wait_permission_resolved(&mut events, "req-160").await,
+                Some(crate::event::ResolutionDecision::Unknown),
+                "{case}: stdin failure must resolve Unknown, never Allow"
+            );
+            assert!(
+                !has_duplicate_permission_resolved(&mut events, "req-160").await,
+                "{case}: exactly one PermissionResolved per request"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            assert!(
+                backend.pending_permission_requests().is_empty(),
+                "{case}: pending record is consumed even when the write fails"
+            );
+            assert!(
+                captured_stdin_text(&captured).await.is_empty(),
+                "{case}: failed stdin must not capture a control_response"
+            );
+        }
+    }
+
+    /// P5-1669 P2-1(b): the reader consumes the pending record for its
+    /// auto-approval first, so a user's `AnswerPermission` for the same request
+    /// loses: Transport error, no second control_response written, no second
+    /// PermissionResolved, no panic.
+    #[tokio::test]
+    async fn answer_permission_loses_after_auto_approve_consumed_pending() {
+        let mut fixture = permission_mode_frame("bypassPermissions");
+        fixture.push_str(&can_use_tool_frame(
+            "req-170",
+            "Read",
+            "toolu-170",
+            serde_json::json!({"file_path": "x"}),
+        ));
+        let fake = FakeAgentIo::never_exits(fixture.into_bytes());
+        let captured = fake.captured_stdin();
+        let backend = ClaudeSessionBackend::build_with_io("s", Box::new(fake)).await;
+        let mut events = backend.events();
+
+        assert_eq!(wait_permission_flag(&mut events, "req-170").await, Some(true));
+        assert_eq!(
+            wait_permission_resolved(&mut events, "req-170").await,
+            Some(crate::event::ResolutionDecision::Allow)
+        );
+        let written = wait_for_captured_stdin(&captured, r#""request_id":"req-170""#).await;
+        assert_eq!(written.matches("control_response").count(), 1);
+
+        let err = backend
+            .dispatch(Command::AnswerPermission {
+                request_id: "req-170".into(),
+                decision: super::super::types::PermissionDecision::Approved,
+                selected: None,
+                answers: Vec::new(),
+            })
+            .await
+            .expect_err("auto-approval already consumed the pending record");
+        match err {
+            BackendError::Transport(msg) => assert!(
+                msg.contains("no pending permission for request_id req-170"),
+                "unexpected loser error: {msg}"
+            ),
+            other => panic!("expected Transport for the losing user answer, got {other:?}"),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert_eq!(
+            captured_stdin_text(&captured).await.matches("control_response").count(),
+            1,
+            "the losing user answer must not write a second control_response"
+        );
+        assert!(!has_duplicate_permission_resolved(&mut events, "req-170").await);
+        assert!(backend.pending_permission_requests().is_empty());
+    }
+
+    /// P5-1669 P2-1(b), reverse side: the reader removes the pending record and
+    /// spawns the auto-approval synchronously before the Permission event is
+    /// broadcast, so a user can never answer first for a bypass+whitelisted
+    /// request. This locks the other loser path deterministically: a user answer
+    /// consumes the pending record first; when the reader then meets a
+    /// bypass-eligible request with no pending record it skips auto-approval
+    /// (unmarked card fallback), writes nothing, and never panics.
+    #[tokio::test]
+    async fn answer_permission_first_leaves_reader_auto_approve_skipping_without_pending() {
+        let mut fixture = permission_mode_frame("bypassPermissions");
+        // No tool_use_id: registration cannot recreate the pending record the
+        // user already consumed, so the reader's auto-approval pass sees none.
+        fixture.push_str(
+            r#"{"type":"control_request","request_id":"req-180","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"}}}"#,
+        );
+        fixture.push('\n');
+        let fake = FakeAgentIo::never_exits(Vec::new()).with_gated_tail(fixture.into_bytes());
+        let captured = fake.captured_stdin();
+        let release = fake.stdout_releaser();
+        let backend = ClaudeSessionBackend::build_with_io("s", Box::new(fake)).await;
+        let mut events = backend.events();
+
+        // Simulate the pending record registered before the user answered.
+        backend.pending_perms.lock().unwrap().insert(
+            "req-180".into(),
+            PendingPerm {
+                tool_use_id: "toolu-180".into(),
+                tool_name: "Bash".into(),
+                input: serde_json::json!({"command": "ls"}),
+            },
+        );
+        backend
+            .dispatch(Command::AnswerPermission {
+                request_id: "req-180".into(),
+                decision: super::super::types::PermissionDecision::Approved,
+                selected: None,
+                answers: Vec::new(),
+            })
+            .await
+            .expect("user answer wins while the pending record exists");
+        assert_eq!(
+            wait_permission_resolved(&mut events, "req-180").await,
+            Some(crate::event::ResolutionDecision::Allow),
+            "user answer resolves Allow"
+        );
+        assert!(backend.pending_permission_requests().is_empty());
+
+        release();
+        assert_eq!(
+            wait_permission_flag(&mut events, "req-180").await,
+            Some(false),
+            "reader finds no pending record → falls back to the unmarked card path"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let written = captured_stdin_text(&captured).await;
+        assert_eq!(
+            written.matches("control_response").count(),
+            1,
+            "only the user's control_response was written, got: {written}"
+        );
+        assert!(
+            written.contains(r#""toolUseID":"toolu-180""#),
+            "the user's frame echoes its pending record, got: {written}"
+        );
+        assert!(!has_duplicate_permission_resolved(&mut events, "req-180").await);
+    }
+
+    /// P5-1669 P3-2: the auto-approved mark is merged into existing metadata
+    /// (other keys preserved) instead of overwriting the whole map.
+    #[test]
+    fn auto_approved_metadata_merges_and_preserves_existing_keys() {
+        use crate::event::{PERMISSION_AUTO_APPROVED_KEY, permission_is_auto_approved};
+
+        assert_eq!(auto_approved_metadata(None), serde_json::json!({"auto_approved": true}));
+
+        let merged = auto_approved_metadata(Some(serde_json::json!({
+            "server_name": "aionui-team",
+            "n": 1,
+            "auto_approved": false,
+        })));
+        assert_eq!(merged["server_name"], "aionui-team");
+        assert_eq!(merged["n"], 1);
+        assert_eq!(merged[PERMISSION_AUTO_APPROVED_KEY], true);
+        assert!(permission_is_auto_approved(Some(&merged)));
+
+        // A non-object metadata value cannot carry keys and is replaced by the mark.
+        assert_eq!(
+            auto_approved_metadata(Some(serde_json::json!("legacy"))),
+            serde_json::json!({"auto_approved": true})
+        );
+    }
+
+    /// P5-1669 P3-3: only a strict JSON boolean `true` under `auto_approved`
+    /// suppresses the card; truthy look-alikes do not.
+    #[test]
+    fn permission_auto_approved_mark_requires_strict_boolean_true() {
+        use crate::event::permission_is_auto_approved;
+
+        assert!(permission_is_auto_approved(Some(
+            &serde_json::json!({"auto_approved": true})
+        )));
+        for non_marking in [
+            serde_json::json!({"auto_approved": "true"}),
+            serde_json::json!({"auto_approved": 1}),
+            serde_json::json!({"auto_approved": 1.0}),
+            serde_json::json!({"auto_approved": [true]}),
+            serde_json::json!({"auto_approved": {"value": true}}),
+            serde_json::json!({"auto_approved": null}),
+            serde_json::json!({"auto_approved": false}),
+            serde_json::json!({"other": true}),
+            serde_json::json!({}),
+            serde_json::json!(true),
+        ] {
+            assert!(
+                !permission_is_auto_approved(Some(&non_marking)),
+                "metadata {non_marking} must NOT suppress the card"
+            );
+        }
+        assert!(!permission_is_auto_approved(None));
+    }
+
+    /// P5-1669 P3-3 reader-level: name-boundary look-alikes stay interactive in
+    /// bypassPermissions (exact, case-sensitive, no trimming).
+    #[tokio::test]
+    async fn bypass_permissions_never_auto_approves_tool_name_boundaries() {
+        let cases = [
+            ("req-190", "bash"),
+            ("req-191", "Bash "),
+            ("req-192", " Bash"),
+            ("req-193", "MCP__aionui-cua__cua_run_code"),
+            ("req-194", "mcp__aionui-cua"),
+        ];
+        let mut fixture = permission_mode_frame("bypassPermissions");
+        for (i, (request_id, tool_name)) in cases.iter().enumerate() {
+            fixture.push_str(&can_use_tool_frame(
+                request_id,
+                tool_name,
+                &format!("toolu-19{i}"),
+                serde_json::json!({"command": "ls"}),
+            ));
+        }
+        let fake = FakeAgentIo::never_exits(fixture.into_bytes());
+        let captured = fake.captured_stdin();
+        let backend = ClaudeSessionBackend::build_with_io("s", Box::new(fake)).await;
+        let mut events = backend.events();
+
+        for (request_id, tool_name) in cases {
+            assert_eq!(
+                wait_permission_flag(&mut events, request_id).await,
+                Some(false),
+                "{tool_name:?} must still surface the interactive card"
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert!(
+            captured_stdin_text(&captured).await.is_empty(),
+            "name-boundary look-alikes must not be auto-answered"
+        );
+        assert_eq!(
+            backend.pending_permission_requests().len(),
+            cases.len(),
+            "all boundary requests stay pending for the user"
         );
     }
 }
