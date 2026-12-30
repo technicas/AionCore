@@ -933,15 +933,18 @@ fn write_startup_check_state(db_path: &Path, state: &StartupCheckState) -> bool 
 ///
 /// - `Off`   -> skip both (legacy `AIONUI_DB_STARTUP_CHECK=0` semantics).
 /// - `Force` -> always run the integrity check (env opt-in).
-/// - `Auto`  -> run on first launch, after an unclean shutdown, when a WAL was
-///   left behind, when the periodic interval elapsed, or after `max_starts`
-///   skipped starts; otherwise skip the quick check (the WAL checkpoint still
-///   runs on every startup).
+/// - `Auto`  -> run on first launch, after an unclean shutdown, when the
+///   periodic interval elapsed, or after `max_starts` skipped starts; otherwise
+///   skip the quick check (the WAL checkpoint still runs on every startup).
+///
+/// A residual WAL is NOT a trigger: a WAL left behind after a clean shutdown
+/// is normal SQLite state (observed 20,632 B right after `Database::close()`),
+/// consistency is guaranteed by WAL recovery, and every startup still runs
+/// `PRAGMA wal_checkpoint(TRUNCATE)`. `wal_bytes` stays a log-only field.
 fn decide_startup_check(
     mode: StartupCheckMode,
     state: Option<&StartupCheckState>,
     now_ms: i64,
-    wal_bytes: u64,
     interval_ms: i64,
     max_starts: u64,
 ) -> StartupCheckPlan {
@@ -969,13 +972,6 @@ fn decide_startup_check(
                     skip_all: false,
                     run_integrity: true,
                     reason: "unclean",
-                };
-            }
-            if wal_bytes > 0 {
-                return StartupCheckPlan {
-                    skip_all: false,
-                    run_integrity: true,
-                    reason: "wal_residual",
                 };
             }
             if state.last_full_check_ms <= 0 || now_ms.saturating_sub(state.last_full_check_ms) >= interval_ms {
@@ -1092,12 +1088,13 @@ async fn run_startup_self_check_at(
     now_ms: i64,
 ) -> Result<StartupCheckOutcome, DatabaseInitError> {
     let previous = read_startup_check_state(path);
+    // Log-only diagnostic (see `decide_startup_check`: a residual WAL is not a
+    // trigger once the previous shutdown was clean).
     let wal_bytes = file_size(&sqlite_sidecar_path(path, "-wal"));
     let plan = decide_startup_check(
         mode,
         previous.as_ref(),
         now_ms,
-        wal_bytes,
         STARTUP_CHECK_INTERVAL_MS,
         STARTUP_CHECK_MAX_STARTS,
     );
@@ -2251,41 +2248,37 @@ mod tests {
         let max_starts = 30u64;
 
         // Env Off -> skip everything; Force -> run even when clean + fresh.
-        let off = decide_startup_check(StartupCheckMode::Off, None, now, 0, interval, max_starts);
+        let off = decide_startup_check(StartupCheckMode::Off, None, now, interval, max_starts);
         assert!(off.skip_all && !off.run_integrity && off.reason == "disabled_by_env");
         let fresh = check_state(true, now - 1000, 0);
-        let force = decide_startup_check(StartupCheckMode::Force, Some(&fresh), now, 0, interval, max_starts);
+        let force = decide_startup_check(StartupCheckMode::Force, Some(&fresh), now, interval, max_starts);
         assert!(!force.skip_all && force.run_integrity && force.reason == "forced_by_env");
 
         // Auto: no state -> first run.
-        let first = decide_startup_check(StartupCheckMode::Auto, None, now, 0, interval, max_starts);
+        let first = decide_startup_check(StartupCheckMode::Auto, None, now, interval, max_starts);
         assert!(first.run_integrity && first.reason == "first_run");
 
-        // Auto: clean + fresh + no WAL -> skip the quick check.
-        let skip = decide_startup_check(StartupCheckMode::Auto, Some(&fresh), now, 0, interval, max_starts);
+        // Auto: clean + fresh -> skip the quick check. A residual WAL is NOT a
+        // trigger (see `startup_self_check_planned_modes_force_and_off` for the
+        // integration case with a non-empty WAL).
+        let skip = decide_startup_check(StartupCheckMode::Auto, Some(&fresh), now, interval, max_starts);
         assert!(!skip.skip_all && !skip.run_integrity && skip.reason == "clean_fresh");
 
-        // Auto: unclean -> run.
+        // Auto: unclean -> run (regardless of WAL state).
         let unclean = decide_startup_check(
             StartupCheckMode::Auto,
             Some(&check_state(false, now - 1000, 0)),
             now,
-            0,
             interval,
             max_starts,
         );
         assert!(unclean.run_integrity && unclean.reason == "unclean");
-
-        // Auto: clean but a WAL was left behind -> run.
-        let wal = decide_startup_check(StartupCheckMode::Auto, Some(&fresh), now, 4096, interval, max_starts);
-        assert!(wal.run_integrity && wal.reason == "wal_residual");
 
         // Auto: clean but never checked yet -> run.
         let never = decide_startup_check(
             StartupCheckMode::Auto,
             Some(&check_state(true, 0, 0)),
             now,
-            0,
             interval,
             max_starts,
         );
@@ -2296,7 +2289,6 @@ mod tests {
             StartupCheckMode::Auto,
             Some(&check_state(true, now - interval, 0)),
             now,
-            0,
             interval,
             max_starts,
         );
@@ -2307,7 +2299,6 @@ mod tests {
             StartupCheckMode::Auto,
             Some(&check_state(true, now - 1000, max_starts)),
             now,
-            0,
             interval,
             max_starts,
         );
@@ -2316,7 +2307,6 @@ mod tests {
             StartupCheckMode::Auto,
             Some(&check_state(true, now - 1000, max_starts - 1)),
             now,
-            0,
             interval,
             max_starts,
         );
@@ -2420,21 +2410,24 @@ mod tests {
         assert!(db.mark_clean_shutdown());
         let now = aionui_common::now_ms();
         let pool = open_file_pool(&db_path).await;
-        // A clean shutdown may still leave a non-empty WAL behind (observed
-        // 20,632 bytes right after `close()`); `clean && wal_bytes > 0` is the
-        // conservative `wal_residual` -> run path. Fold the WAL first so this
-        // case deterministically exercises the `clean_fresh` -> skip path.
-        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+        // A residual WAL after a CLEAN shutdown is normal SQLite state and
+        // must NOT force a quick check (P5-1646 fix): write a row so the WAL
+        // is definitely non-empty, then expect the clean_fresh -> skip path
+        // (the WAL checkpoint still runs).
+        sqlx::query("CREATE TABLE wal_probe (x INTEGER NOT NULL)")
             .execute(&pool)
             .await
             .unwrap();
-        assert_eq!(
-            file_size(&sqlite_sidecar_path(&db_path, "-wal")),
-            0,
-            "WAL must be empty before the clean_fresh case"
+        sqlx::query("INSERT INTO wal_probe (x) VALUES (1)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            file_size(&sqlite_sidecar_path(&db_path, "-wal")) > 0,
+            "test setup: the WAL must be non-empty before the clean_fresh case"
         );
 
-        // clean + fresh + Auto -> skip the integrity check, still checkpoint.
+        // clean + fresh + residual WAL + Auto -> skip the integrity check, still checkpoint.
         let auto = run_startup_self_check_at(&db_path, &pool, StartupCheckMode::Auto, now)
             .await
             .unwrap();
