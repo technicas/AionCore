@@ -75,7 +75,8 @@ pub use event::{
     CancelReason, CheckpointEntry, EventClass, ExitStatusLite, FinalizedMessage, ItemKind, MessageLifecyclePhase,
     NoticeLevel, Outcome, PermissionKind, PersistTier, PlanEntry, PlanPriority, PlanStatus, ProvisioningPhase,
     ResolutionDecision, SessionEvent, StopReason, SubagentKind, SubagentStatus, SubagentTaskKind, ToolResultContent,
-    ToolStepKind, ToolStepLabel, TruncationInfo, TruncationKind, TurnOutcome, classify, persist_tier,
+    ToolStepKind, ToolStepLabel, TruncationInfo, TruncationKind, TurnOutcome, classify, permission_is_auto_approved,
+    persist_tier,
 };
 pub use reducer::{Transition, crash_outcome, step};
 pub use state::{

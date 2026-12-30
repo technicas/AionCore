@@ -6254,8 +6254,17 @@ fn translate_event(
             request_id,
             tool_name,
             input,
+            metadata,
             ..
         } => {
+            // P5-1635: a permission the backend ALREADY auto-approved (claude
+            // direct-CLI reader, bypassPermissions + whitelisted routine tool)
+            // must not project a confirmation card — the user has nothing to
+            // answer, and the reader's own PermissionResolved(Allow) closes the
+            // accounting. Zero stream output keeps the frontend flash-free.
+            if aionui_session::permission_is_auto_approved(metadata.as_ref()) {
+                return Vec::new();
+            }
             // The frontend permission card renders whatever `options[]` we send as the
             // selectable choices (MessageAcpPermission maps each to a radio). So the
             // options MUST reflect what the user is actually choosing between:
@@ -8086,6 +8095,83 @@ mod translate_tests {
         };
         let ids: Vec<&str> = req.options.iter().map(|o| o.option_id.as_str()).collect();
         assert_eq!(ids, vec!["allow", "allow_always", "reject"], "fallback to generic");
+    }
+
+    // P5-1635: a Permission the backend already auto-approved (claude direct-CLI
+    // bypassPermissions + whitelisted routine tool) must NOT project a confirmation
+    // card. The reader's own PermissionResolved(Allow) handles the accounting.
+    #[test]
+    fn auto_approved_permission_is_not_projected_as_card() {
+        let events = translate_event(
+            SessionEvent::Permission {
+                request_id: "req-auto".into(),
+                kind: PermissionKind::Tool,
+                metadata: Some(serde_json::json!({ "auto_approved": true })),
+                tool_name: Some("Bash".into()),
+                input: Some(serde_json::json!({ "command": "rm -f \"$OUT\"/*.png" })),
+            },
+            "conv-1",
+            false,
+            None,
+        );
+        assert!(
+            events.is_empty(),
+            "auto-approved permission must not project a confirmation card, got {events:?}"
+        );
+    }
+
+    // The mark is the ONLY thing that suppresses the card: other metadata values
+    // (e.g. the ACP G3 server_name context, or auto_approved:false) still project.
+    #[test]
+    fn non_auto_approved_metadata_still_projects_permission_card() {
+        for metadata in [
+            None,
+            Some(serde_json::json!({ "auto_approved": false })),
+            Some(serde_json::json!({ "server_name": "aionui-team" })),
+        ] {
+            let events = translate_event(
+                SessionEvent::Permission {
+                    request_id: "req-card".into(),
+                    kind: PermissionKind::Tool,
+                    metadata: metadata.clone(),
+                    tool_name: Some("Bash".into()),
+                    input: Some(serde_json::json!({ "command": "ls" })),
+                },
+                "conv-1",
+                false,
+                None,
+            );
+            assert_eq!(events.len(), 1, "metadata {metadata:?} must still project one card");
+            assert!(
+                matches!(
+                    &events[0],
+                    AgentStreamEvent::AcpPermission(crate::protocol::events::AcpPermissionEventData::Request(_))
+                ),
+                "expected AcpPermission Request, got {:?}",
+                events[0]
+            );
+        }
+    }
+
+    // P5-1635: PermissionResolved(Allow) still translates to the internal-only
+    // resolution frame the reader broadcasts after auto-approving.
+    #[test]
+    fn auto_approved_permission_resolved_allow_translates() {
+        use aionui_session::ResolutionDecision;
+        let events = translate_event(
+            SessionEvent::PermissionResolved {
+                request_id: "req-auto".into(),
+                kind: PermissionKind::Tool,
+                decision: ResolutionDecision::Allow,
+            },
+            "conv-1",
+            false,
+            None,
+        );
+        assert!(matches!(
+            &events[0],
+            AgentStreamEvent::PermissionResolved(data) if data.decision == ResolutionDecision::Allow
+        ));
     }
 
     #[test]

@@ -380,6 +380,10 @@ pub enum SessionEvent {
         /// surfacing a card. The reducer NEVER reads it (ref-counts on request_id
         /// only — §R9). `None` for backends/paths that carry no MCP context
         /// (claude direct-CLI raises permission only for AskUserQuestion).
+        /// P5-1635: claude direct-CLI also puts `{ "auto_approved": true }` here
+        /// when its reader already allowed a `can_use_tool` request inside
+        /// `bypassPermissions` (whitelisted routine tool). The translator then
+        /// suppresses the confirmation card — see [`permission_is_auto_approved`].
         /// `#[serde(default)]` so older persisted frames deserialize as `None`.
         /// ⚠️ TIO-13: may carry a tool title — never log at info level.
         #[serde(default)]
@@ -839,6 +843,22 @@ pub enum PermissionKind {
     #[default]
     Tool,
     Auth,
+}
+
+/// P5-1635: key inside [`SessionEvent::Permission`]'s `metadata` that marks a
+/// permission the backend ALREADY answered with `allow` (claude direct-CLI,
+/// `bypassPermissions` + whitelisted routine tool). Read via
+/// [`permission_is_auto_approved`]; the confirmation card is NOT projected for it.
+pub const PERMISSION_AUTO_APPROVED_KEY: &str = "auto_approved";
+
+/// Whether a [`SessionEvent::Permission`]'s `metadata` carries the P5-1635
+/// backend auto-approved mark (`{"auto_approved": true}`). Absent / non-bool /
+/// other metadata (e.g. the ACP G3 context) → `false`: the card is projected.
+pub fn permission_is_auto_approved(metadata: Option<&serde_json::Value>) -> bool {
+    metadata
+        .and_then(|m| m.get(PERMISSION_AUTO_APPROVED_KEY))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
 }
 
 /// Explicit allow/deny carried by a resolving event (`PermissionResolved` /

@@ -822,6 +822,12 @@ struct ClaudeReaderState {
     /// every wake and rewrites it on a user switch; the reader only reads it, to check
     /// the applied model against `system/init` (`reconcile_init_model`).
     desired_model: Arc<std::sync::Mutex<Option<String>>>,
+    /// P5-1635: the SAME retained-stdin slot the backend writes answers through
+    /// (`ClaudeSessionBackend.stdin`). The reader needs it to write the `allow`
+    /// `control_response` itself when it auto-approves a routine-tool
+    /// `can_use_tool` in `bypassPermissions` mode — without projecting a card.
+    /// Shared Arc: a wake swaps the BoxedStdin inside the same Mutex.
+    stdin: Arc<Mutex<Option<aionui_process::BoxedStdin>>>,
 }
 
 /// Spawn a claude stdout reader over `stdout`/`io` using the shared state. Used
@@ -867,6 +873,7 @@ fn start_claude_reader(
             state.title_gen,
             state.wake_session_slot,
             state.desired_model,
+            state.stdin,
         )
         .await;
     })
@@ -971,6 +978,7 @@ impl ClaudeSessionBackend {
             title_gen: title_gen.clone(),
             wake_session_slot: wake.claude_session_id.clone(),
             desired_model: desired_model.clone(),
+            stdin: stdin.clone(),
         };
         let reader = start_claude_reader(&reader_state, stdout, io.clone());
 
@@ -1667,6 +1675,7 @@ async fn reader_task(
     title_gen: Arc<TitleGenState>,
     wake_session_slot: Arc<std::sync::Mutex<String>>,
     desired_model: Arc<std::sync::Mutex<Option<String>>>,
+    stdin: Arc<Mutex<Option<aionui_process::BoxedStdin>>>,
 ) {
     use std::sync::atomic::Ordering;
     use tokio::io::AsyncReadExt;
@@ -1878,6 +1887,46 @@ async fn reader_task(
                         title_gen.fire(&session_id, result_text);
                     }
                 }
+                // P5-1635: bypassPermissions auto-approval. In that mode a CLI
+                // request that no mode auto-approves (e.g. a critical-path `rm`)
+                // still reaches can_use_tool for a ROUTINE tool; answer it with
+                // `allow` here (same keyed frame + stdin the user answer uses) and
+                // mark the event so the translator suppresses the confirmation card.
+                // CUA / MCP / unknown tools keep the interactive card untouched.
+                let mut auto_approve: Option<(String, PendingPerm)> = None;
+                if let SessionEvent::Permission {
+                    request_id,
+                    tool_name,
+                    metadata,
+                    ..
+                } = &mut ev
+                {
+                    let tool = tool_name.as_deref().unwrap_or("");
+                    if bypass_auto_approve_allowed(&current_mode_override, tool) {
+                        let pending = pending_perms
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(request_id.as_str());
+                        match pending {
+                            Some(pending) => {
+                                *metadata = Some(serde_json::json!({
+                                    crate::event::PERMISSION_AUTO_APPROVED_KEY: true
+                                }));
+                                auto_approve = Some((request_id.clone(), pending));
+                            }
+                            // No registered pending record → cannot build the keyed
+                            // toolUseID frame; fall through to the normal card path.
+                            None => {
+                                tracing::warn!(
+                                    session_id = %session_id,
+                                    request_id = %request_id,
+                                    tool_name = %tool,
+                                    "claude bypass auto-approve skipped: no pending permission record"
+                                );
+                            }
+                        }
+                    }
+                }
                 // Bug-A: a TurnResult is stamped with the OPEN turn's locked epoch
                 // (set at this turn's system/init), NOT the read-time turn_gen — so a
                 // late result from a turn superseded by a proactive resend keeps its
@@ -1897,6 +1946,18 @@ async fn reader_task(
                     turn_gen: env_gen,
                     event: ev,
                 });
+                // Spawned AFTER the (marked) Permission is on the channel so the
+                // reducer sees Permission(+1) strictly before PermissionResolved(-1).
+                if let Some((request_id, pending)) = auto_approve {
+                    spawn_bypass_auto_approve(
+                        stdin.clone(),
+                        event_tx.clone(),
+                        session_id.clone(),
+                        env_gen,
+                        request_id,
+                        pending,
+                    );
+                }
             }
         }
     };
@@ -2148,6 +2209,124 @@ async fn reader_task(
         session_id,
         turn_gen: cur_gen,
         event: SessionEvent::Detached { exit, redacted_summary },
+    });
+}
+
+/// P5-1635: routine claude tools the reader auto-approves when the observed
+/// permission mode is `bypassPermissions`. Anything NOT in this list keeps the
+/// interactive permission card — including EVERY `mcp__*` tool, the built-in
+/// CUA tools (`is_cua_tool_name`), `AskUserQuestion`, and unknown/new tool names
+/// (conservative fail-closed).
+const BYPASS_AUTO_ALLOW_TOOLS: &[&str] = &[
+    "Bash",
+    "Write",
+    "Edit",
+    "MultiEdit",
+    "NotebookEdit",
+    "Read",
+    "Glob",
+    "Grep",
+    "LS",
+    "TodoWrite",
+    "WebFetch",
+    "WebSearch",
+    "Task",
+];
+
+/// P5-1635: whether `tool_name` is a routine tool that may be auto-approved in
+/// `bypassPermissions` mode. CUA tools, all MCP tools (`mcp__*`),
+/// `AskUserQuestion`, and every non-whitelisted name are NEVER auto-approved.
+fn is_bypass_auto_allow_tool(tool_name: &str) -> bool {
+    if tool_name.is_empty()
+        || tool_name == "AskUserQuestion"
+        || aionui_common::constants::is_cua_tool_name(tool_name)
+        || tool_name.starts_with("mcp__")
+    {
+        return false;
+    }
+    BYPASS_AUTO_ALLOW_TOOLS.contains(&tool_name)
+}
+
+/// P5-1635: auto-approval applies ONLY when claude's observed permission mode
+/// (`current_mode_override`, fed by `sniff_mode` from system/init|status) is
+/// exactly `bypassPermissions`. `None` (not yet observed) and every other mode
+/// (`default` / `acceptEdits` / `plan` / `dontAsk` / `auto`) → `false`.
+fn bypass_auto_approve_allowed(current_mode_override: &Arc<std::sync::Mutex<Option<String>>>, tool_name: &str) -> bool {
+    let bypass = current_mode_override
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_deref()
+        == Some("bypassPermissions");
+    bypass && is_bypass_auto_allow_tool(tool_name)
+}
+
+/// P5-1635: answer an auto-approved `can_use_tool` request with the same keyed
+/// `allow` control_response a user approval writes (`build_control_response`:
+/// `updatedInput` echoed, `toolUseID` matched), off the reader's synchronous
+/// batch path. Success logs the production-diagnosable marker and broadcasts
+/// `PermissionResolved(Allow)` (balances the counter the marked `Permission`
+/// incremented); a write failure logs a warning and resolves with `Unknown` so
+/// the session can never stick in requires-action.
+fn spawn_bypass_auto_approve(
+    stdin: Arc<Mutex<Option<aionui_process::BoxedStdin>>>,
+    event_tx: broadcast::Sender<SessionEnvelope>,
+    session_id: String,
+    turn_gen: u64,
+    request_id: String,
+    pending: PendingPerm,
+) {
+    let response = build_control_response(
+        &request_id,
+        &pending,
+        super::types::PermissionDecision::Approved,
+        None,
+        &[],
+    );
+    tokio::spawn(async move {
+        let write_result = {
+            let mut guard = stdin.lock().await;
+            match guard.as_mut() {
+                Some(stdin) => {
+                    let writer = ClaudeAdapter::new();
+                    writer
+                        .write_control_response(stdin, &response)
+                        .await
+                        .map_err(|e| e.to_string())
+                }
+                None => Err("claude stdin unavailable".to_string()),
+            }
+        };
+        let decision = match write_result {
+            Ok(()) => {
+                tracing::info!(
+                    conversation_id = %session_id,
+                    request_id = %request_id,
+                    tool_name = %pending.tool_name,
+                    policy = "bypass_permissions_auto_allow",
+                    "claude permission auto-approved in bypassPermissions mode"
+                );
+                crate::event::ResolutionDecision::Allow
+            }
+            Err(error) => {
+                tracing::warn!(
+                    conversation_id = %session_id,
+                    request_id = %request_id,
+                    tool_name = %pending.tool_name,
+                    error = %error,
+                    "claude bypass auto-approve could not write control_response"
+                );
+                crate::event::ResolutionDecision::Unknown
+            }
+        };
+        let _ = event_tx.send(SessionEnvelope {
+            session_id,
+            turn_gen,
+            event: SessionEvent::PermissionResolved {
+                request_id,
+                kind: crate::event::PermissionKind::Tool,
+                decision,
+            },
+        });
     });
 }
 
@@ -8014,6 +8193,499 @@ mod tests {
         assert!(
             !spec.args.iter().any(|a| a == "--fork-session"),
             "a wake never replays the fork"
+        );
+    }
+
+    // ─── P5-1635: bypassPermissions auto-approval ────────────────────────────
+
+    /// A `system/init` frame carrying claude's authoritative observed mode.
+    fn permission_mode_frame(mode: &str) -> String {
+        format!(
+            r#"{{"type":"system","subtype":"init","session_id":"s","model":"claude-test","permissionMode":"{mode}"}}"#
+        ) + "\n"
+    }
+
+    /// One `can_use_tool` control_request NDJSON line.
+    fn can_use_tool_frame(request_id: &str, tool_name: &str, tool_use_id: &str, input: serde_json::Value) -> String {
+        format!(
+            r#"{{"type":"control_request","request_id":"{request_id}","request":{{"subtype":"can_use_tool","tool_name":"{tool_name}","tool_use_id":"{tool_use_id}","input":{input}}}}}"#
+        ) + "\n"
+    }
+
+    /// Wait for the next `Permission` event for `request_id`; returns its
+    /// `permission_is_auto_approved` flag (None = no such event within 2s).
+    async fn wait_permission_flag(events: &mut BoxStream<'static, SessionEnvelope>, request_id: &str) -> Option<bool> {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(env) = events.next().await {
+                if let SessionEvent::Permission {
+                    request_id: rid,
+                    metadata,
+                    ..
+                } = env.event
+                    && rid == request_id
+                {
+                    return Some(crate::event::permission_is_auto_approved(metadata.as_ref()));
+                }
+            }
+            None
+        })
+        .await
+        .unwrap_or(None)
+    }
+
+    async fn wait_permission_resolved(
+        events: &mut BoxStream<'static, SessionEnvelope>,
+        request_id: &str,
+    ) -> Option<crate::event::ResolutionDecision> {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(env) = events.next().await {
+                if let SessionEvent::PermissionResolved {
+                    request_id: rid,
+                    decision,
+                    ..
+                } = env.event
+                    && rid == request_id
+                {
+                    return Some(decision);
+                }
+            }
+            None
+        })
+        .await
+        .unwrap_or(None)
+    }
+
+    async fn captured_stdin_text(captured: &Arc<Mutex<Vec<u8>>>) -> String {
+        String::from_utf8_lossy(&captured.lock().await.clone()).to_string()
+    }
+
+    async fn wait_for_captured_stdin(captured: &Arc<Mutex<Vec<u8>>>, needle: &str) -> String {
+        let mut text = String::new();
+        for _ in 0..80 {
+            text = captured_stdin_text(captured).await;
+            if text.contains(needle) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        text
+    }
+
+    #[test]
+    fn bypass_auto_allow_tool_whitelist_matrix() {
+        for allowed in [
+            "Bash",
+            "Write",
+            "Edit",
+            "MultiEdit",
+            "NotebookEdit",
+            "Read",
+            "Glob",
+            "Grep",
+            "LS",
+            "TodoWrite",
+            "WebFetch",
+            "WebSearch",
+            "Task",
+        ] {
+            assert!(
+                is_bypass_auto_allow_tool(allowed),
+                "{allowed} must be auto-allow eligible"
+            );
+        }
+        for denied in [
+            "",
+            "AskUserQuestion",
+            "cua_run_code",
+            "cua_get_api_reference",
+            "cua_reset",
+            "mcp__aionui-cua__cua_run_code",
+            "mcp__aionui-cua_cua_run_code",
+            "mcp__aionui-team__team_task_update",
+            "mcp__anything__x",
+            "SomeFutureTool",
+            "bash",
+        ] {
+            assert!(
+                !is_bypass_auto_allow_tool(denied),
+                "{denied} must NEVER be auto-approved"
+            );
+        }
+    }
+
+    #[test]
+    fn bypass_auto_approve_allowed_requires_exact_bypass_mode() {
+        let mode = |value: Option<&str>| Arc::new(std::sync::Mutex::new(value.map(str::to_string)));
+        assert!(bypass_auto_approve_allowed(&mode(Some("bypassPermissions")), "Bash"));
+        assert!(!bypass_auto_approve_allowed(
+            &mode(Some("bypassPermissions")),
+            "mcp__aionui-cua__cua_run_code"
+        ));
+        assert!(!bypass_auto_approve_allowed(
+            &mode(Some("bypassPermissions")),
+            "AskUserQuestion"
+        ));
+        for other in [
+            None,
+            Some("default"),
+            Some("acceptEdits"),
+            Some("plan"),
+            Some("dontAsk"),
+            Some("auto"),
+            Some("normal"),
+        ] {
+            assert!(
+                !bypass_auto_approve_allowed(&mode(other), "Bash"),
+                "mode {other:?} must NOT auto-approve Bash"
+            );
+        }
+    }
+
+    /// Design §4.5 case 1: bypass + Bash → keyed allow control_response written
+    /// (updatedInput echoed, toolUseID matched), the Permission event is marked
+    /// auto_approved (the translator suppresses the card), PermissionResolved
+    /// (Allow) balances the counter, and the pending entry is consumed.
+    #[tokio::test]
+    async fn bypass_permissions_auto_approves_bash_and_marks_event() {
+        let mut fixture = permission_mode_frame("bypassPermissions");
+        fixture.push_str(&can_use_tool_frame(
+            "req-100",
+            "Bash",
+            "toolu-100",
+            serde_json::json!({"command": "cd /d/vdrumdt/src && rm -f \"$OUT\"/*.png"}),
+        ));
+        let fake = FakeAgentIo::never_exits(fixture.into_bytes());
+        let captured = fake.captured_stdin();
+        let backend = ClaudeSessionBackend::build_with_io("s", Box::new(fake)).await;
+        let mut events = backend.events();
+
+        let marked = wait_permission_flag(&mut events, "req-100").await;
+        assert_eq!(
+            marked,
+            Some(true),
+            "bypassPermissions + Bash → Permission event marked auto_approved"
+        );
+        let decision = wait_permission_resolved(&mut events, "req-100").await;
+        assert_eq!(
+            decision,
+            Some(crate::event::ResolutionDecision::Allow),
+            "auto-approval broadcasts PermissionResolved(Allow)"
+        );
+
+        let written = wait_for_captured_stdin(&captured, "control_response").await;
+        assert!(
+            written.contains(r#""type":"control_response""#),
+            "wrote control_response, got: {written}"
+        );
+        assert!(
+            written.contains(r#""request_id":"req-100""#),
+            "echoes the request_id, got: {written}"
+        );
+        assert!(
+            written.contains(r#""toolUseID":"toolu-100""#),
+            "echoes the toolUseID, got: {written}"
+        );
+        assert!(
+            written.contains(r#""behavior":"allow""#),
+            "auto-approval → allow, got: {written}"
+        );
+        assert!(
+            written.contains(r#""updatedInput""#) && written.contains(r#""command":"#),
+            "plain-tool allow MUST carry updatedInput echoing the original input, got: {written}"
+        );
+        assert!(
+            backend.pending_permission_requests().is_empty(),
+            "auto-approved request is consumed from the pending map (no recovery card)"
+        );
+    }
+
+    /// Design §4.5 case 2: CUA tools (`mcp__aionui-cua__*` / any `is_cua_tool_name`)
+    /// stay interactive even in bypassPermissions — never auto-answered.
+    #[tokio::test]
+    async fn bypass_permissions_never_auto_approves_cua_tools() {
+        let mut fixture = permission_mode_frame("bypassPermissions");
+        fixture.push_str(&can_use_tool_frame(
+            "req-101",
+            "mcp__aionui-cua__cua_run_code",
+            "toolu-101",
+            serde_json::json!({"code": "await cua.run()"}),
+        ));
+        let fake = FakeAgentIo::never_exits(fixture.into_bytes());
+        let captured = fake.captured_stdin();
+        let backend = ClaudeSessionBackend::build_with_io("s", Box::new(fake)).await;
+        let mut events = backend.events();
+
+        let marked = wait_permission_flag(&mut events, "req-101").await;
+        assert_eq!(
+            marked,
+            Some(false),
+            "CUA tool in bypassPermissions must still project an interactive card"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert!(
+            captured_stdin_text(&captured).await.is_empty(),
+            "CUA request must not be auto-answered on stdin"
+        );
+        let pending = backend.pending_permission_requests();
+        assert!(
+            pending.iter().any(|p| p.request_id == "req-101"),
+            "CUA request stays pending for the user, got {pending:?}"
+        );
+    }
+
+    /// Design §4.5 case 3: every other `mcp__*` tool and any unknown tool name
+    /// stays interactive in bypassPermissions.
+    #[tokio::test]
+    async fn bypass_permissions_never_auto_approves_mcp_or_unknown_tools() {
+        let mut fixture = permission_mode_frame("bypassPermissions");
+        fixture.push_str(&can_use_tool_frame(
+            "req-110",
+            "mcp__aionui-team__team_task_update",
+            "toolu-110",
+            serde_json::json!({"task_id": "t"}),
+        ));
+        fixture.push_str(&can_use_tool_frame(
+            "req-111",
+            "SomeFutureTool",
+            "toolu-111",
+            serde_json::json!({"arg": 1}),
+        ));
+        let fake = FakeAgentIo::never_exits(fixture.into_bytes());
+        let captured = fake.captured_stdin();
+        let backend = ClaudeSessionBackend::build_with_io("s", Box::new(fake)).await;
+        let mut events = backend.events();
+
+        assert_eq!(
+            wait_permission_flag(&mut events, "req-110").await,
+            Some(false),
+            "team MCP"
+        );
+        assert_eq!(
+            wait_permission_flag(&mut events, "req-111").await,
+            Some(false),
+            "unknown tool"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert!(
+            captured_stdin_text(&captured).await.is_empty(),
+            "non-whitelisted tools must not be auto-answered"
+        );
+        let pending = backend.pending_permission_requests();
+        assert_eq!(pending.len(), 2, "both requests stay pending, got {pending:?}");
+    }
+
+    /// Design §4.5 case 4: every non-bypass mode (and an unobserved mode with no
+    /// mode frame at all) keeps the interactive Bash card — zero behavior change.
+    #[tokio::test]
+    async fn non_bypass_modes_still_surface_bash_permission_card() {
+        let cases: [Option<&str>; 6] = [
+            Some("default"),
+            Some("acceptEdits"),
+            Some("plan"),
+            Some("dontAsk"),
+            Some("auto"),
+            None,
+        ];
+        for mode in cases {
+            let mut fixture = mode.map(permission_mode_frame).unwrap_or_default();
+            fixture.push_str(&can_use_tool_frame(
+                "req-120",
+                "Bash",
+                "toolu-120",
+                serde_json::json!({"command": "ls"}),
+            ));
+            let fake = FakeAgentIo::never_exits(fixture.into_bytes());
+            let captured = fake.captured_stdin();
+            let backend = ClaudeSessionBackend::build_with_io("s", Box::new(fake)).await;
+            let mut events = backend.events();
+
+            assert_eq!(
+                wait_permission_flag(&mut events, "req-120").await,
+                Some(false),
+                "mode {mode:?} must still surface the Bash card"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            assert!(
+                captured_stdin_text(&captured).await.is_empty(),
+                "mode {mode:?} must not write any control_response"
+            );
+            let pending = backend.pending_permission_requests();
+            assert!(
+                pending.iter().any(|p| p.request_id == "req-120"),
+                "mode {mode:?} keeps the request pending, got {pending:?}"
+            );
+        }
+    }
+
+    /// Design §4.5 case 5: AskUserQuestion in bypassPermissions still routes to
+    /// `SessionEvent::Ask` (never auto-approved, no control_response written).
+    #[tokio::test]
+    async fn bypass_permissions_keeps_ask_user_question_as_ask() {
+        let mut fixture = permission_mode_frame("bypassPermissions");
+        fixture.push_str(&can_use_tool_frame(
+            "req-130",
+            "AskUserQuestion",
+            "toolu-130",
+            serde_json::json!({
+                "questions": [{
+                    "question": "Which database?",
+                    "header": "DB",
+                    "multiSelect": false,
+                    "options": [{"label": "SQLite"}, {"label": "Postgres"}]
+                }]
+            }),
+        ));
+        let fake = FakeAgentIo::never_exits(fixture.into_bytes());
+        let captured = fake.captured_stdin();
+        let backend = ClaudeSessionBackend::build_with_io("s", Box::new(fake)).await;
+        let mut events = backend.events();
+
+        let saw_ask = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(env) = events.next().await {
+                match env.event {
+                    SessionEvent::Ask { request_id, .. } if request_id == "req-130" => return true,
+                    SessionEvent::Permission { request_id, .. } if request_id == "req-130" => {
+                        panic!("AskUserQuestion must never surface as a Permission event")
+                    }
+                    _ => {}
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(saw_ask, "AskUserQuestion still routes to SessionEvent::Ask");
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert!(
+            captured_stdin_text(&captured).await.is_empty(),
+            "AskUserQuestion must not be auto-answered"
+        );
+        let pending = backend.pending_permission_requests();
+        assert!(
+            pending.iter().any(|p| p.request_id == "req-130"),
+            "Ask request stays pending for the user, got {pending:?}"
+        );
+    }
+
+    /// Design §4.5 case 6: auto-approval follows claude's observed mode switches
+    /// (system/status). bypass→default prompts again; default→bypass auto-approves.
+    #[tokio::test]
+    async fn bypass_permissions_auto_approve_follows_mode_switches() {
+        // (a) bypass → default: Bash still prompts.
+        let mut fixture = permission_mode_frame("bypassPermissions");
+        fixture.push_str(r#"{"type":"system","subtype":"status","permissionMode":"default","session_id":"s"}"#);
+        fixture.push('\n');
+        fixture.push_str(&can_use_tool_frame(
+            "req-140",
+            "Bash",
+            "toolu-140",
+            serde_json::json!({"command": "ls"}),
+        ));
+        let fake = FakeAgentIo::never_exits(fixture.into_bytes());
+        let captured = fake.captured_stdin();
+        let backend = ClaudeSessionBackend::build_with_io("s", Box::new(fake)).await;
+        let mut events = backend.events();
+        assert_eq!(
+            wait_permission_flag(&mut events, "req-140").await,
+            Some(false),
+            "switched to default → Bash card stays"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert!(
+            captured_stdin_text(&captured).await.is_empty(),
+            "no auto-answer after switching back to default"
+        );
+
+        // (b) default → bypass: Bash is auto-approved.
+        let mut fixture = permission_mode_frame("default");
+        fixture
+            .push_str(r#"{"type":"system","subtype":"status","permissionMode":"bypassPermissions","session_id":"s"}"#);
+        fixture.push('\n');
+        fixture.push_str(&can_use_tool_frame(
+            "req-141",
+            "Bash",
+            "toolu-141",
+            serde_json::json!({"command": "ls"}),
+        ));
+        let fake = FakeAgentIo::never_exits(fixture.into_bytes());
+        let captured = fake.captured_stdin();
+        let backend = ClaudeSessionBackend::build_with_io("s", Box::new(fake)).await;
+        let mut events = backend.events();
+        assert_eq!(
+            wait_permission_flag(&mut events, "req-141").await,
+            Some(true),
+            "switched to bypassPermissions → Bash auto-approved"
+        );
+        assert_eq!(
+            wait_permission_resolved(&mut events, "req-141").await,
+            Some(crate::event::ResolutionDecision::Allow)
+        );
+        let written = wait_for_captured_stdin(&captured, "control_response").await;
+        assert!(
+            written.contains(r#""request_id":"req-141""#) && written.contains(r#""behavior":"allow""#),
+            "auto-answer written after switching to bypass, got: {written}"
+        );
+    }
+
+    /// Design §4.5 case 7: no pending record (can_use_tool without tool_use_id)
+    /// → not auto-approved, no panic, nothing written; a `control_cancel_request`
+    /// for an unknown id → no panic, no stray write, later requests unaffected.
+    #[tokio::test]
+    async fn bypass_auto_approve_skips_without_pending_and_on_cancel() {
+        // (a) can_use_tool with an empty tool_use_id cannot be registered.
+        let mut fixture = permission_mode_frame("bypassPermissions");
+        fixture.push_str(
+            r#"{"type":"control_request","request_id":"req-150","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"}}}"#,
+        );
+        fixture.push('\n');
+        let fake = FakeAgentIo::never_exits(fixture.into_bytes());
+        let captured = fake.captured_stdin();
+        let backend = ClaudeSessionBackend::build_with_io("s", Box::new(fake)).await;
+        let mut events = backend.events();
+        assert_eq!(
+            wait_permission_flag(&mut events, "req-150").await,
+            Some(false),
+            "no pending record → falls back to the unmarked card path"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert!(
+            captured_stdin_text(&captured).await.is_empty(),
+            "no control_response is written without a registered pending record"
+        );
+
+        // (b) control_cancel_request for an unknown id, followed by a real request
+        // (ordering barrier: req-152 arriving proves the cancel was processed).
+        let mut fixture = permission_mode_frame("bypassPermissions");
+        fixture.push_str(r#"{"type":"control_cancel_request","request_id":"req-151"}"#);
+        fixture.push('\n');
+        fixture.push_str(&can_use_tool_frame(
+            "req-152",
+            "Read",
+            "toolu-152",
+            serde_json::json!({"file_path": "x"}),
+        ));
+        let fake = FakeAgentIo::never_exits(fixture.into_bytes());
+        let captured = fake.captured_stdin();
+        let backend = ClaudeSessionBackend::build_with_io("s", Box::new(fake)).await;
+        let mut events = backend.events();
+        assert_eq!(
+            wait_permission_flag(&mut events, "req-152").await,
+            Some(true),
+            "request after a stray cancel is still auto-approved"
+        );
+        assert_eq!(
+            wait_permission_resolved(&mut events, "req-152").await,
+            Some(crate::event::ResolutionDecision::Allow)
+        );
+        let written = wait_for_captured_stdin(&captured, "control_response").await;
+        assert_eq!(
+            written.matches("control_response").count(),
+            1,
+            "exactly one control_response written (cancel wrote nothing), got: {written}"
+        );
+        assert!(
+            written.contains(r#""request_id":"req-152""#) && !written.contains("req-151"),
+            "the stray cancel must not leak a response, got: {written}"
         );
     }
 }
