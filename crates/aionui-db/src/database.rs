@@ -890,6 +890,8 @@ fn read_startup_check_state(db_path: &Path) -> Option<StartupCheckState> {
 
 /// Atomically persist the sidecar state (temp file + rename). Best-effort: a
 /// failure is logged and returns `false`, leaving the previous state in place.
+/// Callers that must fail closed (the startup path) invalidate the old state
+/// with [`remove_startup_check_state`] when this returns `false`.
 fn write_startup_check_state(db_path: &Path, state: &StartupCheckState) -> bool {
     let path = startup_check_state_path(db_path);
     let mut tmp_name = path.as_os_str().to_os_string();
@@ -928,10 +930,31 @@ fn write_startup_check_state(db_path: &Path, state: &StartupCheckState) -> bool 
     true
 }
 
+/// Remove the sidecar state so the next launch conservatively runs the full
+/// check (`None` -> `first_run`). A missing file already means "no state", so
+/// `NotFound` counts as success; any other failure is logged and returns
+/// `false` (the caller has already recorded the failure that triggered this).
+fn remove_startup_check_state(db_path: &Path) -> bool {
+    let path = startup_check_state_path(db_path);
+    match std::fs::remove_file(&path) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(error) => {
+            warn!(
+                path = %path.display(),
+                error = %error,
+                "failed to remove the database startup-check state file"
+            );
+            false
+        }
+    }
+}
+
 /// Decide whether this launch runs the full `PRAGMA quick_check` and/or the
 /// WAL checkpoint (P5-1646 / REQ-066).
 ///
-/// - `Off`   -> skip both (legacy `AIONUI_DB_STARTUP_CHECK=0` semantics).
+/// - `Off`   -> skip both (legacy `AIONUI_DB_STARTUP_CHECK=0` semantics). The
+///   caller also clears the sidecar state so a later `Auto` launch re-checks.
 /// - `Force` -> always run the integrity check (env opt-in).
 /// - `Auto`  -> run on first launch, after an unclean shutdown, when the
 ///   periodic interval elapsed, or after `max_starts` skipped starts; otherwise
@@ -1114,6 +1137,17 @@ async fn run_startup_self_check_at(
     );
     if plan.skip_all {
         info!("Database startup self-check disabled by {DB_STARTUP_CHECK_ENV}");
+        // P5-1759 (REQ-066): an Off launch runs unprotected, so the previous
+        // clean marker must not survive it. Dropping the sidecar makes the next
+        // Auto launch read `None` -> `first_run`; even after a graceful exit
+        // the clean marker is rebuilt from an empty state with
+        // `last_full_check_ms == 0` -> `interval_expired`.
+        let state_removed = remove_startup_check_state(path);
+        info!(
+            path = %path.display(),
+            state_removed,
+            "Database startup-check state cleared for an Off start"
+        );
         return Ok(StartupCheckOutcome { plan, checkpoint: None });
     }
 
@@ -1139,7 +1173,17 @@ async fn run_startup_self_check_at(
         clean_shutdown: false,
         clean_shutdown_ms: previous.as_ref().map_or(0, |s| s.clean_shutdown_ms),
     };
-    write_startup_check_state(path, &next_state);
+    // P5-1759 (REQ-066): fail closed. If the new unclean state cannot be
+    // persisted, the previous state file may still say `clean_shutdown=true`;
+    // remove it so the next launch reads `None` -> `first_run` and re-checks.
+    if !write_startup_check_state(path, &next_state) {
+        let state_removed = remove_startup_check_state(path);
+        warn!(
+            path = %path.display(),
+            state_removed,
+            "failed to persist the database startup-check state; dropped the previous state to force a full check on the next launch"
+        );
+    }
 
     Ok(StartupCheckOutcome {
         plan,
@@ -1150,6 +1194,10 @@ async fn run_startup_self_check_at(
 /// Record a successful graceful shutdown in the sidecar state so the next
 /// start may skip the full `quick_check`. Called from the server's
 /// graceful-shutdown tail only after `Database::close()` completed.
+///
+/// A write failure returns `false` and leaves the previous state in place; that
+/// is fail-safe because a running session has already persisted
+/// `clean_shutdown=false`, so the next launch re-checks (`unclean`).
 fn mark_clean_shutdown_at(db_path: &Path) -> bool {
     let mut state = read_startup_check_state(db_path).unwrap_or_else(StartupCheckState::empty);
     state.version = STARTUP_CHECK_STATE_VERSION;
@@ -2452,6 +2500,139 @@ mod tests {
         assert!(off.checkpoint.is_none());
 
         pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn off_start_removes_existing_state_and_next_auto_runs_full_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("off-clean.db");
+        let db = init_database(&db_path).await.unwrap();
+        db.close().await;
+        assert!(db.mark_clean_shutdown());
+        assert!(
+            read_startup_check_state(&db_path).is_some_and(|state| state.clean_shutdown),
+            "test setup: the previous clean exit must leave a clean marker"
+        );
+
+        let now = aionui_common::now_ms();
+        let pool = open_file_pool(&db_path).await;
+        let off = run_startup_self_check_at(&db_path, &pool, StartupCheckMode::Off, now)
+            .await
+            .unwrap();
+        assert_eq!(off.plan.reason, "disabled_by_env");
+        assert!(off.checkpoint.is_none());
+        assert!(
+            read_startup_check_state(&db_path).is_none(),
+            "an Off start must not leave the previous clean marker in place"
+        );
+        assert!(!startup_check_state_path(&db_path).exists());
+
+        // Back to Auto: no state -> first_run -> the full quick_check runs.
+        let auto = run_startup_self_check_at(&db_path, &pool, StartupCheckMode::Auto, now)
+            .await
+            .unwrap();
+        assert_eq!(auto.plan.reason, "first_run");
+        assert!(auto.plan.run_integrity);
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn off_start_normal_exit_then_auto_still_runs_full_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("off-normal-exit.db");
+        let db = init_database(&db_path).await.unwrap();
+        db.close().await;
+        assert!(db.mark_clean_shutdown());
+
+        let now = aionui_common::now_ms();
+        let pool = open_file_pool(&db_path).await;
+        run_startup_self_check_at(&db_path, &pool, StartupCheckMode::Off, now)
+            .await
+            .unwrap();
+        pool.close().await;
+
+        // A graceful exit after the Off session still records a clean marker,
+        // but built from an empty state it carries no full-check timestamp, so
+        // it cannot unlock clean_fresh on the next Auto start.
+        assert!(mark_clean_shutdown_at(&db_path));
+        let state = read_startup_check_state(&db_path).expect("clean marker written from empty state");
+        assert!(state.clean_shutdown);
+        assert_eq!(
+            state.last_full_check_ms, 0,
+            "off start cleared the old full-check timestamp"
+        );
+
+        let pool = open_file_pool(&db_path).await;
+        let auto = run_startup_self_check_at(&db_path, &pool, StartupCheckMode::Auto, now)
+            .await
+            .unwrap();
+        assert_eq!(auto.plan.reason, "interval_expired");
+        assert!(auto.plan.run_integrity);
+        pool.close().await;
+    }
+
+    /// Create a directory at `{state}.tmp` so `write_startup_check_state` fails
+    /// at its `fs::write(&tmp, ...)` step on every platform, independent of
+    /// file permissions.
+    fn block_state_tmp_write(db_path: &Path) -> PathBuf {
+        let state_path = startup_check_state_path(db_path);
+        let mut tmp_name = state_path.as_os_str().to_os_string();
+        tmp_name.push(".tmp");
+        let blocker = PathBuf::from(tmp_name);
+        std::fs::create_dir(&blocker).unwrap();
+        blocker
+    }
+
+    #[tokio::test]
+    async fn write_state_failure_removes_stale_clean_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("write-fail.db");
+        let db = init_database(&db_path).await.unwrap();
+        db.close().await;
+        assert!(db.mark_clean_shutdown());
+        assert!(read_startup_check_state(&db_path).is_some_and(|state| state.clean_shutdown));
+
+        let _blocker = block_state_tmp_write(&db_path);
+        let now = aionui_common::now_ms();
+        let pool = open_file_pool(&db_path).await;
+        let first = run_startup_self_check_at(&db_path, &pool, StartupCheckMode::Auto, now)
+            .await
+            .unwrap();
+        assert_eq!(first.plan.reason, "clean_fresh");
+        assert!(
+            read_startup_check_state(&db_path).is_none(),
+            "a failed state write must drop the stale clean marker"
+        );
+        assert!(!startup_check_state_path(&db_path).exists());
+
+        // The next launch reads no state -> first_run -> full quick_check.
+        let second = run_startup_self_check_at(&db_path, &pool, StartupCheckMode::Auto, now)
+            .await
+            .unwrap();
+        assert_eq!(second.plan.reason, "first_run");
+        assert!(second.plan.run_integrity);
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn mark_clean_shutdown_failure_leaves_state_and_returns_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("mark-fail.db");
+        let db = init_database(&db_path).await.unwrap();
+        db.close().await;
+        let before = read_startup_check_state(&db_path).expect("state written after first start");
+        assert!(!before.clean_shutdown);
+
+        let _blocker = block_state_tmp_write(&db_path);
+        assert!(
+            !mark_clean_shutdown_at(&db_path),
+            "a failed clean-marker write must report false"
+        );
+        assert_eq!(
+            read_startup_check_state(&db_path),
+            Some(before),
+            "a failed clean-marker write must leave the running state untouched"
+        );
     }
 
     async fn open_file_pool(path: &Path) -> SqlitePool {
