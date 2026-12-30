@@ -31,7 +31,10 @@ use crate::protocol::events::{
 };
 use crate::protocol::send_error::AgentSendError;
 use crate::shared_kernel::PersistedSessionState;
-use crate::tool_images::{ToolImageError, ToolImageStore, managed_tool_images_dir};
+use crate::tool_images::{
+    ToolImageError, ToolImageFailure, ToolImageLogContext, ToolImageStore, debug_extra_tool_result_images,
+    managed_tool_images_dir, warn_tool_image_persist_failure,
+};
 use crate::types::{PromptMediaCaps, SendMessageData, SendMessageOrigin};
 use aionui_api_types::{AcpBuildExtra, TEAM_MCP_SERVER_NAME};
 use aionui_common::AgentType;
@@ -6127,31 +6130,41 @@ fn translate_event(
             let parts = tool_result_parts(&content, images);
             let output = parts.output;
             let image = parts.image;
+            let log_ctx = ToolImageLogContext {
+                conversation_id: Some(conversation_id),
+                session_id: None,
+                tool_use_id: &tool_use_id,
+            };
             if had_image && image.is_none() {
                 // Persisting failed or the image was oversized/unsupported. The
                 // text placeholder carries only the mime/size, never the bytes.
                 // The legacy message text stays unchanged for log grep; BUG-218
                 // adds structured reason/index/size fields.
-                let failure = parts.failed_images.first();
-                tracing::warn!(
-                    conversation_id,
-                    tool_use_id = %tool_use_id,
-                    reason = failure.map(|f| f.error.reason()).unwrap_or("unknown"),
-                    mime_type = failure.map(|f| f.mime_type.as_str()).unwrap_or(""),
-                    byte_len = failure.map(|f| f.byte_len).unwrap_or(0),
-                    image_index = failure.map(|f| f.index).unwrap_or(0),
-                    image_count = parts.image_count,
-                    "tool result image could not be persisted; degraded to a text placeholder"
-                );
-            } else if image.is_some() && parts.dropped_images > 0 {
+                match parts.failed_images.first() {
+                    Some(failure) => warn_tool_image_persist_failure(log_ctx, failure, parts.image_count),
+                    // Unreachable in practice: an image part without a persisted
+                    // image always records a failure. Keep the legacy "unknown"
+                    // reason if that invariant ever breaks.
+                    None => tracing::warn!(
+                        conversation_id,
+                        tool_use_id = %tool_use_id,
+                        reason = "unknown",
+                        mime_type = "",
+                        byte_len = 0usize,
+                        image_index = 0usize,
+                        image_count = parts.image_count,
+                        "tool result image could not be persisted; degraded to a text placeholder"
+                    ),
+                }
+            } else if image.is_some() && (parts.dropped_images > 0 || !parts.failed_images.is_empty()) {
                 // Protocol keeps a single image per tool result; extra images
-                // stay text placeholders (unchanged behaviour, now observable).
-                tracing::debug!(
-                    conversation_id,
-                    tool_use_id = %tool_use_id,
-                    image_count = parts.image_count,
-                    dropped_images = parts.dropped_images,
-                    "additional tool result images degraded to text placeholders"
+                // stay text placeholders (unchanged behaviour, now observable,
+                // including extra images that failed to persist). (P5-1634 B)
+                debug_extra_tool_result_images(
+                    log_ctx,
+                    parts.image_count,
+                    parts.dropped_images,
+                    parts.failed_images.len(),
                 );
             }
             vec![AgentStreamEvent::ToolCall(ToolCallEventData {
@@ -6530,14 +6543,6 @@ fn translate_event(
         // follow-ups (each needs its own origin frame + renderer verification).
         _ => Vec::new(),
     }
-}
-
-/// One image in a tool result that could not be persisted.
-pub(crate) struct ToolImageFailure {
-    pub index: usize,
-    pub mime_type: String,
-    pub byte_len: usize,
-    pub error: ToolImageError,
 }
 
 /// Result of flattening a tool result's content parts.

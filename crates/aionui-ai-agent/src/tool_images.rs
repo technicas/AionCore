@@ -35,6 +35,8 @@ pub(crate) enum ToolImageError {
     WriteFailed,
     /// Both the workspace directory and the managed fallback directory failed.
     FallbackFailed,
+    /// The ACP image payload was not valid base64 and could not be decoded.
+    DecodeFailed,
 }
 
 impl ToolImageError {
@@ -49,7 +51,90 @@ impl ToolImageError {
             Self::CreateDirFailed => "create_dir_failed",
             Self::WriteFailed => "write_failed",
             Self::FallbackFailed => "fallback_failed",
+            Self::DecodeFailed => "decode_failed",
         }
+    }
+}
+
+/// One image in a tool result that could not be persisted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ToolImageFailure {
+    pub index: usize,
+    pub mime_type: String,
+    pub byte_len: usize,
+    pub error: ToolImageError,
+}
+
+/// Identifiers attached to the structured tool-image log helpers. Exactly one
+/// of `conversation_id` (session_agent path) or `session_id` (ACP translate
+/// path) is set; the two paths keep their distinct field names.
+pub(crate) struct ToolImageLogContext<'a> {
+    pub conversation_id: Option<&'a str>,
+    pub session_id: Option<&'a str>,
+    pub tool_use_id: &'a str,
+}
+
+/// Log one tool-result image that could not be persisted and degraded to a
+/// text placeholder. The legacy message text is unchanged (operators grep it);
+/// structured fields carry the reason, mime, decoded size, index and count.
+/// Never logs image bytes. (P5-1623 / P5-1634 B)
+pub(crate) fn warn_tool_image_persist_failure(
+    ctx: ToolImageLogContext<'_>,
+    failure: &ToolImageFailure,
+    image_count: usize,
+) {
+    if let Some(conversation_id) = ctx.conversation_id {
+        tracing::warn!(
+            conversation_id,
+            tool_use_id = %ctx.tool_use_id,
+            reason = failure.error.reason(),
+            mime_type = %failure.mime_type,
+            byte_len = failure.byte_len,
+            image_index = failure.index,
+            image_count,
+            "tool result image could not be persisted; degraded to a text placeholder"
+        );
+    } else {
+        tracing::warn!(
+            session_id = %ctx.session_id.unwrap_or(""),
+            tool_use_id = %ctx.tool_use_id,
+            reason = failure.error.reason(),
+            mime_type = %failure.mime_type,
+            byte_len = failure.byte_len,
+            image_index = failure.index,
+            image_count,
+            "tool result image could not be persisted; degraded to a text placeholder"
+        );
+    }
+}
+
+/// Debug log when the first tool-result image persisted but extra images were
+/// degraded to text placeholders (dropped beyond the single-image protocol, or
+/// extra images that failed to persist). Never logs image bytes. (P5-1634 B)
+pub(crate) fn debug_extra_tool_result_images(
+    ctx: ToolImageLogContext<'_>,
+    image_count: usize,
+    dropped_images: usize,
+    failed_extra: usize,
+) {
+    if let Some(conversation_id) = ctx.conversation_id {
+        tracing::debug!(
+            conversation_id,
+            tool_use_id = %ctx.tool_use_id,
+            image_count,
+            dropped_images,
+            failed_images = failed_extra,
+            "additional tool result images degraded to text placeholders"
+        );
+    } else {
+        tracing::debug!(
+            session_id = %ctx.session_id.unwrap_or(""),
+            tool_use_id = %ctx.tool_use_id,
+            image_count,
+            dropped_images,
+            failed_images = failed_extra,
+            "additional tool result images degraded to text placeholders"
+        );
     }
 }
 
@@ -345,5 +430,6 @@ mod tests {
         assert_eq!(ToolImageError::CreateDirFailed.reason(), "create_dir_failed");
         assert_eq!(ToolImageError::WriteFailed.reason(), "write_failed");
         assert_eq!(ToolImageError::FallbackFailed.reason(), "fallback_failed");
+        assert_eq!(ToolImageError::DecodeFailed.reason(), "decode_failed");
     }
 }

@@ -17,6 +17,10 @@ use super::tool_call::{
     AcpToolCallUpdateData,
 };
 use super::{AgentStreamEvent, TextEventData};
+use crate::tool_images::{
+    ToolImageError, ToolImageFailure, ToolImageLogContext, ToolImageStore, debug_extra_tool_result_images,
+    warn_tool_image_persist_failure,
+};
 
 /// Build the catalog event for an `available_commands_update`.
 ///
@@ -90,7 +94,9 @@ pub(crate) fn session_notification_to_events_with_todo_ids(
                     entries,
                 }));
             } else {
-                let (content, image) = map_tool_call_content(&tc.content, images);
+                let mapped = map_tool_call_content(&tc.content, images);
+                log_tool_call_image_diagnostics(&session_id, &tool_call_id, &mapped);
+                let (content, image) = (mapped.items, mapped.image);
                 events.push(AgentStreamEvent::AcpToolCall(AcpToolCallEventData {
                     session_id,
                     update: AcpToolCallUpdateData {
@@ -126,12 +132,14 @@ pub(crate) fn session_notification_to_events_with_todo_ids(
                 }));
                 return events;
             }
-            let (content, image) = tcu
-                .fields
-                .content
-                .as_ref()
-                .map(|content| map_tool_call_content(content, images))
-                .unwrap_or((None, None));
+            let (content, image) = match tcu.fields.content.as_ref().map(|content| {
+                let mapped = map_tool_call_content(content, images);
+                log_tool_call_image_diagnostics(&session_id, &tool_call_id, &mapped);
+                mapped
+            }) {
+                Some(mapped) => (mapped.items, mapped.image),
+                None => (None, None),
+            };
             let mut raw_output = sanitize_raw_output(tcu.fields.raw_output.clone());
             if let Some(image) = image {
                 let obj = raw_output.get_or_insert_with(|| serde_json::json!({}));
@@ -445,7 +453,7 @@ fn map_permission_tool_call(tool_call: &SdkToolCallUpdate) -> AcpPermissionToolC
             .fields
             .content
             .as_ref()
-            .and_then(|content| map_tool_call_content(content, None).0),
+            .and_then(|content| map_tool_call_content(content, None).items),
         locations: tool_call
             .fields
             .locations
@@ -464,51 +472,123 @@ fn map_permission_option(option: &PermissionOption) -> AcpPermissionOptionData {
     }
 }
 
+/// Diagnostics collected while mapping ACP tool-call content: the mapped
+/// content items, the first persisted image (`raw_output.image`), and what
+/// failed or was dropped (feeds the caller's structured warn/debug logs).
+struct ToolCallContentMapping {
+    items: Option<Vec<AcpToolCallContentItem>>,
+    image: Option<serde_json::Value>,
+    /// Number of image parts seen (persisted, dropped or failed).
+    image_count: usize,
+    /// Images that could not be persisted, in content order.
+    failed_images: Vec<ToolImageFailure>,
+    /// Extra images beyond the first persisted one, flattened to placeholders.
+    dropped_images: usize,
+}
+
+/// Emit the structured diagnostic for one mapped tool-call content list: a
+/// `warn` when no image persisted and at least one failed, a `debug` when the
+/// first image persisted but extra images were dropped or failed. Never logs
+/// image bytes. (P5-1634 B: ACP path logs `session_id`, not `conversation_id`)
+fn log_tool_call_image_diagnostics(session_id: &str, tool_call_id: &str, mapping: &ToolCallContentMapping) {
+    let ctx = ToolImageLogContext {
+        conversation_id: None,
+        session_id: Some(session_id),
+        tool_use_id: tool_call_id,
+    };
+    if mapping.image.is_none()
+        && let Some(first) = mapping.failed_images.first()
+    {
+        warn_tool_image_persist_failure(ctx, first, mapping.image_count);
+    } else if mapping.image.is_some() && (mapping.dropped_images > 0 || !mapping.failed_images.is_empty()) {
+        debug_extra_tool_result_images(
+            ctx,
+            mapping.image_count,
+            mapping.dropped_images,
+            mapping.failed_images.len(),
+        );
+    }
+}
+
+fn text_content_item(text: String) -> AcpToolCallContentItem {
+    AcpToolCallContentItem::Content {
+        content: AcpToolCallTextBlock {
+            block_type: AcpToolCallTextBlockType::Text,
+            text,
+        },
+    }
+}
+
 /// Map ACP tool-call content items to the frontend content list and, when the
 /// tool returned an image, persist that image and return the `raw_output.image`
 /// object (`{path, mime_type, source}`).
 ///
-/// An image that cannot be persisted (no workspace store, bad base64,
-/// unsupported mime, oversized, IO failure) degrades to a text placeholder;
-/// the bytes are never logged.
-fn map_tool_call_content(
-    content: &[SdkToolCallContent],
-    images: Option<&crate::tool_images::ToolImageStore>,
-) -> (Option<Vec<AcpToolCallContentItem>>, Option<serde_json::Value>) {
+/// An image that cannot be persisted (bad base64, unsupported mime, oversized,
+/// IO failure) degrades to a text placeholder and is recorded in
+/// [`ToolCallContentMapping::failed_images`]; extra images beyond the first
+/// persisted one are recorded in `dropped_images`. With no store wired
+/// (`images == None`, e.g. the snapshot projection) images stay silent
+/// placeholders with no failure diagnostics. The bytes are never logged.
+fn map_tool_call_content(content: &[SdkToolCallContent], images: Option<&ToolImageStore>) -> ToolCallContentMapping {
     let mut items: Vec<AcpToolCallContentItem> = Vec::new();
-    let mut image: Option<serde_json::Value> = None;
+    let mut mapping = ToolCallContentMapping {
+        items: None,
+        image: None,
+        image_count: 0,
+        failed_images: Vec::new(),
+        dropped_images: 0,
+    };
     for item in content {
         match item {
             SdkToolCallContent::Content(content) => match &content.content {
-                ContentBlock::Text(text) => items.push(AcpToolCallContentItem::Content {
-                    content: AcpToolCallTextBlock {
-                        block_type: AcpToolCallTextBlockType::Text,
-                        text: text.text.clone(),
-                    },
-                }),
+                ContentBlock::Text(text) => items.push(text_content_item(text.text.clone())),
                 ContentBlock::Image(img) => {
+                    let index = mapping.image_count;
+                    mapping.image_count += 1;
                     let bytes = decode_image_data(&img.data);
-                    let persisted = match (images, bytes.as_deref()) {
-                        (Some(store), Some(bytes)) => store.persist(&img.mime_type, bytes).ok(),
-                        _ => None,
+                    let placeholder = |bytes: Option<&[u8]>| match bytes {
+                        Some(bytes) => format!("[image: {}, {} bytes]", img.mime_type, bytes.len()),
+                        None => format!("[image: {}]", img.mime_type),
                     };
-                    if let (Some(path), None) = (persisted, image.as_ref()) {
-                        image = Some(serde_json::json!({
-                            "path": path.to_string_lossy(),
-                            "mime_type": img.mime_type,
-                            "source": "tool_result",
-                        }));
-                    } else {
-                        let placeholder = match bytes {
-                            Some(bytes) => format!("[image: {}, {} bytes]", img.mime_type, bytes.len()),
-                            None => format!("[image: {}]", img.mime_type),
-                        };
-                        items.push(AcpToolCallContentItem::Content {
-                            content: AcpToolCallTextBlock {
-                                block_type: AcpToolCallTextBlockType::Text,
-                                text: placeholder,
-                            },
-                        });
+                    match (images, bytes.as_deref()) {
+                        (Some(store), Some(data)) => match store.persist(&img.mime_type, data) {
+                            Ok(path) => {
+                                if mapping.image.is_none() {
+                                    mapping.image = Some(serde_json::json!({
+                                        "path": path.to_string_lossy(),
+                                        "mime_type": img.mime_type,
+                                        "source": "tool_result",
+                                    }));
+                                } else {
+                                    mapping.dropped_images += 1;
+                                    items.push(text_content_item(placeholder(Some(data))));
+                                }
+                            }
+                            Err(error) => {
+                                mapping.failed_images.push(ToolImageFailure {
+                                    index,
+                                    mime_type: img.mime_type.clone(),
+                                    byte_len: data.len(),
+                                    error,
+                                });
+                                items.push(text_content_item(placeholder(Some(data))));
+                            }
+                        },
+                        (Some(_store), None) => {
+                            // Bad base64: no decoded bytes exist, so byte_len is 0.
+                            mapping.failed_images.push(ToolImageFailure {
+                                index,
+                                mime_type: img.mime_type.clone(),
+                                byte_len: 0,
+                                error: ToolImageError::DecodeFailed,
+                            });
+                            items.push(text_content_item(placeholder(None)));
+                        }
+                        (None, _) => {
+                            // No store wired (e.g. snapshot projection): keep the
+                            // legacy placeholder, silent (no failure diagnostics).
+                            items.push(text_content_item(placeholder(bytes.as_deref())));
+                        }
                     }
                 }
                 _ => {}
@@ -523,7 +603,8 @@ fn map_tool_call_content(
         }
     }
 
-    (if items.is_empty() { None } else { Some(items) }, image)
+    mapping.items = if items.is_empty() { None } else { Some(items) };
+    mapping
 }
 
 /// ACP carries image bytes as standard base64.
@@ -620,5 +701,287 @@ mod tests {
             json["data"]["update"]["content"][0]["content"]["text"],
             "[image: image/png, 14 bytes]"
         );
+    }
+
+    // ─── P5-1634 B: ACP tool-image persistence diagnostics ───────────────────
+
+    fn image_content(bytes: &[u8], mime_type: &str) -> SdkToolCallContent {
+        use base64::Engine;
+        let image = ImageContent::new(base64::engine::general_purpose::STANDARD.encode(bytes), mime_type);
+        SdkToolCallContent::from(ContentBlock::Image(image))
+    }
+
+    /// Workspace where `.aionui` is a regular file → `for_workspace` (no
+    /// fallback) fails with `CreateDirFailed`, like a read-only workspace.
+    fn blocked_workspace_store() -> (tempfile::TempDir, ToolImageStore) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".aionui"), b"not a directory").unwrap();
+        let store = ToolImageStore::for_workspace(dir.path());
+        (dir, store)
+    }
+
+    #[test]
+    fn read_only_store_mapping_carries_failure_diagnostics() {
+        let (_dir, store) = blocked_workspace_store();
+        let content = vec![image_content(b"fake-png-bytes", "image/png")];
+
+        let mapping = map_tool_call_content(&content, Some(&store));
+
+        assert!(mapping.image.is_none(), "nothing persisted");
+        assert_eq!(mapping.image_count, 1);
+        assert_eq!(mapping.dropped_images, 0);
+        assert_eq!(mapping.failed_images.len(), 1);
+        let failure = &mapping.failed_images[0];
+        assert_eq!(failure.index, 0);
+        assert_eq!(failure.mime_type, "image/png");
+        assert_eq!(failure.byte_len, 14);
+        assert_eq!(failure.error, ToolImageError::CreateDirFailed);
+        let items = mapping.items.expect("placeholder item");
+        let json = serde_json::to_value(&items[0]).unwrap();
+        assert_eq!(json["content"]["text"], "[image: image/png, 14 bytes]");
+    }
+
+    #[test]
+    fn none_store_is_silent() {
+        let content = vec![image_content(b"fake-png-bytes", "image/png")];
+
+        let mapping = map_tool_call_content(&content, None);
+
+        assert!(mapping.image.is_none());
+        assert!(
+            mapping.failed_images.is_empty(),
+            "no store is silent (snapshot projection)"
+        );
+        assert_eq!(mapping.dropped_images, 0);
+        assert_eq!(mapping.image_count, 1);
+        let items = mapping.items.expect("placeholder item");
+        let json = serde_json::to_value(&items[0]).unwrap();
+        assert_eq!(json["content"]["text"], "[image: image/png, 14 bytes]");
+    }
+
+    #[test]
+    fn multi_image_first_persists_second_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ToolImageStore::for_workspace(dir.path());
+        let content = vec![
+            image_content(b"first-image", "image/png"),
+            image_content(b"second-image", "image/jpeg"),
+        ];
+
+        let mapping = map_tool_call_content(&content, Some(&store));
+
+        let image = mapping.image.expect("first image persisted");
+        assert_eq!(image["mime_type"], "image/png");
+        assert_eq!(image["source"], "tool_result");
+        assert_eq!(std::fs::read(image["path"].as_str().unwrap()).unwrap(), b"first-image");
+        assert!(mapping.failed_images.is_empty());
+        assert_eq!(mapping.dropped_images, 1);
+        assert_eq!(mapping.image_count, 2);
+        let items = mapping.items.expect("placeholder for the dropped extra");
+        assert_eq!(items.len(), 1);
+        let json = serde_json::to_value(&items[0]).unwrap();
+        assert_eq!(json["content"]["text"], "[image: image/jpeg, 12 bytes]");
+    }
+
+    #[test]
+    fn multi_image_all_fail_records_each_index() {
+        let (_dir, store) = blocked_workspace_store();
+        let content = vec![
+            image_content(b"png-bytes-1", "image/png"),
+            image_content(b"png-bytes-22", "image/jpeg"),
+        ];
+
+        let mapping = map_tool_call_content(&content, Some(&store));
+
+        assert!(mapping.image.is_none());
+        assert_eq!(mapping.image_count, 2);
+        assert_eq!(mapping.dropped_images, 0);
+        assert_eq!(
+            mapping.failed_images,
+            vec![
+                ToolImageFailure {
+                    index: 0,
+                    mime_type: "image/png".to_owned(),
+                    byte_len: 11,
+                    error: ToolImageError::CreateDirFailed,
+                },
+                ToolImageFailure {
+                    index: 1,
+                    mime_type: "image/jpeg".to_owned(),
+                    byte_len: 12,
+                    error: ToolImageError::CreateDirFailed,
+                },
+            ]
+        );
+        assert_eq!(mapping.failed_images[0].error.reason(), "create_dir_failed");
+        assert_eq!(mapping.failed_images[1].error.reason(), "create_dir_failed");
+        let items = mapping.items.expect("two placeholders");
+        assert_eq!(items.len(), 2);
+        let json0 = serde_json::to_value(&items[0]).unwrap();
+        let json1 = serde_json::to_value(&items[1]).unwrap();
+        assert_eq!(json0["content"]["text"], "[image: image/png, 11 bytes]");
+        assert_eq!(json1["content"]["text"], "[image: image/jpeg, 12 bytes]");
+    }
+
+    #[test]
+    fn invalid_base64_image_records_decode_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ToolImageStore::for_workspace(dir.path());
+        let bad = ImageContent::new("!!!not-base64!!!", "image/png");
+        let content = vec![SdkToolCallContent::from(ContentBlock::Image(bad))];
+
+        let mapping = map_tool_call_content(&content, Some(&store));
+
+        assert!(mapping.image.is_none());
+        assert_eq!(mapping.image_count, 1);
+        assert_eq!(mapping.failed_images.len(), 1);
+        let failure = &mapping.failed_images[0];
+        assert_eq!(failure.index, 0);
+        assert_eq!(failure.mime_type, "image/png");
+        assert_eq!(failure.byte_len, 0, "undecodable payload has no decoded byte length");
+        assert_eq!(failure.error, ToolImageError::DecodeFailed);
+        assert_eq!(failure.error.reason(), "decode_failed");
+        let items = mapping.items.expect("placeholder");
+        let json = serde_json::to_value(&items[0]).unwrap();
+        assert_eq!(json["content"]["text"], "[image: image/png]");
+    }
+
+    fn capture_logs(max_level: tracing::Level, f: impl FnOnce()) -> String {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::fmt;
+
+        #[derive(Clone)]
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buffer = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let make_writer = {
+            let buffer = Arc::clone(&buffer);
+            move || SharedBuf(Arc::clone(&buffer))
+        };
+
+        // Keep a second thread-local dispatch registered for the duration of
+        // the capture, so a concurrent test thread without a subscriber cannot
+        // cache `Interest::never` for our callsites globally (same technique as
+        // `task_manager::tests::capture_logs`).
+        let _second_dispatch = tracing::Dispatch::new(
+            fmt::Subscriber::builder()
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer(std::io::sink)
+                .with_ansi(false)
+                .finish(),
+        );
+
+        let subscriber = fmt::Subscriber::builder()
+            .with_max_level(max_level)
+            .with_writer(make_writer)
+            .with_ansi(false)
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            f()
+        });
+
+        String::from_utf8(buffer.lock().unwrap().clone()).unwrap()
+    }
+
+    #[test]
+    fn unpersistable_tool_image_emits_structured_warn_with_session_id() {
+        let (_dir, store) = blocked_workspace_store();
+        let notif = image_tool_update("tool-img", "image/png", b"fake-png-bytes");
+        let logs = capture_logs(tracing::Level::WARN, || {
+            let mut todo_tool_call_ids = TodoToolCallIds::new();
+            let events = session_notification_to_events_with_todo_ids(&notif, &mut todo_tool_call_ids, Some(&store));
+            assert_eq!(events.len(), 1, "{events:?}");
+        });
+
+        assert!(
+            logs.contains("tool result image could not be persisted; degraded to a text placeholder"),
+            "missing legacy message: {logs}"
+        );
+        assert!(
+            logs.contains("session_id=sess-1") || logs.contains("session_id=\"sess-1\""),
+            "ACP path logs session_id: {logs}"
+        );
+        assert!(
+            logs.contains("tool_use_id=tool-img") || logs.contains("tool_use_id=\"tool-img\""),
+            "logs tool_use_id: {logs}"
+        );
+        assert!(
+            logs.contains("reason=\"create_dir_failed\"") || logs.contains("reason=create_dir_failed"),
+            "logs reason: {logs}"
+        );
+        assert!(
+            logs.contains("mime_type=image/png") || logs.contains("mime_type=\"image/png\""),
+            "logs mime_type: {logs}"
+        );
+        assert!(logs.contains("byte_len=14"), "logs byte_len: {logs}");
+        assert!(logs.contains("image_index=0"), "logs image_index: {logs}");
+        assert!(logs.contains("image_count=1"), "logs image_count: {logs}");
+        assert!(
+            !logs.contains("conversation_id"),
+            "ACP path must not log the ACP session id as conversation_id: {logs}"
+        );
+    }
+
+    #[test]
+    fn none_store_tool_image_emits_no_persist_warn() {
+        let notif = image_tool_update("tool-img", "image/png", b"fake-png-bytes");
+        let logs = capture_logs(tracing::Level::TRACE, || {
+            let mut todo_tool_call_ids = TodoToolCallIds::new();
+            let events = session_notification_to_events_with_todo_ids(&notif, &mut todo_tool_call_ids, None);
+            assert_eq!(events.len(), 1, "{events:?}");
+        });
+
+        assert!(
+            !logs.contains("tool result image could not be persisted"),
+            "no store (snapshot projection) stays silent: {logs}"
+        );
+    }
+
+    #[test]
+    fn dropped_extra_tool_image_emits_debug_with_session_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ToolImageStore::for_workspace(dir.path());
+        let first = image_content(b"first-image", "image/png");
+        let second = image_content(b"second-image", "image/png");
+        let notif = SessionNotification::new(
+            "sess-1",
+            SessionUpdate::ToolCallUpdate(SdkToolCallUpdate::new(
+                "tool-img".to_string(),
+                ToolCallUpdateFields::new()
+                    .status(SdkToolCallStatus::Completed)
+                    .content(vec![first, second]),
+            )),
+        );
+        let logs = capture_logs(tracing::Level::DEBUG, || {
+            let mut todo_tool_call_ids = TodoToolCallIds::new();
+            let events = session_notification_to_events_with_todo_ids(&notif, &mut todo_tool_call_ids, Some(&store));
+            assert_eq!(events.len(), 1, "{events:?}");
+        });
+
+        assert!(
+            logs.contains("additional tool result images degraded to text placeholders"),
+            "missing extra-image debug: {logs}"
+        );
+        assert!(
+            logs.contains("session_id=sess-1") || logs.contains("session_id=\"sess-1\""),
+            "ACP path logs session_id: {logs}"
+        );
+        assert!(logs.contains("dropped_images=1"), "logs dropped_images: {logs}");
+        assert!(logs.contains("image_count=2"), "logs image_count: {logs}");
+        assert!(!logs.contains("conversation_id"), "{logs}");
     }
 }
