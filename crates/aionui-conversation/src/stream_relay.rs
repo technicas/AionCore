@@ -1821,43 +1821,15 @@ mod tests {
     use aionui_ai_agent::protocol::events::{ErrorEventData, FinishEventData, TextEventData, ThinkingEventData};
     use aionui_db::DbError;
     use aionui_db::models::MessageRow;
-    use std::io::Write;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use tracing::Level;
-    use tracing_subscriber::fmt;
 
     // ── run() async tests ─────────────────────────────────────────
-
-    #[derive(Clone)]
-    struct SharedLogBuffer(Arc<Mutex<Vec<u8>>>);
-
-    impl Write for SharedLogBuffer {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().expect("log buffer lock").extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    fn capture_logs(level: Level, f: impl FnOnce()) -> String {
-        let buffer = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let make_writer = {
-            let buffer = Arc::clone(&buffer);
-            move || SharedLogBuffer(Arc::clone(&buffer))
-        };
-        let subscriber = fmt::Subscriber::builder()
-            .with_max_level(level)
-            .with_writer(make_writer)
-            .with_ansi(false)
-            .finish();
-
-        tracing::subscriber::with_default(subscriber, f);
-        String::from_utf8(buffer.lock().expect("log buffer lock").clone()).expect("utf8 logs")
-    }
+    //
+    // The feedback diagnostics log capture test lives in its own integration
+    // test binary (`tests/stream_relay_diagnostics_log.rs`, BUG-222): the
+    // thread-local `tracing` subscriber it needs is raced by the other unit
+    // tests running in parallel in this binary.
 
     #[derive(Default)]
     struct RecordingSkillResolverForRelay {
@@ -2579,47 +2551,6 @@ mod tests {
         let content: serde_json::Value = serde_json::from_str(&msg.content).unwrap();
         assert_eq!(content["content"], "Something went wrong");
         assert_eq!(content["type"], "error");
-    }
-
-    #[test]
-    fn stream_relay_emits_feedback_runtime_terminal_log() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let captured = capture_logs(Level::INFO, || {
-            runtime.block_on(async {
-                let repo = Arc::new(RecordingRepo::new());
-                let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
-                let (tx, rx) = broadcast::channel(64);
-
-                let relay = StreamRelay::new(
-                    "conv-1".into(),
-                    "asst-1".into(),
-                    "turn-1".into(),
-                    "user-1".into(),
-                    repo,
-                    bus,
-                );
-
-                tx.send(AgentStreamEvent::Error(ErrorEventData::legacy(
-                    "Something went wrong",
-                    None,
-                )))
-                .unwrap();
-                drop(tx);
-
-                relay.consume(rx).await;
-            });
-        });
-
-        assert!(captured.contains("aionui_feedback_diagnostics"), "{captured}");
-        assert!(captured.contains("feedback.runtime.turn_terminal"), "{captured}");
-        assert!(captured.contains("conversation_id=conv-1"), "{captured}");
-        assert!(captured.contains("turn_id=turn-1"), "{captured}");
-        assert!(captured.contains("msg_id=asst-1"), "{captured}");
-        assert!(captured.contains("event_type=Error"), "{captured}");
-        assert!(captured.contains("text_len=0"), "{captured}");
     }
 
     #[tokio::test]
