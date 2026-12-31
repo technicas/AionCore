@@ -180,6 +180,7 @@ impl ConversationService {
         &self,
         user_id: &str,
         conversation_id: &str,
+        epoch: i64,
         turns_used: i64,
         max_turns: u32,
         continued_at: i64,
@@ -187,6 +188,7 @@ impl ConversationService {
         let payload = GoalContinuedPayload {
             user_id: user_id.to_owned(),
             conversation_id: conversation_id.to_owned(),
+            epoch: u64::try_from(epoch).unwrap_or(0),
             turn_id: None,
             turns_used: u32::try_from(turns_used).unwrap_or(u32::MAX),
             max_turns,
@@ -209,6 +211,7 @@ impl ConversationService {
         let payload = GoalStoppedPayload {
             user_id: user_id.to_owned(),
             conversation_id: conversation_id.to_owned(),
+            epoch: u64::try_from(row.epoch).unwrap_or(0),
             reason,
             turns_used: u32::try_from(row.turns_used).unwrap_or(u32::MAX),
             max_turns: state::goal_budget().max_turns,
@@ -893,7 +896,14 @@ impl ConversationService {
         }
         let generation = self.mark_goal_inflight(conversation_id);
         self.broadcast_goal_state(user_id, conversation_id, Some(&scheduled));
-        self.broadcast_goal_continued(user_id, conversation_id, scheduled.turns_used, budget.max_turns, now);
+        self.broadcast_goal_continued(
+            user_id,
+            conversation_id,
+            scheduled.epoch,
+            scheduled.turns_used,
+            budget.max_turns,
+            now,
+        );
         info!(
             conversation_id,
             turns_used = scheduled.turns_used,

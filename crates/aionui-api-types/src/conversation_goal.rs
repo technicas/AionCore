@@ -105,6 +105,10 @@ pub struct GoalStateChangedPayload {
 pub struct GoalContinuedPayload {
     pub user_id: String,
     pub conversation_id: String,
+    /// Budget epoch this frame belongs to, matching `ConversationGoalDto.epoch`.
+    /// Pre-epoch frames omit the field and deserialize as `0` (unknown).
+    #[serde(default)]
+    pub epoch: u64,
     /// `None` at scheduling time; the turn id is correlated by the
     /// `auto_continue` origin on `message.stream` / `turn.completed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -120,6 +124,10 @@ pub struct GoalContinuedPayload {
 pub struct GoalStoppedPayload {
     pub user_id: String,
     pub conversation_id: String,
+    /// Budget epoch this frame belongs to, matching `ConversationGoalDto.epoch`.
+    /// Pre-epoch frames omit the field and deserialize as `0` (unknown).
+    #[serde(default)]
+    pub epoch: u64,
     pub reason: AutonomyStopReason,
     pub turns_used: u32,
     pub max_turns: u32,
@@ -165,6 +173,7 @@ mod tests {
         let payload = GoalContinuedPayload {
             user_id: "u1".to_owned(),
             conversation_id: "c1".to_owned(),
+            epoch: 2,
             turn_id: None,
             turns_used: 2,
             max_turns: 50,
@@ -175,6 +184,50 @@ mod tests {
         assert!(value.get("turn_id").is_none());
         assert_eq!(value["origin"], json!("auto_continue"));
         assert_eq!(value["turns_used"], json!(2));
+        assert_eq!(value["epoch"], json!(2));
+    }
+
+    #[test]
+    fn continued_payload_without_epoch_deserializes_as_zero() {
+        // Frames emitted before `epoch` existed must still parse (0 = unknown).
+        let legacy = json!({
+            "user_id": "u1",
+            "conversation_id": "c1",
+            "turns_used": 2,
+            "max_turns": 50,
+            "origin": "auto_continue",
+            "continued_at": 123,
+        });
+        let back: GoalContinuedPayload = serde_json::from_value(legacy).unwrap();
+        assert_eq!(back.epoch, 0);
+        assert_eq!(back.turn_id, None);
+    }
+
+    #[test]
+    fn stopped_payload_serializes_epoch_and_tolerates_missing_epoch() {
+        let payload = GoalStoppedPayload {
+            user_id: "u1".to_owned(),
+            conversation_id: "c1".to_owned(),
+            epoch: 3,
+            reason: AutonomyStopReason::NoProgress,
+            turns_used: 3,
+            max_turns: 50,
+            stopped_at: 456,
+        };
+        let value = serde_json::to_value(&payload).unwrap();
+        assert_eq!(value["epoch"], json!(3));
+        assert_eq!(value["reason"], json!("no_progress"));
+
+        let legacy = json!({
+            "user_id": "u1",
+            "conversation_id": "c1",
+            "reason": "no_progress",
+            "turns_used": 3,
+            "max_turns": 50,
+            "stopped_at": 456,
+        });
+        let back: GoalStoppedPayload = serde_json::from_value(legacy).unwrap();
+        assert_eq!(back.epoch, 0);
     }
 
     #[test]

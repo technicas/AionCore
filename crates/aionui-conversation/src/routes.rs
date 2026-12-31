@@ -505,13 +505,35 @@ async fn get_goal(
     Ok(Json(ApiResponse::ok(response)))
 }
 
+/// Maps `PUT /goal` body extraction failures to the Goal error contract.
+///
+/// Malformed bodies (missing fields, wrong types, invalid JSON) answer with
+/// `GOAL_INVALID_INPUT`, matching service-side input validation. The message
+/// is a fixed text per rejection kind: the axum/serde `body_text()` echoes
+/// scalar request values, so it is deliberately not forwarded. Transport
+/// failures (missing JSON content type, oversized body) keep the generic
+/// `ApiError` mapping.
+fn goal_put_json_rejection(rejection: JsonRejection) -> ApiError {
+    let message = match rejection {
+        JsonRejection::JsonDataError(_) => "Invalid Goal request body: missing required fields or wrong field types",
+        JsonRejection::JsonSyntaxError(_) => "Invalid Goal request body: malformed JSON",
+        other => return ApiError::from(other),
+    };
+    ApiError::coded(
+        StatusCode::BAD_REQUEST,
+        aionui_api_types::GOAL_ERROR_INVALID_INPUT,
+        message,
+        None,
+    )
+}
+
 async fn put_goal(
     State(state): State<ConversationRouterState>,
     Extension(user): Extension<CurrentUser>,
     Path(id): Path<String>,
     body: Result<Json<CreateOrUpdateConversationGoalRequest>, JsonRejection>,
 ) -> Result<Json<ApiResponse<ConversationGoalStateResponse>>, ApiError> {
-    let Json(req) = body.map_err(ApiError::from)?;
+    let Json(req) = body.map_err(goal_put_json_rejection)?;
     let response = state
         .service
         .put_goal(&user.id, &id, req)
@@ -905,6 +927,66 @@ mod error_mapping_tests {
         let details = app.error_details().expect("details should be present");
         assert_eq!(details["backend"], "openclaw");
         assert_eq!(details["port"], 18789);
+    }
+}
+
+#[cfg(test)]
+mod goal_put_json_rejection_tests {
+    use super::*;
+    use axum::extract::FromRequest;
+
+    fn put_goal_request(content_type: Option<&str>, body: &str) -> axum::http::Request<axum::body::Body> {
+        let mut builder = axum::http::Request::builder()
+            .method("PUT")
+            .uri("/api/conversations/conv_1/goal");
+        if let Some(content_type) = content_type {
+            builder = builder.header(axum::http::header::CONTENT_TYPE, content_type);
+        }
+        builder.body(axum::body::Body::from(body.to_owned())).unwrap()
+    }
+
+    async fn put_goal_body_rejection(body: &str) -> JsonRejection {
+        <Json<CreateOrUpdateConversationGoalRequest> as FromRequest<()>>::from_request(
+            put_goal_request(Some("application/json"), body),
+            &(),
+        )
+        .await
+        .expect_err("request body must be rejected")
+    }
+
+    const DATA_ERROR_MESSAGE: &str = "Invalid Goal request body: missing required fields or wrong field types";
+    const SYNTAX_ERROR_MESSAGE: &str = "Invalid Goal request body: malformed JSON";
+
+    #[tokio::test]
+    async fn malformed_goal_put_bodies_map_to_goal_invalid_input() {
+        // Fixed messages only: request values (e.g. `integer `123`` from serde)
+        // must never be echoed back to the client.
+        for (body, expected_message) in [
+            (r#"{"done_criteria":"tests pass"}"#, DATA_ERROR_MESSAGE),
+            (r#"{"text":123}"#, DATA_ERROR_MESSAGE),
+            (r#"{"text":"ok","done_criteria":5}"#, DATA_ERROR_MESSAGE),
+            (r#"{"text":"#, SYNTAX_ERROR_MESSAGE),
+        ] {
+            let rejection = put_goal_body_rejection(body).await;
+            let error = goal_put_json_rejection(rejection);
+            assert_eq!(error.status_code(), StatusCode::BAD_REQUEST, "body: {body}");
+            assert_eq!(error.error_code(), "GOAL_INVALID_INPUT", "body: {body}");
+            let message = error.public_message();
+            assert_eq!(message, expected_message, "body: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_json_content_type_keeps_transport_error_mapping() {
+        let rejection = <Json<CreateOrUpdateConversationGoalRequest> as FromRequest<()>>::from_request(
+            put_goal_request(None, r#"{"text":"ok"}"#),
+            &(),
+        )
+        .await
+        .expect_err("missing content-type must be rejected");
+        let error = goal_put_json_rejection(rejection);
+        assert_eq!(error.status_code(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(error.error_code(), "UNSUPPORTED_MEDIA_TYPE");
     }
 }
 

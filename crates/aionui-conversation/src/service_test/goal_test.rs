@@ -338,6 +338,7 @@ async fn put_goal_schedules_hidden_turns_until_no_progress_stops_it() {
     for (index, event) in continued.iter().enumerate() {
         assert_eq!(event.data["origin"], json!("auto_continue"));
         assert_eq!(event.data["turns_used"], json!(index as u64 + 1));
+        assert_eq!(event.data["epoch"], json!(1));
         assert!(
             event.data.get("turn_id").is_none(),
             "turn_id may be null at schedule time"
@@ -347,6 +348,7 @@ async fn put_goal_schedules_hidden_turns_until_no_progress_stops_it() {
     assert_eq!(stopped_events.len(), 1);
     assert_eq!(stopped_events[0].data["reason"], json!("no_progress"));
     assert_eq!(stopped_events[0].data["turns_used"], json!(3));
+    assert_eq!(stopped_events[0].data["epoch"], json!(1));
     assert!(events.iter().any(|event| event.name == "goal.stateChanged"));
     assert!(
         events
@@ -388,6 +390,7 @@ async fn completion_marker_completes_goal_and_halts_scheduling() {
     let stopped: Vec<_> = events.iter().filter(|event| event.name == "goal.stopped").collect();
     assert_eq!(stopped.len(), 1);
     assert_eq!(stopped[0].data["reason"], json!("goal_complete"));
+    assert_eq!(stopped[0].data["epoch"], json!(1));
 
     harness.service.stop_goal_watchdog();
     harness.db.close().await;
@@ -625,7 +628,86 @@ async fn user_message_and_cancel_reset_or_pause_the_goal() {
             .iter()
             .any(|event| event.name == "goal.stopped" && event.data["reason"] == json!("user_cancel"))
     );
+    let stopped_events: Vec<_> = events.iter().filter(|event| event.name == "goal.stopped").collect();
+    assert_eq!(stopped_events.len(), 2);
+    assert_eq!(stopped_events[0].data["reason"], json!("user_stop"));
+    assert_eq!(stopped_events[0].data["epoch"], json!(1));
+    assert_eq!(stopped_events[1].data["reason"], json!("user_cancel"));
+    assert_eq!(stopped_events[1].data["epoch"], json!(2));
 
+    harness.db.close().await;
+}
+
+#[tokio::test]
+async fn goal_events_carry_the_current_epoch_after_bump() {
+    // Plain text replies never change the working-evidence fingerprint, so
+    // three auto-turns in a row stop the Goal with no_progress.
+    let (harness, _agent) = goal_harness(&[
+        "Still working on it.",
+        "Still working on it.",
+        "Still working on it.",
+        "extra",
+    ])
+    .await;
+
+    let created = harness
+        .service
+        .put_goal(
+            GOAL_USER,
+            GOAL_CONV,
+            GoalHarness::put_request("Ship the feature", Some("tests pass")),
+        )
+        .await
+        .unwrap()
+        .goal
+        .unwrap();
+    assert_eq!(created.epoch, 1);
+
+    // Stop before any auto turn is scheduled: the frame carries epoch 1.
+    let paused = harness
+        .service
+        .stop_goal(GOAL_USER, GOAL_CONV)
+        .await
+        .unwrap()
+        .goal
+        .unwrap();
+    assert_eq!(paused.epoch, 1);
+    let events = harness.broadcaster.take_events();
+    let stopped: Vec<_> = events.iter().filter(|event| event.name == "goal.stopped").collect();
+    assert_eq!(stopped.len(), 1);
+    assert_eq!(stopped[0].data["reason"], json!("user_stop"));
+    assert_eq!(stopped[0].data["epoch"], json!(1));
+
+    // Resume opens epoch 2; every auto-continue frame of the new cycle carries it.
+    let resumed = harness
+        .service
+        .resume_goal(GOAL_USER, GOAL_CONV)
+        .await
+        .unwrap()
+        .goal
+        .unwrap();
+    assert_eq!(resumed.epoch, 2);
+    harness.service.start_goal_watchdog();
+
+    let stopped_later = wait_goal(&harness, "no_progress stop in epoch 2", |goal| {
+        goal.status == ConversationGoalStatus::Stopped && goal.epoch == 2
+    })
+    .await;
+    assert_eq!(stopped_later.last_stop_reason, Some(AutonomyStopReason::NoProgress));
+    assert_eq!(stopped_later.turns_used, 3);
+
+    let events = harness.broadcaster.take_events();
+    let continued: Vec<_> = events.iter().filter(|event| event.name == "goal.continued").collect();
+    assert_eq!(continued.len(), 3);
+    for event in &continued {
+        assert_eq!(event.data["epoch"], json!(2));
+    }
+    let stopped: Vec<_> = events.iter().filter(|event| event.name == "goal.stopped").collect();
+    assert_eq!(stopped.len(), 1);
+    assert_eq!(stopped[0].data["reason"], json!("no_progress"));
+    assert_eq!(stopped[0].data["epoch"], json!(2));
+
+    harness.service.stop_goal_watchdog();
     harness.db.close().await;
 }
 
