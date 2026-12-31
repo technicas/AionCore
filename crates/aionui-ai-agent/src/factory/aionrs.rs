@@ -781,6 +781,7 @@ async fn row_to_mcp_server_config(
                 headers: None,
                 deferred: Some(false),
                 startup_timeout_ms: None,
+                request_timeout_ms: None,
             })
         }
         "http" | "streamable_http" => {
@@ -807,6 +808,7 @@ async fn row_to_mcp_server_config(
                 headers: Some(headers),
                 deferred: Some(false),
                 startup_timeout_ms: None,
+                request_timeout_ms: None,
             })
         }
         "sse" => {
@@ -833,6 +835,7 @@ async fn row_to_mcp_server_config(
                 headers: Some(headers),
                 deferred: Some(false),
                 startup_timeout_ms: None,
+                request_timeout_ms: None,
             })
         }
         other => Err(format!("unsupported transport_type: {other}")),
@@ -862,6 +865,7 @@ async fn session_server_to_mcp_server_config(
                 headers: None,
                 deferred: Some(false),
                 startup_timeout_ms: None,
+                request_timeout_ms: None,
             })
         }
         SessionMcpTransport::Http { url, headers } => {
@@ -877,6 +881,7 @@ async fn session_server_to_mcp_server_config(
                 headers: Some(headers.clone()),
                 deferred: Some(false),
                 startup_timeout_ms: None,
+                request_timeout_ms: None,
             })
         }
         SessionMcpTransport::Sse { url, headers } => {
@@ -892,6 +897,7 @@ async fn session_server_to_mcp_server_config(
                 headers: Some(headers.clone()),
                 deferred: Some(false),
                 startup_timeout_ms: None,
+                request_timeout_ms: None,
             })
         }
         SessionMcpTransport::StreamableHttp { url, headers } => {
@@ -907,6 +913,7 @@ async fn session_server_to_mcp_server_config(
                 headers: Some(headers.clone()),
                 deferred: Some(false),
                 startup_timeout_ms: None,
+                request_timeout_ms: None,
             })
         }
     }
@@ -1007,6 +1014,7 @@ fn team_mcp_to_config(cfg: &TeamMcpStdioConfig) -> HashMap<String, McpServerConf
         headers: None,
         deferred: Some(false),
         startup_timeout_ms: None,
+        request_timeout_ms: None,
     };
 
     HashMap::from([(TEAM_MCP_SERVER_NAME.to_owned(), server)])
@@ -2323,6 +2331,7 @@ mod tests {
                 headers: None,
                 deferred: Some(false),
                 startup_timeout_ms: None,
+                request_timeout_ms: None,
             },
         )]);
 
@@ -2655,6 +2664,7 @@ mod tests {
             headers: None,
             deferred: None,
             startup_timeout_ms: None,
+            request_timeout_ms: None,
         }
     }
 
