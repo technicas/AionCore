@@ -227,7 +227,7 @@ const GODEBUG_DISABLE_HTTP2_CLIENT: &str = "http2client=0";
 /// servers default to locale encodings unless `PYTHONUTF8=1` and
 /// `PYTHONIOENCODING=utf-8` are set (`agy` only began setting `PYTHONUTF8=1`
 /// inside its own command runner in 1.5.1 — verified: `agy changelog` 1.5.1 —
-/// while [`crate::backend::cli_version::VERIFIED_AGY_VERSION`] supports 1.3.5+
+/// while [`crate::backend::cli_version::VERIFIED_AGY_VERSION`] is 1.6.7 (older installs may predate 1.5.1)
 /// and host-side hooks run outside `agy`'s internal shell wrapper).
 const DEFAULT_PYTHONUTF8: &str = "1";
 const DEFAULT_PYTHONIOENCODING: &str = "utf-8";

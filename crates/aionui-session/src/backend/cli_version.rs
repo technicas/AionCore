@@ -38,7 +38,7 @@ use crate::event::{LocalizedText, NoticeLevel};
 /// 0.147.0 and leaves it unverified rather than a floor anyone can install into.
 pub const VERIFIED_CLAUDE_VERSION: &str = "2.1.287";
 pub const VERIFIED_CODEX_VERSION: &str = "0.151.0";
-pub const VERIFIED_AGY_VERSION: &str = "1.3.5";
+pub const VERIFIED_AGY_VERSION: &str = "1.6.7";
 
 /// The verified release for a direct-CLI backend, keyed by the program name the
 /// backend spawns. `None` for anything not version-gated here.
@@ -475,15 +475,21 @@ mod tests {
         // The literal the other two CLIs already pin, which agy was missing: a
         // user on exactly the verified release is told nothing, and a bump that
         // lands without re-verifying against that exact binary breaks here.
-        assert_eq!(classify("1.3.5", VERIFIED_AGY_VERSION), VersionVerdict::Verified);
-        assert!(drift_notice("agy", "1.3.5", VERIFIED_AGY_VERSION).is_none());
+        assert_eq!(classify("1.6.7", VERIFIED_AGY_VERSION), VersionVerdict::Verified);
+        assert!(drift_notice("agy", "1.6.7", VERIFIED_AGY_VERSION).is_none());
 
         // agy prints a bare version, so the older/newer paths are worth pinning
         // on that exact shape rather than only on a decorated one.
         // 1.1.29 is OLDER than 1.2.0: the minor component decides, and a
         // lexical compare would get this backwards ("1.1.29" > "1.2.0").
         assert_eq!(classify("1.1.29", VERIFIED_AGY_VERSION), VersionVerdict::Older);
-        assert_eq!(classify("1.3.6", VERIFIED_AGY_VERSION), VersionVerdict::Newer);
+        assert_eq!(classify("1.6.8", VERIFIED_AGY_VERSION), VersionVerdict::Newer);
+        // One patch below the verified release is already Older: installs
+        // from 1.3.5 through 1.6.6 see the older-version Info drift notice.
+        assert_eq!(classify("1.6.6", VERIFIED_AGY_VERSION), VersionVerdict::Older);
+        let (level, _, localized) = drift_notice("agy", "1.6.6", VERIFIED_AGY_VERSION).expect("1.6.6 drifts older");
+        assert_eq!(level, NoticeLevel::Info);
+        assert_eq!(localized.code, CODE_CLI_VERSION_OLDER);
     }
 
     /// Both drift directions are `Info` — the tier the frontend draws as a quiet
