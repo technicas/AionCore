@@ -152,13 +152,98 @@ try {
     # code stays authoritative; an unset code still means failure.
     $ErrorActionPreference = 'Continue'
     $global:LASTEXITCODE = $null
-    # Redirect straight to the log instead of piping through Tee-Object. On
-    # Windows, a native command that leaves a grandchild holding stdout keeps a
-    # PowerShell pipeline open after `just` exits (observed: the gate finished
-    # and pushed, then hung before GATE_DONE). A file redirect has no pipe EOF
-    # to wait on.
-    & just push @forward 2>&1 >> $log
-    $exitCode = if ($null -eq $LASTEXITCODE) { 1 } else { [int]$LASTEXITCODE }
+    # P5-1841 (design-drafts/p1841/design-c.md): run `just push` through .NET
+    # Process with stdout/stderr pumped line-by-line into the log, and wait for
+    # the direct child only. The old `& just push @forward 2>&1 >> $log` was a
+    # PowerShell pipe that waited for EOF: on AionCore a leaked grandchild kept
+    # the pipe write end open long after `just` exited, so the wrapper hung
+    # ~54-55 min before GATE_DONE (fork.84 09:29:46 -> 10:23:47, fork.87
+    # 04:45:11 -> 05:40:17). A cmd-side file redirect avoids the EOF wait but
+    # holds the log file without write sharing, which makes the finalize
+    # Add-Content fail (isolated test f). The pump writes the log itself and
+    # closes before finalize, so neither problem applies.
+    if (-not ('AionUiGateLogPump' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+using System.Threading;
+
+public static class AionUiGateLogPump
+{
+    private static readonly object Sync = new object();
+    private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false);
+    private static volatile bool _closed;
+    private static string _log;
+
+    private static void Append(string line)
+    {
+        if (_closed) return;
+        lock (Sync)
+        {
+            if (_closed) return;
+            for (int i = 0; ; i++)
+            {
+                try
+                {
+                    using (FileStream fs = new FileStream(_log, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
+                    using (StreamWriter sw = new StreamWriter(fs, Utf8))
+                    {
+                        sw.Write(line);
+                        sw.Write('\n');
+                    }
+                    return;
+                }
+                catch (IOException)
+                {
+                    if (i >= 20) throw;
+                    Thread.Sleep(5);
+                }
+            }
+        }
+    }
+
+    public static int Run(string fileName, string[] args, string workingDirectory, string logPath)
+    {
+        _log = logPath;
+        _closed = false;
+        ProcessStartInfo psi = new ProcessStartInfo(fileName);
+        psi.UseShellExecute = false;
+        psi.RedirectStandardOutput = true;
+        psi.RedirectStandardError = true;
+        psi.StandardOutputEncoding = Utf8;
+        psi.StandardErrorEncoding = Utf8;
+        psi.WorkingDirectory = workingDirectory;
+        foreach (string a in args) psi.ArgumentList.Add(a);
+
+        using (Process p = new Process())
+        {
+            p.StartInfo = psi;
+            p.OutputDataReceived += (s, e) => { if (e.Data != null) Append(e.Data); };
+            p.ErrorDataReceived += (s, e) => { if (e.Data != null) Append(e.Data); };
+            p.Start();
+            p.BeginOutputReadLine();
+            p.BeginErrorReadLine();
+            // Wait for the direct child only (HasExited poll). Do not use
+            // WaitForExit(): on .NET 11 both WaitForExit() and WaitForExit(-1)
+            // still wait for the async readers / pipe EOF (7.2 s with a
+            // grandchild holding the pipe for 8 s; WaitForExit(int.MaxValue)
+            // and this poll return in ~0.2 s).
+            while (!p.HasExited) Thread.Sleep(15);
+            int code = p.ExitCode;
+            // Let already-queued line events land, then close the pump so
+            // finalize can append to the log without racing the event threads.
+            Thread.Sleep(200);
+            lock (Sync) { _closed = true; }
+            return code;
+        }
+    }
+}
+'@
+    }
+    $pumpArgs = @('push') + @($forward | ForEach-Object { [string]$_ })
+    $exitCode = [int][AionUiGateLogPump]::Run('just', [string[]]$pumpArgs, (Get-Location).ProviderPath, $log)
     $exitCodeAssigned = $true
 } catch {
     if (-not $exitCodeAssigned) {
