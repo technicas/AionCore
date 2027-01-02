@@ -2724,6 +2724,12 @@ pub struct SessionBuildInputs<'a> {
     /// shell/exec deny applies. Derived by the factory from the single
     /// `is_channel_conversation(source, channel_chat_id)` predicate.
     pub channel_session: bool,
+    /// BUG-142 stage A: the resolved absolute `agy` binary path when the opt-in
+    /// ACP transport was selected for this conversation (`Some` = `agy acp`;
+    /// `None` = the existing direct-CLI transport, byte-identical). Decided ONCE
+    /// by `factory::antigravity::build` so hook preparation and the transport
+    /// choice agree, and the version probe + the spawn use the same binary.
+    pub antigravity_acp_program: Option<std::path::PathBuf>,
     /// REQ-034: optional host port for the team context-clear offer/reset.
     pub team_context_reset_port: Option<Arc<dyn crate::team_context_reset::TeamContextResetPort>>,
 }
@@ -2935,10 +2941,51 @@ pub async fn build_antigravity_instance(
         belongs_to_team: _,
         exclude_cua,
         channel_session: _,
+        antigravity_acp_program,
         team_context_reset_port: _,
     } = inputs;
 
     let (spec, mode, model) = spec_mode_model(&conversation_id, backend_session_id, config, session_snapshot, metadata);
+
+    if let Some(program) = antigravity_acp_program {
+        // BUG-142 stage A: opt-in `agy acp` transport. Fresh conversations
+        // only (the route gate excluded resume anchors and fork specs), no
+        // startup reconcile (model/mode are None below), no MCP injection, no
+        // hook, no skill extra args. The ACP session is deliberately detached
+        // from direct-CLI persistence (`acp_session_repo: None` → no anchor /
+        // runtime-state writes) and from the shared catalog (no
+        // `spawn_catalog_writeback`), and preloads an EMPTY handshake so a
+        // direct-CLI catalog persisted in `agent_metadata` cannot leak into
+        // the picker of an ACP session.
+        let full_auto = crate::factory::antigravity_full_auto(mode.as_deref(), metadata.yolo_id.as_deref());
+        let command = aionui_session::build_antigravity_acp_command(Some(program.clone()), full_auto);
+        let session_config =
+            build_antigravity_acp_session_config(program, &workspace, config, &skill_delivery, metadata, runtime_env);
+        let backend = aionui_session::AcpConnection::new(spawner, command)
+            .with_dialect(aionui_session::antigravity_acp_dialect())
+            .open_session(spec, session_config)
+            .await
+            .map_err(|e| match e {
+                aionui_session::BackendError::WorkspaceUnavailable(path) => {
+                    AgentError::workspace_path_runtime_unavailable(path)
+                }
+                e => AgentError::bad_gateway(format!("open antigravity acp session: {e}")),
+            })?;
+        let tool_images_fallback_root = work_dir.map(|dir| managed_tool_images_dir(dir, &conversation_id));
+        let task = SessionAgentTask::new_with_preload(
+            AgentType::Antigravity,
+            conversation_id,
+            user_id,
+            workspace,
+            backend,
+            None, // acp_session_repo: stage A writes no resume anchor / runtime state
+            &aionui_api_types::AgentHandshake::default(), // empty catalog preload
+            None,
+            Some(broadcaster),
+            tool_images_fallback_root,
+        );
+        return Ok(crate::agent_task::AgentInstance::Session(task));
+    }
 
     // Same MCP init surface and ordering as the claude/codex path: user servers
     // resolved from the repo, plus the inline snapshot, with the team
@@ -3035,6 +3082,118 @@ pub async fn build_antigravity_instance(
     Ok(crate::agent_task::AgentInstance::Session(task))
 }
 
+/// Pure builder for the opt-in ACP transport's `SessionConfig` (BUG-142
+/// stage A).
+///
+/// Everything stage A deliberately does NOT do is expressed here as
+/// `None`/empty: no model/mode (so `open_session` never spawns the startup
+/// reconcile and zero `session/set_mode`/`set_model` frames are written), no
+/// MCP servers (`session/new.mcpServers` stays `[]`), no hook body, no skill
+/// `--add-dir` extra args; the preset preamble is kept so the first prompt
+/// carries the same `[Assistant Rules]` block the direct CLI injects, and the
+/// agy default spawn env is applied on top of the agent + runtime env.
+pub(crate) fn build_antigravity_acp_session_config(
+    program: std::path::PathBuf,
+    workspace: &str,
+    config: &aionui_api_types::AcpBuildExtra,
+    skill_delivery: &crate::factory::ResolvedSkillDelivery,
+    metadata: &aionui_api_types::AgentMetadata,
+    runtime_env: &[(String, String)],
+) -> aionui_session::SessionConfig {
+    let mut spawn_env = assemble_spawn_env(&metadata.env, runtime_env);
+    aionui_session::apply_antigravity_default_spawn_env(&mut spawn_env);
+    aionui_session::SessionConfig {
+        cwd: Some(workspace.to_owned()),
+        model: None,
+        mode: None,
+        extra_args: Vec::new(),
+        idle_ttl_ms: None,
+        init: aionui_session::SessionInit {
+            mcp_servers: Vec::new(),
+            skills: config.skills.clone(),
+            preset_context: skill_delivery
+                .injected_prefix
+                .clone()
+                .or_else(|| config.preset_context.clone()),
+            skill_view_skills_dir: None,
+            skill_dirs: skill_delivery.skill_dirs.clone(),
+            session_snapshot: None,
+            resume: false,
+        },
+        spawn_env,
+        permission_hook_body: None,
+        cli_program: Some(program),
+        ..Default::default()
+    }
+}
+
+/// Decide whether an Antigravity conversation uses the opt-in `agy acp`
+/// transport (BUG-142 stage A). Returns the resolved absolute `agy` path the
+/// probe and the spawn must share, or `None` for the direct CLI.
+///
+/// `env_value` is the raw `AIONUI_ANTIGRAVITY_ACP` value — read by the caller
+/// and passed in, so this function never touches the process env itself. The
+/// cheap gate runs first: a conversation that is not opted in / channel /
+/// team-bound / resuming / forked never resolves or probes a binary.
+pub(crate) async fn antigravity_acp_route(
+    spawner: &Arc<dyn aionui_process::Spawner>,
+    env_value: Option<&str>,
+    channel_session: bool,
+    belongs_to_team: bool,
+    has_resume_anchor: bool,
+    has_fork: bool,
+) -> Option<std::path::PathBuf> {
+    let spawner = spawner.clone();
+    antigravity_acp_route_with(
+        env_value,
+        channel_session,
+        belongs_to_team,
+        has_resume_anchor,
+        has_fork,
+        || aionui_runtime::resolve_command_path("agy"),
+        move |program: std::path::PathBuf| {
+            let spawner = spawner.clone();
+            async move { aionui_session::probe_agy_acp_supported(&spawner, &program).await }
+        },
+    )
+    .await
+}
+
+/// Testable core of [`antigravity_acp_route`]: the program resolver and the
+/// version probe are injected (production passes PATH resolution + the cached
+/// `--version` probe; tests drive the positive path without a real agy).
+async fn antigravity_acp_route_with<R, P, Fut>(
+    env_value: Option<&str>,
+    channel_session: bool,
+    belongs_to_team: bool,
+    has_resume_anchor: bool,
+    has_fork: bool,
+    resolve_program: R,
+    probe: P,
+) -> Option<std::path::PathBuf>
+where
+    R: FnOnce() -> Option<std::path::PathBuf>,
+    P: FnOnce(std::path::PathBuf) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    if !aionui_session::agy_acp_gate(
+        env_value,
+        channel_session,
+        belongs_to_team,
+        has_resume_anchor,
+        has_fork,
+        true,
+    ) {
+        return None;
+    }
+    let program = resolve_program()?;
+    if probe(program.clone()).await {
+        Some(program)
+    } else {
+        None
+    }
+}
+
 /// claude/codex session started through the ACP factory is byte-equivalent to one
 /// started through the clean-slate registry.
 pub async fn build_session_instance(
@@ -3073,6 +3232,8 @@ pub async fn build_session_instance(
         belongs_to_team,
         exclude_cua,
         channel_session,
+        // Antigravity-only transport choice; claude/codex never take it.
+        antigravity_acp_program: _,
         team_context_reset_port,
     } = inputs;
 
@@ -7069,6 +7230,7 @@ mod build_mapping_tests {
                 belongs_to_team: false,
                 exclude_cua: false,
                 channel_session: false,
+                antigravity_acp_program: None,
                 team_context_reset_port: None,
             },
             spawner.clone(),
@@ -7136,6 +7298,7 @@ mod build_mapping_tests {
                 belongs_to_team: false,
                 exclude_cua: channel_session,
                 channel_session,
+                antigravity_acp_program: None,
                 team_context_reset_port: None,
             },
             spawner.clone(),
@@ -7214,6 +7377,7 @@ mod build_mapping_tests {
                 belongs_to_team: false,
                 exclude_cua: true,
                 channel_session: true,
+                antigravity_acp_program: None,
                 team_context_reset_port: None,
             },
             spawner.clone(),
@@ -7269,6 +7433,7 @@ mod build_mapping_tests {
                 belongs_to_team: false,
                 exclude_cua: false,
                 channel_session: false,
+                antigravity_acp_program: None,
                 team_context_reset_port: None,
             },
             spawner.clone(),
@@ -16497,5 +16662,212 @@ mod catalog_writeback_tests {
             !logs.contains("tool result image could not be persisted"),
             "the first image persisted, so no warn may fire: {logs}"
         );
+    }
+}
+
+#[cfg(test)]
+mod antigravity_acp_route_tests {
+    //! BUG-142 stage A: the opt-in `agy acp` route decision + SessionConfig.
+    use super::*;
+
+    /// Any spawn attempt is a bug on the gate-failure paths — this stub turns
+    /// "went to probe anyway" into a loud panic instead of a silent process.
+    struct PanicOnSpawnStub;
+
+    #[async_trait::async_trait]
+    impl aionui_process::Spawner for PanicOnSpawnStub {
+        async fn spawn(
+            &self,
+            _spec: aionui_common::CommandSpec,
+            _extra_env: &[(String, String)],
+            _opaque_owner_tag: &str,
+        ) -> Result<Arc<aionui_process::ManagedProcess>, aionui_process::ProcessError> {
+            panic!("antigravity_acp_route must not spawn a probe when the gate does not pass");
+        }
+    }
+
+    #[tokio::test]
+    async fn antigravity_acp_route_env_unset_never_probes_nor_takes_acp() {
+        let spawner: Arc<dyn aionui_process::Spawner> = Arc::new(PanicOnSpawnStub);
+        for env in [None, Some(""), Some("0"), Some("true"), Some("11")] {
+            assert!(
+                antigravity_acp_route(&spawner, env, false, false, false, false)
+                    .await
+                    .is_none(),
+                "env={env:?} must stay on the direct CLI without probing"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn antigravity_acp_route_gate_refusals_fall_back_to_direct() {
+        let spawner: Arc<dyn aionui_process::Spawner> = Arc::new(PanicOnSpawnStub);
+        for (channel, team, anchor, fork) in [
+            (true, false, false, false),
+            (false, true, false, false),
+            (false, false, true, false),
+            (false, false, false, true),
+        ] {
+            assert!(
+                antigravity_acp_route(&spawner, Some("1"), channel, team, anchor, fork)
+                    .await
+                    .is_none(),
+                "channel={channel} team={team} anchor={anchor} fork={fork} must stay direct"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn antigravity_acp_route_requires_a_resolved_program_and_a_passing_probe() {
+        // No resolved binary → None; the probe must not run.
+        let unresolved = antigravity_acp_route_with(
+            Some("1"),
+            false,
+            false,
+            false,
+            false,
+            || None,
+            |_p| async { panic!("probe must not run without a resolved agy path") },
+        )
+        .await;
+        assert!(unresolved.is_none());
+
+        // env=1 + resolved binary + probe success → Some(the same path).
+        let taken = antigravity_acp_route_with(
+            Some("1"),
+            false,
+            false,
+            false,
+            false,
+            || Some(std::path::PathBuf::from("/opt/agy/bin/agy")),
+            |p| async move { p.ends_with("agy") },
+        )
+        .await;
+        assert_eq!(taken, Some(std::path::PathBuf::from("/opt/agy/bin/agy")));
+
+        // Probe failure (timeout / old agy / spawn failure) → direct.
+        let failed = antigravity_acp_route_with(
+            Some("1"),
+            false,
+            false,
+            false,
+            false,
+            || Some(std::path::PathBuf::from("/opt/agy/bin/agy")),
+            |_p| async { false },
+        )
+        .await;
+        assert!(failed.is_none());
+    }
+
+    #[test]
+    fn antigravity_acp_session_config_has_no_mode_model_mcp_or_hook() {
+        use aionui_api_types::{
+            AgentEnvEntry, AgentHandshake, AgentMetadata, AgentSource, AgentSourceInfo, BehaviorPolicy,
+        };
+        use aionui_common::AgentType;
+        let metadata = AgentMetadata {
+            id: "test".into(),
+            icon: None,
+            name: "Test".into(),
+            name_i18n: None,
+            description: None,
+            description_i18n: None,
+            backend: Some("antigravity".into()),
+            agent_type: AgentType::Acp,
+            agent_source: AgentSource::Builtin,
+            agent_source_info: AgentSourceInfo::default(),
+            enabled: true,
+            available: true,
+            command: None,
+            resolved_command: None,
+            args: vec![],
+            // Explicit entries for all three default keys keep the ambient
+            // process env out of this assertion.
+            env: vec![
+                AgentEnvEntry {
+                    name: "GODEBUG".into(),
+                    value: "http2client=0,x=1".into(),
+                    description: None,
+                },
+                AgentEnvEntry {
+                    name: "PYTHONUTF8".into(),
+                    value: "1".into(),
+                    description: None,
+                },
+                AgentEnvEntry {
+                    name: "PYTHONIOENCODING".into(),
+                    value: "utf-8".into(),
+                    description: None,
+                },
+            ],
+            native_skills_dirs: None,
+            skill_delivery: None,
+            behavior_policy: BehaviorPolicy::default(),
+            yolo_id: Some("yolo".into()),
+            sort_order: 0,
+            team_capable: false,
+            last_check_status: None,
+            last_check_kind: None,
+            last_check_error_code: None,
+            last_check_error_message: None,
+            last_check_error_details: None,
+            last_check_guidance: None,
+            last_check_latency_ms: None,
+            last_check_at: None,
+            last_success_at: None,
+            last_failure_at: None,
+            handshake: AgentHandshake::default(),
+            has_command_override: false,
+            env_override_key_count: 0,
+        };
+        let config = aionui_api_types::AcpBuildExtra {
+            skills: vec!["skill-a".into()],
+            preset_context: Some("raw rules".into()),
+            session_mode: Some("yolo".into()),
+            current_model_id: Some("myoa888/deepseek-flash:low".into()),
+            thought_level: Some("high".into()),
+            ..Default::default()
+        };
+        let delivery = crate::factory::ResolvedSkillDelivery {
+            plan: crate::skill_delivery_plan::SkillDeliveryPlan::default(),
+            skill_dirs: vec![aionui_session::SkillDirSpec {
+                name: "skill-a".into(),
+                path: "/skills/a".into(),
+            }],
+            injected_prefix: Some("composed rules".into()),
+        };
+        let runtime_env = vec![("AIONUI_CONVERSATION_ID".to_owned(), "conv-1".to_owned())];
+        let program = std::path::PathBuf::from("/opt/agy/bin/agy");
+        let cfg = build_antigravity_acp_session_config(
+            program.clone(),
+            "/workspace/w",
+            &config,
+            &delivery,
+            &metadata,
+            &runtime_env,
+        );
+        assert_eq!(cfg.cwd.as_deref(), Some("/workspace/w"));
+        assert_eq!(cfg.model, None, "stage A sends no model → no reconcile/set_model");
+        assert_eq!(cfg.mode, None, "stage A sends no mode → no reconcile/set_mode");
+        assert!(
+            cfg.extra_args.is_empty(),
+            "no skill --add-dir extra args on the ACP path"
+        );
+        assert_eq!(cfg.idle_ttl_ms, None);
+        assert_eq!(cfg.permission_hook_body, None);
+        assert_eq!(cfg.cli_program, Some(program), "spawn binary == probed binary");
+        assert!(cfg.init.mcp_servers.is_empty(), "session/new.mcpServers stays []");
+        assert_eq!(cfg.init.skills, vec!["skill-a".to_owned()]);
+        assert_eq!(cfg.init.preset_context.as_deref(), Some("composed rules"));
+        assert_eq!(cfg.init.skill_dirs.len(), 1);
+        assert!(cfg.init.skill_view_skills_dir.is_none());
+        assert!(cfg.init.session_snapshot.is_none());
+        assert!(!cfg.init.resume, "stage A opens Fresh only");
+        let env_value = |name: &str| cfg.spawn_env.iter().find(|e| e.name == name).map(|e| e.value.as_str());
+        assert_eq!(cfg.spawn_env.len(), 4);
+        assert_eq!(env_value("AIONUI_CONVERSATION_ID"), Some("conv-1"));
+        assert_eq!(env_value("GODEBUG"), Some("http2client=0,x=1"));
+        assert_eq!(env_value("PYTHONUTF8"), Some("1"));
+        assert_eq!(env_value("PYTHONIOENCODING"), Some("utf-8"));
     }
 }

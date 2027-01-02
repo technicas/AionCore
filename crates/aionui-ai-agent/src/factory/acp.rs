@@ -188,6 +188,7 @@ pub(super) async fn build(
                 belongs_to_team: build_context.belongs_to_team,
                 exclude_cua: is_channel_session,
                 channel_session: is_channel_session,
+                antigravity_acp_program: None,
                 team_context_reset_port: deps.team_context_reset_port.clone(),
             },
             deps.session_spawner.clone(),

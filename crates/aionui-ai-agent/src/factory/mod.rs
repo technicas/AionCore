@@ -6,6 +6,11 @@ pub(crate) mod aionrs;
 mod antigravity;
 mod context;
 
+// Shared full-auto verdict for the Antigravity transport decision: the session
+// builder derives the ACP argv (`--dangerously-skip-permissions`) from the same
+// helper the factory uses for hook preparation.
+pub(crate) use antigravity::antigravity_full_auto;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
