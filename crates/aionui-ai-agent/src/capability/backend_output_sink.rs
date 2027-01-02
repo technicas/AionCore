@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use aion_agent::output::{
@@ -22,6 +22,13 @@ pub struct BackendOutputSink {
     /// paired `tool_result` must be suppressed too, otherwise the renderer gets
     /// a terminal frame with no tool card to settle.
     suppressed_tool_calls: Mutex<HashSet<String>>,
+    /// Buffered ordinary `ExitPlanMode` tool_call frames (keyed by internal
+    /// call id). aionrs already keeps submitted plan calls off the tool
+    /// stream; this is the host-side backstop: a successful result
+    /// (`is_error == false`) drops the buffered frame together with the
+    /// result, while an error result replays the buffered call first so the
+    /// error row stays complete (P5-1847).
+    pending_exit_plan_calls: Mutex<HashMap<String, ToolCallEventData>>,
     /// REQ-044: projects aionrs background commands (`ExecCommand
     /// run_in_background`, `BashOutput`, `KillShell`, `ListBackgroundTasks`)
     /// onto the existing background-task card frames.
@@ -46,6 +53,7 @@ impl BackendOutputSink {
         Self {
             event_tx,
             suppressed_tool_calls: Mutex::new(HashSet::new()),
+            pending_exit_plan_calls: Mutex::new(HashMap::new()),
             background_tasks: None,
             subagent_bridge: None,
             file_changes: FileChangeTracker::new(),
@@ -63,6 +71,7 @@ impl BackendOutputSink {
         Self {
             event_tx,
             suppressed_tool_calls: Mutex::new(HashSet::new()),
+            pending_exit_plan_calls: Mutex::new(HashMap::new()),
             background_tasks: Some(background_tasks),
             subagent_bridge: None,
             file_changes: FileChangeTracker::new(),
@@ -80,6 +89,7 @@ impl BackendOutputSink {
         Self {
             event_tx,
             suppressed_tool_calls: Mutex::new(HashSet::new()),
+            pending_exit_plan_calls: Mutex::new(HashMap::new()),
             background_tasks: Some(background_tasks),
             subagent_bridge: Some(subagent_bridge),
             file_changes: FileChangeTracker::new(),
@@ -116,8 +126,29 @@ impl BackendOutputSink {
             .remove(call_id)
     }
 
+    fn buffer_pending_exit_plan_call(&self, frame: ToolCallEventData) {
+        let call_id = frame.call_id.clone();
+        self.pending_exit_plan_calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(call_id, frame);
+    }
+
+    fn take_pending_exit_plan_call(&self, call_id: &str) -> Option<ToolCallEventData> {
+        self.pending_exit_plan_calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(call_id)
+    }
+
     fn clear_suppressed(&self) {
         self.suppressed_tool_calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        // Buffered ExitPlanMode rows belong to the current turn only; a turn
+        // boundary must not leave a stale frame for a later result.
+        self.pending_exit_plan_calls
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
@@ -266,6 +297,36 @@ impl OutputSink for BackendOutputSink {
             return;
         }
 
+        // P5-1847: host-side backstop for ordinary ExitPlanMode rows. aionrs
+        // already keeps submitted plan calls off the tool stream; should one
+        // leak, hold its Running frame until the paired result decides: a
+        // successful result drops it, an error result replays it first (see
+        // emit_tool_result). Not routed through the background/file bridges
+        // (ExitPlanMode is neither a background nor a file-changing tool).
+        if name == "ExitPlanMode" {
+            let frame = ToolCallEventData {
+                image: None,
+                call_id: call_id.clone(),
+                name: name.to_owned(),
+                args: parsed_input.clone(),
+                status: ToolCallStatus::Running,
+                input: Some(parsed_input),
+                output: None,
+                description: None,
+                parent_call_id: None,
+                label: None,
+                progress: None,
+                file_changes: None,
+            };
+            tracing::debug!(
+                tool_use_id = %tool_use_id,
+                call_id = %call_id,
+                "Buffering aionrs ExitPlanMode tool_call pending its result"
+            );
+            self.buffer_pending_exit_plan_call(frame);
+            return;
+        }
+
         if let Some(bridge) = &self.background_tasks {
             bridge.on_tool_call(&call_id, name, &parsed_input);
         }
@@ -314,6 +375,32 @@ impl OutputSink for BackendOutputSink {
         if name == "AskUserQuestion" {
             tracing::debug!(tool_use_id = %tool_use_id, "Suppressing aionrs AskUserQuestion tool_result");
             return;
+        }
+        // P5-1847: ExitPlanMode ordinary rows — drop a successful row together
+        // with its buffered call frame; replay the buffered call before an
+        // error row (when one was buffered) so the failure stays visible and
+        // complete. Falls through to the regular Error result emission below.
+        if name == "ExitPlanMode" {
+            let pending = self.take_pending_exit_plan_call(&call_id);
+            if !is_error {
+                tracing::debug!(
+                    tool_use_id = %tool_use_id,
+                    call_id = %call_id,
+                    buffered = pending.is_some(),
+                    "Suppressing aionrs ExitPlanMode tool_result (success) and its buffered tool_call"
+                );
+                return;
+            }
+            match pending {
+                Some(call) => {
+                    let _ = self.event_tx.send(AgentStreamEvent::ToolCall(call));
+                }
+                None => tracing::debug!(
+                    tool_use_id = %tool_use_id,
+                    call_id = %call_id,
+                    "No buffered aionrs ExitPlanMode tool_call to replay for error result"
+                ),
+            }
         }
         if self.take_suppressed(&call_id) {
             tracing::debug!(
@@ -1495,6 +1582,211 @@ mod tests {
             events.is_empty(),
             "AskUserQuestion must not surface as an ordinary tool row: {events:?}"
         );
+    }
+
+    fn pending_exit_plan_len(sink: &BackendOutputSink) -> usize {
+        sink.pending_exit_plan_calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
+    #[test]
+    fn exit_plan_mode_success_call_and_result_are_suppressed() {
+        let (sink, mut rx) = make_sink();
+        sink.emit_tool_call("tu_plan_ok", "ExitPlanMode", r#"{"plan":"step 1"}"#);
+        assert!(
+            rx.try_recv().is_err(),
+            "the ExitPlanMode call frame is buffered, not emitted yet"
+        );
+        assert_eq!(pending_exit_plan_len(&sink), 1);
+
+        sink.emit_tool_result("tu_plan_ok", "ExitPlanMode", false, r#"{"approved":true}"#);
+        let events = drain_events(&mut rx);
+        assert!(
+            events.is_empty(),
+            "a successful ExitPlanMode row (leaked past aionrs) must not emit call or result: {events:?}"
+        );
+        assert_eq!(
+            pending_exit_plan_len(&sink),
+            0,
+            "the buffered call is dropped with the success result"
+        );
+
+        sink.emit_tool_call("tu_read_1", "Read", r#"{"path":"/tmp/a.txt"}"#);
+        sink.emit_tool_result("tu_read_1", "Read", false, "file contents");
+        let events = drain_events(&mut rx);
+        assert_eq!(events.len(), 2, "later tools still emit normally: {events:?}");
+        assert!(matches!(
+            &events[0],
+            AgentStreamEvent::ToolCall(data) if data.name == "Read" && data.status == ToolCallStatus::Running
+        ));
+        assert!(matches!(
+            &events[1],
+            AgentStreamEvent::ToolCall(data) if data.status == ToolCallStatus::Completed
+        ));
+    }
+
+    #[test]
+    fn exit_plan_mode_error_replays_buffered_call_before_error_result() {
+        let (sink, mut rx) = make_sink();
+        let input = r#"{"plan":"short"}"#;
+        sink.emit_tool_call("tu_plan_err", "ExitPlanMode", input);
+        assert!(
+            rx.try_recv().is_err(),
+            "the call frame waits for its result before deciding"
+        );
+        assert_eq!(pending_exit_plan_len(&sink), 1);
+
+        sink.emit_tool_result(
+            "tu_plan_err",
+            "ExitPlanMode",
+            true,
+            "ExitPlanMode: `plan` must be a string",
+        );
+        let events = drain_events(&mut rx);
+        assert_eq!(events.len(), 2, "an error row emits call then result: {events:?}");
+        let AgentStreamEvent::ToolCall(call) = &events[0] else {
+            panic!("expected buffered ToolCall first, got {:?}", events[0]);
+        };
+        assert_eq!(call.call_id, "aionrs-tu_plan_err");
+        assert_eq!(call.name, "ExitPlanMode");
+        assert_eq!(call.status, ToolCallStatus::Running);
+        assert_eq!(call.args, serde_json::json!({"plan": "short"}));
+        assert_eq!(call.input, Some(serde_json::json!({"plan": "short"})));
+        assert!(call.output.is_none());
+        let AgentStreamEvent::ToolCall(result) = &events[1] else {
+            panic!("expected ToolCall result second, got {:?}", events[1]);
+        };
+        assert_eq!(result.call_id, "aionrs-tu_plan_err");
+        assert_eq!(result.name, "ExitPlanMode");
+        assert_eq!(result.status, ToolCallStatus::Error);
+        assert_eq!(result.output.as_deref(), Some("ExitPlanMode: `plan` must be a string"));
+        assert_eq!(pending_exit_plan_len(&sink), 0, "the buffered call is taken on result");
+    }
+
+    #[test]
+    fn exit_plan_mode_error_result_without_buffered_call_emits_result_only() {
+        let (sink, mut rx) = make_sink();
+        sink.emit_tool_result("tu_plan_orphan", "ExitPlanMode", true, "ExitPlanMode: not in plan mode");
+        let events = drain_events(&mut rx);
+        assert_eq!(
+            events.len(),
+            1,
+            "result-only error keeps the existing single Error frame: {events:?}"
+        );
+        let AgentStreamEvent::ToolCall(result) = &events[0] else {
+            panic!("expected ToolCall result, got {:?}", events[0]);
+        };
+        assert_eq!(result.call_id, "aionrs-tu_plan_orphan");
+        assert_eq!(result.name, "ExitPlanMode");
+        assert_eq!(result.status, ToolCallStatus::Error);
+        assert_eq!(pending_exit_plan_len(&sink), 0);
+    }
+
+    #[test]
+    fn exit_plan_mode_suppression_is_scoped_to_call_id() {
+        let (sink, mut rx) = make_sink();
+        sink.emit_tool_call("plan_a", "ExitPlanMode", r#"{"plan":"A"}"#);
+        sink.emit_tool_call("plan_b", "ExitPlanMode", r#"{"plan":"B"}"#);
+        sink.emit_tool_call("read_1", "Read", r#"{"path":"/tmp/a.txt"}"#);
+        assert_eq!(pending_exit_plan_len(&sink), 2);
+        let AgentStreamEvent::ToolCall(first) = rx.try_recv().unwrap() else {
+            panic!("Read must emit immediately");
+        };
+        assert_eq!(first.call_id, "aionrs-read_1");
+        assert!(rx.try_recv().is_err(), "buffered ExitPlanMode calls stay silent");
+
+        sink.emit_tool_result("plan_b", "ExitPlanMode", true, "ExitPlanMode: plan file is empty");
+        sink.emit_tool_result("plan_a", "ExitPlanMode", false, r#"{"approved":true}"#);
+        let events = drain_events(&mut rx);
+        assert_eq!(events.len(), 2, "only plan_b's error row is emitted: {events:?}");
+        let AgentStreamEvent::ToolCall(call) = &events[0] else {
+            panic!("expected plan_b call first, got {:?}", events[0]);
+        };
+        assert_eq!(call.call_id, "aionrs-plan_b");
+        assert_eq!(call.status, ToolCallStatus::Running);
+        assert_eq!(call.args, serde_json::json!({"plan": "B"}));
+        let AgentStreamEvent::ToolCall(result) = &events[1] else {
+            panic!("expected plan_b result second, got {:?}", events[1]);
+        };
+        assert_eq!(result.call_id, "aionrs-plan_b");
+        assert_eq!(result.status, ToolCallStatus::Error);
+        assert_eq!(result.output.as_deref(), Some("ExitPlanMode: plan file is empty"));
+        assert_eq!(
+            pending_exit_plan_len(&sink),
+            0,
+            "both buffered calls are taken by their own ids"
+        );
+    }
+
+    #[test]
+    fn exit_plan_mode_turn_end_and_stream_error_clear_buffered_calls() {
+        let (sink, mut rx) = make_sink();
+        sink.emit_tool_call("plan_end", "ExitPlanMode", r#"{"plan":"P"}"#);
+        assert_eq!(pending_exit_plan_len(&sink), 1);
+        sink.emit_stream_end("msg-1", 0, 0, 0, 0, 0);
+        assert_eq!(
+            pending_exit_plan_len(&sink),
+            0,
+            "stream end clears buffered ExitPlanMode calls"
+        );
+        let _ = drain_events(&mut rx);
+        sink.emit_tool_result("plan_end", "Read", false, "ok");
+        let events = drain_events(&mut rx);
+        assert_eq!(
+            events.len(),
+            1,
+            "a stale buffered frame must not swallow a later result: {events:?}"
+        );
+        assert!(matches!(
+            &events[0],
+            AgentStreamEvent::ToolCall(data)
+                if data.call_id == "aionrs-plan_end" && data.status == ToolCallStatus::Completed
+        ));
+
+        let (sink, mut rx) = make_sink();
+        sink.emit_tool_call("plan_err_end", "ExitPlanMode", r#"{"plan":"P"}"#);
+        assert_eq!(pending_exit_plan_len(&sink), 1);
+        sink.emit_error("aborted");
+        assert_eq!(
+            pending_exit_plan_len(&sink),
+            0,
+            "stream error clears buffered ExitPlanMode calls"
+        );
+        let events = drain_events(&mut rx);
+        assert!(matches!(events.as_slice(), [AgentStreamEvent::Error(_)]), "{events:?}");
+    }
+
+    #[test]
+    fn exit_plan_mode_repeated_results_and_other_tools_stay_intact() {
+        let (sink, mut rx) = make_sink();
+        sink.emit_tool_call("read_1", "Read", r#"{"path":"/tmp/a.txt"}"#);
+        sink.emit_tool_result("read_1", "Read", true, "No such file");
+        sink.emit_tool_call("plan_dup", "ExitPlanMode", r#"{"plan":"P"}"#);
+        sink.emit_tool_result("plan_dup", "ExitPlanMode", false, r#"{"approved":true}"#);
+        // A repeated success result after the buffered call was taken stays silent.
+        sink.emit_tool_result("plan_dup", "ExitPlanMode", false, r#"{"approved":true}"#);
+        // An error result with no buffered call is emitted as-is (no synthesized call).
+        sink.emit_tool_result("plan_dup", "ExitPlanMode", true, "ExitPlanMode: late error");
+        let events = drain_events(&mut rx);
+        let summary: Vec<(String, ToolCallStatus)> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentStreamEvent::ToolCall(data) => Some((data.call_id.clone(), data.status)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("aionrs-read_1".to_owned(), ToolCallStatus::Running),
+                ("aionrs-read_1".to_owned(), ToolCallStatus::Error),
+                ("aionrs-plan_dup".to_owned(), ToolCallStatus::Error),
+            ],
+            "Read frames pass through; repeated success stays silent; late error is result-only: {events:?}"
+        );
+        assert_eq!(pending_exit_plan_len(&sink), 0);
     }
 
     #[test]
