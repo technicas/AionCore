@@ -152,19 +152,26 @@ try {
     # code stays authoritative; an unset code still means failure.
     $ErrorActionPreference = 'Continue'
     $global:LASTEXITCODE = $null
-    # P5-1841 (design-drafts/p1841/design-c.md): run `just push` through .NET
-    # Process with stdout/stderr pumped line-by-line into the log, and wait for
-    # the direct child only. The old `& just push @forward 2>&1 >> $log` was a
-    # PowerShell pipe that waited for EOF: on AionCore a leaked grandchild kept
-    # the pipe write end open long after `just` exited, so the wrapper hung
-    # ~54-55 min before GATE_DONE (fork.84 09:29:46 -> 10:23:47, fork.87
-    # 04:45:11 -> 05:40:17). A cmd-side file redirect avoids the EOF wait but
-    # holds the log file without write sharing, which makes the finalize
-    # Add-Content fail (isolated test f). The pump writes the log itself and
-    # closes before finalize, so neither problem applies.
+    # P5-1841/P5-1842 (design-drafts/p1841/design-c.md, design-drafts/p1856/design.md):
+    # run `just push` through .NET Process with stdout/stderr pumped line-by-line into
+    # the log, and wait for the direct child only. The old `& just push @forward 2>&1 >> $log`
+    # was a PowerShell pipe that waited for EOF: on AionCore a leaked grandchild kept the
+    # pipe write end open long after `just` exited, so the wrapper hung ~54-55 min before
+    # GATE_DONE (fork.84 09:29:46 -> 10:23:47, fork.87 04:45:11 -> 05:40:17). A cmd-side
+    # file redirect avoids the EOF wait but holds the log file without write sharing,
+    # which makes the finalize Add-Content fail (isolated test f). The pump writes the log
+    # itself and closes before finalize, so neither problem applies. P5-1856: event
+    # callbacks only enqueue (Interlocked pending + last-activity); Run pumps while waiting
+    # and drains the queue after exit (both streams at EOF, or >= 100 ms idle; cap 5 s)
+    # before closing, and write failures are contained and counted instead of escaping to
+    # the ThreadPool. Output is decoded as UTF-8: UTF-8 sources keep CJK, local code page
+    # 936 sources (e.g. cmd echo of CJK text) become U+FFFD; ASCII verdict lines are
+    # unaffected.
     if (-not ('AionUiGateLogPump' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
@@ -176,13 +183,49 @@ public static class AionUiGateLogPump
     private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false);
     private static volatile bool _closed;
     private static string _log;
+    private static ConcurrentQueue<string> _queue = new ConcurrentQueue<string>();
+    private static int _pending;
+    private static int _eofCount;
+    private static int _writeErrors;
+    private static int _reportedError;
+    private static long _lastActivityTicks;
 
-    private static void Append(string line)
+    private static void OnLine(string line)
     {
+        if (line == null) { Interlocked.Increment(ref _eofCount); return; }
         if (_closed) return;
+        Interlocked.Increment(ref _pending);
+        Interlocked.Exchange(ref _lastActivityTicks, Stopwatch.GetTimestamp());
+        try
+        {
+            _queue.Enqueue(line);
+        }
+        catch (Exception ex)
+        {
+            Interlocked.Increment(ref _writeErrors);
+            if (Interlocked.CompareExchange(ref _reportedError, 1, 0) == 0)
+            {
+                try { Console.Error.WriteLine("AionUiGateLogPump: line enqueue failed: " + ex.Message); } catch { }
+            }
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _lastActivityTicks, Stopwatch.GetTimestamp());
+            Interlocked.Decrement(ref _pending);
+        }
+    }
+
+    // Writes every queued line in one open/append/close; never throws to the caller.
+    private static void Pump()
+    {
+        if (_closed || _queue.IsEmpty) return;
         lock (Sync)
         {
             if (_closed) return;
+            List<string> batch = new List<string>();
+            string line;
+            while (_queue.TryDequeue(out line)) batch.Add(line);
+            if (batch.Count == 0) return;
             for (int i = 0; ; i++)
             {
                 try
@@ -190,14 +233,21 @@ public static class AionUiGateLogPump
                     using (FileStream fs = new FileStream(_log, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
                     using (StreamWriter sw = new StreamWriter(fs, Utf8))
                     {
-                        sw.Write(line);
-                        sw.Write('\n');
+                        for (int k = 0; k < batch.Count; k++) { sw.Write(batch[k]); sw.Write('\n'); }
                     }
                     return;
                 }
-                catch (IOException)
+                catch (Exception ex)
                 {
-                    if (i >= 20) throw;
+                    if (i >= 20)
+                    {
+                        Interlocked.Add(ref _writeErrors, batch.Count);
+                        if (Interlocked.CompareExchange(ref _reportedError, 1, 0) == 0)
+                        {
+                            try { Console.Error.WriteLine("AionUiGateLogPump: log append failed (dropped " + batch.Count + " line(s)): " + ex.Message); } catch { }
+                        }
+                        return;
+                    }
                     Thread.Sleep(5);
                 }
             }
@@ -208,6 +258,12 @@ public static class AionUiGateLogPump
     {
         _log = logPath;
         _closed = false;
+        _queue = new ConcurrentQueue<string>();
+        Interlocked.Exchange(ref _pending, 0);
+        Interlocked.Exchange(ref _eofCount, 0);
+        Interlocked.Exchange(ref _writeErrors, 0);
+        Interlocked.Exchange(ref _reportedError, 0);
+        Interlocked.Exchange(ref _lastActivityTicks, Stopwatch.GetTimestamp());
         ProcessStartInfo psi = new ProcessStartInfo(fileName);
         psi.UseShellExecute = false;
         psi.RedirectStandardOutput = true;
@@ -220,8 +276,8 @@ public static class AionUiGateLogPump
         using (Process p = new Process())
         {
             p.StartInfo = psi;
-            p.OutputDataReceived += (s, e) => { if (e.Data != null) Append(e.Data); };
-            p.ErrorDataReceived += (s, e) => { if (e.Data != null) Append(e.Data); };
+            p.OutputDataReceived += (s, e) => OnLine(e.Data);
+            p.ErrorDataReceived += (s, e) => OnLine(e.Data);
             p.Start();
             p.BeginOutputReadLine();
             p.BeginErrorReadLine();
@@ -229,13 +285,33 @@ public static class AionUiGateLogPump
             // WaitForExit(): on .NET 11 both WaitForExit() and WaitForExit(-1)
             // still wait for the async readers / pipe EOF (7.2 s with a
             // grandchild holding the pipe for 8 s; WaitForExit(int.MaxValue)
-            // and this poll return in ~0.2 s).
-            while (!p.HasExited) Thread.Sleep(15);
+            // and this poll return in ~0.2 s). Output is pumped while waiting.
+            while (!p.HasExited) { Pump(); Thread.Sleep(15); }
             int code = p.ExitCode;
-            // Let already-queued line events land, then close the pump so
-            // finalize can append to the log without racing the event threads.
-            Thread.Sleep(200);
+            // Drain the queue before closing: wait until nothing is pending, the
+            // queue is empty and either both pipes reached EOF (e.Data == null on
+            // each stream) or no line arrived for >=100 ms; cap the drain at 5 s
+            // (a leaked grandchild that keeps writing must not extend the wait).
+            Stopwatch drain = Stopwatch.StartNew();
+            while (true)
+            {
+                Pump();
+                long last = Interlocked.Read(ref _lastActivityTicks);
+                double idleMs = (Stopwatch.GetTimestamp() - last) * 1000.0 / Stopwatch.Frequency;
+                if (_queue.IsEmpty && Volatile.Read(ref _pending) == 0 && (Volatile.Read(ref _eofCount) >= 2 || idleMs >= 100)) break;
+                if (drain.ElapsedMilliseconds >= 5000)
+                {
+                    try { Console.Error.WriteLine("AionUiGateLogPump: drain timeout after 5000 ms (pending=" + Volatile.Read(ref _pending) + ", eof=" + Volatile.Read(ref _eofCount) + ")"); } catch { }
+                    break;
+                }
+                Thread.Sleep(5);
+            }
             lock (Sync) { _closed = true; }
+            int errors = Volatile.Read(ref _writeErrors);
+            if (errors > 0)
+            {
+                try { Console.Error.WriteLine("AionUiGateLogPump: dropped " + errors + " line(s) because the log could not be written"); } catch { }
+            }
             return code;
         }
     }
