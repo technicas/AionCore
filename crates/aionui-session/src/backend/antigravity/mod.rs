@@ -9,6 +9,7 @@
 //! Wire shapes here are verified against captured samples in
 //! `~/aion/protocols/samples/antigravity-cli/1.1.8/`.
 
+mod acp;
 mod argv;
 /// i18n key for the "some steps in this turn did not take effect" notice,
 /// interpolating `{{count}}`. agy-specific: no other backend reports steps that
@@ -21,4 +22,8 @@ mod skills;
 mod translate;
 mod wire;
 
+pub use acp::{
+    AGY_ACP_ENV, MIN_AGY_ACP_VERSION, agy_acp_gate, antigravity_acp_dialect, apply_antigravity_default_spawn_env,
+    build_antigravity_acp_command, probe_agy_acp_supported, supports_agy_acp,
+};
 pub use conn::{AntigravityConnection, AntigravitySessionBackend, antigravity_capabilities};

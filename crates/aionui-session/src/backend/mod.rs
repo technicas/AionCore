@@ -21,11 +21,15 @@ mod rehydrate;
 mod suspend;
 mod types;
 
-pub use acp_conn::{AcpConnection, AcpSessionBackend, acp_capabilities};
+pub use acp_conn::{AcpConnection, AcpDialectOptions, AcpSessionBackend, acp_capabilities};
 // Shared plan-status normalizer: the claude adapter's TodoWrite translation
 // reuses it rather than adding a third copy of the same match.
 pub(crate) use acp_conn::map_plan_status;
-pub use antigravity::{AntigravityConnection, AntigravitySessionBackend, antigravity_capabilities};
+pub use antigravity::{
+    AGY_ACP_ENV, AntigravityConnection, AntigravitySessionBackend, MIN_AGY_ACP_VERSION, agy_acp_gate,
+    antigravity_acp_dialect, antigravity_capabilities, apply_antigravity_default_spawn_env,
+    build_antigravity_acp_command, probe_agy_acp_supported, supports_agy_acp,
+};
 pub use claude_conn::{ClaudeConnection, ClaudeSessionBackend};
 pub use cli_version::{
     VERIFIED_AGY_VERSION, VERIFIED_CLAUDE_VERSION, VERIFIED_CODEX_VERSION, VersionDrift, VersionVerdict,
