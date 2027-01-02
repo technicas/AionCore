@@ -50,6 +50,28 @@ use crate::capability::{
 };
 use crate::event::{PermissionKind, SessionEvent, StopReason, SubagentKind, TruncationKind, TurnOutcome};
 
+/// Optional wire-behaviour switches for one ACP agent dialect.
+///
+/// Every flag defaults to `false`, which leaves `AcpConnection` byte-identical
+/// to its pre-dialect behaviour for every agent (claude/codex/opencode/hermes/
+/// custom ACP). Only a caller that opens a session against an agent with a
+/// differing dialect opts in via [`AcpConnection::with_dialect`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AcpDialectOptions {
+    /// Forward `SessionConfig.spawn_env` into the spawned process env, both at
+    /// open and on an F-4 idle-wake re-spawn. Off = the pre-dialect spawn (the
+    /// process inherits the parent env only; `config.spawn_env` is ignored).
+    pub forward_spawn_env: bool,
+    /// Keep `capabilities()` at the open-time base snapshot: do not merge the
+    /// agent-discovered models/modes/current_*/auth_methods/slash_commands into
+    /// it. The reader still records discovery internally; nothing is exposed.
+    pub hide_discovered_catalog: bool,
+    /// Refuse `SetMode`/`SetModel`/`SetConfigOption` with `CommandNotSupported`
+    /// and stop advertising `set_mode`/`set_model` in `capabilities()` (honest
+    /// capability surface: advertised ⟺ dispatch does not reject).
+    pub reject_config_writes: bool,
+}
+
 /// Connection-level factory for ACP. Holds the injected `Spawner` (S14 — never
 /// raw-spawn) and the command that launches the ACP CLI/bridge. One process per
 /// logical session (P1; ACP `session/new` could multiplex, a later refinement).
@@ -59,12 +81,44 @@ pub struct AcpConnection {
     /// bridge binary). Connection-static; per-session `cwd`/`extra_args` come
     /// from `SessionConfig` at `open_session`.
     command: aionui_common::CommandSpec,
+    /// Dialect switches (default: all off, behaviour unchanged).
+    dialect: AcpDialectOptions,
 }
 
 impl AcpConnection {
     pub fn new(spawner: Arc<dyn Spawner>, command: aionui_common::CommandSpec) -> Self {
-        Self { spawner, command }
+        Self {
+            spawner,
+            command,
+            dialect: AcpDialectOptions::default(),
+        }
     }
+
+    /// Opt into a specific ACP agent dialect (see [`AcpDialectOptions`]).
+    pub fn with_dialect(mut self, dialect: AcpDialectOptions) -> Self {
+        self.dialect = dialect;
+        self
+    }
+}
+
+/// Build the per-spawn command from the connection's base command and the
+/// session config: append `extra_args`, set `cwd`, and — only when the dialect
+/// opts in — append `config.spawn_env`. Shared by the open-time spawn and the
+/// F-4 idle-wake re-spawn so both assemble the process identically.
+fn command_for_spawn(
+    base: &aionui_common::CommandSpec,
+    config: &SessionConfig,
+    dialect: AcpDialectOptions,
+) -> aionui_common::CommandSpec {
+    let mut cmd = base.clone();
+    cmd.args.extend(config.extra_args.iter().cloned());
+    if let Some(cwd) = &config.cwd {
+        cmd.cwd = Some(cwd.clone());
+    }
+    if dialect.forward_spawn_env {
+        cmd.env.extend(config.spawn_env.iter().cloned());
+    }
+    cmd
 }
 
 #[async_trait::async_trait]
@@ -91,11 +145,7 @@ impl BackendConnection for AcpConnection {
         // so the supervisor reaps the ACP child + its bun/node tree on a
         // crash-restart — feature 006, automatic here because we go through
         // Spawner/ManagedProcess rather than the legacy CliAgentProcess path).
-        let mut cmd = self.command.clone();
-        cmd.args.extend(config.extra_args.iter().cloned());
-        if let Some(cwd) = &config.cwd {
-            cmd.cwd = Some(cwd.clone());
-        }
+        let cmd = command_for_spawn(&self.command, &config, self.dialect);
         let proc = self
             .spawner
             .spawn(cmd, &[], "aionui-session")
@@ -110,7 +160,8 @@ impl BackendConnection for AcpConnection {
             command: Some(self.command.clone()),
             config: config.clone(),
         };
-        let mut backend = AcpSessionBackend::spawn_with_wake(logical_id, io, wake, config.idle_ttl_ms).await;
+        let mut backend =
+            AcpSessionBackend::spawn_with_wake(logical_id, io, wake, config.idle_ttl_ms, self.dialect).await;
 
         // Seed the immutable capability snapshot's current model/mode from config
         // (parity with codex/claude). SetModel/SetMode updates flow via
@@ -382,6 +433,9 @@ pub struct AcpSessionBackend {
     /// `session/prompt`. `take()`-drained on the first `dispatch(Send)` so it is
     /// applied exactly once; `None` = no preset (the pre-0c first prompt unchanged).
     pending_preamble: Mutex<Option<String>>,
+    /// Dialect switches captured at open (default: all off). Read by
+    /// `capabilities()`, the config-write command arms, and `wake_handle`.
+    dialect: AcpDialectOptions,
 }
 
 /// Per-request_id offered permission options: `(optionId, kind)` pairs the agent
@@ -432,6 +486,16 @@ impl AcpSessionBackend {
         Self::spawn(session_id.into(), io).await
     }
 
+    /// Test-support seam: like [`Self::build_with_io`], with an explicit dialect.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn build_with_io_dialect(
+        session_id: impl Into<String>,
+        io: Box<dyn AgentIo>,
+        dialect: AcpDialectOptions,
+    ) -> Self {
+        Self::spawn_with_wake(session_id.into(), io, AcpWakeRecipe::inert(), None, dialect).await
+    }
+
     /// Test-support seam: build a SUSPENDABLE backend with a caller-supplied
     /// `Spawner` + ACP `command` (to observe the wake re-spawn) and an `idle_ttl_ms`.
     /// Lets a test drive the suspend→wake path: the idle slot suspends, and the
@@ -444,12 +508,37 @@ impl AcpSessionBackend {
         command: aionui_common::CommandSpec,
         idle_ttl_ms: i64,
     ) -> Self {
+        Self::build_with_io_suspending_with_dialect(
+            session_id,
+            io,
+            spawner,
+            command,
+            idle_ttl_ms,
+            SessionConfig::default(),
+            AcpDialectOptions::default(),
+        )
+        .await
+    }
+
+    /// Test-support seam: like [`Self::build_with_io_suspending`], with an
+    /// explicit wake-recipe `config` (e.g. `spawn_env`) and `dialect`.
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn build_with_io_suspending_with_dialect(
+        session_id: impl Into<String>,
+        io: Box<dyn AgentIo>,
+        spawner: Arc<dyn Spawner>,
+        command: aionui_common::CommandSpec,
+        idle_ttl_ms: i64,
+        config: SessionConfig,
+        dialect: AcpDialectOptions,
+    ) -> Self {
         let wake = AcpWakeRecipe {
             spawner: Some(spawner),
             command: Some(command),
-            config: SessionConfig::default(),
+            config,
         };
-        Self::spawn_with_wake(session_id.into(), io, wake, Some(idle_ttl_ms)).await
+        Self::spawn_with_wake(session_id.into(), io, wake, Some(idle_ttl_ms), dialect).await
     }
 
     /// Test-support seam: pre-bind the ACP session id (what the `session/new`
@@ -509,7 +598,14 @@ impl AcpSessionBackend {
 
     #[cfg(any(test, feature = "test-support"))]
     async fn spawn(session_id: String, io: Box<dyn AgentIo>) -> Self {
-        Self::spawn_with_wake(session_id, io, AcpWakeRecipe::inert(), None).await
+        Self::spawn_with_wake(
+            session_id,
+            io,
+            AcpWakeRecipe::inert(),
+            None,
+            AcpDialectOptions::default(),
+        )
+        .await
     }
 
     /// G6 test seam: build a backend whose wake recipe carries DESIRED mode/model
@@ -531,7 +627,7 @@ impl AcpSessionBackend {
                 ..SessionConfig::default()
             },
         };
-        Self::spawn_with_wake(session_id.into(), io, wake, None).await
+        Self::spawn_with_wake(session_id.into(), io, wake, None, AcpDialectOptions::default()).await
     }
 
     /// G6 test seam: seed the reader-discovered (OBSERVED) current mode/model, as if
@@ -552,6 +648,7 @@ impl AcpSessionBackend {
         io: Box<dyn AgentIo>,
         wake: AcpWakeRecipe,
         idle_ttl_ms: Option<i64>,
+        dialect: AcpDialectOptions,
     ) -> Self {
         let io: Arc<dyn AgentIo> = Arc::from(io);
         let turn_gen = Arc::new(AtomicU64::new(0));
@@ -654,6 +751,7 @@ impl AcpSessionBackend {
             pending_prompts,
             pending_set,
             pending_preamble,
+            dialect,
         }
     }
 
@@ -827,11 +925,7 @@ impl AcpSessionBackend {
                 "acp wake: no spawner/command (suspension not enabled)".into(),
             ));
         };
-        let mut cmd = command.clone();
-        cmd.args.extend(self.wake.config.extra_args.iter().cloned());
-        if let Some(cwd) = &self.wake.config.cwd {
-            cmd.cwd = Some(cwd.clone());
-        }
+        let cmd = command_for_spawn(command, &self.wake.config, self.dialect);
         let proc = spawner
             .spawn(cmd, &[], "aionui-session")
             .await
@@ -2410,6 +2504,9 @@ impl SessionBackend for AcpSessionBackend {
                 })
             }
             Command::SetMode { mode } => {
+                if self.dialect.reject_config_writes {
+                    return Err(BackendError::CommandNotSupported { command: "set_mode" });
+                }
                 // F-4: between-turn config write → wake a suspended session first.
                 self.suspend
                     .ensure_awake(aionui_common::now_ms(), || self.wake_handle())
@@ -2431,6 +2528,9 @@ impl SessionBackend for AcpSessionBackend {
                 })
             }
             Command::SetModel { model } => {
+                if self.dialect.reject_config_writes {
+                    return Err(BackendError::CommandNotSupported { command: "set_model" });
+                }
                 // F-4: between-turn config write → wake a suspended session first.
                 self.suspend
                     .ensure_awake(aionui_common::now_ms(), || self.wake_handle())
@@ -2550,6 +2650,11 @@ impl SessionBackend for AcpSessionBackend {
             // (cap-behavior invariant: an agent that discovered no config options
             // rejects, so the surface stays honest).
             Command::SetConfigOption { option_id, value } => {
+                if self.dialect.reject_config_writes {
+                    return Err(BackendError::CommandNotSupported {
+                        command: "set_config_option",
+                    });
+                }
                 if !self.has_config_option(&option_id) {
                     return Err(BackendError::CommandNotSupported {
                         command: "set_config_option",
@@ -2645,6 +2750,17 @@ impl SessionBackend for AcpSessionBackend {
         // response) into the open-time base snapshot. Read-only sync lock — no
         // await (parity with codex's capabilities()).
         let mut caps = self.capabilities.clone();
+        // Dialect: refuse runtime config writes → stop advertising them too
+        // (honest surface: advertised ⟺ dispatch does not reject).
+        if self.dialect.reject_config_writes {
+            caps.supported_commands.set_mode = false;
+            caps.supported_commands.set_model = false;
+        }
+        // Dialect: hide everything the agent discovered — keep the base snapshot
+        // (the reader still fills `discovered`; nothing is merged into caps).
+        if self.dialect.hide_discovered_catalog {
+            return caps;
+        }
         let disc = self.discovered.lock().unwrap_or_else(|e| e.into_inner());
         if !disc.models.is_empty() {
             caps.available_models = disc.models.clone();
@@ -4471,6 +4587,375 @@ mod tests {
         assert_eq!(
             classify_answer_permission_resolution(None, Some(&offered), &PermissionDecision::Approved),
             ResolutionDecision::Allow
+        );
+    }
+
+    // ── AcpDialectOptions (BUG-142 stage A) ────────────────────────────────
+
+    #[test]
+    fn acp_dialect_options_default_is_all_off() {
+        assert_eq!(
+            AcpDialectOptions::default(),
+            AcpDialectOptions {
+                forward_spawn_env: false,
+                hide_discovered_catalog: false,
+                reject_config_writes: false,
+            },
+            "every dialect switch defaults to off (existing behaviour unchanged)"
+        );
+    }
+
+    fn dialect_env(name: &str, value: &str) -> aionui_common::EnvVar {
+        aionui_common::EnvVar {
+            name: name.to_owned(),
+            value: value.to_owned(),
+        }
+    }
+
+    /// `forward_spawn_env` OFF (the default): the open-time spawn is byte-identical
+    /// to the pre-dialect command — base env preserved, `config.spawn_env` ignored.
+    #[tokio::test]
+    async fn forward_spawn_env_off_is_byte_identical() {
+        use crate::testing::FakeSpawner;
+        let spawner = Arc::new(FakeSpawner::new());
+        let base = aionui_common::CommandSpec {
+            command: "hermes".into(),
+            args: vec!["acp".into()],
+            env: vec![dialect_env("KEEP", "1")],
+            cwd: None,
+        };
+        let conn = AcpConnection::new(spawner.clone(), base.clone());
+        let config = SessionConfig {
+            cwd: Some("/w".into()),
+            extra_args: vec!["--x".into()],
+            spawn_env: vec![dialect_env("GODEBUG", "http2client=0"), dialect_env("PYTHONUTF8", "1")],
+            ..SessionConfig::default()
+        };
+        let err = match conn
+            .open_session(
+                SessionSpec::Fresh {
+                    session_id: "c1".into(),
+                },
+                config,
+            )
+            .await
+        {
+            Ok(_) => panic!("FakeSpawner cannot make a real process"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, BackendError::Transport(ref m) if m.contains("acp spawn failed")),
+            "got {err:?}"
+        );
+        let spec = spawner.last_command().await.expect("open spawn recorded");
+        let mut expected = base;
+        expected.args.push("--x".into());
+        expected.cwd = Some("/w".into());
+        assert_eq!(
+            spec, expected,
+            "default dialect: spawn command byte-identical to pre-dialect"
+        );
+    }
+
+    /// `forward_spawn_env` ON: `config.spawn_env` is appended in order after the
+    /// base env (duplicate keys and non-ASCII values preserved, later-wins at spawn).
+    #[tokio::test]
+    async fn forward_spawn_env_on_appends_env_in_order() {
+        use crate::testing::FakeSpawner;
+        let spawner = Arc::new(FakeSpawner::new());
+        let base = aionui_common::CommandSpec {
+            command: "agy".into(),
+            args: vec!["acp".into()],
+            env: vec![dialect_env("KEEP", "1")],
+            cwd: None,
+        };
+        let conn = AcpConnection::new(spawner.clone(), base).with_dialect(AcpDialectOptions {
+            forward_spawn_env: true,
+            ..AcpDialectOptions::default()
+        });
+        let config = SessionConfig {
+            spawn_env: vec![
+                dialect_env("GODEBUG", "http2client=0"),
+                dialect_env("AIONUI_USER_HOME", "C:\\用户\\配置"),
+                dialect_env("GODEBUG", "http2client=0,x=1"),
+            ],
+            ..SessionConfig::default()
+        };
+        let err = match conn
+            .open_session(
+                SessionSpec::Fresh {
+                    session_id: "c1".into(),
+                },
+                config,
+            )
+            .await
+        {
+            Ok(_) => panic!("FakeSpawner cannot make a real process"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, BackendError::Transport(ref m) if m.contains("acp spawn failed")),
+            "got {err:?}"
+        );
+        let spec = spawner.last_command().await.expect("open spawn recorded");
+        assert_eq!(
+            spec.env,
+            vec![
+                dialect_env("KEEP", "1"),
+                dialect_env("GODEBUG", "http2client=0"),
+                dialect_env("AIONUI_USER_HOME", "C:\\用户\\配置"),
+                dialect_env("GODEBUG", "http2client=0,x=1"),
+            ],
+            "config.spawn_env appended in order; duplicates and non-ASCII preserved"
+        );
+    }
+
+    /// F-4 wake re-spawn goes through the same `command_for_spawn` helper as the
+    /// open-time spawn: `config.spawn_env` reaches the wake spawn iff the dialect
+    /// opts in (ON → forwarded in order; OFF → base env only).
+    #[tokio::test]
+    async fn forward_spawn_env_wake_respawn_follows_dialect() {
+        use crate::testing::FakeSpawner;
+        let spawn_env = vec![dialect_env("GODEBUG", "http2client=0"), dialect_env("PYTHONUTF8", "1")];
+        for (forward, expected_env) in [(true, spawn_env.clone()), (false, Vec::new())] {
+            let spawner = Arc::new(FakeSpawner::new());
+            let command = aionui_common::CommandSpec {
+                command: "agy".into(),
+                args: vec!["acp".into()],
+                env: Vec::new(),
+                cwd: None,
+            };
+            let config = SessionConfig {
+                spawn_env: spawn_env.clone(),
+                ..SessionConfig::default()
+            };
+            let backend = AcpSessionBackend::build_with_io_suspending_with_dialect(
+                "acp-wake-env",
+                Box::new(FakeAgentIo::never_exits(Vec::new())),
+                spawner.clone(),
+                command,
+                40,
+                config,
+                AcpDialectOptions {
+                    forward_spawn_env: forward,
+                    ..AcpDialectOptions::default()
+                },
+            )
+            .await;
+            backend.bind_for_test("acp-sid-anchor").await;
+            assert!(
+                backend
+                    .suspend
+                    .suspend_if_idle(aionui_common::now_ms() + 10_000, false)
+                    .await
+            );
+            let err = backend
+                .dispatch(Command::Send {
+                    content: vec![ContentBlock::Text("wake".into())],
+                    metadata: super::super::types::CommandMeta::default(),
+                })
+                .await
+                .expect_err("FakeSpawner cannot make a real process → wake Errs");
+            assert!(
+                matches!(&err, BackendError::Transport(m) if m.contains("resume-spawn failed")),
+                "dispatch surfaced the wake re-spawn error, got {err:?}"
+            );
+            let spec = spawner.last_command().await.expect("wake spawn recorded");
+            assert_eq!(
+                spec.env, expected_env,
+                "forward_spawn_env={forward}: wake re-spawn env must follow the dialect"
+            );
+        }
+    }
+
+    /// `session/new` result in the shape probe-0a captured from `agy acp` 1.6.7
+    /// (top-level models/modes + the three configOptions incl. `thought_level`).
+    fn agy_session_new_result() -> serde_json::Value {
+        serde_json::json!({
+            "sessionId": "83e757de-0000-4000-8000-000000000000",
+            "models": {
+                "currentModelId": "myoa888/deepseek-flash:low",
+                "availableModels": [
+                    { "modelId": "myoa888/deepseek-flash:low", "name": "deepseek-flash" },
+                    { "modelId": "bailian-token-plan/qwen3.8-max[1m]:high", "name": "qwen3.8-max" }
+                ]
+            },
+            "modes": {
+                "currentModeId": "default",
+                "availableModes": [
+                    { "id": "default", "name": "Default" },
+                    { "id": "accept-edits", "name": "Approve edits" },
+                    { "id": "auto", "name": "Auto" },
+                    { "id": "plan", "name": "Plan" }
+                ]
+            },
+            "configOptions": [
+                {
+                    "id": "model", "category": "model", "type": "select",
+                    "currentValue": "deepseek-v4.1-flash-·-myoa888",
+                    "options": [{ "value": "deepseek-v4.1-flash-·-myoa888", "name": "DeepSeek" }]
+                },
+                {
+                    "id": "thought_level", "category": "thought_level", "type": "select", "currentValue": "low",
+                    "options": [{ "value": "low", "name": "low" }, { "value": "high", "name": "high" }]
+                },
+                {
+                    "id": "mode", "category": "mode", "type": "select", "currentValue": "default",
+                    "options": [{ "value": "default", "name": "Default" }]
+                }
+            ]
+        })
+    }
+
+    async fn backend_with_agy_open_response(dialect: AcpDialectOptions) -> AcpSessionBackend {
+        let backend =
+            AcpSessionBackend::build_with_io_dialect("s", Box::new(FakeAgentIo::never_exits(Vec::new())), dialect)
+                .await;
+        handle_open_response(
+            &agy_session_new_result(),
+            "s",
+            &backend.turn_gen,
+            &backend.event_tx,
+            &backend.acp_session_id,
+            &backend.pending_resume_sid,
+            &backend.discovered,
+        )
+        .await;
+        // The initialize-response auth methods and `available_commands_update` are
+        // fed by the reader on the live path; seed the same discovered state here.
+        {
+            let mut disc = backend.discovered.lock().unwrap_or_else(|e| e.into_inner());
+            disc.auth_methods = vec![
+                "oauth-personal".into(),
+                "gemini-api-key".into(),
+                "agent-platform".into(),
+            ];
+            disc.slash_commands = vec![crate::capability::SlashCommandInfo {
+                name: "goal".into(),
+                description: Some("Goal".into()),
+            }];
+        }
+        backend
+    }
+
+    #[tokio::test]
+    async fn agy_handshake_takes_top_level_models_and_keeps_thought_level_gate() {
+        let backend = backend_with_agy_open_response(AcpDialectOptions::default()).await;
+        {
+            let disc = backend.discovered.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                disc.models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+                vec!["myoa888/deepseek-flash:low", "bailian-token-plan/qwen3.8-max[1m]:high"],
+                "top-level models (provider/model:level) win over configOptions.model slugs"
+            );
+            assert_eq!(disc.current_model.as_deref(), Some("myoa888/deepseek-flash:low"));
+            assert_eq!(
+                disc.modes.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+                vec!["default", "accept-edits", "auto", "plan"]
+            );
+            assert_eq!(disc.current_mode.as_deref(), Some("default"));
+            assert_eq!(
+                disc.config_options,
+                vec!["thought_level".to_owned()],
+                "only the non mode/model config option is generic"
+            );
+        }
+        let caps = backend.capabilities();
+        assert_eq!(
+            caps.available_models.len(),
+            2,
+            "default dialect merges discovered models"
+        );
+        assert_eq!(caps.available_modes.len(), 4);
+        assert_eq!(caps.current_model.as_deref(), Some("myoa888/deepseek-flash:low"));
+        assert_eq!(caps.current_mode.as_deref(), Some("default"));
+        assert_eq!(caps.auth_methods.len(), 3);
+        assert!(
+            caps.supported_commands.answer_auth,
+            "auth methods advertised → answer_auth true (default dialect)"
+        );
+        assert_eq!(caps.slash_commands.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn hide_discovered_catalog_keeps_base_capabilities() {
+        let backend = backend_with_agy_open_response(AcpDialectOptions {
+            hide_discovered_catalog: true,
+            ..AcpDialectOptions::default()
+        })
+        .await;
+        let caps = backend.capabilities();
+        assert!(caps.available_models.is_empty(), "discovered models hidden");
+        assert!(caps.available_modes.is_empty(), "discovered modes hidden");
+        assert_eq!(caps.current_model, None);
+        assert_eq!(caps.current_mode, None);
+        assert!(caps.auth_methods.is_empty(), "auth methods hidden");
+        assert!(!caps.supported_commands.answer_auth, "answer_auth stays false");
+        assert!(caps.slash_commands.is_empty(), "discovered slash commands hidden");
+    }
+
+    #[tokio::test]
+    async fn reject_config_writes_refuses_mode_model_and_config_option() {
+        let fake = FakeAgentIo::never_exits(Vec::new());
+        let captured = fake.captured_stdin();
+        let backend = AcpSessionBackend::build_with_io_dialect(
+            "s",
+            Box::new(fake),
+            AcpDialectOptions {
+                reject_config_writes: true,
+                ..AcpDialectOptions::default()
+            },
+        )
+        .await;
+        backend.bind_for_test("acp-sid").await;
+        let caps = backend.capabilities();
+        assert!(
+            !caps.supported_commands.set_mode,
+            "set_mode must not be advertised when writes are rejected"
+        );
+        assert!(
+            !caps.supported_commands.set_model,
+            "set_model must not be advertised when writes are rejected"
+        );
+        assert!(!caps.supported_commands.answer_auth);
+        for (cmd, expected) in [
+            (Command::SetMode { mode: "yolo".into() }, "set_mode"),
+            (
+                Command::SetModel {
+                    model: "myoa888/deepseek-flash:low".into(),
+                },
+                "set_model",
+            ),
+            (
+                Command::SetConfigOption {
+                    option_id: "thought_level".into(),
+                    value: "low".into(),
+                },
+                "set_config_option",
+            ),
+        ] {
+            let err = backend
+                .dispatch(cmd)
+                .await
+                .expect_err("reject_config_writes must refuse config writes");
+            assert!(
+                matches!(&err, BackendError::CommandNotSupported { command } if *command == expected),
+                "expected CommandNotSupported({expected}), got {err:?}"
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let raw = String::from_utf8(captured.lock().await.clone()).unwrap();
+        assert!(
+            !raw.contains("\"method\""),
+            "no JSON-RPC request frame written, got: {raw}"
+        );
+        // Control: the default dialect still advertises the config writes.
+        let default_backend =
+            AcpSessionBackend::build_with_io("s2", Box::new(FakeAgentIo::never_exits(Vec::new()))).await;
+        let default_caps = default_backend.capabilities();
+        assert!(
+            default_caps.supported_commands.set_mode && default_caps.supported_commands.set_model,
+            "default dialect keeps set_mode/set_model advertised"
         );
     }
 }
